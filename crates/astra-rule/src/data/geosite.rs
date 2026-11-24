@@ -1,5 +1,5 @@
 //! V2Ray GeoSiteList protobuf schema and selector expansion.
-use crate::MatchSpec;
+use super::MatchSpec;
 use anyhow::{ensure, Context, Result};
 use prost::{
     encoding::{decode_key, decode_varint, skip_field, DecodeContext, WireType},
@@ -206,5 +206,5 @@ impl Database {
 }
 
 #[cfg(test)]
-#[path = "test/geosite_test.rs"]
+#[path = "../test/geosite_test.rs"]
 mod tests;

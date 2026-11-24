@@ -1939,8 +1939,8 @@ impl Manager {
         request: astra_model::RouteRequest,
     ) -> Result<Reply> {
         anyhow::ensure!(
-            self.instance(&name)?.kind == Kind::Rule,
-            "Select a rule instance"
+            matches!(self.instance(&name)?.kind, Kind::Rule | Kind::Proxy),
+            "Select a rule or proxy instance"
         );
         let running = self
             .running

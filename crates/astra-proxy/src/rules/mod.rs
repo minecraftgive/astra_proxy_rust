@@ -6,7 +6,17 @@ use astra_ipc::API_VERSION;
 use astra_model::runtime::Mode;
 use astra_model::{Inbound, Network, ProcessInfo, RouteAction, RouteRequest, Target};
 use moka::sync::Cache;
-use std::time::Duration;
+use arc_swap::ArcSwap;
+use std::{path::Path, sync::Arc, time::Duration};
+
+pub(crate) struct EmbeddedState {
+    pub(crate) revision: u64,
+    pub(crate) rules: astra_rule::EmbeddedRules,
+}
+
+#[cfg(test)]
+#[path = "../test/embedded_rules_test.rs"]
+mod embedded_rules_tests;
 
 pub(crate) type DecisionCache = Cache<CacheKey, RouteAction>;
 
@@ -60,14 +70,28 @@ impl moka::Equivalent<CacheKey> for CacheKeyRef<'_> {
 
 pub(crate) struct Rules {
     pub(crate) rule_client: Option<client::RuleClient>,
+    pub(crate) embedded: Option<Arc<ArcSwap<EmbeddedState>>>,
     pub(crate) standalone_action: Option<RouteAction>,
 }
 
 impl Rules {
-    pub(crate) fn new(config: &ProxyConfig) -> Result<Self> {
+    pub(crate) fn new(config: &ProxyConfig, base: &Path) -> Result<Self> {
+        let self_routed = config.standalone || config.self_routed_inbounds();
+        let embedded = if self_routed {
+            None
+        } else if let Some(rule_file) = &config.rule_file {
+            let resolved = astra_rule::data::resolve(base, rule_file);
+            let rules = astra_rule::load_embedded(&resolved)?;
+            Some(Arc::new(ArcSwap::from_pointee(EmbeddedState {
+                revision: 1,
+                rules,
+            })))
+        } else {
+            None
+        };
         Ok(Self {
             standalone_action: config.standalone_tag()?.map(RouteAction::Proxy),
-            rule_client: if config.standalone || config.self_routed_inbounds() {
+            rule_client: if self_routed || embedded.is_some() {
                 None
             } else {
                 Some(client::RuleClient::new(
@@ -76,7 +100,33 @@ impl Rules {
                     config.decision_timeout_ms,
                 ))
             },
+            embedded,
         })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn reload_embedded(&self) -> Result<()> {
+        let embedded = self
+            .embedded
+            .as_ref()
+            .context("embedded rule engine is not enabled")?;
+        let current = embedded.load();
+        let rules = astra_rule::load_embedded(&current.rules.path)?;
+        let revision = current.revision.wrapping_add(1).max(1);
+        embedded.store(Arc::new(EmbeddedState { revision, rules }));
+        astra_model::observe::gauge!("rule.revision", "当前规则版本", "count").set(revision);
+        Ok(())
+    }
+
+    pub(crate) fn explain_route(
+        &self,
+        request: RouteRequest,
+    ) -> std::result::Result<astra_model::control::RouteExplanation, String> {
+        let Some(embedded) = &self.embedded else {
+            return Err("Route explanation is not supported without rule_file (query Rule Core directly)".into());
+        };
+        let state = embedded.load();
+        state.rules.explain(state.revision, request)
     }
     pub(crate) async fn decide(
         &self,
@@ -91,20 +141,20 @@ impl Rules {
             process,
             destination_ip,
         } = query;
-        let operation = astra_observe::operation!("routing", "路由决策");
+        let operation = astra_model::observe::operation!("routing", "路由决策");
         let result = self.decide_inner(mode, cache, &query).await;
         operation.finish(result.is_ok());
         match &result {
             Ok(action) => {
                 match action {
                     RouteAction::Direct => {
-                        astra_observe::counter!("routing.direct", "路由：直连决策").add(1)
+                        astra_model::observe::counter!("routing.direct", "路由：直连决策").add(1)
                     }
                     RouteAction::Block => {
-                        astra_observe::counter!("routing.block", "路由：拦截决策").add(1)
+                        astra_model::observe::counter!("routing.block", "路由：拦截决策").add(1)
                     }
                     RouteAction::Proxy(_) => {
-                        astra_observe::counter!("routing.proxy", "路由：代理决策").add(1)
+                        astra_model::observe::counter!("routing.proxy", "路由：代理决策").add(1)
                     }
                 }
                 tracing::debug!(target:"astra_route",phase="route",host=?target.host,port=target.port,?destination_ip,?inbound,?network,?process,?action,"route selected");
@@ -131,18 +181,62 @@ impl Rules {
         } = *query;
         match mode {
             Mode::Direct => {
-                astra_observe::counter!("routing.cache_bypass", "路由缓存：绕过查询").add(1);
+                astra_model::observe::counter!("routing.cache_bypass", "路由缓存：绕过查询").add(1);
                 return Ok(RouteAction::Direct);
             }
             Mode::Global => {
-                astra_observe::counter!("routing.cache_bypass", "路由缓存：绕过查询").add(1);
+                astra_model::observe::counter!("routing.cache_bypass", "路由缓存：绕过查询").add(1);
                 return Ok(RouteAction::Proxy("PROXY".into()));
             }
             Mode::Rule => {}
         }
         if let Some(action) = &self.standalone_action {
-            astra_observe::counter!("routing.cache_bypass", "路由缓存：绕过查询").add(1);
+            astra_model::observe::counter!("routing.cache_bypass", "路由缓存：绕过查询").add(1);
             return Ok(action.clone());
+        }
+        if let Some(embedded) = &self.embedded {
+            let state = embedded.load();
+            let revision = state.revision;
+            let key = CacheKeyRef {
+                destination_ip,
+                revision,
+                target,
+                network,
+                inbound,
+                process,
+            };
+            if let Some(cache) = cache {
+                if let Some(action) = cache.get(&key) {
+                    astra_model::observe::counter!("routing.cache_hits", "路由缓存：命中").add(1);
+                    return Ok(action);
+                }
+                astra_model::observe::counter!("routing.cache_misses", "路由缓存：未命中").add(1);
+            } else {
+                astra_model::observe::counter!("routing.cache_bypass", "路由缓存：绕过查询").add(1);
+            }
+            let req = RouteRequest {
+                destination_ip,
+                api_version: API_VERSION,
+                id: 0,
+                target: target.clone(),
+                network,
+                inbound,
+                process: process.cloned(),
+            };
+            let action = state.rules.engine.decision(&req).action;
+            if let Some(cache) = cache {
+                let key = CacheKey {
+                    destination_ip,
+                    revision,
+                    target: target.clone(),
+                    network,
+                    inbound,
+                    process: process.cloned(),
+                };
+                cache.insert(key, action.clone());
+                astra_model::observe::counter!("routing.cache_inserts", "路由缓存：写入").add(1);
+            }
+            return Ok(action);
         }
         let client = self.rule_client.as_ref().context("rule client missing")?;
         let revision = client.revision();
@@ -156,12 +250,12 @@ impl Rules {
         };
         if revision != 0 && cache.is_some() {
             if let Some(action) = cache.and_then(|cache| cache.get(&key)) {
-                astra_observe::counter!("routing.cache_hits", "路由缓存：命中").add(1);
+                astra_model::observe::counter!("routing.cache_hits", "路由缓存：命中").add(1);
                 return Ok(action);
             }
-            astra_observe::counter!("routing.cache_misses", "路由缓存：未命中").add(1);
+            astra_model::observe::counter!("routing.cache_misses", "路由缓存：未命中").add(1);
         } else {
-            astra_observe::counter!("routing.cache_bypass", "路由缓存：绕过查询").add(1);
+            astra_model::observe::counter!("routing.cache_bypass", "路由缓存：绕过查询").add(1);
         }
         let req = RouteRequest {
             destination_ip,
@@ -185,7 +279,7 @@ impl Rules {
                     process: process.cloned(),
                 };
                 cache.insert(key, response.action.clone());
-                astra_observe::counter!("routing.cache_inserts", "路由缓存：写入").add(1);
+                astra_model::observe::counter!("routing.cache_inserts", "路由缓存：写入").add(1);
             }
         }
         Ok(response.action)

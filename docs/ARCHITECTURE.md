@@ -23,14 +23,12 @@ astra-tui / astra-gui ---> Agent 私有 IPC (astra-manager)
 
 | crate | 所有权与限制 |
 |---|---|
-| `astra-model` | CoreKind、路由/运行状态/管理业务 DTO、各类配置与默认值、纯字段/引用校验、文档 schema/编辑命令；可选 TS 绑定；无文件、进程或网络访问 |
-| `astra-observe` | 进程内固定名称原子指标、操作耗时与取消计数；不执行 I/O、不创建采样线程，通过管理接口按需导出 |
-| `astra-platform` | 私有 IPC 端点、权限、原子文件写入、运行目录、日志、进程标志、提权与 Unix handoff；不依赖 IPC/manager/UI |
-| `astra-resource` | 有大小、超时及重定向限制的资源加载和缓存；每个 ResourceLoader 独立选择 Refresh/PreferCache/ReadOnly；不使用全局可变策略 |
+| `astra-model` | CoreKind、路由/运行状态/管理业务 DTO、各类配置与默认值、纯字段/引用校验、文档 schema/编辑命令、`observe` 进程内原子指标；可选 TS 绑定；无文件、进程或网络访问 |
+| `astra-platform` | 私有 IPC 端点、权限、原子文件写入、运行目录、日志、进程标志、提权、Unix handoff 与前端 `client_os` 适配；不依赖 IPC/manager/UI |
 | `astra-ipc` | bincode/控制帧、会话、Core 控制服务器、宿主/worker 数据通道及任务进度传输；不再作为平台/业务类型的转发集合 |
 | `astra-protocols` | SOCKS/HTTP/Trojan/VLESS/VMess/SS/TUIC/Hysteria2 协议适配、wire/datagram；不依赖 proxy/server/manager |
 | `astra-dns` | DNS 编解码、Fake IP 映射等 DNS 能力；配置类型归 model |
-| `astra-rule-data` | 规则集资源装配和 GeoIP/GeoSite DAT 解码；纯匹配声明与解析归 model，缓存下载归 resource |
+| `astra-rule` | 规则引擎、`data`（规则集/GeoIP/GeoSite DAT 解码）与 `resource`（受限缓存/下载）；既可独立运行 Rule Core IPC 服务，也可通过 `rule_file` 嵌入 `astra-proxy` |
 | `astra-convert` | 离线 YAML/分享链接转换；下载由可选 download feature 提供；不依赖 IPC/DNS运行时 |
 | `astra-app` | TOML 文档、schema、引用更新、模板、导入、撤销/重做；以禁用下载的 converter 为依赖，无终端或 HTTP 客户端 |
 | `astra-management` | 管理 v2 DTO、客户端与部署配置，组合 model 中的公共数据；含 server/host control 客户端，不依赖 Core 或 UI |
@@ -51,7 +49,7 @@ astra-tui / astra-gui ---> Agent 私有 IPC (astra-manager)
 |---|---|
 | 应用接入 | `astra-proxy::inbound` 接收 SOCKS5、HTTP、TUN、透明代理和分应用流量，保留原始目标、来源和可用的进程身份。接管资源的准备、系统设置恢复及操作系统调用分别由接入层和平台适配层承担。 |
 | DNS 与 Fake IP | `astra-dns` 负责解析、上游策略及映射。代理核心的 DNS 适配层将查询交给所选出站。接入层从解析器获取 Fake IP 网段并设置 TUN 路由。 |
-| 规则 | `astra-proxy::rules` 根据模式、standalone 配置、缓存及 Rule Core 的 IPC 应答产出路由动作。规则匹配仍在 `astra-rule` 内完成。 |
+| 规则 | `astra-proxy::rules` 根据模式、standalone 配置、缓存、内嵌 `rule_file`（单进程）或 Rule Core IPC（双进程）产出路由动作；规则匹配统一在 `astra-rule` 内完成。 |
 | 代理出站 | `astra-proxy::proxy` 选择代理组成员、持有会话租约并建立 TCP 或 UDP 出站。显式应用绑定直接交给出站层，可指定直连、拒绝、网卡或代理组。 |
 
 TUN 处理真实目标 IP 时可以用嗅探到的域名匹配规则，拨号仍使用原始 IP。Fake IP 流量则先恢复域名，再匹配规则和建立出站。每个 TCP 连接或 UDP 目的流持有选定的出口。运行时统一协调监听器、系统接管、DNS 和配置代之间的热切换与回滚。

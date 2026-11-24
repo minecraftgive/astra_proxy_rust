@@ -100,7 +100,7 @@ impl<'a> Flow<'a> {
     }
 
     pub(crate) async fn plan(self, app: &App, policy: FlowPolicy) -> Result<Session> {
-        let operation = astra_observe::operation!("routing.ingress", "入站路由请求（含进程查找）");
+        let operation = astra_model::observe::operation!("routing.ingress", "入站路由请求（含进程查找）");
         let result = self.plan_inner(app, policy).await;
         operation.finish(result.is_ok());
         result
@@ -132,7 +132,7 @@ impl<'a> Flow<'a> {
                 .is_some_and(|s| !s.ip().to_canonical().is_loopback())
             && loopback_target(&route.host);
         let (action, lease) = if local_service {
-            astra_observe::counter!("routing.block", "路由：拦截决策").add(1);
+            astra_model::observe::counter!("routing.block", "路由：拦截决策").add(1);
             (RouteAction::Block, app.groups.sessions.lease(&[]))
         } else if let Some(binding) = binding {
             app.resolve_binding(binding).await?

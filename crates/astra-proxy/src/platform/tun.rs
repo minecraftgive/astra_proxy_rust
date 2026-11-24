@@ -465,17 +465,17 @@ impl Prepared {
 async fn run(device: Arc<tun_rs::AsyncDevice>, mtu: u16, current: Current) -> Result<()> {
     netstack_smoltcp::observe_staging(|event| {
         use netstack_smoltcp::StagingEvent;
-        let bytes = astra_observe::gauge!("buffer.tun.bytes", "TUN 暂存缓冲已分配", "bytes");
+        let bytes = astra_model::observe::gauge!("buffer.tun.bytes", "TUN 暂存缓冲已分配", "bytes");
         match event {
             StagingEvent::Allocated(n) => bytes.add(n as u64),
             StagingEvent::Released(n) => bytes.subtract(n as u64),
             StagingEvent::Grown(n) => {
                 bytes.add(n as u64);
-                astra_observe::counter!("buffer.tun.grows", "TUN 暂存缓冲扩容次数").add(1);
+                astra_model::observe::counter!("buffer.tun.grows", "TUN 暂存缓冲扩容次数").add(1);
             }
             StagingEvent::Shrunk(n) => {
                 bytes.subtract(n as u64);
-                astra_observe::counter!("buffer.tun.shrinks", "TUN 暂存缓冲收缩次数").add(1);
+                astra_model::observe::counter!("buffer.tun.shrinks", "TUN 暂存缓冲收缩次数").add(1);
             }
         }
     });

@@ -192,10 +192,10 @@ where
                         })
                     }
                     Command::Monitor => {
-                        astra_observe::gauge!("runtime.control_jobs", "控制接口正在处理的任务", "count").set(jobs.len() as u64);
-                        astra_observe::gauge!("runtime.control_connections", "控制接口连接数", "count").set(connections.len() as u64);
-                        astra_observe::gauge!("runtime.control_queue", "控制接口等待队列", "count").set(commands.len() as u64);
-                        let value = astra_observe::snapshot(astra_platform::lifecycle::boot_id());
+                        astra_model::observe::gauge!("runtime.control_jobs", "控制接口正在处理的任务", "count").set(jobs.len() as u64);
+                        astra_model::observe::gauge!("runtime.control_connections", "控制接口连接数", "count").set(connections.len() as u64);
+                        astra_model::observe::gauge!("runtime.control_queue", "控制接口等待队列", "count").set(commands.len() as u64);
+                        let value = astra_model::observe::snapshot(astra_platform::lifecycle::boot_id());
                         Box::pin(async move { Response::Monitor(Ok(value)) })
                     }
                     Command::GetConfig => { let future = snapshot(); Box::pin(async move { Response::Config(future.await) }) }

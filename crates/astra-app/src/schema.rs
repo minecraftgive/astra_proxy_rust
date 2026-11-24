@@ -366,8 +366,13 @@ pub fn rows(
                     "/tmp/astra-rule.sock",
                     !doc.get("standalone")
                         .and_then(Item::as_bool)
-                        .unwrap_or(false),
+                        .unwrap_or(false)
+                        && doc
+                            .get("rule_file")
+                            .and_then(Item::as_str)
+                            .is_none_or(|file| file.trim().is_empty()),
                 ),
+                text("rule_file", t("内嵌规则配置文件（可选）"), "", false),
                 text("socks5_listen", t("SOCKS5 监听地址（留空禁用）"), "", false),
                 text("http_listen", t("HTTP 监听地址（留空禁用）"), "", false),
                 text("mixed_listen", t("Mixed listener"), "", false),

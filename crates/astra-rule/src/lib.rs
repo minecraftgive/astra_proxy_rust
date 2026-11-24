@@ -1,5 +1,7 @@
 use astra_platform::platform::{LocalListener as UnixListener, LocalStream as UnixStream};
+pub mod data;
 pub mod engine;
+pub mod resource;
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use astra_ipc::API_VERSION;
@@ -51,20 +53,20 @@ impl ResourceWatch {
                 continue;
             }
             if let Some(file) = &source.path {
-                paths.push(astra_rule_data::resolve(base, file));
+                paths.push(crate::data::resolve(base, file));
             }
             if source.url.is_some() {
                 intervals.push(source.interval.max(1));
             }
         }
         if let Some(file) = &config.geoip_database {
-            paths.push(astra_rule_data::resolve(base, file));
+            paths.push(crate::data::resolve(base, file));
         }
         if config.geoip_url.is_some() {
             intervals.push(config.geoip_interval.max(1));
         }
         if let Some(file) = &config.geosite_database {
-            paths.push(astra_rule_data::resolve(base, file));
+            paths.push(crate::data::resolve(base, file));
         }
         if config.geosite_url.is_some() {
             intervals.push(config.geosite_interval.max(1));
@@ -138,25 +140,82 @@ fn load(path: &std::path::Path) -> Result<(String, RuleConfig, RuleEngine)> {
     load_text(path, text)
 }
 fn load_text(path: &std::path::Path, text: String) -> Result<(String, RuleConfig, RuleEngine)> {
-    load_text_with(path, text, &astra_resource::ResourceLoader::default())
+    load_text_with(path, text, &crate::resource::ResourceLoader::default())
 }
 fn load_text_with(
     path: &std::path::Path,
     text: String,
-    loader: &astra_resource::ResourceLoader,
+    loader: &crate::resource::ResourceLoader,
 ) -> Result<(String, RuleConfig, RuleEngine)> {
     let config: RuleConfig = toml::from_str(&text)?;
+    anyhow::ensure!(!config.socket.trim().is_empty(), "socket is required");
+    load_compiled(path, config, loader).map(|(config, rules)| (text, config, rules))
+}
+
+fn load_compiled(
+    path: &std::path::Path,
+    config: RuleConfig,
+    loader: &crate::resource::ResourceLoader,
+) -> Result<(RuleConfig, RuleEngine)> {
     ResourceWatch::new(&config, path)?;
     let rules = RuleEngine::compile_with_loader(
         &config,
         path.parent().context("configuration has no parent")?,
         loader,
     )?;
-    Ok((text, config, rules))
+    Ok((config, rules))
+}
+
+pub struct EmbeddedRules {
+    pub path: PathBuf,
+    pub default_action: String,
+    pub engine: RuleEngine,
+}
+
+impl EmbeddedRules {
+    pub fn explain(
+        &self,
+        revision: u64,
+        request: RouteRequest,
+    ) -> std::result::Result<astra_model::control::RouteExplanation, String> {
+        if request.target.host.is_empty()
+            || request.target.host.len() > 253
+            || request.target.port == 0
+        {
+            return Err("Invalid route explanation request".to_owned());
+        }
+        let decision = self.engine.decision(&request);
+        Ok(astra_model::control::RouteExplanation {
+            api_version: API_VERSION,
+            pid: std::process::id(),
+            revision,
+            config: self.path.clone(),
+            request,
+            action: decision.action,
+            path: decision.path.to_string(),
+            default_action: self.default_action.clone(),
+            condition: self.engine.matched_condition(&decision.path),
+        })
+    }
+}
+
+pub fn load_embedded(path: &std::path::Path) -> Result<EmbeddedRules> {
+    let canonical = std::fs::canonicalize(path)
+        .with_context(|| format!("resolve rule configuration {}", path.display()))?;
+    let text = std::fs::read_to_string(&canonical)
+        .with_context(|| format!("read rule configuration {}", canonical.display()))?;
+    let config: RuleConfig = toml::from_str(&text)?;
+    let loader = crate::resource::ResourceLoader::new(crate::resource::LoadPolicy::PreferCache);
+    let (config, engine) = load_compiled(&canonical, config, &loader)?;
+    Ok(EmbeddedRules {
+        path: canonical,
+        default_action: config.default_action,
+        engine,
+    })
 }
 impl State {
     async fn reload(&mut self, path: Option<PathBuf>) -> Result<()> {
-        let operation = astra_observe::operation!("rule.reload", "规则重载");
+        let operation = astra_model::observe::operation!("rule.reload", "规则重载");
         let result = self.reload_inner(path).await;
         operation.finish(result.is_ok());
         result
@@ -184,7 +243,7 @@ impl State {
         self.watch_file = config.watch_config;
         self.resources = resources;
         self.revisions.send_replace(revision);
-        astra_observe::gauge!("rule.revision", "当前规则版本", "count").set(revision);
+        astra_model::observe::gauge!("rule.revision", "当前规则版本", "count").set(revision);
         tracing::info!(revision, config=%self.path.display(), "rule configuration committed");
         Ok(())
     }
@@ -229,7 +288,7 @@ pub async fn run() -> Result<()> {
             .read_to_string(&mut text)?;
         anyhow::ensure!(text.len() <= 480 * 1024, "Configuration exceeds 480 KiB");
         // Validation must not wait on downloads when a valid cache exists.
-        let loader = astra_resource::ResourceLoader::new(astra_resource::LoadPolicy::PreferCache);
+        let loader = crate::resource::ResourceLoader::new(crate::resource::LoadPolicy::PreferCache);
         load_text_with(std::path::Path::new(&path), text, &loader)?;
         return Ok(());
     }
@@ -244,10 +303,10 @@ pub async fn run() -> Result<()> {
     let path = std::fs::canonicalize(path)?;
     // Cold start serves expired caches immediately; the watcher refreshes
     // them in the background right after the core is listening.
-    let loader = astra_resource::ResourceLoader::new(if hosted_worker {
-        astra_resource::LoadPolicy::ReadOnly
+    let loader = crate::resource::ResourceLoader::new(if hosted_worker {
+        crate::resource::LoadPolicy::ReadOnly
     } else {
-        astra_resource::LoadPolicy::PreferCache
+        crate::resource::LoadPolicy::PreferCache
     });
     let (text, config, rules) = if hosted_worker {
         use std::io::Read;
@@ -269,7 +328,7 @@ pub async fn run() -> Result<()> {
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos() as u64;
     let generation = Arc::new(ArcSwap::from_pointee(Generation { rules, revision }));
-    astra_observe::gauge!("rule.revision", "当前规则版本", "count").set(revision);
+    astra_model::observe::gauge!("rule.revision", "当前规则版本", "count").set(revision);
     let listener = Arc::new(ArcSwap::from_pointee(bind(&config.socket)?));
     astra_ipc::control::applied(&path, &text);
     let (revisions, mut changes) = watch::channel(revision);
@@ -406,7 +465,7 @@ async fn serve(
     mut revisions: watch::Receiver<u64>,
 ) -> Result<()> {
     let _channel =
-        astra_observe::gauge!("rule.ipc_channels", "规则 IPC 连接（含版本订阅）", "count").enter();
+        astra_model::observe::gauge!("rule.ipc_channels", "规则 IPC 连接（含版本订阅）", "count").enter();
     static NEXT_PEER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let peer_id = NEXT_PEER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     loop {
@@ -416,7 +475,7 @@ async fn serve(
                 if error.kind() == std::io::ErrorKind::UnexpectedEof {
                     tracing::debug!(target: "astra_route", core="rule", phase="peer_closed", peer_id, "rule channel closed");
                 } else {
-                    astra_observe::counter!("rule.decode_errors", "规则请求解码错误").add(1);
+                    astra_model::observe::counter!("rule.decode_errors", "规则请求解码错误").add(1);
                     tracing::debug!(target: "astra_route", core="rule", phase="decode_failed", peer_id, %error, "rule request could not be decoded");
                 }
                 return Err(error.into());
@@ -430,7 +489,7 @@ async fn serve(
         }
         if req.api_version != API_VERSION {
             tracing::debug!(target: "astra_route", core="rule", phase="rejected", peer_id, request_id=req.id, reason="unsupported IPC version", "rule request rejected");
-            astra_observe::counter!("rule.invalid_requests", "无效规则请求").add(1);
+            astra_model::observe::counter!("rule.invalid_requests", "无效规则请求").add(1);
             anyhow::bail!("unsupported IPC version");
         }
         if req.id == u64::MAX
@@ -482,10 +541,10 @@ async fn serve(
         }
         if req.target.host.is_empty() || req.target.host.len() > 253 || req.target.port == 0 {
             tracing::debug!(target: "astra_route", core="rule", phase="rejected", peer_id, request_id=req.id, reason="invalid target", "rule request rejected");
-            astra_observe::counter!("rule.invalid_requests", "无效规则请求").add(1);
+            astra_model::observe::counter!("rule.invalid_requests", "无效规则请求").add(1);
             anyhow::bail!("invalid target");
         }
-        let operation = astra_observe::operation!("rule.decision", "规则匹配与回复");
+        let operation = astra_model::observe::operation!("rule.decision", "规则匹配与回复");
         let response = {
             let generation = current.load();
             let decision = generation.rules.decision(&req);
@@ -499,9 +558,9 @@ async fn serve(
             }
         };
         match &response.action {
-            RouteAction::Direct => astra_observe::counter!("rule.direct", "规则结果：直连").add(1),
-            RouteAction::Block => astra_observe::counter!("rule.block", "规则结果：拦截").add(1),
-            RouteAction::Proxy(_) => astra_observe::counter!("rule.proxy", "规则结果：代理").add(1),
+            RouteAction::Direct => astra_model::observe::counter!("rule.direct", "规则结果：直连").add(1),
+            RouteAction::Block => astra_model::observe::counter!("rule.block", "规则结果：拦截").add(1),
+            RouteAction::Proxy(_) => astra_model::observe::counter!("rule.proxy", "规则结果：代理").add(1),
         }
         if let Err(error) = astra_ipc::send(&mut stream, &response).await {
             operation.finish(false);

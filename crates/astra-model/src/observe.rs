@@ -1,6 +1,6 @@
 //! Bounded process-local instrumentation. No exporter thread, I/O, task labels,
 //! request payloads or packet-path allocations. Metric sites register once.
-use astra_model::monitor::{InternalSnapshot, Metric, MetricKind};
+use crate::monitor::{InternalSnapshot, Metric, MetricKind};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -83,12 +83,18 @@ pub fn snapshot(epoch: impl Into<String>) -> InternalSnapshot {
             .collect(),
     }
 }
-pub use astra_model::monitor::MetricKind as Kind;
+pub use crate::monitor::MetricKind as Kind;
+pub use crate::{counter, gauge, operation};
 #[macro_export]
 macro_rules! counter {
     ($name:literal, $description:literal) => {{
-        static VALUE: std::sync::LazyLock<$crate::Handle> = std::sync::LazyLock::new(|| {
-            $crate::Handle::register($name, $description, "count", $crate::Kind::Counter)
+        static VALUE: std::sync::LazyLock<$crate::observe::Handle> = std::sync::LazyLock::new(|| {
+            $crate::observe::Handle::register(
+                $name,
+                $description,
+                "count",
+                $crate::observe::Kind::Counter,
+            )
         });
         &*VALUE
     }};
@@ -96,8 +102,13 @@ macro_rules! counter {
 #[macro_export]
 macro_rules! gauge {
     ($name:literal, $description:literal, $unit:literal) => {{
-        static VALUE: std::sync::LazyLock<$crate::Handle> = std::sync::LazyLock::new(|| {
-            $crate::Handle::register($name, $description, $unit, $crate::Kind::Gauge)
+        static VALUE: std::sync::LazyLock<$crate::observe::Handle> = std::sync::LazyLock::new(|| {
+            $crate::observe::Handle::register(
+                $name,
+                $description,
+                $unit,
+                $crate::observe::Kind::Gauge,
+            )
         });
         &*VALUE
     }};
@@ -150,48 +161,48 @@ impl Drop for Operation {
 #[macro_export]
 macro_rules! operation {
     ($prefix:literal, $description:literal) => {{
-        static VALUE: std::sync::LazyLock<$crate::OperationMetrics> =
-            std::sync::LazyLock::new(|| $crate::OperationMetrics {
-                started: $crate::Handle::register(
+        static VALUE: std::sync::LazyLock<$crate::observe::OperationMetrics> =
+            std::sync::LazyLock::new(|| $crate::observe::OperationMetrics {
+                started: $crate::observe::Handle::register(
                     concat!($prefix, ".started"),
                     concat!($description, "：开始"),
                     "count",
-                    $crate::Kind::Counter,
+                    $crate::observe::Kind::Counter,
                 ),
-                completed: $crate::Handle::register(
+                completed: $crate::observe::Handle::register(
                     concat!($prefix, ".completed"),
                     concat!($description, "：完成（含错误）"),
                     "count",
-                    $crate::Kind::Counter,
+                    $crate::observe::Kind::Counter,
                 ),
-                failed: $crate::Handle::register(
+                failed: $crate::observe::Handle::register(
                     concat!($prefix, ".failed"),
                     concat!($description, "：错误"),
                     "count",
-                    $crate::Kind::Counter,
+                    $crate::observe::Kind::Counter,
                 ),
-                cancelled: $crate::Handle::register(
+                cancelled: $crate::observe::Handle::register(
                     concat!($prefix, ".cancelled"),
                     concat!($description, "：取消 / 中断"),
                     "count",
-                    $crate::Kind::Counter,
+                    $crate::observe::Kind::Counter,
                 ),
-                in_flight: $crate::Handle::register(
+                in_flight: $crate::observe::Handle::register(
                     concat!($prefix, ".in_flight"),
                     concat!($description, "：正在处理"),
                     "count",
-                    $crate::Kind::Gauge,
+                    $crate::observe::Kind::Gauge,
                 ),
-                duration_us: $crate::Handle::register(
+                duration_us: $crate::observe::Handle::register(
                     concat!($prefix, ".duration_us"),
                     concat!($description, "：累计完成耗时"),
                     "us",
-                    $crate::Kind::Counter,
+                    $crate::observe::Kind::Counter,
                 ),
             });
         VALUE.start()
     }};
 }
 #[cfg(test)]
-#[path = "test/monitor_test.rs"]
+#[path = "test/observe_monitor_test.rs"]
 mod monitor_tests;

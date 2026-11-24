@@ -218,5 +218,5 @@ impl Database {
 }
 
 #[cfg(test)]
-#[path = "test/geoip_test.rs"]
+#[path = "../test/geoip_test.rs"]
 mod tests;

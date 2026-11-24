@@ -18,7 +18,7 @@ impl Maintenance {
             let weak = Arc::downgrade(state);
             runtime.spawn(async move {
                 let _active =
-                    astra_observe::gauge!("dns.maintenance.active", "DNS 清理任务", "count")
+                    astra_model::observe::gauge!("dns.maintenance.active", "DNS 清理任务", "count")
                         .enter();
                 loop {
                     tokio::time::sleep(Duration::from_secs(5)).await;

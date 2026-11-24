@@ -377,7 +377,7 @@ fn native_inline_yaml_and_text_providers_have_identical_decisions() {
                 });
             } else {
                 let entry = format!("{classical},no-resolve");
-                let mut source = astra_rule_data::RuleSet::default();
+                let mut source = crate::data::RuleSet::default();
                 if mode == "inline" {
                     source.payload.push(entry);
                 } else {
@@ -748,7 +748,7 @@ fn compact_actions_preserve_provider_priority_and_matched_conditions() {
 
 #[test]
 fn malformed_geosite_selector_is_not_hidden_by_a_later_missing_group() {
-    use astra_rule_data::geosite::{Domain, GeoSite, GeoSiteList};
+    use crate::data::geosite::{Domain, GeoSite, GeoSiteList};
     use prost::Message;
     let dir = std::env::temp_dir().join(format!("astra-geosite-order-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

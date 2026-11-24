@@ -866,7 +866,10 @@ async fn run_inner(
                 })
             }
         },
-        |_| async { Err("Route explanation is not supported by Proxy Core".into()) },
+        |request| {
+            let current = current.clone();
+            async move { current.load_full().rules.explain_route(request) }
+        },
         || {
             let refresh = refresh.clone();
             let state = state.clone();

@@ -79,7 +79,7 @@ async fn monitor_reads_internal_counters_without_changing_status() {
     let task = tokio::spawn(async move {
         control.shutdown().await.unwrap();
     });
-    astra_observe::counter!("test.monitor_requests", "测试请求").add(1);
+    astra_model::observe::counter!("test.monitor_requests", "测试请求").add(1);
     let snapshot = monitor(&path).await.unwrap();
     assert_eq!(snapshot.epoch, astra_platform::lifecycle::boot_id());
     assert!(snapshot

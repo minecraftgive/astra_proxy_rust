@@ -1084,7 +1084,7 @@ impl Host {
                     .collect::<Vec<_>>(),
             )
         };
-        let mut snapshot = astra_observe::snapshot(self.boot.clone());
+        let mut snapshot = astra_model::observe::snapshot(self.boot.clone());
         let mut gauge = |name: &str, description: &str, value: u64| {
             snapshot.metrics.push(Metric {
                 sampled_at_ms: None,
@@ -1544,7 +1544,7 @@ pub async fn worker() -> Result<()> {
                                 send(&mut stream,worker_sample(&app)).await
                             }
                             WorkerRequest::Monitor => {
-                                let snapshot = astra_observe::snapshot(format!("{boot}:{generation}"));
+                                let snapshot = astra_model::observe::snapshot(format!("{boot}:{generation}"));
                                 send(&mut stream, snapshot).await
                             }
                             WorkerRequest::Disconnect(id) => send(&mut stream, app.metrics.disconnect(id)).await,

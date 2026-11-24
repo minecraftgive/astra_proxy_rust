@@ -11,7 +11,7 @@ use std::{
 };
 
 pub use astra_model::config::rule::{RuleConfig, RuleSpec};
-use astra_rule_data::RuleSetExt;
+use crate::data::RuleSetExt;
 #[derive(Debug, Clone, Copy)]
 struct Entry {
     index: u32,
@@ -102,7 +102,7 @@ pub struct Decision<'a> {
 #[derive(Debug)]
 enum GeoDatabase {
     Mmdb(maxminddb::Reader<Vec<u8>>),
-    Dat(astra_rule_data::geoip::Database),
+    Dat(crate::data::geoip::Database),
 }
 impl GeoDatabase {
     fn decode(bytes: &[u8], categories: &[String]) -> Result<Self> {
@@ -110,7 +110,7 @@ impl GeoDatabase {
             Ok(Self::Mmdb(maxminddb::Reader::from_source(bytes.to_vec())?))
         } else {
             Ok(Self::Dat(
-                astra_rule_data::geoip::Database::decode_selected(bytes, categories)
+                crate::data::geoip::Database::decode_selected(bytes, categories)
                     .context("expected a valid MMDB or geoip.dat database")?,
             ))
         }
@@ -147,7 +147,7 @@ pub struct RuleEngine {
 }
 
 fn compile_regex(pattern: &str) -> Result<regex::Regex> {
-    astra_rule_data::compile_domain_regex(pattern)
+    crate::data::compile_domain_regex(pattern)
 }
 
 /// Each pattern was already validated alone by `compile_regex`; the set uses
@@ -273,19 +273,19 @@ impl RuleEngine {
         Self::compile_at(config, Path::new("."))
     }
     pub fn compile_at(config: &RuleConfig, base: &Path) -> Result<Self> {
-        Self::compile_with_loader(config, base, &astra_resource::ResourceLoader::default())
+        Self::compile_with_loader(config, base, &crate::resource::ResourceLoader::default())
     }
     pub fn compile_with_loader(
         config: &RuleConfig,
         base: &Path,
-        loader: &astra_resource::ResourceLoader,
+        loader: &crate::resource::ResourceLoader,
     ) -> Result<Self> {
         config.validate_structure()?;
         fn expand(
             spec: ExpandedRule,
             config: &RuleConfig,
             base: &Path,
-            loader: &astra_resource::ResourceLoader,
+            loader: &crate::resource::ResourceLoader,
             active: &mut Vec<String>,
             cache: &mut HashMap<String, Vec<(Kind, String)>>,
             output: &mut Vec<ExpandedRule>,
@@ -409,7 +409,7 @@ impl RuleEngine {
                     128 * 1024 * 1024,
                     |bytes| {
                         let db =
-                            astra_rule_data::geosite::Database::decode_selected(bytes, &selectors)?;
+                            crate::data::geosite::Database::decode_selected(bytes, &selectors)?;
                         let mut count = rules
                             .iter()
                             .filter(|rule| rule.kind != Kind::Geosite)
@@ -486,7 +486,7 @@ impl RuleEngine {
         let geoip_categories = rules
             .iter()
             .filter(|r| r.kind == Kind::Geoip && !r.value.eq_ignore_ascii_case("LAN"))
-            .map(|r| astra_rule_data::geoip::category(&r.value))
+            .map(|r| crate::data::geoip::category(&r.value))
             .collect::<Result<Vec<_>>>()?;
         let geoip = if !geoip_categories.is_empty() {
             let path = config.geoip_database.as_deref();
@@ -551,7 +551,7 @@ impl RuleEngine {
             };
             match r.kind {
                 Kind::Geoip => {
-                    let code = astra_rule_data::geoip::category(&r.value)?;
+                    let code = crate::data::geoip::category(&r.value)?;
                     out.countries.entry(code.into_boxed_str()).or_insert(entry);
                 }
                 Kind::DomainKeyword => {

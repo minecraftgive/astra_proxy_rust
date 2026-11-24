@@ -87,7 +87,7 @@ impl RuleClient {
     }
 
     pub async fn decide(&self, req: RouteRequest) -> Result<RouteResponse> {
-        let operation = astra_observe::operation!("rule_ipc", "规则 IPC 决策（含排队与重试）");
+        let operation = astra_model::observe::operation!("rule_ipc", "规则 IPC 决策（含排队与重试）");
         let result = self.decide_inner(req).await;
         operation.finish(result.is_ok());
         result
@@ -97,7 +97,7 @@ impl RuleClient {
         req.api_version = API_VERSION;
         req.id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let result = timeout(self.deadline, async {
-            let queue = astra_observe::operation!("rule_ipc.queue", "规则 IPC 连接池排队");
+            let queue = astra_model::observe::operation!("rule_ipc.queue", "规则 IPC 连接池排队");
             let permit = self.available.clone().acquire_owned().await;
             queue.finish(permit.is_ok());
             let permit = permit?;
@@ -108,20 +108,20 @@ impl RuleClient {
             };
             for attempt in 0..2 {
                 if attempt > 0 {
-                    astra_observe::counter!("rule_ipc.retries", "规则 IPC：重试").add(1);
+                    astra_model::observe::counter!("rule_ipc.retries", "规则 IPC：重试").add(1);
                 }
                 // The stream is not returned to the pool until a full valid reply arrives.
                 // Cancellation, partial I/O and timeouts therefore always close it.
                 let mut stream = match lease.stream.take() {
                     Some(stream) => stream,
                     None => {
-                        astra_observe::counter!(
+                        astra_model::observe::counter!(
                             "rule_ipc.connect_attempts",
                             "规则 IPC：新连接尝试"
                         )
                         .add(1);
                         if attempt > 0 {
-                            astra_observe::counter!(
+                            astra_model::observe::counter!(
                                 "rule_ipc.reconnects",
                                 "规则 IPC：I/O 失败后重连尝试"
                             )
@@ -150,7 +150,7 @@ impl RuleClient {
                     }
                     Ok(_) => bail!("Rule Core response ID or protocol version mismatch"),
                     Err(err) => {
-                        astra_observe::counter!("rule_ipc.io_errors", "规则 IPC：读写错误").add(1);
+                        astra_model::observe::counter!("rule_ipc.io_errors", "规则 IPC：读写错误").add(1);
                         tracing::debug!(error = %err, "IPC error; reconnecting");
                     }
                 }
@@ -159,7 +159,7 @@ impl RuleClient {
         })
         .await;
         if result.is_err() {
-            astra_observe::counter!("rule_ipc.timeouts", "规则 IPC：决策超时（含排队）").add(1);
+            astra_model::observe::counter!("rule_ipc.timeouts", "规则 IPC：决策超时（含排队）").add(1);
         }
         result.context("IPC decision deadline exceeded")?
     }

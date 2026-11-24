@@ -464,7 +464,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "astra-model",
- "astra-observe",
  "hickory-proto",
  "ipnet",
  "serde",
@@ -503,7 +502,6 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "astra-model",
- "astra-observe",
  "astra-platform",
  "bincode",
  "futures-util",
@@ -581,13 +579,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "astra-observe"
-version = "0.1.0"
-dependencies = [
- "astra-model",
-]
-
-[[package]]
 name = "astra-platform"
 version = "0.1.0"
 dependencies = [
@@ -632,7 +623,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "astra-model",
- "astra-observe",
  "async-trait",
  "base64 0.22.1",
  "bytes",
@@ -667,7 +657,6 @@ dependencies = [
  "astra-dns",
  "astra-ipc",
  "astra-model",
- "astra-observe",
  "astra-platform",
  "astra-process-routing",
  "astra-protocols",
@@ -711,19 +700,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "astra-resource"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "astra-model",
- "astra-platform",
- "tempfile",
- "tracing",
- "ureq",
- "url",
-]
-
-[[package]]
 name = "astra-rule"
 version = "0.1.0"
 dependencies = [
@@ -732,10 +708,7 @@ dependencies = [
  "arc-swap",
  "astra-ipc",
  "astra-model",
- "astra-observe",
  "astra-platform",
- "astra-resource",
- "astra-rule-data",
  "criterion 0.5.1",
  "ipnet",
  "maxminddb",
@@ -744,24 +717,12 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "astra-rule-data"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "astra-model",
- "astra-platform",
- "astra-resource",
- "prost",
- "regex",
- "serde",
- "tracing",
+ "ureq",
  "url",
 ]
 
@@ -775,7 +736,6 @@ dependencies = [
  "astra-ipc",
  "astra-management",
  "astra-model",
- "astra-observe",
  "astra-platform",
  "astra-protocols",
  "base64 0.22.1",

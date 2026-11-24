@@ -34,11 +34,11 @@ impl RuleSetExt for RuleSet {
         Ok(entries)
     }
 }
-pub use astra_resource::{
+pub use crate::resource::{
     load_resource, load_resource_with, resolve, validate_redirect, validate_remote_url, LoadPolicy,
     ResourceLoader,
 };
 
 #[cfg(test)]
-#[path = "test/rule_data_test.rs"]
+#[path = "../test/rule_data_test.rs"]
 mod tests;

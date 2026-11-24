@@ -136,6 +136,8 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub rule_socket: String,
     #[serde(default)]
+    pub rule_file: Option<String>,
+    #[serde(default)]
     pub standalone: bool,
     pub standalone_outbound: Option<String>,
     #[serde(default = "default_shutdown_timeout")]
@@ -336,8 +338,19 @@ impl ProxyConfig {
         }
         self.validate_modes_structure()?;
         self.standalone_tag()?;
-        if !self.standalone && !self.self_routed_inbounds() && self.rule_socket.is_empty() {
-            bail!("rule_socket is required unless standalone = true");
+        if self
+            .rule_file
+            .as_deref()
+            .is_some_and(|file| file.trim().is_empty())
+        {
+            bail!("rule_file cannot be empty");
+        }
+        if !self.standalone
+            && !self.self_routed_inbounds()
+            && self.rule_socket.is_empty()
+            && self.rule_file.is_none()
+        {
+            bail!("rule_socket or rule_file is required unless standalone = true");
         }
         if self.http_listen.is_none()
             && self.mixed_listen.is_none()

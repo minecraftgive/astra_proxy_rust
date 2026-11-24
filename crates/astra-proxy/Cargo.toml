@@ -11,7 +11,7 @@ abandoned-hosted = []
 astra-process-routing = { path = "../astra-process-routing" }
 mimalloc = "0.1"
 astra-model = { path = "../astra-model" }
-astra-observe = { path = "../astra-observe" }
+astra-rule = { path = "../astra-rule" }
 astra-platform = { path = "../astra-platform" }
 astra-dns = { path = "../astra-dns" }
 hickory-proto = { version = "0.26.3", default-features = false, features = ["std"] }
@@ -54,7 +54,6 @@ url = "2"
 
 [dev-dependencies]
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-astra-rule = { path = "../astra-rule" }
 socket2_05 = { package = "socket2", version = "0.5" }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 

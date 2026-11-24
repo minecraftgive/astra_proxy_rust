@@ -224,7 +224,10 @@ impl App {
                 proxy_domains,
                 dns,
                 groups: proxy::groups::Groups::new(&config)?,
-                rules: rules::Rules::new(&config)?,
+                rules: rules::Rules::new(
+                    &config,
+                    path.parent().unwrap_or_else(|| std::path::Path::new(".")),
+                )?,
                 udp_permits: Arc::new(limit::Limit::new(config.max_udp_flows)),
                 permits: Arc::new(limit::Limit::new(config.max_connections)),
                 route_leases: vec![],
