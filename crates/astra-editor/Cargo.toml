@@ -11,7 +11,7 @@ test-support = []
 astra-i18n = { path = "../astra-i18n" }
 astra-model = { path = "../astra-model" }
 astra-app = { path = "../astra-app" }
-astra-convert = { path = "../astra-convert" }
+astra-convert = { path = "../astra-convert", default-features = false }
 astra-platform = { path = "../astra-platform" }
 anyhow.workspace = true
 serde.workspace = true

@@ -7,7 +7,6 @@ license.workspace = true
 [dependencies]
 astra-model = { path = "../astra-model" }
 anyhow.workspace = true
-serde.workspace = true
 tokio.workspace = true
 hickory-proto = { version = "0.26.3", default-features = false, features = ["std"] }
 ipnet = "2"

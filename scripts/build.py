@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Build native programs and optionally package client/server/controller/web roles.
+"""Build native client/server programs and optionally package them.
 
-No tests run during builds. Ordinary native roles do not require Node.
+No tests run during builds.
 """
 import argparse
 from datetime import datetime
@@ -14,16 +14,15 @@ import subprocess
 import sys
 import time
 from astra_tools.workspace import ROOT, BuildLayout, build_environment, cargo_profile, missing_c_compiler
-from astra_tools.artifacts import ROLES, ArtifactIndex, role_binaries, role_packages, stage, package
+from astra_tools.artifacts import ArtifactIndex, role_binaries, role_packages, stage, package
+from astra_tools.platform import executable
 
+BUILD_ROLES = ('client', 'server')
 
 FORM_FIELDS = (
-    ('profile', 'Profile', (('debug', 'debug'), ('release', 'release'), ('both', 'debug + release'))),
-    ('arch', 'Architecture', (('native', 'native - current Rust host'),
-                              ('64bits', '64bits - require a 64-bit native target'))),
-    ('role', 'Role', tuple((name, name) for name in (*ROLES, 'all'))),
+    ('profile', 'Profile', (('release', 'release'), ('debug', 'debug'), ('both', 'debug + release'))),
+    ('role', 'Role', (('client', 'client'), ('server', 'server'), ('all', 'all - client + server'))),
     ('package', 'Package', ((False, 'no'), (True, 'yes'))),
-    ('timings', 'Timing report', ((False, 'no'), (True, 'yes'))),
 )
 
 
@@ -77,39 +76,16 @@ def interactive_options(args):
             print('Invalid choice; select one of the listed values.')
 
 
-def validate_architecture(arch, target, env):
-    if arch == 'native':
-        return
-    cfg = subprocess.check_output(['rustc', '--print', 'cfg', '--target', target],
-                                  cwd=ROOT, env=env, text=True)
-    if 'target_pointer_width="64"' not in cfg.splitlines():
-        raise ValueError(f'64bits requires a 64-bit Rust host target; current target: {target}. '
-                         'Select a 64-bit native Rust toolchain; cross-compilation is not supported.')
-
-
-def build_web_assets(env):
-    web = ROOT / 'apps/web'
-    npm = shutil.which('npm.cmd' if os.name == 'nt' else 'npm', path=env['PATH'])
-    if not npm:
-        raise RuntimeError('The web role requires Node/npm; native client/server/controller builds do not')
-    for arguments in (['ci'], ['run', 'build']):
-        subprocess.run([npm, *arguments], cwd=web, env=env, check=True)
-    if not (web / 'dist/index.html').is_file():
-        raise RuntimeError('Web build did not produce apps/web/dist/index.html')
-
-
 def argument_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--debug', action='store_true', help='alias for --profile debug')
-    parser.add_argument('--role', choices=(*ROLES, 'all'), default='client')
+    parser.add_argument('--role', choices=(*BUILD_ROLES, 'all'), default='client')
     parser.add_argument('--package', action='store_true')
     parser.add_argument('--output-dir', type=Path, default=ROOT / 'dist')
     parser.add_argument('--label', help='archive label (default: selected component version)')
-    parser.add_argument('--profile', choices=('debug', 'release', 'both'), default='debug',
-                        help='debug: Cargo dev, fastest compilation; release: Cargo release, '
-                             'fastest runtime (default: debug)')
-    parser.add_argument('--arch', choices=('native', '64bits'), default='native',
-                        help='native Rust host, or require a 64-bit native target (x86_64/ARM64)')
+    parser.add_argument('--profile', choices=('release', 'debug', 'both'), default='release',
+                        help='release: Cargo release, fastest runtime (default: release); '
+                             'debug: Cargo dev, fastest compilation')
     parser.add_argument('--timings', action='store_true', help='save Cargo HTML timing reports with the distribution')
     interaction = parser.add_mutually_exclusive_group()
     interaction.add_argument('--interactive', action='store_true', help='always show the build form')
@@ -142,14 +118,10 @@ def main():
     layout, metadata = BuildLayout.discover(env)
     if env.get('CARGO_BUILD_TARGET', layout.target) not in (layout.target, 'host-tuple'):
         parser.error('Native builds require CARGO_BUILD_TARGET to match the Rust host')
-    try:
-        validate_architecture(args.arch, layout.target, env)
-    except (ValueError, subprocess.CalledProcessError) as error:
-        parser.error(str(error))
-    print(f'Target: {layout.target} (architecture: {args.arch})', flush=True)
+    print(f'Target: {layout.target}', flush=True)
     if os.name == 'nt' and platform.machine().lower() in ('amd64', 'x86_64') and not shutil.which('nasm', path=env['PATH']):
         parser.error('NASM is required by BoringSSL on Windows x64; see docs/INSTALL.md')
-    roles = tuple(ROLES) if args.role == 'all' else (args.role,)
+    roles = BUILD_ROLES if args.role == 'all' else (args.role,)
     packages = role_packages(roles, target=layout.target)
     versions = {p['name']: p['version'] for p in metadata['packages']}
     missing = set(packages) - versions.keys()
@@ -161,9 +133,6 @@ def main():
     label = args.label or next(iter(selected_versions))
     if not re.fullmatch(r'[a-zA-Z0-9.-]+', label):
         parser.error('Label must contain only letters, numbers, dots and hyphens')
-    if 'web' in roles:
-        build_web_assets(env)
-        env['ASTRA_WEB_REQUIRE_ASSETS'] = '1'
     run_dir = args.output_dir.resolve() / datetime.now().astimezone().strftime('%Y-%m-%d_%H-%M-%S_%f')
     run_dir.mkdir(parents=True, exist_ok=False)
     revision = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, capture_output=True, text=True)
@@ -176,9 +145,8 @@ def main():
         started = time.perf_counter()
         subprocess.run(build_command(roles, layout.target, profile, timings=args.timings),
                        check=True, cwd=ROOT, env=env)
-        if "astra-host" in role_binaries(roles, target=layout.target):
-            extension = ".exe" if "windows" in layout.target else ""
-            shutil.copy2(bin_dir / ("astra-manager" + extension), bin_dir / ("astra-host" + extension))
+        if 'astra-host' in role_binaries(roles, target=layout.target):
+            shutil.copy2(bin_dir / executable('astra-manager'), bin_dir / executable('astra-host'))
         elapsed = time.perf_counter() - started
         if args.timings:
             report = layout.target_directory / 'cargo-timings' / 'cargo-timing.html'

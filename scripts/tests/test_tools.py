@@ -19,7 +19,7 @@ from astra_tools.package_checks import verify_manifest
 from astra_tools.platform import executable
 from astra_tools.processes import StopPolicy, process, stop_process, wait_ready
 from astra_tools.runner import Step, run_steps
-from astra_tools.workspace import BuildLayout, resolve_binary_dir, _windows_toolchain
+from astra_tools.workspace import BuildLayout, resolve_binary_dir, _windows_toolchain, build_environment
 
 
 class LayoutTests(unittest.TestCase):
@@ -40,14 +40,96 @@ class LayoutTests(unittest.TestCase):
             env = {'ProgramFiles(x86)': str(root), 'PATH': 'original',
                    'VS180COMNTOOLS': str(removed / 'Common7/Tools')}
             replies = [Mock(stdout=json.dumps(instances)), Mock(stdout='Path=compiler-path\nINCLUDE=include-path\nPRIVATE_TOKEN=must-not-copy\n')]
-            with patch('astra_tools.workspace.subprocess.run', side_effect=replies), patch('astra_tools.workspace.platform.machine', return_value='AMD64'):
+            with patch('astra_tools.workspace.subprocess.run', side_effect=replies) as run_mock, patch('astra_tools.workspace.platform.machine', return_value='AMD64'):
                 _windows_toolchain(env)
+            self.assertIn('-prerelease', run_mock.call_args_list[0].args[0])
             self.assertEqual(env['CC'], str(compiler))
             self.assertEqual(env['CMAKE_GENERATOR_INSTANCE'], str(actual))
             self.assertEqual(env['CMAKE_GENERATOR'], 'Visual Studio 18 2026')
             self.assertEqual(env['VS180COMNTOOLS'], str(actual / 'Common7/Tools'))
             self.assertEqual(env['PATH'], 'compiler-path')
             self.assertNotIn('PRIVATE_TOKEN', env)
+
+    def test_windows_discovery_supports_prerelease_and_prefers_stable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            installer = root / 'Microsoft Visual Studio/Installer/vswhere.exe'
+            installer.parent.mkdir(parents=True)
+            installer.touch()
+            insiders, stable = root / 'Insiders', root / 'Community'
+            compilers = {}
+            for name, instance_root in (('insiders', insiders), ('stable', stable)):
+                compiler = instance_root / 'VC/Tools/MSVC/14.52/bin/Hostx64/x64/cl.exe'
+                setup = instance_root / 'Common7/Tools/VsDevCmd.bat'
+                for file in (compiler, setup):
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.touch()
+                compilers[name] = compiler
+
+            cases = [
+                (
+                    'prerelease-only',
+                    [{'installationVersion': '18.13.12412.241', 'installationPath': str(insiders), 'isPrerelease': True}],
+                    insiders,
+                    compilers['insiders'],
+                ),
+                (
+                    'prefer-stable-over-newer-prerelease',
+                    [
+                        {'installationVersion': '18.13.0', 'installationPath': str(insiders), 'isPrerelease': True},
+                        {'installationVersion': '18.1.0', 'installationPath': str(stable), 'isPrerelease': False},
+                    ],
+                    stable,
+                    compilers['stable'],
+                ),
+            ]
+            for label, instances, expected_root, expected_compiler in cases:
+                with self.subTest(case=label):
+                    env = {'ProgramFiles(x86)': str(root), 'PATH': 'original'}
+                    replies = [Mock(stdout=json.dumps(instances)), Mock(stdout='Path=compiler-path\n')]
+                    with patch('astra_tools.workspace.subprocess.run', side_effect=replies) as run_mock, \
+                         patch('astra_tools.workspace.platform.machine', return_value='AMD64'):
+                        _windows_toolchain(env)
+                    self.assertIn('-prerelease', run_mock.call_args_list[0].args[0])
+                    self.assertEqual(env['CC'], str(expected_compiler))
+                    self.assertEqual(env['CXX'], str(expected_compiler))
+                    self.assertEqual(env['CMAKE_GENERATOR'], 'Visual Studio 18 2026')
+                    self.assertEqual(env['CMAKE_GENERATOR_INSTANCE'], str(expected_root))
+                    self.assertEqual(env['VS180COMNTOOLS'], str(expected_root / 'Common7/Tools'))
+
+    def test_windows_build_environment_discovers_nasm_and_libclang_on_program_files_dirs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            program_files = root / 'Program Files'
+            nasm_global = program_files / 'NASM/nasm.exe'
+            libclang_global = program_files / 'LLVM/bin/libclang.dll'
+            for file in (nasm_global, libclang_global):
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+
+            with self.subTest(case='program-files'), \
+                 patch.dict(os.environ, {'ProgramFiles': str(program_files), 'PATH': 'original'}, clear=True), \
+                 patch('astra_tools.workspace.ROOT', root), \
+                 patch('astra_tools.workspace.os.name', 'nt'), \
+                 patch('astra_tools.workspace._windows_toolchain'):
+                env = build_environment()
+                self.assertEqual(env['PATH'].split(os.pathsep)[0], str(nasm_global.parent))
+                self.assertEqual(env['LIBCLANG_PATH'], str(libclang_global.parent))
+
+            nasm_local = root / '.build-tools/windows/nasm-2.16/nasm.exe'
+            libclang_local = root / '.build-tools/windows/python/clang/native/libclang.dll'
+            for file in (nasm_local, libclang_local):
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+
+            with self.subTest(case='prefers-local-build-tools'), \
+                 patch.dict(os.environ, {'ProgramFiles': str(program_files), 'PATH': 'original'}, clear=True), \
+                 patch('astra_tools.workspace.ROOT', root), \
+                 patch('astra_tools.workspace.os.name', 'nt'), \
+                 patch('astra_tools.workspace._windows_toolchain'):
+                env = build_environment()
+                self.assertEqual(env['PATH'].split(os.pathsep)[0], str(nasm_local.parent))
+                self.assertEqual(env['LIBCLANG_PATH'], str(libclang_local.parent))
 
     def test_explicit_target_and_profile(self):
         layout = BuildLayout(Path('/custom/target'), 'x86_64-pc-windows-msvc')

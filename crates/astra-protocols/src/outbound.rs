@@ -46,9 +46,13 @@ pub(crate) async fn tls_on<S: AsyncRead + AsyncWrite + Unpin>(
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("default TLS protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
         )
     });
     let connector = TlsConnector::from(config.clone());

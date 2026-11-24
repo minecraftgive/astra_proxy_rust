@@ -29,9 +29,6 @@ gpui-component = { path = "vendor/gpui-component" }
 
 # dev: minimum compile time. No optimization, no debug info, maximal codegen
 # parallelism and incremental reuse. Assertions and overflow checks stay on.
-[build]
-jobs = 16
-
 [profile.dev]
 opt-level = 0
 debug = false

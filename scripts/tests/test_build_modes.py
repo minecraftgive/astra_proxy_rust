@@ -214,8 +214,8 @@ class BuildCommandTests(unittest.TestCase):
 
     def test_default_and_role_selection(self):
         args = build.argument_parser().parse_args([])
-        self.assertEqual((args.profile, args.role), ('debug', 'client'))
-        for roles in [('client',), ('controller',), tuple(ROLES)]:
+        self.assertEqual((args.profile, args.role), ('release', 'client'))
+        for roles in [('client',), ('server',), build.BUILD_ROLES]:
             with self.subTest(roles=roles):
                 command = build.build_command(roles, 'host', 'release', timings=True)
                 binaries = [command[i + 1] for i, item in enumerate(command) if item == '--bin']
@@ -225,11 +225,10 @@ class BuildCommandTests(unittest.TestCase):
                 self.assertIn('--timings', command)
                 self.assertEqual(command[command.index('--profile') + 1], 'release')
 
-    def run_build(self, root, arguments, *, form_answers=None, cfg='target_pointer_width="64"\n'):
+    def run_build(self, root, arguments, *, form_answers=None):
         layout = BuildLayout(root / 'custom-target', 'host')
-        versions = [{'name': name, 'version': '0.1.0'} for name in role_packages(tuple(ROLES))]
+        versions = [{'name': name, 'version': '0.1.0'} for name in role_packages(build.BUILD_ROLES)]
         calls = []
-        web_built = []
 
         def run(command, **kwargs):
             if command[0] == 'cargo':
@@ -237,9 +236,6 @@ class BuildCommandTests(unittest.TestCase):
                 bins = layout.target_directory / layout.target / ('debug' if selected == 'dev' else selected)
                 bins.mkdir(parents=True, exist_ok=True)
                 names = [command[i + 1] for i, item in enumerate(command) if item == '--bin']
-                if 'astra-web' in names:
-                    self.assertTrue(web_built, 'web assets must be prepared before compilation')
-                    self.assertEqual(kwargs['env']['ASTRA_WEB_REQUIRE_ASSETS'], '1')
                 for name in names:
                     (bins / executable(name)).write_bytes(b'executable fixture')
                 if '--timings' in command:
@@ -257,8 +253,6 @@ class BuildCommandTests(unittest.TestCase):
              patch.object(build.BuildLayout, 'discover', return_value=(layout, {'packages': versions})), \
              patch.object(build.shutil, 'which', return_value='tool'), \
              patch.object(build.subprocess, 'run', side_effect=run), \
-             patch.object(build.subprocess, 'check_output', return_value=cfg), \
-             patch.object(build, 'build_web_assets', side_effect=lambda env: web_built.append(True)), \
              patch('astra_tools.symbols._strip', return_value='test-fixture'), \
              contextlib.redirect_stdout(io.StringIO()):
             build.main()
@@ -266,16 +260,18 @@ class BuildCommandTests(unittest.TestCase):
         self.assertEqual(len(runs), 1)
         return calls, ArtifactIndex.load(runs[0])
 
-    def test_default_build_only_emits_debug_with_metadata(self):
+    def test_default_build_only_emits_release_with_metadata(self):
         with tempfile.TemporaryDirectory() as temporary:
             calls, index = self.run_build(Path(temporary), [])
             self.assertEqual(len(calls), 1)
-            self.assertEqual(calls[0][calls[0].index('--profile') + 1], 'dev')
+            self.assertEqual(calls[0][calls[0].index('--profile') + 1], 'release')
             entry, = index.entries
-            self.assertEqual((entry['profile'], entry['cargo_profile']), ('debug', 'dev'))
+            self.assertEqual(entry['role'], 'client')
+            self.assertEqual((entry['profile'], entry['cargo_profile']), ('release', 'release'))
+            self.assertIn('symbols_archive', entry)
             self.assertNotIn('mode', entry)
             manifest = json.loads((index.directory / entry['staged'] / 'manifest.json').read_text())
-            self.assertEqual(manifest['cargo_profile'], 'dev')
+            self.assertEqual(manifest['cargo_profile'], 'release')
             self.assertNotIn('mode', manifest)
 
     def test_host_alias_is_copied_without_linking_twice(self):
@@ -302,9 +298,9 @@ class BuildCommandTests(unittest.TestCase):
                 else:
                     self.assertNotIn('symbols_archive', entry)
 
-    def test_both_profiles_preserve_web_guard_and_copy_each_timing_report(self):
+    def test_both_profiles_copy_each_timing_report(self):
         with tempfile.TemporaryDirectory() as temporary:
-            calls, index = self.run_build(Path(temporary), ['--profile', 'both', '--role', 'web', '--timings'])
+            calls, index = self.run_build(Path(temporary), ['--profile', 'both', '--role', 'server', '--timings'])
             self.assertEqual([c[c.index('--profile') + 1] for c in calls], ['dev', 'release'])
             self.assertEqual([entry['profile'] for entry in index.entries], ['debug', 'release'])
             for selected in ('dev', 'release'):
@@ -312,24 +308,28 @@ class BuildCommandTests(unittest.TestCase):
 
     def test_debug_alias_overrides_release_selection(self):
         with tempfile.TemporaryDirectory() as temporary:
-            calls, _ = self.run_build(Path(temporary), ['--profile', 'release', '--debug'])
-            self.assertEqual(calls[0][calls[0].index('--profile') + 1], 'dev')
+            for extra in (['--debug'], ['--profile', 'release', '--debug']):
+                with self.subTest(extra=extra):
+                    calls, _ = self.run_build(Path(temporary) / ('a' if len(extra) == 1 else 'b'), extra)
+                    self.assertEqual(calls[0][calls[0].index('--profile') + 1], 'dev')
 
     def test_form_choices_drive_build_profiles_and_artifacts(self):
         with tempfile.TemporaryDirectory() as temporary:
             calls, index = self.run_build(Path(temporary), [], form_answers=[
-                '1', 'both', '2', '64bits', '3', 'controller', '5', 'yes', 'b'])
+                '1', 'both', '2', 'server', '3', 'yes', 'b'])
             self.assertEqual([c[c.index('--profile') + 1] for c in calls], ['dev', 'release'])
-            self.assertTrue(all('--timings' in c for c in calls))
             self.assertEqual([(e['role'], e['profile']) for e in index.entries],
-                             [('controller', 'debug'), ('controller', 'release')])
+                             [('server', 'debug'), ('server', 'release')])
+            self.assertTrue(all(e['archive'] is not None for e in index.entries))
 
-    def test_64bits_rejects_32bit_target_before_creating_artifacts(self):
+    def test_unavailable_roles_are_rejected_before_creating_artifacts(self):
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stderr(io.StringIO()):
             root = Path(temporary)
-            with self.assertRaises(SystemExit) as error:
-                self.run_build(root, ['--arch', '64bits'], cfg='target_pointer_width="32"\n')
-            self.assertEqual(error.exception.code, 2)
+            for role in ('controller', 'web'):
+                with self.subTest(role=role):
+                    with self.assertRaises(SystemExit) as error:
+                        self.run_build(root, ['--role', role])
+                    self.assertEqual(error.exception.code, 2)
             self.assertFalse((root / 'dist').exists())
             self.assertFalse((root / 'custom-target').exists())
 
