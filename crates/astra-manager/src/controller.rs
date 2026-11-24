@@ -1,3 +1,4 @@
+//! ABANDONED: Remote multi-host Controller/WSS topology; active focus is local Agent + TUI/GUI.
 //! Authenticated outbound agent channels. Requests are routed once and never replayed.
 use anyhow::{Context, Result};
 use astra_management::{config::ControllerConfig, v2::*};

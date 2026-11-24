@@ -19,11 +19,7 @@ pub fn read_in(root: &Path, path: &Path) -> Result<BTreeMap<String, Subscription
         .and_then(toml::Value::as_table)
         .cloned()
         .unwrap_or_default();
-    for (name, source) in sources
-        .iter()
-        .map(|(n, s)| (n.as_str(), s))
-        .chain(doc.get("subscription").map(|s| ("__legacy__", s)))
-    {
+    for (name, source) in &sources {
         let url = source
             .get("url")
             .and_then(toml::Value::as_str)
@@ -38,7 +34,7 @@ pub fn read_in(root: &Path, path: &Path) -> Result<BTreeMap<String, Subscription
                     .collect()
             })
             .unwrap_or_default();
-        result.insert(name.into(), SubscriptionNodes { url, tags });
+        result.insert(name.clone(), SubscriptionNodes { url, tags });
     }
     // Core-owned snapshots are read locally; only names are sent to the editor.
     let cache = (|| -> Result<serde_json::Value> {
@@ -75,16 +71,7 @@ pub fn read_in(root: &Path, path: &Path) -> Result<BTreeMap<String, Subscription
             .filter_map(|v| v.get("tag")?.as_str())
             .collect();
         for (name, view) in &mut result {
-            let owned = cache
-                .get("subscriptions")
-                .and_then(|v| v.get(name))
-                .or_else(|| {
-                    if name == "__legacy__" {
-                        cache.get("ownership")
-                    } else {
-                        None
-                    }
-                });
+            let owned = cache.get("subscriptions").and_then(|v| v.get(name));
             if let Some(owned) =
                 owned.filter(|v| v.get("url").and_then(|v| v.as_str()) == Some(view.url.as_str()))
             {

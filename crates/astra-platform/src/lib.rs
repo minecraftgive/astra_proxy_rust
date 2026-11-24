@@ -1,4 +1,5 @@
 //! Local operating-system services shared by all Astra applications.
+pub mod client_os;
 #[cfg(windows)]
 pub mod elevation;
 pub mod installation;

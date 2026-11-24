@@ -450,14 +450,11 @@ pub fn merge(current: &str, converted: &str, ownership: &mut Subscription) -> Re
 
 /// Materialize a stable group per subscription. Local group settings are retained.
 pub fn prepare_groups(document: &mut toml::Table) -> Result<()> {
-    let mut sources = document
+    let sources = document
         .get("subscriptions")
         .and_then(|v| v.as_table())
         .cloned()
         .unwrap_or_default();
-    if let Some(legacy) = document.get("subscription") {
-        sources.insert("__legacy__".into(), legacy.clone());
-    }
     let nodes: HashSet<String> = document
         .get("outbounds")
         .and_then(|v| v.as_array())
@@ -485,11 +482,6 @@ pub fn prepare_groups(document: &mut toml::Table) -> Result<()> {
                     (*len <= 42).then_some(c)
                 })
                 .collect();
-            let stem = if source == "__legacy__" {
-                "subscription".to_owned()
-            } else {
-                stem
-            };
             let mut name = stem.clone();
             let mut index = 1;
             while name == "PROXY"
@@ -537,17 +529,13 @@ pub fn merge_named(
 ) -> Result<String> {
     let text = merge(current, converted, ownership)?;
     let mut document: toml::Table = toml::from_str(&text)?;
-    let settings = if source == "__legacy__" {
-        document.get_mut("subscription")
-    } else {
-        document
-            .get_mut("subscriptions")
-            .and_then(|v| v.as_table_mut())
-            .and_then(|s| s.get_mut(source))
-    }
-    .context("subscription source missing")?
-    .as_table_mut()
-    .context("invalid subscription")?;
+    let settings = document
+        .get_mut("subscriptions")
+        .and_then(|v| v.as_table_mut())
+        .and_then(|s| s.get_mut(source))
+        .context("subscription source missing")?
+        .as_table_mut()
+        .context("invalid subscription")?;
     settings.insert(
         "managed_nodes".into(),
         ownership

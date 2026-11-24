@@ -178,7 +178,10 @@ fn powershell_bridge_preserves_real_argv_waits_for_child_and_returns_its_exit_co
     let root = std::env::temp_dir().join(format!(
         "astra-terminal-bridge-{}-{}",
         std::process::id(),
-        astra_ipc::progress::now_ms()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
     ));
     std::fs::create_dir(&root).unwrap();
     struct Cleanup(PathBuf);
@@ -204,7 +207,7 @@ fn powershell_bridge_preserves_real_argv_waits_for_child_and_returns_its_exit_co
     ];
     let args: Vec<OsString> = [
         "--exact",
-        "terminals::tests::bridge_child",
+        "client_os::terminals::tests::bridge_child",
         "--ignored",
         "--nocapture",
     ]

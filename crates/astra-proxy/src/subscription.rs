@@ -185,7 +185,6 @@ pub(crate) async fn download(
 pub(crate) struct Cache {
     pub base: String,
     pub effective: String,
-    pub ownership: Subscription,
     #[serde(default)]
     pub subscriptions: std::collections::BTreeMap<String, Subscription>,
 }
@@ -221,19 +220,11 @@ pub(crate) fn read(config: &Path, base: &str) -> Option<Cache> {
 }
 pub(crate) fn effective_text(cache: &Cache) -> Result<String> {
     let mut doc: toml::Table = toml::from_str(&cache.effective)?;
-    for (name, source) in cache
-        .subscriptions
-        .iter()
-        .map(|(n, s)| (n.as_str(), s))
-        .chain(std::iter::once(("__legacy__", &cache.ownership)))
-    {
-        let settings = if name == "__legacy__" {
-            doc.get_mut("subscription")
-        } else {
-            doc.get_mut("subscriptions")
-                .and_then(|v| v.as_table_mut())
-                .and_then(|s| s.get_mut(name))
-        };
+    for (name, source) in &cache.subscriptions {
+        let settings = doc
+            .get_mut("subscriptions")
+            .and_then(|v| v.as_table_mut())
+            .and_then(|s| s.get_mut(name));
         if let Some(settings) = settings
             .and_then(|s| s.as_table_mut())
             .filter(|s| s.get("url").and_then(|v| v.as_str()) == Some(source.url.as_str()))
@@ -260,10 +251,13 @@ pub(crate) fn cached_app(config: &Path, original: App) -> App {
         // Older caches kept ownership separately from the effective document.
         // Restore it before generating per-subscription groups.
         let effective = effective_text(&cache).unwrap_or(cache.effective);
+        #[cfg(feature = "abandoned-hosted")]
         let retained = original.effective_text.as_ref().map(|_| effective.clone());
         if let Ok(mut app) = App::from_text(config, effective) {
-            // Preserve explicit hosted preparation without changing process-wide settings.
-            app.effective_text = retained;
+            #[cfg(feature = "abandoned-hosted")]
+            {
+                app.effective_text = retained;
+            }
             app.source_text = original.source_text;
             tracing::info!("validated subscription cache loaded");
             return app;
@@ -290,9 +284,6 @@ pub(crate) async fn refresh_once(config: &Path, original: App) -> Result<String>
         if App::from_text(config, text.clone()).is_ok() {
             effective = text;
             ownership.extend(cache.subscriptions);
-            if !cache.ownership.url.is_empty() {
-                ownership.insert("__legacy__".into(), cache.ownership);
-            }
         }
     }
     let mut updated = 0;
@@ -375,7 +366,6 @@ pub(crate) async fn refresh_once(config: &Path, original: App) -> Result<String>
         &Cache {
             base,
             effective,
-            ownership: ownership.get("__legacy__").cloned().unwrap_or_default(),
             subscriptions: ownership,
         },
     )

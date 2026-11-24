@@ -213,7 +213,7 @@ fn cache_survives_replacement_and_is_ignored_after_config_changes_or_corruption(
         std::env::temp_dir().join(format!("astra-node-cache-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
     let config = directory.join("proxy.toml");
-    let base = "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[subscription]\nurl='http://127.0.0.1:1/config'\n";
+    let base = "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[subscriptions.feed]\nurl='http://127.0.0.1:1/config'\n";
     let settings = Subscription {
         url: "http://127.0.0.1:1/config".into(),
         managed_nodes: vec!["cached-node".into()],
@@ -225,34 +225,34 @@ fn cache_survives_replacement_and_is_ignored_after_config_changes_or_corruption(
     let cache = Cache {
         base: base.into(),
         effective: effective.clone(),
-        ownership: settings,
-        subscriptions: Default::default(),
+        subscriptions: [("feed".into(), settings)].into_iter().collect(),
     };
     save(&config, &cache).unwrap();
     save(&config, &cache).unwrap();
     assert_eq!(read(&config, base).unwrap().effective, effective);
+    #[allow(unused_mut)]
     let mut original = App::from_text(&config, base.into()).unwrap();
-    original.effective_text = Some(base.into());
+    #[cfg(feature = "abandoned-hosted")]
+    {
+        original.effective_text = Some(base.into());
+    }
     let app = cached_app(&config, original);
     assert!(app.outbounds.contains_key("cached-node"));
     assert_eq!(
         app.rules.standalone_action,
         Some(astra_model::RouteAction::Proxy("PROXY".into()))
     );
-    assert_eq!(
-        app.config.proxy_groups["subscription"].members,
-        ["cached-node"]
-    );
-    assert_eq!(app.config.proxy_groups["PROXY"].members, ["subscription"]);
+    assert_eq!(app.config.proxy_groups["feed"].members, ["cached-node"]);
+    assert_eq!(app.config.proxy_groups["PROXY"].members, ["feed"]);
     assert_eq!(app.source_text, base);
     // This is the immutable document handed to a worker, even if the
     // shared cache changes or disappears after candidate preparation.
-    let worker = App::from_text(&config, app.effective_text.clone().unwrap()).unwrap();
-    assert!(worker.outbounds.contains_key("cached-node"));
-    assert_eq!(
-        worker.config.proxy_groups["subscription"].members,
-        ["cached-node"]
-    );
+    #[cfg(feature = "abandoned-hosted")]
+    {
+        let worker = App::from_text(&config, app.effective_text.clone().unwrap()).unwrap();
+        assert!(worker.outbounds.contains_key("cached-node"));
+        assert_eq!(worker.config.proxy_groups["feed"].members, ["cached-node"]);
+    }
     assert!(read(&config, &format!("{base}\n# changed")).is_none());
     std::fs::write(path(&config).unwrap(), b"invalid").unwrap();
     let app = cached_app(&config, App::from_text(&config, base.into()).unwrap());

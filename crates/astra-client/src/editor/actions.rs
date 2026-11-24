@@ -312,10 +312,7 @@ impl Editor {
             return Ok(());
         }
         if last_key(&self.form.path) == Some("subscriptions") {
-            anyhow::ensure!(
-                !key.is_empty() && key.len() <= 64 && key != "__legacy__",
-                t("Enter a subscription name")
-            );
+            anyhow::ensure!(!key.is_empty() && key.len() <= 64, t("Enter a subscription name"));
             let mut doc = self.document()?;
             let table = table_at_mut(doc.as_table_mut(), &self.form.path)?;
             anyhow::ensure!(
@@ -438,8 +435,6 @@ impl Editor {
             "native:trojan",
             "native:hysteria2",
             "native:tuic",
-            "trojan_tls",
-            "vless_tls",
         ][selected.min(OUTBOUND_KINDS.len() - 1)];
         self.append(outbound_template(kind, "edge"))?;
         Ok(())

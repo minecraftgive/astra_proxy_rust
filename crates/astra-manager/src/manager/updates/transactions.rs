@@ -4,7 +4,7 @@ use crate::protocol::updates::{
     UpdateIntent, UpdateOperation, UpdatePhase, UpdateRequest, UpdateStatus,
 };
 
-#[cfg(test)]
+#[cfg(all(test, feature = "abandoned-hosted"))]
 #[path = "../../test/manager_updates_transactions_recovery_test.rs"]
 mod recovery_tests;
 
@@ -108,8 +108,8 @@ impl Manager {
     pub(in crate::manager) fn cached_update_status(&self) -> UpdateStatus {
         let mut status = self.updates.status.clone();
         status.runtime_directory = self.bin.clone();
-        status.capabilities.experimental_enabled =
-            std::env::var_os("ASTRA_HOSTED_EXPERIMENTAL").is_some();
+        status.capabilities.experimental_enabled = cfg!(feature = "abandoned-hosted")
+            && std::env::var_os("ASTRA_HOSTED_EXPERIMENTAL").is_some();
         status.capabilities.ordinary_user = ensure_unprivileged_updates().is_ok();
         status.capabilities.operation_running = self.updates.tracking;
         status.capabilities.rollback_target = self.updates.previous_bin.clone();
@@ -316,6 +316,12 @@ impl Manager {
                 op.pending_record_saved = true;
             });
         }
+        #[cfg(not(feature = "abandoned-hosted"))]
+        {
+            anyhow::bail!("Experimental multi-generation online activation is abandoned; stage packages and use maintenance restart");
+        }
+        #[cfg(feature = "abandoned-hosted")]
+        {
         anyhow::ensure!(
             std::env::var_os("ASTRA_HOSTED_EXPERIMENTAL").is_some(),
             "Online activation is disabled; package remains staged"
@@ -350,6 +356,7 @@ impl Manager {
         }
         self.activate_release(target).await?;
         self.complete_committed_update().await
+        }
     }
     async fn complete_committed_update(&mut self) -> Result<()> {
         self.update_checkpoint(UpdatePhase::SavingSelection, |_| {})?;
@@ -431,10 +438,27 @@ impl Manager {
         self.finish_update_attempt(result)
     }
     async fn repair_recorded_operation(&mut self) -> Result<()> {
-        let mut operation = self.updates.status.operation.clone().unwrap();
+        let operation = self.updates.status.operation.clone().unwrap();
         if matches!(operation.request.intent, UpdateIntent::Stage { .. }) {
             return self.execute_update_operation().await;
         }
+        #[cfg(not(feature = "abandoned-hosted"))]
+        {
+            if operation.runtime_committed
+                && operation.participants.is_empty()
+                && operation.uncertain_preparations.is_empty()
+            {
+                self.bin = operation
+                    .target_directory
+                    .clone()
+                    .context("Missing committed target")?;
+                return self.complete_committed_update().await;
+            }
+            anyhow::bail!("Experimental multi-generation update recovery is abandoned");
+        }
+        #[cfg(feature = "abandoned-hosted")]
+        {
+        let mut operation = operation;
         // Observe every participant before issuing a repair. Generation numbers alone are not identities.
         let mut preparations = Vec::new();
         for preparation in &operation.uncertain_preparations {
@@ -560,6 +584,7 @@ impl Manager {
             self.complete_committed_update().await
         } else {
             self.update_checkpoint(UpdatePhase::Failed, |op| op.error = Some("Previous workers restored; activation was not replayed. Start a new operation to try again".into()))
+        }
         }
     }
 }

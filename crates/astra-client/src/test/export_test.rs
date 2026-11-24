@@ -3,8 +3,14 @@ use super::*;
 const CONFIG: &str = r#"mixed_listen = "127.0.0.1:7890"
 
 [[outbounds]]
-kind = "vless_tls"
+kind = "native"
 tag = "secret-node"
+
+[outbounds.config]
+protocol = "vless"
+server = "127.0.0.1"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
 password = "must-not-be-in-shell"
 
 [[outbounds]]

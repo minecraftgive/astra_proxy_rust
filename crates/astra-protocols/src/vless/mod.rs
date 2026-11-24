@@ -1,32 +1,6 @@
-use crate::outbound::{tls_connect, Stream};
-use anyhow::{bail, Context, Result};
-use astra_model::Target;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use uuid::Uuid;
+use anyhow::{bail, Result};
+use tokio::io::AsyncReadExt;
 mod stream;
-use stream::VlessStream;
-pub async fn vless_tls(server: &str, sni: &str, uuid: &str, target: &Target) -> Result<Stream> {
-    let tls = tls_connect(server, sni).await?;
-    vless_on(tls, uuid, target).await
-}
-pub(crate) async fn vless_on(
-    mut tls: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-    uuid: &str,
-    target: &Target,
-) -> Result<Stream> {
-    let user = Uuid::parse_str(uuid).context("invalid VLESS UUID")?;
-    let mut header = Vec::with_capacity(320);
-    header.push(0); // protocol version
-    header.extend_from_slice(user.as_bytes());
-    header.push(0); // addons length: no Vision flow
-    header.push(1); // TCP
-    header.extend_from_slice(&target.port.to_be_bytes());
-    let address = crate::wire::encode(target, 1)?;
-    header.extend_from_slice(&address[..address.len() - 2]);
-    tls.write_all(&header).await?;
-    tls.flush().await?;
-    Ok(Box::new(VlessStream::new(tls)))
-}
 
 use crate::{
     accept::{secret, Request as Route},

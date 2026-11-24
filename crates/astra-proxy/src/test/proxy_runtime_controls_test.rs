@@ -84,6 +84,7 @@ interface=''
     app.config.tun = None;
     let mut state = State {
         consistency: Default::default(),
+        #[cfg(feature = "abandoned-hosted")]
         hosted: None,
         generation: 1,
         path: path.clone(),

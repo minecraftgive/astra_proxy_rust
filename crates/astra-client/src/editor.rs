@@ -195,11 +195,7 @@ pub fn expanded_proxy_groups(
         let Some(source) = &group.subscription else {
             continue;
         };
-        let settings = if source == "__legacy__" {
-            value.get("subscription")
-        } else {
-            value.get("subscriptions").and_then(|v| v.get(source))
-        };
+        let settings = value.get("subscriptions").and_then(|v| v.get(source));
         if let Some(snapshot) = snapshots.get(source).filter(|snapshot| {
             settings
                 .and_then(|v| v.get("url"))
@@ -987,9 +983,7 @@ impl Editor {
                 Row::Entry { .. } => {}
             }
         }
-        let source = if path == [Part::Key("subscription".into())] {
-            Some("__legacy__")
-        } else if path.len() == 2 && path.first() == Some(&Part::Key("subscriptions".into())) {
+        let source = if path.len() == 2 && path.first() == Some(&Part::Key("subscriptions".into())) {
             last_key(path)
         } else {
             None

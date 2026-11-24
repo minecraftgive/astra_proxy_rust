@@ -5,8 +5,6 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
 };
-#[cfg(windows)]
-use {anyhow::Context as _, std::process::Command};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -229,24 +227,7 @@ impl Context {
             crate::terminals::launch(terminal, &self.executable, &args)?,
             crate::terminals::LaunchOutcome::Native
         ) {
-            #[cfg(windows)]
-            {
-                // A missing/disabled external host still has the native console.
-                // This internal flag prevents the fallback from scanning again.
-                let mut child = Command::new(&self.executable)
-                    .args(&args)
-                    .arg("--native-console")
-                    .arg("--terminal-native")
-                    .spawn()
-                    .context("Cannot open a new terminal window")?;
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-            }
-            #[cfg(not(windows))]
-            anyhow::bail!(
-                "No supported terminal is installed; install a terminal and rescan in Settings"
-            );
+            astra_platform::client_os::process::spawn_new_console(&self.executable, &args)?;
         }
         if let Ok(log) = crate::tui_log::Log::frontend(&self.home) {
             log.write("window", &format!("opened {title}"));

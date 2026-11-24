@@ -355,40 +355,7 @@ fn windows_shell(mut pid: u32, processes: &[(u32, u32, String)], fallback: &str)
 
 #[cfg(windows)]
 fn windows_processes() -> Vec<(u32, u32, String)> {
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
-        System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-            TH32CS_SNAPPROCESS,
-        },
-    };
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return Vec::new();
-    }
-    let mut processes = Vec::new();
-    let mut entry = PROCESSENTRY32W {
-        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    let mut available = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
-    while available {
-        let length = entry
-            .szExeFile
-            .iter()
-            .position(|ch| *ch == 0)
-            .unwrap_or(entry.szExeFile.len());
-        processes.push((
-            entry.th32ProcessID,
-            entry.th32ParentProcessID,
-            String::from_utf16_lossy(&entry.szExeFile[..length]),
-        ));
-        available = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
-    }
-    unsafe {
-        CloseHandle(snapshot);
-    }
-    processes
+    astra_platform::client_os::process::windows_processes()
 }
 
 /// Write export data without overwriting an existing destination.

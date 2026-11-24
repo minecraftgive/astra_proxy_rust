@@ -160,6 +160,7 @@ async fn status_is_read_only_and_restart_exposes_unfinished_operation() {
     assert!(operation_path(&manager.home, "../wrong").is_err());
 }
 
+#[cfg(feature = "abandoned-hosted")]
 #[tokio::test]
 async fn failed_resume_recovery_does_not_reactivate_or_reverse_a_committed_rollback() {
     use std::sync::{

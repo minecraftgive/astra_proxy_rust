@@ -11,26 +11,7 @@ fn context() -> Context {
 }
 
 fn parse_arguments(arguments: &OsStr) -> Vec<OsString> {
-    use windows_sys::Win32::{Foundation::LocalFree, UI::Shell::CommandLineToArgvW};
-    let mut command: Vec<_> = "astra-tui.exe ".encode_utf16().collect();
-    command.extend(arguments.encode_wide());
-    command.push(0);
-    let mut count = 0;
-    let pointer = unsafe { CommandLineToArgvW(command.as_ptr(), &mut count) };
-    assert!(!pointer.is_null());
-    let mut parsed = Vec::new();
-    for index in 1..count as usize {
-        unsafe {
-            let arg = *pointer.add(index);
-            let mut length = 0;
-            while *arg.add(length) != 0 {
-                length += 1;
-            }
-            parsed.push(OsString::from_wide(std::slice::from_raw_parts(arg, length)));
-        }
-    }
-    unsafe { LocalFree(pointer.cast()) };
-    parsed
+    shortcut::parse_arguments(arguments)
 }
 
 #[test]
@@ -52,7 +33,6 @@ fn windows_arguments_round_trip_spaces_quotes_backslashes_and_unicode() {
         parse_arguments(&quote_arguments(&arguments).unwrap()),
         arguments
     );
-    assert!(quote_arguments(&[OsString::from_wide(&[b'a' as u16, 0, b'b' as u16])]).is_err());
 }
 
 #[test]
@@ -121,43 +101,7 @@ fn shortcut_identity_survives_updates_and_isolates_frontends_and_targets() {
 }
 
 #[test]
-fn extended_paths_are_compatible_with_windows_shell() {
-    for (input, output) in [
-        (
-            r"\\?\C:\Astra space\astra-tui.exe",
-            r"C:\Astra space\astra-tui.exe",
-        ),
-        (r"\\?\UNC\server\share\state", r"\\server\share\state"),
-        (r"C:\Users\用户\state", r"C:\Users\用户\state"),
-    ] {
-        assert_eq!(shell_path(Path::new(input)), OsString::from(output));
-    }
-}
-
-#[test]
-fn native_shortcut_values_preserve_unicode_and_reject_embedded_nul() {
-    let value = OsStr::new(r"C:\测试 ' ; $()\startup.lnk");
-    let converted = wide(value).unwrap();
-    assert_eq!(converted.last(), Some(&0));
-    assert_eq!(
-        OsString::from_wide(&converted[..converted.len() - 1]),
-        value
-    );
-    assert!(wide(&OsString::from_wide(&[42, 0, 12])).is_err());
-}
-
-#[test]
 fn shortcut_com_round_trip_in_temporary_directory_only() {
-    use ::windows::{
-        core::{Interface, PCWSTR},
-        Win32::{
-            System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ},
-            UI::{
-                Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH},
-                WindowsAndMessaging::SW_SHOWNORMAL,
-            },
-        },
-    };
     // This does not call startup_directory/set_enabled or touch login settings.
     let temporary = TemporaryShortcut::new(&std::env::temp_dir()).unwrap();
     let context = Context {
@@ -171,37 +115,23 @@ fn shortcut_com_round_trip_in_temporary_directory_only() {
         Some("node & one".into()),
     ));
     assert!(!shortcut_exists(&temporary.path()).unwrap());
-    let _apartment = ComApartment::new().unwrap();
-    let path = wide(&shell_path(&temporary.path())).unwrap();
     for silent in [false, true] {
-        create_shortcut(&temporary.path(), &context, &target, silent).unwrap();
+        let args = arguments(&context, &target, silent).unwrap();
+        shortcut::create_shortcut(
+            &temporary.path(),
+            &context.executable,
+            &args,
+            "Astra TUI - start at Windows sign-in",
+        )
+        .unwrap();
         assert!(shortcut_exists(&temporary.path()).unwrap());
-        let mut arg_buffer = vec![0; 32_768];
-        let mut exe_buffer = vec![0; 32_768];
-        let mut dir_buffer = vec![0; 32_768];
-        unsafe {
-            let shortcut: IShellLinkW =
-                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
-            let file: IPersistFile = shortcut.cast().unwrap();
-            file.Load(PCWSTR(path.as_ptr()), STGM_READ).unwrap();
-            shortcut.GetArguments(&mut arg_buffer).unwrap();
-            shortcut
-                .GetPath(&mut exe_buffer, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
-                .unwrap();
-            shortcut.GetWorkingDirectory(&mut dir_buffer).unwrap();
-            assert_eq!(shortcut.GetShowCmd().unwrap(), SW_SHOWNORMAL);
-        }
-        let decoded = |buffer: &[u16]| {
-            OsString::from_wide(&buffer[..buffer.iter().position(|unit| *unit == 0).unwrap()])
-        };
+        let (actual_args, actual_exe, actual_dir) =
+            shortcut::read_shortcut_fields(&temporary.path()).unwrap();
+        assert_eq!(actual_args, args);
+        assert_eq!(actual_exe, shortcut::shell_path(&context.executable));
         assert_eq!(
-            decoded(&arg_buffer),
-            arguments(&context, &target, silent).unwrap()
-        );
-        assert_eq!(decoded(&exe_buffer), shell_path(&context.executable));
-        assert_eq!(
-            decoded(&dir_buffer),
-            shell_path(context.executable.parent().unwrap())
+            actual_dir,
+            shortcut::shell_path(context.executable.parent().unwrap())
         );
     }
     std::fs::remove_file(context.executable).unwrap();

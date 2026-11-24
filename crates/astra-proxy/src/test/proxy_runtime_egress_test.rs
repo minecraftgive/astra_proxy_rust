@@ -9,6 +9,7 @@ async fn runtime_reports_a_panicked_listener_instead_of_healthy_state() {
     let address = listener.local_addr().unwrap().to_string();
     let mut state = State {
         consistency: Default::default(),
+        #[cfg(feature = "abandoned-hosted")]
         hosted: None,
         generation: 1,
         path: PathBuf::new(),
@@ -136,6 +137,7 @@ async fn unchanged_subscription_keeps_generation_and_connections() {
     let current = Arc::new(ArcSwap::from(original.clone()));
     let mut state = State {
         consistency: Default::default(),
+        #[cfg(feature = "abandoned-hosted")]
         hosted: None,
         generation: 7,
         path: std::env::temp_dir().join("unchanged-subscription.toml"),

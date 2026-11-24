@@ -7,8 +7,6 @@ mod flow;
 mod http_forward;
 pub(crate) mod packet;
 pub(crate) mod process;
-#[cfg(windows)]
-pub(crate) mod windows_capture;
 pub(crate) mod target;
 pub(crate) use config::configure_tun;
 pub(crate) use flow::{Flow, FlowPolicy};

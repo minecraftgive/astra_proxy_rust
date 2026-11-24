@@ -363,11 +363,10 @@ fn managed_file(path: &Path, prefix: &str) -> Result<bool> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
+        let (uid, _gid, nlink, mode) = astra_platform::client_os::process::unix_metadata(&metadata);
+        let (euid, _) = astra_platform::client_os::process::unix_ids();
         anyhow::ensure!(
-            metadata.uid() == unsafe { libc::geteuid() }
-                && metadata.nlink() == 1
-                && metadata.mode() & 0o022 == 0,
+            uid == euid && nlink == 1 && mode & 0o022 == 0,
             "Startup file is not privately owned: {}",
             path.display()
         );
@@ -389,47 +388,7 @@ fn write_managed(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     check_directories(parent, true)?;
     #[cfg(unix)]
     {
-        use std::{
-            io::Write,
-            os::unix::fs::{OpenOptionsExt, PermissionsExt},
-            sync::atomic::{AtomicU64, Ordering},
-        };
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        struct Temporary(Option<PathBuf>);
-        impl Drop for Temporary {
-            fn drop(&mut self) {
-                if let Some(path) = &self.0 {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-        }
-        let (mut temporary, mut file) = loop {
-            let candidate = parent.join(format!(
-                ".astra-startup-{}-{}.tmp",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(mode)
-                .open(&candidate)
-            {
-                Ok(file) => break (Temporary(Some(candidate)), file),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error).context("Create startup temporary file"),
-            }
-        };
-        // Set exact permissions before publication, regardless of the umask.
-        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        file.sync_all()?;
-        std::fs::rename(temporary.0.as_ref().unwrap(), path).context("Save startup file")?;
-        temporary.0 = None;
-        // Nothing fallible may follow the authoritative rename: callers use
-        // success to commit the selected mode in their preferences.
-        let _ = astra_platform::storage::sync_directory(parent);
+        astra_platform::client_os::process::write_private_mode(path, bytes, mode)?;
     }
     #[cfg(not(unix))]
     {
@@ -453,15 +412,11 @@ fn check_directories(path: &Path, create: bool) -> Result<bool> {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound && !create => return Ok(false),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let builder = std::fs::DirBuilder::new();
                 #[cfg(unix)]
-                let builder = {
-                    use std::os::unix::fs::DirBuilderExt;
-                    let mut builder = builder;
-                    builder.mode(0o700);
-                    builder
-                };
-                match builder.create(directory) {
+                let created = astra_platform::client_os::process::create_private_dir_0700(directory);
+                #[cfg(not(unix))]
+                let created = std::fs::DirBuilder::new().create(directory);
+                match created {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(error) => return Err(error.into()),
@@ -477,17 +432,19 @@ fn check_directories(path: &Path, create: bool) -> Result<bool> {
         );
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
+            let (uid, gid, _nlink, mode) =
+                astra_platform::client_os::process::unix_metadata(&metadata);
+            let (euid, egid) = astra_platform::client_os::process::unix_ids();
             validate_directory_permissions(
                 directory,
                 directory == path,
                 DirectoryPermissions {
-                    owner: metadata.uid(),
-                    group: metadata.gid(),
-                    mode: metadata.mode(),
+                    owner: uid,
+                    group: gid,
+                    mode,
                 },
-                unsafe { libc::geteuid() },
-                unsafe { libc::getegid() },
+                euid,
+                egid,
             )?;
         }
     }

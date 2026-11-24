@@ -1,3 +1,4 @@
+//! ABANDONED: Standalone HTTPS Web gateway; active frontends are `astra-tui` and `astra-gui`.
 use anyhow::{Context, Result};
 #[tokio::main]
 async fn main() -> Result<()> {

@@ -235,8 +235,7 @@ fn restart_inner(
     }
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
-        Err(command.exec()).context("Restart the updated interface")
+        astra_platform::client_os::process::exec_restart(&mut command)
     }
     #[cfg(windows)]
     {

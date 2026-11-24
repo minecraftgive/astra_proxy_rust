@@ -72,8 +72,6 @@ pub const OUTBOUND_KINDS: &[&str] = &[
     "Trojan",
     "Hysteria2",
     "TUIC",
-    "Trojan TLS (legacy)",
-    "VLESS TLS (legacy)",
 ];
 pub const RULE_KINDS: &[&str] = &[
     "domain_exact",
@@ -503,9 +501,7 @@ pub fn rows(
             _ => {}
         }
         fields
-    } else if last_key(path) == Some("subscription")
-        || (path.len() == 2 && path.first() == Some(&Part::Key("subscriptions".into())))
-    {
+    } else if path.len() == 2 && path.first() == Some(&Part::Key("subscriptions".into())) {
         vec![
             text("url", t("Subscription URL"), "", true),
             number("interval", t("Update interval (seconds)"), 3600, 60, 604800),
@@ -888,7 +884,7 @@ pub fn rows(
                 "kind",
                 t("节点类型"),
                 "socks5",
-                &["socks5", "http", "native", "trojan_tls", "vless_tls"],
+                &["socks5", "http", "native"],
                 true,
             ),
             text("tag", t("节点标签"), "edge", true),
@@ -905,22 +901,6 @@ pub fn rows(
         ];
         match get("kind") {
             "native" => {}
-            "trojan_tls" | "vless_tls" => {
-                f.extend([
-                    text(
-                        "server",
-                        t("服务器（主机:端口）"),
-                        "node.example.com:443",
-                        true,
-                    ),
-                    text("sni", t("TLS 服务器名"), "node.example.com", true),
-                ]);
-                f.push(if get("kind") == "trojan_tls" {
-                    text("password", t("密码"), "", true)
-                } else {
-                    text("uuid", "UUID", "", true)
-                });
-            }
             _ => f.extend([
                 text("server", t("服务器（主机:端口）"), "127.0.0.1:7890", true),
                 text("username", t("用户名"), "", false),
@@ -1159,11 +1139,7 @@ pub fn rows(
     );
     if let Some(table) = table {
         for (key, item) in table.iter() {
-            if path.is_empty() && is_proxy && key == "allow_lan" {
-                continue;
-            }
-            if (last_key(path) == Some("subscription")
-                || (path.len() == 2 && path.first() == Some(&Part::Key("subscriptions".into()))))
+            if (path.len() == 2 && path.first() == Some(&Part::Key("subscriptions".into())))
                 && matches!(key, "managed_nodes" | "managed_groups")
             {
                 continue;

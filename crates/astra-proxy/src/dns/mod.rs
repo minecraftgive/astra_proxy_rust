@@ -194,6 +194,7 @@ impl App {
             .collect())
     }
     pub(crate) async fn dns_answer(&self, raw: &[u8]) -> Result<Vec<u8>> {
+        #[cfg(feature = "abandoned-hosted")]
         if let Some(host) = &self.hosted {
             return host.dns_answer(raw).await;
         }

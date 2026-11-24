@@ -318,19 +318,7 @@ pub fn outbound_template(kind: &str, tag: &str) -> Table {
         ));
     } else {
         table["kind"] = value(kind);
-        table["server"] = value(if matches!(kind, "socks5" | "http") {
-            "127.0.0.1:7890"
-        } else {
-            "node.example.com:443"
-        });
-        if kind == "trojan_tls" {
-            table["sni"] = value("node.example.com");
-            table["password"] = value("change-me");
-        }
-        if kind == "vless_tls" {
-            table["sni"] = value("node.example.com");
-            table["uuid"] = value("00000000-0000-0000-0000-000000000001");
-        }
+        table["server"] = value("127.0.0.1:7890");
     }
     table
 }

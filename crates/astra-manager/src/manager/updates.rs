@@ -1,30 +1,37 @@
 //! Update transactions are serialized by the existing manager actor.
 use super::*;
+#[cfg(feature = "abandoned-hosted")]
 use astra_management::host_control as hosted;
+#[cfg(feature = "abandoned-hosted")]
 use astra_management::host_control::Command as HostCommand;
+#[cfg(feature = "abandoned-hosted")]
 use astra_management::host_control::Status;
 use astra_update::{ImportOptions, ReleaseStore};
 use serde_json::json;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "abandoned-hosted"))]
 #[path = "../test/manager_updates_test.rs"]
 mod tests;
 mod transactions;
 
 #[derive(Default)]
 pub(super) struct Updates {
-    previous_bin: Option<PathBuf>,
+    pub(super) previous_bin: Option<PathBuf>,
+    #[cfg(feature = "abandoned-hosted")]
     rule_generations: Vec<RuleGeneration>,
+    #[cfg(feature = "abandoned-hosted")]
     rule_revisions: Option<HashMap<String, u64>>,
     pub(super) status: crate::protocol::updates::UpdateStatus,
     tracking: bool,
 }
+#[cfg(feature = "abandoned-hosted")]
 struct RuleGeneration {
     child: ManagedChild,
     socket: String,
     control: PathBuf,
     log: PathBuf,
 }
+#[cfg(feature = "abandoned-hosted")]
 #[derive(Serialize, Deserialize)]
 struct RuleRecord {
     version: u16,
@@ -33,6 +40,7 @@ struct RuleRecord {
     control: PathBuf,
     log: PathBuf,
 }
+#[cfg(feature = "abandoned-hosted")]
 struct Candidate {
     endpoint: PathBuf,
     generation: u64,
@@ -40,6 +48,7 @@ struct Candidate {
     host_boot_id: String,
 }
 
+#[cfg(feature = "abandoned-hosted")]
 async fn restore_previous(candidate: &Candidate) -> Result<()> {
     let status: Status =
         serde_json::from_value(hosted::request(&candidate.endpoint, HostCommand::Status).await?)?;
@@ -81,12 +90,14 @@ async fn restore_previous(candidate: &Candidate) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "abandoned-hosted")]
 #[derive(Debug, PartialEq, Eq)]
 struct SourceConfig {
     path: PathBuf,
     text: String,
     pid: u32,
 }
+#[cfg(feature = "abandoned-hosted")]
 #[derive(Debug, PartialEq, Eq)]
 struct SourceSnapshot {
     configs: HashMap<String, SourceConfig>,
@@ -95,6 +106,12 @@ struct SourceSnapshot {
 
 impl Manager {
     pub(super) async fn stop_rule_generations(&mut self) -> Result<()> {
+        #[cfg(not(feature = "abandoned-hosted"))]
+        {
+            Ok(())
+        }
+        #[cfg(feature = "abandoned-hosted")]
+        {
         let mut failed = Vec::new();
         let mut errors = Vec::new();
         for mut generation in self.updates.rule_generations.drain(..) {
@@ -110,8 +127,15 @@ impl Manager {
             errors.join("; ")
         );
         Ok(())
+        }
     }
     pub(super) async fn recover_rule_generations(&mut self) -> Result<()> {
+        #[cfg(not(feature = "abandoned-hosted"))]
+        {
+            Ok(())
+        }
+        #[cfg(feature = "abandoned-hosted")]
+        {
         for entry in fs::read_dir(&self.home)? {
             let path = entry?.path();
             let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -154,7 +178,9 @@ impl Manager {
             }
         }
         Ok(())
+        }
     }
+    #[cfg(feature = "abandoned-hosted")]
     async fn source_rule_revisions(&self) -> Result<HashMap<String, u64>> {
         let queries = self
             .registry
@@ -200,6 +226,7 @@ impl Manager {
             .into_iter()
             .collect()
     }
+    #[cfg(feature = "abandoned-hosted")]
     async fn source_snapshot(&self) -> Result<SourceSnapshot> {
         let revisions = self.source_rule_revisions().await?;
         let reads = self
@@ -248,11 +275,18 @@ impl Manager {
         );
         Ok(SourceSnapshot { configs, revisions })
     }
+    #[cfg(feature = "abandoned-hosted")]
     async fn verify_source_snapshot(&self, expected: &SourceSnapshot) -> Result<()> {
         anyhow::ensure!(&self.source_snapshot().await?==expected,"Configuration or source Rule revision changed during update; candidates were not activated");
         Ok(())
     }
     pub(super) async fn refresh_rule_generations(&mut self) -> Result<()> {
+        #[cfg(not(feature = "abandoned-hosted"))]
+        {
+            Ok(())
+        }
+        #[cfg(feature = "abandoned-hosted")]
+        {
         if self
             .updates
             .status
@@ -294,6 +328,7 @@ impl Manager {
             self.updates.rule_revisions = Some(revisions);
         }
         Ok(())
+        }
     }
     pub(super) async fn update_package(&mut self, package: PathBuf) -> Result<Reply> {
         // Legacy CLI keeps its documented gate. New UIs stage and activate separately.
@@ -312,6 +347,12 @@ impl Manager {
                 );
             }
         }
+        #[cfg(not(feature = "abandoned-hosted"))]
+        {
+            return Ok(reply);
+        }
+        #[cfg(feature = "abandoned-hosted")]
+        {
         if self
             .updates
             .status
@@ -341,8 +382,10 @@ impl Manager {
             }
         }
         Ok(reply)
+        }
     }
 
+    #[cfg(feature = "abandoned-hosted")]
     pub(super) async fn activate_release(&mut self, directory: PathBuf) -> Result<()> {
         ensure_unprivileged_updates()?;
         let snapshot = self.source_snapshot().await?;
@@ -608,6 +651,7 @@ impl Manager {
         Ok(())
     }
 
+    #[cfg(feature = "abandoned-hosted")]
     async fn start_update_rule(
         &self,
         directory: &Path,
@@ -721,6 +765,7 @@ impl Manager {
         Ok(generation)
     }
 
+    #[cfg(feature = "abandoned-hosted")]
     async fn observe_update_hosts(
         &self,
     ) -> (
@@ -769,6 +814,7 @@ impl Manager {
         }
         (hosts, referenced, all_observed)
     }
+    #[cfg(feature = "abandoned-hosted")]
     async fn collect_rule_generations(&mut self, referenced: &HashSet<String>) -> Result<()> {
         let mut retained = Vec::new();
         let mut errors = Vec::new();
@@ -808,6 +854,7 @@ impl Manager {
     }
 }
 
+#[cfg(feature = "abandoned-hosted")]
 async fn stop_rule(rule: &mut RuleGeneration) -> Result<()> {
     if rule.child.try_wait()?.is_none() {
         let _ = control::request(&rule.control, rule.child.stop_command()).await;

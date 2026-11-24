@@ -54,6 +54,7 @@ pub fn validate_endpoint_directory(directory: &Path) -> Result<()> {
 /// Tokio runtime or any other threads that could inspect the environment.
 #[cfg(unix)]
 pub(crate) unsafe fn initialize_owner() -> Result<()> {
+    #[cfg(feature = "abandoned-hosted")]
     if std::env::var_os("ASTRA_HOSTED_EXPERIMENTAL").is_some() {
         if let Some((uid, gid)) = invoking_user()? {
             // SAFETY: the caller guarantees single-threaded process bootstrap.

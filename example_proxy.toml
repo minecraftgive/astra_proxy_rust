@@ -123,7 +123,7 @@ decision_cache_ttl_secs = 5
 
 # ---------- 配置语法与协议公共字段 ----------
 # [[outbounds]] 是数组；tag 在本文件必须唯一，对应规则 action="proxy:TAG"。
-# kind 可取 native / socks5 / http / trojan_tls / vless_tls。
+# kind 可取 native / socks5 / http。
 # kind=native 的字段放在 [outbounds.config]：
 # protocol/server/port：协议枚举、主机名或裸 IP（IPv6 不加 []）、非零端口。
 # uuid：VLESS/VMess/TUIC；password：Trojan/SS/Hysteria2/TUIC。
@@ -1407,20 +1407,6 @@ server_name = "node.example.com"
 [outbounds.config.transport]
 kind = "tcp"
 
-# ---------- 兼容旧版配置：仅 TCP，新增节点优先使用 native ----------
-[[outbounds]]
-kind = "trojan_tls"
-tag = "legacy-trojan-tls"
-server = "node.example.com:443"
-sni = "node.example.com"
-password = "replace-password"
-
-[[outbounds]]
-kind = "vless_tls"
-tag = "legacy-vless-tls"
-server = "node.example.com:443"
-sni = "node.example.com"
-uuid = "00000000-0000-0000-0000-000000000001"
 
 # 尚未暴露的 TOML 配置：入站账号、DNS/Fake-IP、自动故障切换、全局 UDP 开关、
 # ALPN、TLS insecure/skip_verify、HY2 带宽/端口跳跃、mux 池大小/填充等未向本版 TOML 暴露。

@@ -1,34 +1,13 @@
-use crate::outbound::{append_socks_address, tls_connect, Stream};
-use anyhow::{bail, Result};
+use crate::outbound::append_socks_address;
+use anyhow::{bail, ensure, Result};
 use astra_model::Target;
 use sha2::{Digest, Sha224};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-pub async fn trojan_tls(
-    server: &str,
-    sni: &str,
-    password: &str,
-    target: &Target,
-) -> Result<Stream> {
-    let tls = tls_connect(server, sni).await?;
-    trojan_on(tls, password, target).await
-}
-pub(crate) async fn trojan_on(
-    mut tls: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-    password: &str,
-    target: &Target,
-) -> Result<Stream> {
-    let hash = hex::encode(Sha224::digest(password.as_bytes()));
-    let header = request(&hash, 1, target)?;
-    tls.write_all(&header).await?;
-    // Trojan has no successful TCP CONNECT response header.
-    Ok(Box::new(tls))
-}
+use tokio::io::AsyncReadExt;
 
 use crate::{
     accept::{secret, Request as Route},
     wire,
 };
-use anyhow::ensure;
 pub async fn accept<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
     users: &[crate::accept::User],

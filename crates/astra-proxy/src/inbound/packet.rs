@@ -73,6 +73,7 @@ async fn flow(
     output: mpsc::Sender<Datagram>,
     inbound: Inbound,
 ) -> Result<()> {
+    #[cfg(feature = "abandoned-hosted")]
     if let Some(host) = app.hosted.clone() {
         drop(app);
         let process =

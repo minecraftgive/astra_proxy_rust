@@ -35,7 +35,13 @@ pub async fn run() -> Result<()> {
     if let Some(command @ ("provision-agent" | "rotate-agent" | "revoke-agent")) =
         std::env::args().nth(1).as_deref()
     {
+        #[cfg(feature = "abandoned-controller")]
         return provision(command);
+        #[cfg(not(feature = "abandoned-controller"))]
+        {
+            let _ = command;
+            anyhow::bail!("Remote Controller/WSS mode is abandoned; use local Agent mode with TUI/GUI");
+        }
     }
     let mut args = std::env::args().skip(1);
     let mut shutdown = false;
@@ -105,6 +111,7 @@ pub async fn run() -> Result<()> {
     }
     run_config(config).await
 }
+#[cfg(feature = "abandoned-controller")]
 fn provision(command: &str) -> Result<()> {
     use astra_platform::platform::OpenOptionsExt;
     use sha2::Digest;
@@ -185,8 +192,16 @@ fn provision(command: &str) -> Result<()> {
     Ok(())
 }
 pub async fn run_config(mut config: ManagerConfig) -> Result<()> {
+    #[cfg(feature = "abandoned-controller")]
     let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
     config.validate()?;
+    #[cfg(not(feature = "abandoned-controller"))]
+    {
+        anyhow::ensure!(
+            config.mode != Mode::Controller && config.agent.controller_url.is_none(),
+            "Remote Controller/WSS mode is abandoned; use local Agent mode with TUI/GUI"
+        );
+    }
     crate::private_dir(&config.state_dir)?;
     crate::private_dir(&config.config_dir)?;
     config.state_dir = std::fs::canonicalize(&config.state_dir)?;
@@ -227,9 +242,16 @@ pub async fn run_config(mut config: ManagerConfig) -> Result<()> {
     let listener = astra_platform::platform::bind_listener(&endpoint)
         .context("Management endpoint exists; an existing service is never replaced")?;
     astra_platform::platform::set_private(&endpoint, 0o600)?;
+    #[cfg(feature = "abandoned-web")]
     let _web = crate::web_process::supervise(&config)?;
+    #[cfg(not(feature = "abandoned-web"))]
+    anyhow::ensure!(
+        !config.web.enabled,
+        "Web UI/gateway is abandoned; use TUI (astra-tui) or GUI (astra-gui)"
+    );
     let ipc_connections = config.limits.ipc_connections;
     match config.mode {
+        #[cfg(feature = "abandoned-controller")]
         Mode::Controller => {
             let controller = crate::controller::Controller::open(
                 config.controller.context("controller config")?,
@@ -240,10 +262,15 @@ pub async fn run_config(mut config: ManagerConfig) -> Result<()> {
             let credentials = watch_credentials(config.config_file, controller.clone());
             tokio::select! {result=controller.clone().listen()=>result,result=serve_local(listener,Service::Controller(controller.clone()),ipc_connections)=>result,error=controller.database_closed()=>Err(error),_=credentials=>Err(anyhow::anyhow!("credential watcher stopped unexpectedly")),result=astra_platform::platform::shutdown_signal()=>result.map_err(Into::into)}
         }
+        #[cfg(not(feature = "abandoned-controller"))]
+        Mode::Controller => {
+            anyhow::bail!("Remote Controller/WSS mode is abandoned; use local Agent mode with TUI/GUI")
+        }
         Mode::Agent => {
             let agent = crate::agent::AgentService::new(config.clone())?;
             let mut native = agent.start_native().await?;
             let local = serve_local(listener, Service::Agent(agent.clone()), ipc_connections);
+            #[cfg(feature = "abandoned-controller")]
             let uplink = async {
                 if config.agent.controller_url.is_some() {
                     crate::controller::uplink(agent.clone()).await
@@ -251,6 +278,8 @@ pub async fn run_config(mut config: ManagerConfig) -> Result<()> {
                     std::future::pending::<Result<()>>().await
                 }
             };
+            #[cfg(not(feature = "abandoned-controller"))]
+            let uplink = std::future::pending::<Result<()>>();
             let mut completed = false;
             let result = tokio::select! {
                 result=&mut native=>{completed=true;result.context("native actor task")?},
@@ -272,6 +301,7 @@ pub async fn run_config(mut config: ManagerConfig) -> Result<()> {
         }
     }
 }
+#[cfg(feature = "abandoned-controller")]
 async fn watch_credentials(path: Option<PathBuf>, controller: Arc<crate::controller::Controller>) {
     let Some(path) = path else {
         std::future::pending::<()>().await;
@@ -301,6 +331,7 @@ async fn watch_credentials(path: Option<PathBuf>, controller: Arc<crate::control
 #[derive(Clone)]
 enum Service {
     Agent(Arc<crate::agent::AgentService>),
+    #[cfg(feature = "abandoned-controller")]
     Controller(Arc<crate::controller::Controller>),
 }
 async fn serve_local(
@@ -335,6 +366,7 @@ async fn serve_local(
             };
             let response = match service {
                 Service::Agent(agent) => agent.handle(request).await,
+                #[cfg(feature = "abandoned-controller")]
                 Service::Controller(controller) => controller.handle(request).await,
             };
             let _ = tokio::time::timeout(

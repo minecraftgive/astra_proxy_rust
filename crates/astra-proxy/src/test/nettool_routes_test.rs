@@ -211,7 +211,38 @@ async fn ambiguous_bootstrap_and_unsupported_proxy_combinations_never_use_system
         request.probe=Probe::Dns {name:"business.invalid".into(),record:"A".into(),server:"udp://127.0.0.1:53".into()};
         assert!(run_context(&request, |_|Ok(())).await.unwrap_err().to_string().contains("UDP"));
         request.probe=Probe::Tcp {host:"business.invalid".into(),port:443};
-        pin(&mut request,Some(OutboundConfig::TrojanTls {dialer_proxy: None,tag:"x".into(),server:"127.0.0.1:443".into(),sni:"x".into(),password:"secret".into()}));
+        pin(
+            &mut request,
+            Some(OutboundConfig::Native {
+                dialer_proxy: None,
+                tag: "x".into(),
+                config: Box::new(astra_model::config::protocol::NodeConfig {
+                    protocol: astra_model::config::protocol::Protocol::Trojan,
+                    server: "127.0.0.1".into(),
+                    port: 443,
+                    uuid: None,
+                    password: Some("secret".into()),
+                    cipher: None,
+                    encryption: None,
+                    flow: None,
+                    tls: Some(astra_model::config::protocol::TlsOptions {
+                        server_name: "x".into(),
+                        ca_file: None,
+                        fingerprint: None,
+                        cert_pin_sha256: None,
+                        reality_public_key: None,
+                        reality_short_id: None,
+                    }),
+                    transport: Default::default(),
+                    mux: None,
+                    obfs_password: None,
+                    pin_sha256: None,
+                    tuic_udp_mode: None,
+                    tuic_idle_timeout_secs: None,
+                    congestion_control: None,
+                }),
+            }),
+        );
         let error=run_context(&request, |_|Ok(())).await.unwrap_err().to_string();
         assert!(error.contains("Unsupported"));assert!(!error.contains("secret"));
         SYSTEM_LOOKUPS.with(|n|assert_eq!(n.get(),0));

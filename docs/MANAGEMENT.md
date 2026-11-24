@@ -1,3 +1,6 @@
+> [!WARNING]
+> **ABANDONED（已弃用）**：本分支（`refactor/slim-tui-gui`）已将多主机 Controller/WSS 远程拓扑与 `astra-web` 网关标记为 **Abandoned** 并移出默认构建。当前产品聚焦于本地 **`astra-tui` + `astra-gui`** 与本地 `astra-manager` Agent 模式。
+
 # 独立管理服务与多主机管理
 
 `astra-manager` 是独立程序，配置 `role = "controller"` 或 `role = "agent"`。Agent 管理所在主机的 Proxy、Rule 和 Server Core；Controller 接受 Agent 主动建立的认证连接，维护节点与任务索引，并转发请求。Controller 不启动 Core。需要管理 Controller 所在主机时，另开一个 Agent，使用独立状态目录与 IPC 端点。

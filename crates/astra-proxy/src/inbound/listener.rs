@@ -48,6 +48,7 @@ pub(crate) async fn accept(
             let _permit = permit;
             let cancellation = app.egress_signal.clone();
             let session = async move {
+                #[cfg(feature = "abandoned-hosted")]
                 if let Some(host) = app.hosted.clone() {
                     drop(app);
                     let local = stream.local_addr()?;

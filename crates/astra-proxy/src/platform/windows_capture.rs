@@ -1,5 +1,5 @@
 //! Native WFP session. Only paths selected by this instance receive listeners.
-use super::{Flow, FlowPolicy};
+use crate::inbound::{Flow, FlowPolicy};
 use crate::{proxy::session::Binding, runtime::Current, App};
 use anyhow::{ensure, Context, Result};
 use astra_model::{Inbound, Network, Target};

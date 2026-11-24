@@ -19,7 +19,50 @@ mod tun_fragments;
 mod unix_network;
 #[cfg(windows)]
 pub mod windows_network;
+#[cfg(windows)]
+pub(crate) mod windows_capture;
 pub(crate) mod worker;
+
+pub(crate) const PROCESS_BINDINGS_SUPPORTED: bool = cfg!(windows);
+
+pub(crate) struct ProcessCapture {
+    #[cfg(windows)]
+    inner: windows_capture::Capture,
+}
+
+impl ProcessCapture {
+    pub(crate) async fn open(
+        bindings: &std::collections::BTreeMap<String, crate::proxy::session::Binding>,
+    ) -> anyhow::Result<Self> {
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                inner: windows_capture::Capture::open(bindings).await?,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = bindings;
+            Ok(Self {})
+        }
+    }
+
+    pub(crate) async fn serve(
+        self,
+        current: crate::runtime::Current,
+        sessions: &mut tokio::task::JoinSet<()>,
+    ) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            self.inner.serve(current, sessions).await
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (current, sessions);
+            std::future::pending::<std::io::Result<()>>().await
+        }
+    }
+}
 
 /// Unix capture helpers must run as the core's user or root. On Windows the
 /// private pipe DACL checks the client at connection time.

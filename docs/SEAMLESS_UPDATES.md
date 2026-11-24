@@ -1,3 +1,6 @@
+> [!WARNING]
+> **ABANDONED（已弃用）**：本分支（`refactor/slim-tui-gui`）已将实验性 `hosted.rs` 多代 Worker 热切换机制标记为 **Abandoned** 并移出默认构建（需 `--features abandoned-hosted` 才会编译）。维护升级请使用常规版本包暂存与重启恢复流程。
+
 # 客户端无缝更新：实验实现与验收边界
 
 当前已实现本地版本包、常驻入口与多代 worker 的更新流程，并通过 Windows 普通用户、本机 TCP 的事务回归，以及 SOCKS5 UDP 和 Fake-IP 的有限场景测试。**默认只校验并暂存更新包，不在线替换运行中的核心。** 三平台全部接管模式的无缝更新尚未完成验收，不能视为正式发布能力。

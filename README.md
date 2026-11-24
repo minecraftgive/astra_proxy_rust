@@ -1,6 +1,12 @@
 # Astra Dual Core
 
-原生 Rust 代理与规则双进程项目，当前版本为 0.1.0。流量处理由 `astra-proxy` 与 `astra-rule` 承担，可使用原生 `astra-tui` 或独立 Web 界面管理；协议在代理进程内实现，不依赖 Xray/sing-box 等外部协议核心。Rust 协议库与 Quinn 直接链接；TLS 的 AWS-LC/BoringSSL 属于加密依赖，并非代理核心。
+原生 Rust 代理与规则核心项目，当前版本为 0.1.0。在本重构分支（`refactor/slim-tui-gui`）中，客户端与管理界面聚焦于原生 **`astra-tui`** 与 GPUI **`astra-gui`**；以下旧实验/外围组件已标记为 **Abandoned** 并从默认构建/运行路径解耦：
+
+- **Web 前端与网关**（`astra-web`、`apps/web`、`prototype/gui`）
+- **远程多主机 Controller/WSS 拓扑**（`astra-manager` `controller` 模式，需 `--features abandoned-controller`）
+- **实验性多代 Worker 无缝热切**（`astra-proxy::hosted` 与多代在线升级事务，需 `--features abandoned-hosted`）
+
+流量处理由 `astra-proxy` 与 `astra-rule` 承担；协议在代理进程内实现，不依赖 Xray/sing-box 等外部协议核心。Rust 协议库与 Quinn 直接链接；TLS 的 AWS-LC/BoringSSL 属于加密依赖，并非代理核心。
 
 首版提供常见 TCP 代理、SOCKS5 UDP 入站及 SS/SS2022、VMess、Trojan、VLESS、Hysteria2、TUIC 原生出站。macOS arm64 release 的 24 组 TCP 矩阵、UDP、Vision、mux、认证失败与生命周期检查已通过，并提供可解压运行的安装包和本地性能基线。实际支持范围及已确认的服务端限制见 [兼容性说明](docs/COMPATIBILITY.md)，验证证据见 [验收记录](docs/V1_ACCEPTANCE.md)，节点字段见 [原生协议配置](docs/NATIVE_PROTOCOLS.md)。
 

@@ -149,9 +149,8 @@ fn silent_manager_gets_an_independent_session_without_process_group_conflicts() 
         .stderr(Stdio::null());
     configure_manager_background(&mut command, true);
     let mut child = command.spawn().unwrap();
-    let pid = child.id() as libc::pid_t;
     let (session, group, parent_session) =
-        unsafe { (libc::getsid(pid), libc::getpgid(pid), libc::getsid(0)) };
+        astra_platform::client_os::process::process_session_ids(child.id());
     // Always reap the fixture before assertions; no test daemon is left behind.
     let _ = child.kill();
     child.wait().unwrap();

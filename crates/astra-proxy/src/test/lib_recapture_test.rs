@@ -1,6 +1,6 @@
 use super::*;
 use crate::inbound::{Flow, FlowPolicy};
-use astra_model::{Inbound, Network, ProcessInfo, RouteAction, Target};
+use astra_model::{Inbound, Network, RouteAction, Target};
 
 impl App {
     async fn connect_resolved(
@@ -53,34 +53,37 @@ async fn tun_rejects_recaptured_proxy_connections_even_in_standalone_mode() {
         host: "fe80::123".into(),
         port: 53,
     };
-    let own = ProcessInfo {
-        pid: std::process::id(),
-        name: "astra-proxy.exe".into(),
-        path: "astra-proxy.exe".into(),
-    };
-    for network in [Network::Tcp, Network::Udp] {
-        let plan = |inbound| {
-            Flow::new(&target, inbound, network, None, None).plan(&app, FlowPolicy::Requested)
+    #[cfg(feature = "abandoned-hosted")]
+    {
+        let own = astra_model::ProcessInfo {
+            pid: std::process::id(),
+            name: "astra-proxy.exe".into(),
+            path: "astra-proxy.exe".into(),
         };
-        let result = hosted::INGRESS_PROCESS
-            .scope(Some(own.clone()), plan(Inbound::Tun))
-            .await;
-        assert!(
-            result.is_err(),
-            "recaptured {network:?} must not open another outbound"
-        );
-        assert!(result.err().unwrap().to_string().contains("recaptured"));
-        let mut other = own.clone();
-        other.pid = own.pid.wrapping_add(1);
-        assert!(hosted::INGRESS_PROCESS
-            .scope(Some(other), plan(Inbound::Tun))
-            .await
-            .is_ok());
-        // Explicit SOCKS use is not transparent recapture.
-        assert!(hosted::INGRESS_PROCESS
-            .scope(Some(own.clone()), plan(Inbound::Socks5))
-            .await
-            .is_ok());
+        for network in [Network::Tcp, Network::Udp] {
+            let plan = |inbound| {
+                Flow::new(&target, inbound, network, None, None).plan(&app, FlowPolicy::Requested)
+            };
+            let result = hosted::INGRESS_PROCESS
+                .scope(Some(own.clone()), plan(Inbound::Tun))
+                .await;
+            assert!(
+                result.is_err(),
+                "recaptured {network:?} must not open another outbound"
+            );
+            assert!(result.err().unwrap().to_string().contains("recaptured"));
+            let mut other = own.clone();
+            other.pid = own.pid.wrapping_add(1);
+            assert!(hosted::INGRESS_PROCESS
+                .scope(Some(other), plan(Inbound::Tun))
+                .await
+                .is_ok());
+            // Explicit SOCKS use is not transparent recapture.
+            assert!(hosted::INGRESS_PROCESS
+                .scope(Some(own.clone()), plan(Inbound::Socks5))
+                .await
+                .is_ok());
+        }
     }
     #[cfg(windows)]
     {

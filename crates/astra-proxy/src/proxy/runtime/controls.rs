@@ -80,6 +80,7 @@ pub(super) fn app_snapshot(app: &App) -> Snapshot {
     snapshot.tun = app.config.tun.is_some();
     snapshot.allow_lan = app.lan_enabled();
     snapshot.groups = app.groups.snapshot(&app);
+    #[cfg(feature = "abandoned-hosted")]
     if let Some(host) = &app.hosted {
         host.merge_snapshot(&mut snapshot);
     }
@@ -100,6 +101,7 @@ impl App {
         if chains.is_empty() {
             return Ok(());
         }
+        #[cfg(feature = "abandoned-hosted")]
         let mut worker_source = self
             .effective_text
             .as_deref()
@@ -122,6 +124,7 @@ impl App {
             group.include_all_groups = false;
             group.filter = None;
             group.exclude_filter = None;
+            #[cfg(feature = "abandoned-hosted")]
             if let Some(doc) = &mut worker_source {
                 doc.entry("proxy_groups")
                     .or_insert_with(|| toml::Value::Table(Default::default()))
@@ -136,7 +139,10 @@ impl App {
         )
         .map_err(anyhow::Error::msg)?;
         self.groups = crate::proxy::groups::Groups::new(&self.config)?;
-        self.effective_text = worker_source.map(|doc| toml::to_string(&doc)).transpose()?;
+        #[cfg(feature = "abandoned-hosted")]
+        {
+            self.effective_text = worker_source.map(|doc| toml::to_string(&doc)).transpose()?;
+        }
         self.runtime_chains = chains;
         Ok(())
     }
@@ -166,18 +172,21 @@ impl State {
         if let Some(error) = self.consistency.get() {
             anyhow::bail!("{error}");
         }
-        if let Some(host) = &self.hosted {
-            host.ensure_consistent()?;
-        }
-        if !matches!(
-            command,
-            Command::Snapshot | Command::Disconnect(_) | Command::TestGroup(_)
-        ) {
+        #[cfg(feature = "abandoned-hosted")]
+        {
             if let Some(host) = &self.hosted {
-                anyhow::ensure!(
-                    !host.busy().await,
-                    "an update is prepared; retry changes after activation"
-                );
+                host.ensure_consistent()?;
+            }
+            if !matches!(
+                command,
+                Command::Snapshot | Command::Disconnect(_) | Command::TestGroup(_)
+            ) {
+                if let Some(host) = &self.hosted {
+                    anyhow::ensure!(
+                        !host.busy().await,
+                        "an update is prepared; retry changes after activation"
+                    );
+                }
             }
         }
         let app = self.current.load_full();
@@ -190,6 +199,7 @@ impl State {
         match command {
             Command::Snapshot => return Ok(self.runtime_snapshot()),
             Command::Disconnect(id) => {
+                #[cfg(feature = "abandoned-hosted")]
                 if let Some(host) = &app.hosted {
                     anyhow::ensure!(host.disconnect(id).await?, "connection no longer exists");
                     return Ok(self.runtime_snapshot());
@@ -198,6 +208,7 @@ impl State {
                 return Ok(self.runtime_snapshot());
             }
             Command::TestGroup(name) => {
+                #[cfg(feature = "abandoned-hosted")]
                 if let Some(host) = &app.hosted {
                     host.test_group(name).await?;
                     return Ok(self.runtime_snapshot());
@@ -297,18 +308,21 @@ impl State {
                 chains,
             )
             .await?;
-        } else if let Some(host) = &app.hosted {
-            // A lost worker reply may follow a successful worker-side commit.
-            // Never claim a rollback by restoring only the host's copy.
-            host.overrides(next.clone(), disconnect.clone(), || {
-                let mut checkpoint = self.begin_override_checkpoint(&self.path, &next)?;
-                app.groups
-                    .commit_overrides(&app, next, disconnect.as_deref());
-                checkpoint.commit();
-                Ok(())
-            })
-            .await?;
         } else {
+            #[cfg(feature = "abandoned-hosted")]
+            if let Some(host) = &app.hosted {
+                // A lost worker reply may follow a successful worker-side commit.
+                // Never claim a rollback by restoring only the host's copy.
+                host.overrides(next.clone(), disconnect.clone(), || {
+                    let mut checkpoint = self.begin_override_checkpoint(&self.path, &next)?;
+                    app.groups
+                        .commit_overrides(&app, next, disconnect.as_deref());
+                    checkpoint.commit();
+                    Ok(())
+                })
+                .await?;
+                return Ok(self.runtime_snapshot());
+            }
             let mut checkpoint = self.begin_override_checkpoint(&self.path, &next)?;
             app.groups
                 .commit_overrides(&app, next, disconnect.as_deref());

@@ -56,6 +56,7 @@ impl<'a> Flow<'a> {
     }
 
     async fn owner(&self, app: &App) -> Option<ProcessInfo> {
+        #[cfg(feature = "abandoned-hosted")]
         if let Ok(owner) = crate::hosted::INGRESS_PROCESS.try_with(Clone::clone) {
             return owner;
         }

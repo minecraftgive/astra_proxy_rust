@@ -488,12 +488,12 @@ fn terminal_script(executable: &Path, args: &[OsString]) -> Result<PathBuf> {
 fn script_body(executable: &Path, args: &[OsString], parent: &Path) -> Result<String> {
     let command = std::iter::once(executable.as_os_str())
         .chain(args.iter().map(OsString::as_os_str))
-        .map(|value| Ok(crate::shell::shell_quote(text(value)?)))
+        .map(|value| Ok(super::shell_quote(text(value)?)))
         .collect::<Result<Vec<_>>>()?
         .join(" ");
     Ok(format!(
         "#!/bin/sh\n/bin/rm -f -- \"$0\"\n/bin/rmdir {} 2>/dev/null || :\nexec {command}\n",
-        crate::shell::shell_quote(text(parent.as_os_str())?)
+        super::shell_quote(text(parent.as_os_str())?)
     ))
 }
 
@@ -607,5 +607,5 @@ pub fn launch_command(id: &str, executable: &Path, args: &[OsString]) -> Result<
 }
 
 #[cfg(test)]
-#[path = "test/terminals_test.rs"]
+#[path = "../test/terminals_test.rs"]
 mod tests;

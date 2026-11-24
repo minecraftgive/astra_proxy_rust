@@ -215,7 +215,7 @@ fn child_main(
         "ASTRA_SERVICE_OWNER",
         serde_json::to_string(&handoff.service_owner)?,
     );
-    if handoff.hosted {
+    if cfg!(feature = "abandoned-hosted") && handoff.hosted {
         std::env::set_var("ASTRA_HOSTED_EXPERIMENTAL", "1");
     } else {
         std::env::remove_var("ASTRA_HOSTED_EXPERIMENTAL");

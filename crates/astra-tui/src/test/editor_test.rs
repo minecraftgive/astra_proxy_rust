@@ -597,17 +597,16 @@ async fn live_visual_outbound_templates_pass_core_validation() {
 mod runtime_profile_tests {
     use super::*;
     #[test]
-    fn saving_removes_runtime_switch_but_keeps_network_parameters_and_conflict_base() {
-        let source="standalone=true\nallow_lan=true\nhttp_listen='127.0.0.1:8080'\n[system_proxy]\n[tun]\nmtu=1400\n";
+    fn saving_keeps_network_parameters_and_conflict_base() {
+        let source = "standalone=true\nhttp_listen='127.0.0.1:8080'\n[system_proxy]\n[tun]\nmtu=1400\n";
         let mut editor = Editor::new("proxy".into(), source.into()).with_kind(CoreKind::Proxy);
         let doc = editor.document().unwrap();
         assert!(!editor
             .schema_rows(&doc, &[])
             .iter()
-            .any(|row| matches!(row,Row::Field(spec)if spec.key=="allow_lan")));
+            .any(|row| matches!(row, Row::Field(spec) if spec.key == "allow_lan")));
         let text = editor.prepare_save().unwrap();
         let saved: toml::Value = toml::from_str(&text).unwrap();
-        assert!(saved.get("allow_lan").is_none());
         assert_eq!(saved["tun"]["mtu"].as_integer(), Some(1400));
         assert!(saved.get("system_proxy").is_some());
         assert_eq!(editor.original, source);

@@ -159,25 +159,7 @@ pub fn validate_silent_launch(
 }
 
 pub fn configure_manager_background(command: &mut Command, silent: bool) {
-    #[cfg(unix)]
-    if silent {
-        use std::os::unix::process::CommandExt;
-        // Do not also call background_command/process_group(0): making the
-        // child a group leader before setsid would make setsid fail with EPERM.
-        // SAFETY: setsid is async-signal-safe and this callback does no allocation.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        return;
-    }
-    #[cfg(not(unix))]
-    let _ = silent;
-    astra_platform::platform::background_command(command, true);
+    astra_platform::client_os::process::configure_manager_background(command, silent);
 }
 
 pub fn validate_restart_ready(home: &Path, path: &Path) -> Result<()> {

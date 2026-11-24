@@ -28,6 +28,7 @@ impl Drop for Listener {
 }
 pub struct State {
     consistency: Arc<std::sync::OnceLock<String>>,
+    #[cfg(feature = "abandoned-hosted")]
     hosted: Option<Arc<crate::hosted::Host>>,
     generation: u64,
     path: PathBuf,
@@ -62,6 +63,7 @@ impl State {
                 return Some(error);
             }
         }
+        #[cfg(feature = "abandoned-hosted")]
         if let Some(host) = &self.hosted {
             if let Some(error) = host.task_failure().await {
                 return Some(error);
@@ -129,6 +131,7 @@ impl State {
             anyhow::bail!("{error}");
         }
         let override_checkpoint = overrides.clone();
+        #[cfg(feature = "abandoned-hosted")]
         if let Some(host) = &self.hosted {
             host.ensure_consistent()?;
             anyhow::ensure!(
@@ -201,6 +204,7 @@ impl State {
             crate::egress::prepare_interface(tun)?;
         }
         crate::mode_config::validate(&candidate.config)?;
+        #[cfg(feature = "abandoned-hosted")]
         let worker_generation = if let Some(host) = &self.hosted {
             candidate.hosted = Some(host.clone());
             candidate.route_leases = old.route_leases.clone();
@@ -282,6 +286,7 @@ impl State {
         // This is the last await before publishing live state. In particular,
         // system settings, limits, session cancellation and group workers must
         // remain unchanged while admission is held by another host operation.
+        #[cfg(feature = "abandoned-hosted")]
         let worker_commit = match worker_generation {
             Some(generation) => Some(
                 generation
@@ -340,11 +345,14 @@ impl State {
             old.egress_signal.send_replace(true);
         }
         let candidate = Arc::new(candidate);
+        #[cfg(feature = "abandoned-hosted")]
         if let Some(generation) = worker_commit {
             generation.commit(|| self.current.store(candidate));
         } else {
             self.current.store(candidate);
         }
+        #[cfg(not(feature = "abandoned-hosted"))]
+        self.current.store(candidate);
         if replace_dns {
             self.dns = dns_prepared.map(|prepared| prepared.start(self.current.clone()));
         }
@@ -465,21 +473,18 @@ async fn run_inner(
     let current = Arc::new(ArcSwap::from_pointee(app));
     // Node hostnames resolved inside protocol adapters follow the current
     // generation's encrypted resolver instead of the system resolver.
-    #[cfg(windows)]
     let mut wfp_sessions = tokio::task::JoinSet::new();
-    #[cfg(windows)]
     let wfp_ingress = {
         let bindings = current.load().config.process_bindings.clone();
+        #[cfg(feature = "abandoned-hosted")]
         anyhow::ensure!(
             bindings.is_empty() || std::env::var_os("ASTRA_HOSTED_EXPERIMENTAL").is_none(),
             "process_bindings require an in-process forwarding core"
         );
-        inbound::windows_capture::Capture::open(&bindings)
+        crate::platform::ProcessCapture::open(&bindings)
             .await?
             .serve(current.clone(), &mut wfp_sessions)
     };
-    #[cfg(not(windows))]
-    let wfp_ingress = std::future::pending::<std::io::Result<()>>();
     let process_listener = crate::inbound::process::listener()?;
     let mut process_sessions = tokio::task::JoinSet::new();
     let process_ingress =
@@ -488,6 +493,7 @@ async fn run_inner(
     let _resolver = crate::dns::HostResolverGuard::install(move || {
         hook_current.upgrade().map(|current| current.load_full())
     });
+    #[cfg(feature = "abandoned-hosted")]
     let hosted = if std::env::var_os("ASTRA_HOSTED_EXPERIMENTAL").is_some() {
         Some(crate::hosted::Host::start(path.clone(), &current).await?)
     } else {
@@ -495,6 +501,7 @@ async fn run_inner(
     };
     let mut state = State {
         consistency: Default::default(),
+        #[cfg(feature = "abandoned-hosted")]
         hosted,
         generation: 0,
         system_journal,
@@ -552,9 +559,6 @@ async fn run_inner(
                         if App::from_text(&path, cached.clone()).is_ok() {
                             effective = cached;
                             ownership = cache.subscriptions;
-                            if ownership.is_empty() {
-                                ownership.insert("__legacy__".into(), cache.ownership);
-                            }
                         }
                     }
                     due.clear();
@@ -668,7 +672,6 @@ async fn run_inner(
                             let cache = crate::subscription::Cache {
                                 base: state.text.clone(),
                                 effective: effective.clone(),
-                                ownership: ownership.get("__legacy__").cloned().unwrap_or_default(),
                                 subscriptions: ownership.clone(),
                             };
                             let cache_path = state.path.clone();
@@ -793,7 +796,11 @@ async fn run_inner(
                     .collect()
             }
         });
-    let control = if state.lock().await.hosted.is_none() {
+    #[cfg(feature = "abandoned-hosted")]
+    let show_telemetry = state.lock().await.hosted.is_none();
+    #[cfg(not(feature = "abandoned-hosted"))]
+    let show_telemetry = true;
+    let control = if show_telemetry {
         let state = state.clone();
         let started = std::time::Instant::now();
         let sequence = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -932,7 +939,6 @@ async fn run_inner(
         app.egress_signal.send_replace(true);
     }
     process_sessions.shutdown().await;
-    #[cfg(windows)]
     wfp_sessions.shutdown().await;
     state.takeover = Default::default();
     state.dns.take();

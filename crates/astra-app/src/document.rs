@@ -342,8 +342,6 @@ impl Document {
                     "Trojan" => "native:trojan",
                     "Hysteria2" => "native:hysteria2",
                     "TUIC" => "native:tuic",
-                    "Trojan TLS (legacy)" => "trojan_tls",
-                    "VLESS TLS (legacy)" => "vless_tls",
                     v => v,
                 };
                 ensure!(
@@ -357,8 +355,6 @@ impl Document {
                             | "native:trojan"
                             | "native:hysteria2"
                             | "native:tuic"
-                            | "trojan_tls"
-                            | "vless_tls"
                     ),
                     "unsupported outbound kind"
                 );

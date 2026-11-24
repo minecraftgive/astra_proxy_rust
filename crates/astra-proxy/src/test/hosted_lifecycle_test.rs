@@ -1,3 +1,4 @@
+#![cfg(feature = "abandoned-hosted")]
 use anyhow::{Context, Result};
 use astra_proxy::hosted::{self, Command};
 use std::{path::PathBuf, time::Duration};

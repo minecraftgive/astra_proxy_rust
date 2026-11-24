@@ -1,19 +1,18 @@
 # 模块边界与依赖方向
 
-Astra 将纯数据模型、平台操作、通信、文档算法、管理服务和界面分开。Linux、macOS、Windows 使用同一份协议与业务代码；平台差异由适配层处理。Controller/Agent 部署与初始化见 [MANAGEMENT.md](MANAGEMENT.md)。
+> [!NOTE]
+> 本分支（`refactor/slim-tui-gui`）聚焦于原生 **`astra-tui` + `astra-gui`** 与本地管理服务。`astra-web` / `apps/web` / `prototype/gui`、远程多主机 `Controller/WSS` 及实验性 `hosted.rs` 多代 Worker 热切换已标记为 **Abandoned** 并从默认路径移除。
+
+Astra 将纯数据模型、平台操作、通信、文档算法、管理服务和界面分开。Linux、macOS、Windows 使用同一份协议与业务代码；平台差异由适配层处理。
 
 ## 运行进程
 
 ```text
-浏览器 -> astra-web -> Controller 私有 IPC
-                           ^
-                    Agent 主动 WSS 连接
-                           |
-astra-tui ----------> Agent 私有 IPC
-                           |
-                   本地生命周期服务
-                    /      |       \
-          astra-proxy  astra-rule  astra-server-core
+astra-tui / astra-gui ---> Agent 私有 IPC (astra-manager)
+                                 |
+                         本地生命周期服务
+                          /      |       \
+                astra-proxy  astra-rule  astra-server-core
 ```
 
 `astra-manager` 的配置选择 Controller 或 Agent。Controller 只做节点认证、连接、请求路由、任务及快照索引，不运行 Core。Agent 拥有源配置、草稿、资源、进程与更新操作；关闭 upstream 时保留完整本地模式。远程连接中断不自动结束运行中的 Core，也不会重放未确定结果的修改。
@@ -38,8 +37,11 @@ astra-tui ----------> Agent 私有 IPC
 | `astra-manager` | Agent 生命周期、草稿/任务数据库、更新与诊断服务；Controller 路由与认证；同一个本地服务被 TUI 和远程入口调用 |
 | `astra-update` | 版本清单、解包、校验、版本存储与事务支持；不承担界面或 Controller 路由 |
 | `astra-tui-kit` | ratatui 终端会话、输入、列表、面板和布局工具；不依赖管理业务 |
-| `astra-tui` | UI 状态、命令与终端渲染，调用 app/management/tui-kit；不包含管理 daemon 实现 |
-| `astra-web` / `apps/web` | 独立 HTTPS 网关与浏览器界面，通过管理契约操作 Agent |
+| `astra-client` | TUI 与 GUI 共享的非渲染客户端状态、操作协调与诊断任务模型；不直接依赖 OS crate 或 Core |
+| `astra-tui` | UI 状态、命令与终端渲染，调用 client/app/management/tui-kit；不包含管理 daemon 或 OS crate 依赖 |
+| `astra-gui` | GPUI 原生桌面界面与窗口模型，共享 `astra-client` 服务；不依赖 Core |
+| `astra-process-routing` | Windows/Linux/macOS 进程归属识别与分应用转发捕获；不依赖 Core/UI |
+| `astra-web` / `apps/web` | **Abandoned**：原独立 HTTPS 网关与浏览器界面，已移出默认构建 |
 
 依赖方向是从应用到能力库。model 不依赖 platform/ipc；platform 不依赖 ipc；management 不依赖 manager/core/tui；app 不依赖 management，避免文档 schema 与管理 DTO 互相引用。核心直接消费 model DTO 和 ipc framing，客户端 UI 不需要链接代理实现。
 

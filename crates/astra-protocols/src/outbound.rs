@@ -2,10 +2,7 @@ use crate::config::OutboundConfig;
 use anyhow::{bail, Context, Result};
 use astra_model::Target;
 use std::sync::{Arc, OnceLock};
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
-};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{
     rustls::{self, pki_types::ServerName, RootCertStore},
     TlsConnector,
@@ -15,7 +12,7 @@ pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T> Duplex for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 pub type Stream = Box<dyn Duplex>;
 
-use crate::{http::http_connect, socks5::socks5, trojan::trojan_tls, vless::vless_tls};
+use crate::{http::http_connect, socks5::socks5};
 
 pub async fn open(target: &Target, outbound: Option<&OutboundConfig>) -> Result<Stream> {
     match outbound {
@@ -37,28 +34,9 @@ pub async fn open(target: &Target, outbound: Option<&OutboundConfig>) -> Result<
             password,
             ..
         }) => http_connect(server, username.as_deref(), password.as_deref(), target).await,
-        Some(OutboundConfig::TrojanTls {
-            server,
-            sni,
-            password,
-            ..
-        }) => trojan_tls(server, sni, password, target).await,
-        Some(OutboundConfig::VlessTls {
-            server, sni, uuid, ..
-        }) => vless_tls(server, sni, uuid, target).await,
     }
 }
 
-pub(crate) async fn tls_connect(
-    server: &str,
-    sni: &str,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let tcp = crate::egress::connect(server)
-        .await
-        .context("TLS endpoint TCP connect")?;
-    tcp.set_nodelay(true)?;
-    tls_on(tcp, sni).await
-}
 pub(crate) async fn tls_on<S: AsyncRead + AsyncWrite + Unpin>(
     tcp: S,
     sni: &str,
@@ -98,10 +76,7 @@ pub async fn open_with_dialer(
     dialer: &dyn meow_proxy::dialer::TcpDialer,
 ) -> Result<Stream> {
     let server = match config {
-        OutboundConfig::Socks5 { server, .. }
-        | OutboundConfig::Http { server, .. }
-        | OutboundConfig::TrojanTls { server, .. }
-        | OutboundConfig::VlessTls { server, .. } => server,
+        OutboundConfig::Socks5 { server, .. } | OutboundConfig::Http { server, .. } => server,
         _ => bail!("native outbound requires its compiled adapter"),
     };
     let endpoint = crate::http::authority_target(server)?;
@@ -117,12 +92,6 @@ pub async fn open_with_dialer(
         } => {
             crate::http::http_connect_on(stream, username.as_deref(), password.as_deref(), target)
                 .await
-        }
-        OutboundConfig::TrojanTls { sni, password, .. } => {
-            crate::trojan::trojan_on(tls_on(stream, sni).await?, password, target).await
-        }
-        OutboundConfig::VlessTls { sni, uuid, .. } => {
-            crate::vless::vless_on(tls_on(stream, sni).await?, uuid, target).await
         }
         _ => unreachable!(),
     }

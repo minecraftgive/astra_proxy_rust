@@ -3,6 +3,12 @@ name = "astra-manager"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[features]
+abandoned-web = []
+abandoned-controller = ["dep:tokio-tungstenite", "dep:tokio-rustls", "dep:rustls-pemfile", "dep:webpki-roots", "dep:subtle"]
+abandoned-hosted = []
+
 [[bin]]
 name = "astra-manager"
 path = "src/main.rs"
@@ -30,11 +36,11 @@ astra-model = { path = "../astra-model" }
 astra-update = { path = "../astra-update" }
 rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"
-tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
-tokio-rustls = "0.26"
-rustls-pemfile = "2"
-webpki-roots = "0.26"
-subtle = "2"
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"], optional = true }
+tokio-rustls = { version = "0.26", optional = true }
+rustls-pemfile = { version = "2", optional = true }
+webpki-roots = { version = "0.26", optional = true }
+subtle = { version = "2", optional = true }
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
 tempfile = "3"

@@ -83,5 +83,5 @@ fn platform_names(_exclude: Option<&str>, _connected: bool) -> io::Result<Vec<St
 }
 
 #[cfg(test)]
-#[path = "test/network_interfaces_test.rs"]
+#[path = "../test/network_interfaces_test.rs"]
 mod tests;

@@ -1,3 +1,4 @@
+//! ABANDONED: Experimental multi-generation resident host & worker hot-swap.
 //! Resident ingress and immutable worker generations. Public listeners never
 //! move during an update; each admitted flow owns a generation lease.
 use crate::platform::worker::WorkerChild;

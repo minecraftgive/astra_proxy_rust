@@ -19,9 +19,16 @@ import time
 from astra_tools.net import free_port
 from astra_tools.platform import executable
 from astra_tools.processes import wait_port, wait_socket
-from benchmark import rules_text
-from hosted_benchmark import Resources, digest, proxy_process, trial_config
-from optimization_benchmark import aggregate, binary_hashes, save
+from astra_tools.benchmark_helpers import (
+    Resources,
+    aggregate,
+    binary_hashes,
+    digest,
+    proxy_process,
+    rules_text,
+    save,
+    trial_config,
+)
 
 
 def trial(directory, driver, scenario, connections, seconds):

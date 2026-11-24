@@ -1,3 +1,4 @@
+//! ABANDONED: Standalone HTTPS Web gateway; active frontends are `astra-tui` and `astra-gui`.
 mod assets;
 mod audit;
 pub mod auth;

@@ -596,6 +596,7 @@ async fn tcp_dispatch(mut listener: netstack_smoltcp::TcpListener, current: Curr
                         if app.intercept_dns(destination) {
                             return crate::dns::tcp(stream, app).await;
                         }
+                        #[cfg(feature = "abandoned-hosted")]
                         if let Some(host) = app.hosted.clone() {
                             drop(app);
                             let process = super::process::lookup(astra_model::Network::Tcp,source,destination).await;

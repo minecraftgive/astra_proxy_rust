@@ -27,7 +27,10 @@ impl Temporary {
         let path = std::env::temp_dir().join(format!(
             "astra-console-{}-{}-{}",
             std::process::id(),
-            astra_ipc::progress::now_ms(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&path).unwrap();
@@ -78,7 +81,7 @@ fn probe_with_console(mode: &str, inherit_console: bool) -> (serde_json::Value, 
     let executable = std::env::current_exe().unwrap();
     let application = wide(&executable);
     let mut command = wide(format!(
-        "\"{}\" --exact windows::console::tests::console_child --ignored --nocapture",
+        "\"{}\" --exact client_os::console::tests::console_child --ignored --nocapture",
         executable.display()
     ));
     let directory = wide(&temporary.0);

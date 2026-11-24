@@ -17,8 +17,6 @@ mod manager;
 mod nettools;
 use astra_client::protocol;
 use astra_client::self_update;
-#[cfg(windows)]
-use astra_client::startup;
 use astra_client::terminals;
 mod theme;
 use astra_platform::tui_log;

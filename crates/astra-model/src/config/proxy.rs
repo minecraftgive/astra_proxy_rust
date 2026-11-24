@@ -145,8 +145,6 @@ pub struct ProxyConfig {
     pub mixed_listen: Option<String>,
     #[serde(default)]
     pub authentication: Vec<String>,
-    #[serde(rename = "allow_lan")]
-    pub _legacy_allow_lan: Option<bool>,
     #[serde(default)]
     pub lan_allowed_ips: Vec<ipnet::IpNet>,
     #[serde(default)]
@@ -155,7 +153,6 @@ pub struct ProxyConfig {
     pub skip_auth_prefixes: Vec<ipnet::IpNet>,
     #[serde(default)]
     pub watch_config: bool,
-    pub subscription: Option<super::subscription::Subscription>,
     #[serde(default)]
     pub subscriptions: BTreeMap<String, super::subscription::Subscription>,
     pub system_proxy: Option<SystemProxy>,
@@ -287,11 +284,7 @@ impl ProxyConfig {
     }
 
     pub fn subscription_sources(&self) -> BTreeMap<String, super::subscription::Subscription> {
-        let mut sources = self.subscriptions.clone();
-        if let Some(legacy) = &self.subscription {
-            sources.insert("__legacy__".into(), legacy.clone());
-        }
-        sources
+        self.subscriptions.clone()
     }
 }
 
@@ -309,20 +302,13 @@ impl ProxyConfig {
             self.subscriptions.len() <= 32,
             "at most 32 subscriptions allowed"
         );
-        for (name, subscription) in self.subscription_sources() {
+        for (name, subscription) in &self.subscriptions {
             anyhow::ensure!(
-                !name.is_empty()
-                    && !name.chars().any(char::is_control)
-                    && name.len() <= 64
-                    && (name != "__legacy__" || self.subscription.is_some()),
+                !name.is_empty() && !name.chars().any(char::is_control) && name.len() <= 64,
                 "invalid subscription name"
             );
             subscription.validate()?;
         }
-        anyhow::ensure!(
-            !self.subscriptions.contains_key("__legacy__"),
-            "reserved subscription name"
-        );
         anyhow::ensure!(
             self.authentication.len() <= 64,
             "at most 64 inbound users are allowed"
@@ -411,10 +397,6 @@ impl ProxyConfig {
                             bail!("invalid credential length for outbound {}", ob.tag());
                         }
                     }
-                }
-                OutboundConfig::VlessTls { uuid, .. } => {
-                    uuid::Uuid::parse_str(uuid)
-                        .with_context(|| format!("invalid UUID for {}", ob.tag()))?;
                 }
                 _ => {}
             }

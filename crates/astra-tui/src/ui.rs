@@ -1199,25 +1199,6 @@ pub async fn run(
         ))
         .await
 }
-/// Ctrl-C is normally a raw-mode key event, but sudo needs a real terminal.
-/// Ignore the signal in this process while sudo runs so it reaches sudo only.
-#[cfg(unix)]
-struct IgnoreInterrupt(libc::sighandler_t);
-#[cfg(unix)]
-impl IgnoreInterrupt {
-    fn install() -> Self {
-        Self(unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) })
-    }
-}
-#[cfg(unix)]
-impl Drop for IgnoreInterrupt {
-    fn drop(&mut self) {
-        unsafe {
-            libc::signal(libc::SIGINT, self.0);
-        }
-    }
-}
-
 /// Ask the manager for a hand-off, run sudo on the real terminal, and wait for
 /// the elevated core as a background job so the UI stays responsive.
 #[cfg(unix)]
@@ -1272,7 +1253,7 @@ async fn elevate(
             let _ = writeln!(std::io::stderr().lock(), "WARN: {warning}");
         }
         #[cfg(unix)]
-        let _interrupt = IgnoreInterrupt::install();
+        let _interrupt = astra_platform::client_os::process::IgnoreInterrupt::install();
         std::process::Command::new(&sudo)
             .arg(&program.path)
             .args(["--unix-elevated"])

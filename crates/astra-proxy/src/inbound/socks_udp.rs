@@ -102,12 +102,11 @@ where
                     let (send, receive) = mpsc::channel(QUEUE_PACKETS);
                     flows.insert(target.clone(), send);
                     let (app, socket, activity, target) = (Arc::new(App::routing_view(routing.clone())), socket.clone(), activity.clone(), target.clone());
+                    #[cfg(feature = "abandoned-hosted")]
                     let process = crate::hosted::INGRESS_PROCESS.try_with(Clone::clone).ok();
                     workers.spawn(async move {
                         let _permit = permit;
-                        // A hosted association can outlive several core versions.
-                        // Keep one resident-host lease per destination so all
-                        // workers share the same global UDP limit.
+                        #[cfg(feature = "abandoned-hosted")]
                         let _host_permit = if let Some(host) = &app.worker_host {
                             match host.udp_permit().await {
                                 Ok(permit) => Some(permit),
@@ -118,7 +117,10 @@ where
                             }
                         } else { None };
                         let session = flow(app, socket, from, &target, receive, activity);
+                        #[cfg(feature = "abandoned-hosted")]
                         let result = if let Some(process) = process { crate::hosted::INGRESS_PROCESS.scope(process,session).await } else { session.await };
+                        #[cfg(not(feature = "abandoned-hosted"))]
+                        let result = session.await;
                         if let Err(error) = result {
                             tracing::debug!(%error, host=%target.host, port=target.port, "UDP flow ended");
                         }
