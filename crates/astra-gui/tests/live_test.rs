@@ -141,8 +141,7 @@ fn dispatch(
     });
 }
 fn call(runtime: &tokio::runtime::Runtime, socket: &Path, action: Action) {
-    let reply = runtime.block_on(protocol::call(socket, action)).unwrap();
-    assert!(reply.error.is_none(), "{:?}", reply.error);
+    runtime.block_on(protocol::run_cli(socket, action)).unwrap();
 }
 
 #[gpui::test]

@@ -2,11 +2,132 @@
 use anyhow::{Context, Result};
 mod network;
 use astra_management::v2::*;
-use rusqlite::{params, Connection, OptionalExtension};
-use std::{path::Path, time::Duration};
+use astra_model::{logging::LogLevel, CoreKind};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 // Pin rusqlite's current default rather than depend on a changeable library policy.
 pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_NON_SERVER_INSTANCES: usize = 64;
+const LEGACY_MIGRATION_NAME: &str = "legacy_instances_v1";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredInstance {
+    pub name: String,
+    pub kind: CoreKind,
+    pub config: PathBuf,
+    pub log_level: LogLevel,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyRegistry {
+    #[serde(default)]
+    instances: Vec<LegacyInstance>,
+    #[serde(default)]
+    log_levels: HashMap<String, LogLevel>,
+    #[serde(default)]
+    start_bindings: HashMap<String, Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyInstance {
+    name: String,
+    kind: CoreKind,
+    config: PathBuf,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyRuntimeState {
+    #[serde(default)]
+    log_levels: HashMap<String, LogLevel>,
+}
+
+struct ImmediateTx<'a>(&'a Connection, bool);
+
+impl<'a> ImmediateTx<'a> {
+    fn begin(db: &'a Connection) -> Result<Self> {
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(Self(db, false))
+    }
+
+    fn commit(mut self) -> Result<()> {
+        self.0.execute_batch("COMMIT")?;
+        self.1 = true;
+        Ok(())
+    }
+}
+
+impl Drop for ImmediateTx<'_> {
+    fn drop(&mut self) {
+        if !self.1 {
+            let _ = self.0.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+fn kind_str(kind: CoreKind) -> &'static str {
+    match kind {
+        CoreKind::Proxy => "proxy",
+        CoreKind::Rule => "rule",
+        CoreKind::Server => "server",
+    }
+}
+
+fn parse_kind(value: &str) -> Result<CoreKind> {
+    match value {
+        "proxy" => Ok(CoreKind::Proxy),
+        "rule" => Ok(CoreKind::Rule),
+        "server" => Ok(CoreKind::Server),
+        other => anyhow::bail!("unsupported instance kind in database: {other}"),
+    }
+}
+
+fn parse_log_level(value: &str) -> Result<LogLevel> {
+    value
+        .parse::<LogLevel>()
+        .map_err(|error| anyhow::anyhow!("unsupported log level in database ({value}): {error}"))
+}
+
+fn validate_instance_name(name: &str) -> Result<()> {
+    anyhow::ensure!(
+        !name.is_empty()
+            && name.len() <= 24
+            && !name.eq_ignore_ascii_case("manager")
+            && !name.eq_ignore_ascii_case("management")
+            && !name.to_ascii_lowercase().starts_with("server-")
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
+        crate::error::message(
+            ErrorCode::InvalidRequest,
+            "instance name must contain 1..24 ASCII letters, digits, dash or underscore; manager, management and server-* are reserved"
+        )
+    );
+    Ok(())
+}
+
+fn row_to_stored_instance(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StoredInstance>> {
+    let name: String = row.get(0)?;
+    let kind_raw: String = row.get(1)?;
+    let config_raw: String = row.get(2)?;
+    let level_raw: String = row.get(3)?;
+    Ok((|| {
+        Ok(StoredInstance {
+            name,
+            kind: parse_kind(&kind_raw)?,
+            config: PathBuf::from(config_raw),
+            log_level: parse_log_level(&level_raw)?,
+        })
+    })())
+}
 
 /// The caller's confirmed completion disposition, independent of display text.
 #[derive(Debug, Clone)]
@@ -103,7 +224,7 @@ impl Store {
     }
     fn open_inner(path: &Path) -> Result<Self> {
         preflight_header(path)?;
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         db.busy_timeout(BUSY_TIMEOUT)?;
         // Failed startup must not checkpoint or remove recovery sidecars while
         // unwinding. Restore normal close/checkpoint behavior only after ready.
@@ -113,19 +234,65 @@ impl Store {
         )?;
         let version: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         anyhow::ensure!(
-            matches!(version, 0 | 2),
+            matches!(version, 0 | 2 | 3),
             "Unsupported management database version {version}; database is retained unchanged"
         );
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
-          CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, task TEXT NOT NULL, response TEXT);
-          CREATE TABLE IF NOT EXISTS drafts(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, body TEXT NOT NULL);
-          CREATE TABLE IF NOT EXISTS events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT, kind TEXT NOT NULL, message TEXT NOT NULL, timestamp_ms TEXT NOT NULL);
-          CREATE TABLE IF NOT EXISTS servers(name TEXT PRIMARY KEY, config TEXT NOT NULL);
-          CREATE TABLE IF NOT EXISTS identities(name TEXT PRIMARY KEY,id TEXT NOT NULL UNIQUE);
-          CREATE TABLE IF NOT EXISTS controller_agents(id TEXT PRIMARY KEY,body TEXT NOT NULL);
-          CREATE TABLE IF NOT EXISTS controller_snapshots(id TEXT PRIMARY KEY,body TEXT NOT NULL);
-          CREATE TABLE IF NOT EXISTS controller_routes(operation_id TEXT PRIMARY KEY,agent_id TEXT NOT NULL,request_id TEXT NOT NULL,state TEXT NOT NULL,updated_ms TEXT NOT NULL);
-          PRAGMA user_version=2;")?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, task TEXT NOT NULL, response TEXT);
+             CREATE TABLE IF NOT EXISTS drafts(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT, kind TEXT NOT NULL, message TEXT NOT NULL, timestamp_ms TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS identities(name TEXT PRIMARY KEY,id TEXT NOT NULL UNIQUE);
+             CREATE TABLE IF NOT EXISTS controller_agents(id TEXT PRIMARY KEY,body TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS controller_snapshots(id TEXT PRIMARY KEY,body TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS controller_routes(operation_id TEXT PRIMARY KEY,agent_id TEXT NOT NULL,request_id TEXT NOT NULL,state TEXT NOT NULL,updated_ms TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS instances (
+                 name       TEXT PRIMARY KEY,
+                 kind       TEXT NOT NULL CHECK (kind IN ('proxy', 'rule', 'server')),
+                 config     TEXT NOT NULL,
+                 log_level  TEXT NOT NULL DEFAULT 'info'
+                            CHECK (log_level IN ('error', 'warn', 'info', 'debug', 'trace', 'route')),
+                 position   INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_instances_name_nocase ON instances(name COLLATE NOCASE);
+             CREATE TABLE IF NOT EXISTS instance_start_bindings (
+                 instance_name TEXT NOT NULL REFERENCES instances(name) ON DELETE CASCADE,
+                 target_name   TEXT NOT NULL REFERENCES instances(name) ON DELETE CASCADE,
+                 position      INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (instance_name, target_name)
+             );
+             CREATE TABLE IF NOT EXISTS migrations (
+                 name          TEXT PRIMARY KEY,
+                 applied_at_ms TEXT NOT NULL
+             );",
+        )?;
+        let has_servers: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='servers')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_servers {
+            let mut stmt = tx.prepare("SELECT name, config FROM servers ORDER BY name")?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            drop(stmt);
+            let base_pos: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(position) + 1, 0) FROM instances",
+                [],
+                |row| row.get(0),
+            )?;
+            for (idx, (name, config)) in rows.into_iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO instances(name, kind, config, log_level, position) VALUES(?1, 'server', ?2, 'info', ?3)",
+                    params![name, config, base_pos + idx as i64],
+                )?;
+            }
+            tx.execute("DROP TABLE servers", [])?;
+        }
+        tx.execute_batch("PRAGMA user_version = 3;")?;
+        tx.commit()?;
         let store = Self {
             db,
             event_limit: 10000,
@@ -468,7 +635,7 @@ impl Store {
     pub fn servers(&self) -> Result<Vec<(String, std::path::PathBuf)>> {
         let mut query = self
             .db
-            .prepare("SELECT name,config FROM servers ORDER BY name")?;
+            .prepare("SELECT name,config FROM instances WHERE kind='server' ORDER BY name")?;
         let rows = query
             .query_map([], |r| {
                 Ok((r.get(0)?, std::path::PathBuf::from(r.get::<_, String>(1)?)))
@@ -477,26 +644,409 @@ impl Store {
         Ok(rows)
     }
     pub fn add_server(&self, name: &str, path: &Path) -> Result<()> {
-        self.db.execute(
-            "INSERT INTO servers(name,config) VALUES(?1,?2)",
-            params![name, path.to_string_lossy()],
+        anyhow::ensure!(
+            !name.is_empty(),
+            crate::error::message(ErrorCode::InvalidRequest, "server name cannot be empty")
+        );
+        let tx = ImmediateTx::begin(&self.db)?;
+        let exists: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM instances WHERE name = ?1 COLLATE NOCASE)",
+            [name],
+            |row| row.get(0),
         )?;
+        anyhow::ensure!(
+            !exists,
+            crate::error::message(ErrorCode::Conflict, "instance name already exists")
+        );
+        let position: i64 = self.db.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM instances",
+            [],
+            |row| row.get(0),
+        )?;
+        self.db.execute(
+            "INSERT INTO instances(name,kind,config,log_level,position) VALUES(?1,'server',?2,'info',?3)",
+            params![name, path.to_string_lossy(), position],
+        )?;
+        tx.commit()?;
         Ok(())
     }
     pub fn remove_server(&self, name: &str) -> Result<()> {
-        self.db
-            .execute("DELETE FROM servers WHERE name=?1", [name])?;
+        let tx = ImmediateTx::begin(&self.db)?;
+        let deleted = self
+            .db
+            .execute("DELETE FROM instances WHERE name=?1 AND kind='server'", [name])?;
+        if deleted > 0 {
+            self.db
+                .execute("DELETE FROM identities WHERE name=?1", [name])?;
+        }
+        tx.commit()?;
         Ok(())
     }
     pub fn set_server_config(&self, name: &str, path: &Path) -> Result<()> {
         anyhow::ensure!(
             self.db.execute(
-                "UPDATE servers SET config=?2 WHERE name=?1",
+                "UPDATE instances SET config=?2 WHERE name=?1 AND kind='server'",
                 params![name, path.to_string_lossy()]
             )? == 1,
             crate::error::message(ErrorCode::NotFound, "server not found")
         );
         Ok(())
+    }
+    pub fn instances(&self) -> Result<Vec<StoredInstance>> {
+        let mut query = self
+            .db
+            .prepare("SELECT name, kind, config, log_level FROM instances ORDER BY position ASC, name ASC")?;
+        let rows = query
+            .query_map([], row_to_stored_instance)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows.into_iter().collect()
+    }
+    pub fn instances_by_kind(&self, kind: CoreKind) -> Result<Vec<StoredInstance>> {
+        let mut query = self.db.prepare(
+            "SELECT name, kind, config, log_level FROM instances WHERE kind=?1 ORDER BY position ASC, name ASC",
+        )?;
+        let rows = query
+            .query_map([kind_str(kind)], row_to_stored_instance)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows.into_iter().collect()
+    }
+    pub fn instance(&self, name: &str) -> Result<StoredInstance> {
+        let row = self
+            .db
+            .query_row(
+                "SELECT name, kind, config, log_level FROM instances WHERE name=?1",
+                [name],
+                row_to_stored_instance,
+            )
+            .map_err(|error| missing_row(error, "instance not found"))?;
+        row
+    }
+    pub fn add_instance(&self, instance: StoredInstance) -> Result<()> {
+        if instance.kind == CoreKind::Server {
+            anyhow::ensure!(
+                !instance.name.is_empty(),
+                crate::error::message(ErrorCode::InvalidRequest, "instance name cannot be empty")
+            );
+        } else {
+            validate_instance_name(&instance.name)?;
+        }
+        let tx = ImmediateTx::begin(&self.db)?;
+        let exists: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM instances WHERE name = ?1 COLLATE NOCASE)",
+            [&instance.name],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            !exists,
+            crate::error::message(ErrorCode::Conflict, "instance name already exists")
+        );
+        if instance.kind != CoreKind::Server {
+            let count: usize = self.db.query_row(
+                "SELECT COUNT(*) FROM instances WHERE kind != 'server'",
+                [],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                count < MAX_NON_SERVER_INSTANCES,
+                crate::error::message(ErrorCode::InvalidRequest, "Maximum 64 instances")
+            );
+        }
+        let position: i64 = self.db.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM instances",
+            [],
+            |row| row.get(0),
+        )?;
+        self.db.execute(
+            "INSERT INTO instances(name, kind, config, log_level, position) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![
+                instance.name,
+                kind_str(instance.kind),
+                instance.config.to_string_lossy(),
+                instance.log_level.as_str(),
+                position
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn remove_instance(&self, name: &str) -> Result<()> {
+        let tx = ImmediateTx::begin(&self.db)?;
+        let changed = self
+            .db
+            .execute("DELETE FROM instances WHERE name=?1", [name])?;
+        anyhow::ensure!(
+            changed == 1,
+            crate::error::message(ErrorCode::NotFound, "instance not found")
+        );
+        self.db
+            .execute("DELETE FROM identities WHERE name=?1", [name])?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn set_instance_config(&self, name: &str, config: PathBuf) -> Result<()> {
+        let changed = self.db.execute(
+            "UPDATE instances SET config=?2 WHERE name=?1",
+            params![name, config.to_string_lossy()],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            crate::error::message(ErrorCode::NotFound, "instance not found")
+        );
+        Ok(())
+    }
+    pub fn set_instance_log_level(&self, name: &str, level: LogLevel) -> Result<()> {
+        let changed = self.db.execute(
+            "UPDATE instances SET log_level=?2 WHERE name=?1",
+            params![name, level.as_str()],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            crate::error::message(ErrorCode::NotFound, "instance not found")
+        );
+        Ok(())
+    }
+    pub fn start_bindings(&self) -> Result<BTreeMap<String, Vec<String>>> {
+        let mut query = self.db.prepare(
+            "SELECT instance_name, target_name FROM instance_start_bindings ORDER BY instance_name ASC, position ASC, target_name ASC",
+        )?;
+        let rows = query
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut bindings: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (instance_name, target_name) in rows {
+            bindings.entry(instance_name).or_default().push(target_name);
+        }
+        Ok(bindings)
+    }
+    pub fn set_start_bindings(&self, instance_name: &str, targets: Vec<String>) -> Result<()> {
+        let tx = ImmediateTx::begin(&self.db)?;
+        let exists: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM instances WHERE name = ?1)",
+            [instance_name],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            exists,
+            crate::error::message(ErrorCode::NotFound, "instance not found")
+        );
+        let mut unique = HashSet::new();
+        let targets: Vec<String> = targets
+            .into_iter()
+            .filter(|target| unique.insert(target.clone()))
+            .collect();
+        for target in &targets {
+            anyhow::ensure!(
+                target != instance_name,
+                crate::error::message(
+                    ErrorCode::InvalidRequest,
+                    "instance cannot bind to itself"
+                )
+            );
+            let target_exists: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM instances WHERE name = ?1)",
+                [target],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                target_exists,
+                crate::error::message(ErrorCode::NotFound, "binding target not found")
+            );
+        }
+        self.db.execute(
+            "DELETE FROM instance_start_bindings WHERE instance_name = ?1",
+            [instance_name],
+        )?;
+        for (idx, target) in targets.iter().enumerate() {
+            self.db.execute(
+                "INSERT INTO instance_start_bindings(instance_name, target_name, position) VALUES(?1, ?2, ?3)",
+                params![instance_name, target, idx as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn migrate_legacy_registry(&self, config_dir: PathBuf, state_dir: PathBuf) -> Result<bool> {
+        let already_migrated: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM migrations WHERE name = ?1)",
+            [LEGACY_MIGRATION_NAME],
+            |row| row.get(0),
+        )?;
+        if already_migrated {
+            return Ok(false);
+        }
+
+        let primary = config_dir.join("instances.toml");
+        let fallback = state_dir.join("instances.toml");
+        let registry_path = if primary.exists() {
+            Some(primary)
+        } else if fallback.exists() {
+            Some(fallback)
+        } else {
+            None
+        };
+        let runtime_path = state_dir.join("runtime.json");
+
+        if registry_path.is_none() && !runtime_path.exists() {
+            let has_non_server: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM instances WHERE kind != 'server')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_non_server {
+                self.db.execute(
+                    "INSERT OR IGNORE INTO migrations(name, applied_at_ms) VALUES(?1, ?2)",
+                    params![LEGACY_MIGRATION_NAME, now()],
+                )?;
+            }
+            return Ok(false);
+        }
+
+        let mut registry = if let Some(path) = &registry_path {
+            let text = std::fs::read_to_string(path).with_context(|| {
+                format!("Read legacy registry {}; original file is retained", path.display())
+            })?;
+            toml::from_str::<LegacyRegistry>(&text).with_context(|| {
+                format!("Parse legacy registry {}; original file is retained", path.display())
+            })?
+        } else {
+            LegacyRegistry::default()
+        };
+
+        anyhow::ensure!(
+            registry.instances.len() <= MAX_NON_SERVER_INSTANCES,
+            crate::error::message(ErrorCode::InvalidRequest, "Maximum 64 instances")
+        );
+        let mut names = HashSet::new();
+        for instance in &registry.instances {
+            validate_instance_name(&instance.name).with_context(|| {
+                format!(
+                    "Invalid legacy registry entry {}; original file is retained",
+                    registry_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| instance.name.clone())
+                )
+            })?;
+            anyhow::ensure!(
+                instance.kind != CoreKind::Server,
+                crate::error::message(
+                    ErrorCode::InvalidRequest,
+                    "Server entries cannot be loaded from legacy registry; original file is retained"
+                )
+            );
+            anyhow::ensure!(
+                names.insert(instance.name.to_ascii_lowercase()),
+                crate::error::message(
+                    ErrorCode::Conflict,
+                    "Duplicate instance name in legacy registry; original file is retained"
+                )
+            );
+        }
+
+        let runtime = if runtime_path.exists() {
+            let bytes = std::fs::read(&runtime_path).with_context(|| {
+                format!(
+                    "Read legacy runtime state {}; original file is retained",
+                    runtime_path.display()
+                )
+            })?;
+            serde_json::from_slice::<LegacyRuntimeState>(&bytes).with_context(|| {
+                format!(
+                    "Parse legacy runtime state {}; original file is retained",
+                    runtime_path.display()
+                )
+            })?
+        } else {
+            LegacyRuntimeState {
+                log_levels: std::mem::take(&mut registry.log_levels),
+            }
+        };
+        let log_levels = runtime.log_levels;
+
+        // Validate against existing SQLite state before opening a write transaction.
+        let mut existing_stmt = self.db.prepare("SELECT name FROM instances")?;
+        let existing_names: HashSet<String> = existing_stmt
+            .query_map([], |row| Ok(row.get::<_, String>(0)?.to_ascii_lowercase()))?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(existing_stmt);
+        for instance in &registry.instances {
+            anyhow::ensure!(
+                !existing_names.contains(&instance.name.to_ascii_lowercase()),
+                crate::error::message(
+                    ErrorCode::Conflict,
+                    "Legacy instance name collides with existing instance in database"
+                )
+            );
+        }
+
+        let tx = ImmediateTx::begin(&self.db)?;
+        let already_migrated_in_tx: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM migrations WHERE name = ?1)",
+            [LEGACY_MIGRATION_NAME],
+            |row| row.get(0),
+        )?;
+        if already_migrated_in_tx {
+            return Ok(false);
+        }
+
+        let base_pos: i64 = self.db.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM instances",
+            [],
+            |row| row.get(0),
+        )?;
+        for (idx, instance) in registry.instances.iter().enumerate() {
+            let level = log_levels
+                .get(&instance.name)
+                .copied()
+                .unwrap_or_default();
+            self.db.execute(
+                "INSERT INTO instances(name, kind, config, log_level, position) VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![
+                    instance.name,
+                    kind_str(instance.kind),
+                    instance.config.to_string_lossy(),
+                    level.as_str(),
+                    base_pos + idx as i64
+                ],
+            )?;
+            self.db.execute(
+                "INSERT OR IGNORE INTO identities(name, id) VALUES(?1, ?2)",
+                params![instance.name, uuid::Uuid::new_v4().to_string()],
+            )?;
+        }
+
+        let mut known_stmt = self.db.prepare("SELECT name FROM instances")?;
+        let known_names: HashSet<String> = known_stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(known_stmt);
+
+        let sorted_bindings: BTreeMap<String, Vec<String>> =
+            registry.start_bindings.into_iter().collect();
+        for (instance_name, targets) in sorted_bindings {
+            if !known_names.contains(&instance_name) {
+                continue;
+            }
+            let mut seen = HashSet::new();
+            let mut pos = 0i64;
+            for target in targets {
+                if !known_names.contains(&target) || !seen.insert(target.clone()) {
+                    continue;
+                }
+                self.db.execute(
+                    "INSERT INTO instance_start_bindings(instance_name, target_name, position) VALUES(?1, ?2, ?3)",
+                    params![instance_name, target, pos],
+                )?;
+                pos += 1;
+            }
+        }
+
+        self.db.execute(
+            "INSERT INTO migrations(name, applied_at_ms) VALUES(?1, ?2)",
+            params![LEGACY_MIGRATION_NAME, now()],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
     pub fn remember_agent(&self, agent: Agent) -> Result<()> {
         self.db.execute("INSERT INTO controller_agents(id,body) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![agent.id,serde_json::to_string(&agent)?])?;

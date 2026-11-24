@@ -184,7 +184,14 @@ async fn exercise(case: String) {
             loop {
                 assert!(viewer.poll().is_none());
                 if let Some(cursor) = &viewer.cursor {
-                    assert_eq!((cursor.device, cursor.inode, cursor.offset), (1, 2, 22));
+                    assert_eq!(
+                        (
+                            cursor.device.as_str(),
+                            cursor.inode.as_str(),
+                            cursor.offset.as_str()
+                        ),
+                        ("1", "2", "22")
+                    );
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;

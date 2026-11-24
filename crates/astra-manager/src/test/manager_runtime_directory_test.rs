@@ -1,6 +1,6 @@
 use super::*;
-#[test]
-fn configured_runtime_directories_isolate_state_and_child_environment() {
+#[tokio::test]
+async fn configured_runtime_directories_isolate_state_and_child_environment() {
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path().join("profile.toml");
     fs::write(&profile, "standalone=true").unwrap();
@@ -15,6 +15,7 @@ fn configured_runtime_directories_isolate_state_and_child_environment() {
                 directory.path().into(),
                 Some(directory.path().join(format!("runtime-{name}"))),
             )
+            .await
             .unwrap(),
         );
     }

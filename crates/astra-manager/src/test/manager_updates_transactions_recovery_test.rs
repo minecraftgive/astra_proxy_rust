@@ -13,8 +13,10 @@ impl Fixture {
         fs::create_dir_all(&root).unwrap();
         Self(root)
     }
-    fn manager(&self) -> Manager {
-        Manager::load(self.0.join("state"), self.0.join("bundle")).unwrap()
+    async fn manager(&self) -> Manager {
+        Manager::load(self.0.join("state"), self.0.join("bundle"))
+            .await
+            .unwrap()
     }
 }
 impl Drop for Fixture {
@@ -123,9 +125,9 @@ impl FakeHost {
             task,
         }
     }
-    fn participant(&self) -> crate::protocol::updates::UpdateParticipant {
+    fn participant(&self) -> astra_management::updates::UpdateParticipant {
         let state = self.state.lock().unwrap();
-        crate::protocol::updates::UpdateParticipant {
+        astra_management::updates::UpdateParticipant {
             endpoint: self.endpoint.clone(),
             host_boot_id: "same-boot".into(),
             previous_generation: state.previous,
@@ -190,15 +192,14 @@ async fn rollback_only_aborts_prepared_candidates_and_preserves_active_sessions(
 #[tokio::test]
 async fn mixed_partial_rollback_recovers_with_pause_fixed_selection_and_resume() {
     let fixture = Fixture::new();
-    let mut manager = fixture.manager();
+    let mut manager = fixture.manager().await;
     let active = FakeHost::start(&fixture.0, "active", 1, true, true).await;
     let prepared = FakeHost::start(&fixture.0, "prepared", 10, false, false).await;
     let operation = operation(&manager, &[&active, &prepared]);
     let id = operation.request.operation_id.clone();
     manager.updates.status.operation = Some(operation);
     manager.persist_update_operation().unwrap();
-    let first: UpdateStatus =
-        serde_json::from_str(&manager.recover_update(&id).await.unwrap().text).unwrap();
+    let first = manager.recover_update(&id).await.unwrap();
     assert_eq!(first.operation.unwrap().phase, UpdatePhase::NeedsRecovery);
     assert!(
         active.state.lock().unwrap().paused,
@@ -212,8 +213,7 @@ async fn mixed_partial_rollback_recovers_with_pause_fixed_selection_and_resume()
         active.state.lock().unwrap().commands,
         vec!["pause", "select"]
     );
-    let second: UpdateStatus =
-        serde_json::from_str(&manager.recover_update(&id).await.unwrap().text).unwrap();
+    let second = manager.recover_update(&id).await.unwrap();
     assert_eq!(second.operation.unwrap().phase, UpdatePhase::Failed); // Restored, original operation not applied.
     {
         let state = active.state.lock().unwrap();
@@ -239,7 +239,7 @@ async fn mixed_partial_rollback_recovers_with_pause_fixed_selection_and_resume()
 #[tokio::test]
 async fn failed_recovery_checkpoint_does_not_pause_or_switch_hosts() {
     let fixture = Fixture::new();
-    let mut manager = fixture.manager();
+    let mut manager = fixture.manager().await;
     let active = FakeHost::start(&fixture.0, "active", 1, true, false).await;
     let prepared = FakeHost::start(&fixture.0, "prepared", 10, false, false).await;
     let operation = operation(&manager, &[&active, &prepared]);
@@ -249,8 +249,7 @@ async fn failed_recovery_checkpoint_does_not_pause_or_switch_hosts() {
     let path = operation_path(&manager.home, &id).unwrap();
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
-    let first: UpdateStatus =
-        serde_json::from_str(&manager.recover_update(&id).await.unwrap().text).unwrap();
+    let first = manager.recover_update(&id).await.unwrap();
     assert_eq!(first.operation.unwrap().phase, UpdatePhase::NeedsRecovery);
     assert!(active.state.lock().unwrap().commands.is_empty());
     assert!(prepared.state.lock().unwrap().commands.is_empty());

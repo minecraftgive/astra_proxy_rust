@@ -1,8 +1,7 @@
-use crate::manager::validate_name;
-use crate::{
-    protocol as old,
-    store::{self},
+use crate::manager::{
+    validate_name, InstanceSupervisor, SupervisedInstance, SupervisorCommand, SupervisorResult,
 };
+use crate::store;
 use anyhow::{Context, Result};
 use astra_management::{config::ManagerConfig, v2::*};
 use std::{
@@ -78,7 +77,7 @@ pub struct AgentService {
     diagnostics: Arc<crate::network::Scheduler>,
     network_state: astra_platform::network_snapshot::Sampler,
     capacity: tokio::sync::Semaphore,
-    native: std::sync::OnceLock<crate::manager::NativeClient>,
+    native: std::sync::OnceLock<InstanceSupervisor>,
     uncertain: std::sync::Mutex<std::collections::HashMap<String, Task>>,
 }
 // A started server remains a transaction-owned candidate until readiness is
@@ -169,6 +168,7 @@ impl AgentService {
             self.config.config_dir.clone(),
             self.config.bin_dir.clone(),
             self.config.runtime_dir.clone(),
+            self.store.clone(),
         )
         .await?;
         client.attach_network_scheduler(self.diagnostics.clone())?;
@@ -177,12 +177,10 @@ impl AgentService {
             .map_err(|_| anyhow::anyhow!("Native actor already started"))?;
         Ok(task)
     }
-    async fn call(&self, action: old::Action) -> Result<old::Reply> {
+    pub(crate) fn supervisor(&self) -> Result<&InstanceSupervisor> {
         self.native
             .get()
-            .context("Native actor not initialized")?
-            .call(action)
-            .await
+            .context("Native actor not initialized")
     }
     async fn servers(&self) -> Result<Vec<(String, PathBuf)>> {
         self.store.servers().await
@@ -205,9 +203,9 @@ impl AgentService {
             return Ok(format!("server-{instance}"));
         }
         anyhow::ensure!(
-            self.call(old::Action::List)
+            self.supervisor()?
+                .list()
                 .await?
-                .rows
                 .iter()
                 .any(|r| r.instance.name == instance),
             crate::error::message(ErrorCode::NotFound, "instance not found")
@@ -332,7 +330,7 @@ impl AgentService {
         }
         let _serial = self.mutation.lock().await;
         self.maintenance_gate()?;
-        let action = match command {
+        let command = match command {
             LocalCommand::PrepareMaintenance { .. }
             | LocalCommand::CommitMaintenance { .. }
             | LocalCommand::RestoreMaintenance { .. }
@@ -353,34 +351,40 @@ impl AgentService {
                     .await??,
                 ));
             }
+            LocalCommand::WaitElevation { instance, ticket } => {
+                let name = self.store.resolve(&instance).await?;
+                let snapshot = self.supervisor()?.wait_elevation(&name, &ticket).await?;
+                return Ok(ResponseBody::Local(serde_json::to_value(snapshot)?));
+            }
             LocalCommand::PrepareElevation {
                 instance,
                 expected_pid,
-            } => old::Action::PrepareElevation {
+            } => SupervisorCommand::PrepareElevation {
                 name: self.store.resolve(&instance).await?,
                 expected_pid,
             },
-            LocalCommand::WaitElevation { instance, ticket } => old::Action::WaitElevation {
-                name: self.store.resolve(&instance).await?,
-                ticket,
-            },
-            LocalCommand::CancelElevation { instance, ticket } => old::Action::CancelElevation {
-                name: self.store.resolve(&instance).await?,
-                ticket,
-            },
+            LocalCommand::CancelElevation { instance, ticket } => {
+                SupervisorCommand::CancelElevation {
+                    name: self.store.resolve(&instance).await?,
+                    ticket,
+                }
+            }
             LocalCommand::EnableTun {
                 instance,
                 expected_pid,
-            } => old::Action::Runtime {
+            } => SupervisorCommand::Runtime {
                 name: self.store.resolve(&instance).await?,
                 command: astra_model::runtime::Command::Tun(true),
                 expected_pid,
             },
         };
-        let reply = self.call(action).await?;
-        Ok(ResponseBody::Local(
-            serde_json::from_str(&reply.text).unwrap_or(serde_json::Value::String(reply.text)),
-        ))
+        let value = match self.supervisor()?.execute(command).await? {
+            SupervisorResult::ElevationOffer(value) => value,
+            SupervisorResult::Runtime(snapshot) => serde_json::to_value(snapshot)?,
+            SupervisorResult::Done(message) => serde_json::Value::String(message),
+            _ => anyhow::bail!("Unexpected local supervisor response"),
+        };
+        Ok(ResponseBody::Local(value))
     }
     async fn query(&self, mut query: Query) -> Result<ResponseBody> {
         match &mut query {
@@ -491,17 +495,9 @@ impl AgentService {
                 let mut sample: MonitorSnapshot = if self.server_path(&instance).await?.is_some() {
                     crate::monitor::server(&instance, &self.server_endpoint(&instance)).await?
                 } else {
-                    serde_json::from_str(
-                        &self
-                            .call(old::Action::Monitor {
-                                name: instance.clone(),
-                            })
-                            .await?
-                            .text,
-                    )?
+                    self.supervisor()?.monitor(&instance).await?
                 };
-                // Legacy management addresses instances by name. The v2 DTO
-                // must use the same durable identity returned by Instances.
+                // Management v2 addresses instances by their durable SQLite identity.
                 sample.instance = self.store.identity(&instance).await?;
                 ResponseBody::Monitor(sample)
             }
@@ -525,25 +521,15 @@ impl AgentService {
                     })?
                     .capabilities,
             ),
-            Query::NodeTags { instance } => ResponseBody::NodeTags(serde_json::from_str(
-                &self.call(old::Action::NodeTags(instance)).await?.text,
-            )?),
+            Query::NodeTags { instance } => {
+                ResponseBody::NodeTags(self.supervisor()?.node_tags(&instance).await?)
+            }
             Query::SubscriptionNodes { instance } => {
-                ResponseBody::SubscriptionNodes(serde_json::from_str(
-                    &self
-                        .call(old::Action::SubscriptionNodes(instance))
-                        .await?
-                        .text,
-                )?)
+                ResponseBody::SubscriptionNodes(self.supervisor()?.subscription_nodes(&instance).await?)
             }
-            Query::DiagnosticTargets { instance } => {
-                ResponseBody::DiagnosticTargets(browser_numbers(serde_json::from_str(
-                    &self
-                        .call(old::Action::DiagnosticTargets(instance))
-                        .await?
-                        .text,
-                )?))
-            }
+            Query::DiagnosticTargets { instance } => ResponseBody::DiagnosticTargets(
+                serde_json::to_value(self.supervisor()?.diagnostic_targets(&instance).await?)?,
+            ),
             Query::ExitProbe {
                 instance,
                 outbound,
@@ -551,16 +537,14 @@ impl AgentService {
                 keep_alive_secs,
             } => {
                 let probe = self
-                    .native
-                    .get()
-                    .context("Native actor not initialized")?
+                    .supervisor()?
                     .exit_probe(
                         &instance,
                         astra_model::diagnostics::ProbeRequest { outbound, ip },
                         keep_alive_secs.map(|secs| std::time::Duration::from_secs(secs.into())),
                     )
                     .await?;
-                ResponseBody::ExitProbe(browser_numbers(serde_json::to_value(probe)?))
+                ResponseBody::ExitProbe(serde_json::to_value(probe)?)
             }
             Query::LogLevel { instance } => {
                 anyhow::ensure!(
@@ -570,14 +554,9 @@ impl AgentService {
                         "Unsupported: server cores do not expose a configurable log capture level"
                     )
                 );
-                ResponseBody::LogLevel(
-                    self.call(old::Action::GetLogLevel(instance))
-                        .await?
-                        .text
-                        .parse()?,
-                )
+                ResponseBody::LogLevel(self.supervisor()?.log_level(&instance).await?)
             }
-            Query::StoragePaths => ResponseBody::StoragePaths(old::StoragePaths {
+            Query::StoragePaths => ResponseBody::StoragePaths(StoragePaths {
                 config: self.config.config_dir.clone(),
                 state: self.config.state_dir.clone(),
             }),
@@ -600,28 +579,24 @@ impl AgentService {
                     }))
                 } else {
                     let row = self
-                        .call(old::Action::List)
+                        .supervisor()?
+                        .list()
                         .await?
-                        .rows
                         .into_iter()
                         .find(|r| r.instance.name == instance)
                         .ok_or_else(|| {
                             crate::error::message(ErrorCode::NotFound, "instance not found")
                         })?;
                     anyhow::ensure!(
-                        row.instance.kind == old::Kind::Proxy,
+                        row.instance.kind == astra_model::CoreKind::Proxy,
                         crate::error::message(
                             astra_management::v2::ErrorCode::Unsupported,
                             "Unsupported: rule instances do not expose a proxy runtime snapshot"
                         )
                     );
-                    ResponseBody::Runtime(RuntimeSnapshot::Client(browser_numbers(
-                        self.native
-                            .get()
-                            .context("Native actor not initialized")?
-                            .runtime_sample(&instance)
-                            .await?,
-                    )))
+                    ResponseBody::Runtime(RuntimeSnapshot::Client(
+                        self.supervisor()?.runtime_sample(&instance).await?,
+                    ))
                 }
             }
             Query::Logs { instance } => {
@@ -633,7 +608,7 @@ impl AgentService {
                     .await?
                     .logs
                 } else {
-                    self.call(old::Action::Logs(instance)).await?.text
+                    self.supervisor()?.logs(&instance).await?
                 };
                 ResponseBody::Logs { text }
             }
@@ -658,60 +633,28 @@ impl AgentService {
                 cursor,
                 session,
             } => {
-                let cursor = cursor
-                    .map(|c| {
-                        Ok::<_, anyhow::Error>(old::LogCursor {
-                            device: c.device.parse()?,
-                            inode: c.inode.parse()?,
-                            offset: c.offset.parse()?,
-                        })
-                    })
-                    .transpose()?;
                 let source = self.log_source(&instance).await?;
                 let path = match session {
-                    Some(id) => crate::log_stream::LogPath::Fixed(
-                        astra_platform::log_sessions::resolve(&self.config.state_dir, &source, &id)
-                            .ok_or_else(|| {
-                                crate::error::message(ErrorCode::NotFound, "log session not found")
-                            })?,
+                    Some(id) => Some(
+                        astra_platform::log_sessions::resolve(
+                            &self.config.state_dir,
+                            &source,
+                            &id,
+                        )
+                        .ok_or_else(|| {
+                            crate::error::message(ErrorCode::NotFound, "log session not found")
+                        })?,
                     ),
-                    None => crate::log_stream::LogPath::current(&self.config.state_dir, source),
+                    None => astra_platform::log_sessions::current(&self.config.state_dir, &source),
                 };
-                let (reader, writer) = astra_platform::platform::stream_pair().await?;
-                tokio::spawn(crate::log_stream::serve(writer, path, cursor));
-                let mut stream = reader;
-                let event: old::LogEvent = match tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    astra_ipc::receive_management(&mut stream),
-                )
-                .await
-                {
-                    Ok(result) => result?,
-                    Err(_) => old::LogEvent::Waiting,
+                let chunk = match path {
+                    Some(path) => tokio::task::spawn_blocking(move || {
+                        crate::log_stream::read_chunk(&path, cursor.as_ref())
+                    })
+                    .await??,
+                    None => LogChunk::Waiting,
                 };
-                ResponseBody::LogChunk(match event {
-                    old::LogEvent::Data {
-                        bytes,
-                        cursor,
-                        reset,
-                        skip_prefix,
-                    } => {
-                        let bytes_len = bytes.len();
-                        LogChunk::Data {
-                            bytes,
-                            cursor: LogCursor {
-                                device: cursor.device.to_string(),
-                                inode: cursor.inode.to_string(),
-                                offset: cursor.offset.to_string(),
-                            },
-                            reset,
-                            skip_prefix,
-                            more: bytes_len >= crate::log_stream::CHUNK,
-                        }
-                    }
-                    old::LogEvent::Waiting => LogChunk::Waiting,
-                    old::LogEvent::Error(e) => LogChunk::Error(e),
-                })
+                ResponseBody::LogChunk(chunk)
             }
             Query::Tasks { limit } => {
                 let mut tasks = self.store.tasks(limit.unwrap_or(32)).await?;
@@ -728,17 +671,14 @@ impl AgentService {
                 }
                 ResponseBody::Tasks(tasks)
             }
-            Query::UpdateStatus => ResponseBody::UpdateStatus(serde_json::from_str(
-                &self.call(old::Action::UpdateStatus).await?.text,
-            )?),
-            Query::UpdateOperationStatus { operation_id } => {
-                ResponseBody::UpdateStatus(serde_json::from_str(
-                    &self
-                        .call(old::Action::UpdateOperationStatus { operation_id })
-                        .await?
-                        .text,
-                )?)
+            Query::UpdateStatus => {
+                ResponseBody::UpdateStatus(Box::new(self.supervisor()?.update_status()))
             }
+            Query::UpdateOperationStatus { operation_id } => ResponseBody::UpdateStatus(Box::new(
+                self.supervisor()?
+                    .update_operation_status(&operation_id)
+                    .await?,
+            )),
             Query::Task { operation_id } => {
                 if let Some(error) = self.diagnostics.outcome_failure(&operation_id) {
                     anyhow::bail!(crate::error::message(
@@ -762,11 +702,8 @@ impl AgentService {
         })
     }
     async fn instances(&self) -> Result<Vec<Instance>> {
-        let reply = self.call(old::Action::List).await?;
-        let details: std::collections::HashMap<String, old::InstanceDetails> =
-            serde_json::from_str(&reply.text).unwrap_or_default();
-        let mut rows: Vec<Instance> = reply
-            .rows
+        let supervised = self.supervisor()?.list().await?;
+        let mut rows: Vec<Instance> = supervised
             .into_iter()
             .map(|r| {
                 let mut capabilities = vec![
@@ -784,34 +721,32 @@ impl AgentService {
                     "log_level".into(),
                     "update".into(),
                 ];
-                if let Some(d) = details.get(&r.instance.name) {
-                    if d.runtime_supported && r.instance.kind == old::Kind::Proxy {
-                        capabilities.push("runtime".into());
-                    }
-                    if d.diagnostics_supported && r.instance.kind == old::Kind::Proxy {
-                        capabilities.push("diagnostics".into());
-                    }
-                    if r.instance.kind == old::Kind::Proxy {
-                        capabilities.extend([
-                            "subscriptions".into(),
-                            "bind_start".into(),
-                            "nettool".into(),
-                        ]);
-                    }
-                    if r.instance.kind == old::Kind::Rule && d.explanation_supported {
-                        capabilities.push("explain_route".into());
-                    }
+                if r.details.runtime_supported && r.instance.kind == astra_model::CoreKind::Proxy {
+                    capabilities.push("runtime".into());
+                }
+                if r.details.diagnostics_supported
+                    && r.instance.kind == astra_model::CoreKind::Proxy
+                {
+                    capabilities.push("diagnostics".into());
+                }
+                if r.instance.kind == astra_model::CoreKind::Proxy {
+                    capabilities.extend([
+                        "subscriptions".into(),
+                        "bind_start".into(),
+                        "nettool".into(),
+                    ]);
+                }
+                if r.instance.kind == astra_model::CoreKind::Rule
+                    && r.details.explanation_supported
+                {
+                    capabilities.push("explain_route".into());
                 }
                 Instance {
-                    details: details.get(&r.instance.name).cloned(),
+                    details: Some(r.details),
                     changed: r.changed,
                     id: r.instance.name.clone(),
                     name: r.instance.name,
-                    kind: if r.instance.kind == old::Kind::Proxy {
-                        InstanceKind::Proxy
-                    } else {
-                        InstanceKind::Rule
-                    },
+                    kind: r.instance.kind.into(),
                     config: r.instance.config,
                     pid: r.pid,
                     state: r.state,
@@ -841,7 +776,7 @@ impl AgentService {
             .await
             .unwrap_or_else(|error| Err(error.into()));
             rows.push(Instance {
-                details: Some(old::InstanceDetails {
+                details: Some(InstanceDetails {
                     config_unavailable: auto_start.is_err(),
                     auto_start: auto_start.unwrap_or(false),
                     listeners: status
@@ -896,20 +831,13 @@ impl AgentService {
             (path, InstanceKind::Server)
         } else {
             let row = self
-                .call(old::Action::List)
+                .supervisor()?
+                .list()
                 .await?
-                .rows
                 .into_iter()
                 .find(|r| r.instance.name == name)
                 .ok_or_else(|| crate::error::message(ErrorCode::NotFound, "instance not found"))?;
-            (
-                row.instance.config,
-                if row.instance.kind == old::Kind::Proxy {
-                    InstanceKind::Proxy
-                } else {
-                    InstanceKind::Rule
-                },
-            )
+            (row.instance.config, row.instance.kind.into())
         };
         let path = std::fs::canonicalize(path)?;
         let text = bounded_text(&path)?;
@@ -1214,28 +1142,28 @@ impl AgentService {
             }
             Command::Create { name, kind } => {
                 self.ensure_unused(&name).await?;
-                old::Action::Create {
+                SupervisorCommand::Create {
                     name,
-                    kind: old_kind(kind)?,
+                    kind: model_kind(kind),
                 }
             }
             Command::Add { name, kind, config } => {
                 self.ensure_unused(&name).await?;
-                old::Action::Add(old::Instance {
+                SupervisorCommand::Add(SupervisedInstance {
                     name,
-                    kind: old_kind(kind)?,
+                    kind: model_kind(kind),
                     config,
                 })
             }
-            Command::Remove { instance } => old::Action::Remove(instance),
-            Command::Start { instance } => old::Action::Start(instance),
-            Command::StartSilent { instance } => old::Action::StartSilent(instance),
-            Command::ForceStart { instance } => old::Action::ForceStart(instance),
-            Command::Stop { instance } => old::Action::Stop(instance),
-            Command::Restart { instance } => old::Action::Restart(instance),
-            Command::Reload { instance } => old::Action::Reload(instance),
-            Command::Validate { instance } => old::Action::Validate(instance),
-            Command::PrepareConfig { instance } => old::Action::PrepareConfig(instance),
+            Command::Remove { instance } => SupervisorCommand::Remove(instance),
+            Command::Start { instance } => SupervisorCommand::Start(instance),
+            Command::StartSilent { instance } => SupervisorCommand::StartSilent(instance),
+            Command::ForceStart { instance } => SupervisorCommand::ForceStart(instance),
+            Command::Stop { instance } => SupervisorCommand::Stop(instance),
+            Command::Restart { instance } => SupervisorCommand::Restart(instance),
+            Command::Reload { instance } => SupervisorCommand::Reload(instance),
+            Command::Validate { instance } => SupervisorCommand::Validate(instance),
+            Command::PrepareConfig { instance } => SupervisorCommand::PrepareConfig(instance),
             Command::Runtime {
                 instance,
                 command,
@@ -1246,63 +1174,56 @@ impl AgentService {
                 // The actor carries a no-UAC policy through the actual spawn,
                 // including a service disappearing during the request.
                 if matches!(command, astra_model::runtime::Command::Tun(true)) {
-                    let reply = self
-                        .native
-                        .get()
-                        .context("Native actor not initialized")?
+                    let snapshot = self
+                        .supervisor()?
                         .enable_tun_without_uac(instance, expected_pid)
                         .await
                         .map_err(|error| crate::error::classified(ErrorCode::RequiresLocalAction, error.context("Target service could not enable TUN without interactive elevation")))?;
                     // A successful service handover returns a new PID. The
                     // actor verified expected_pid before replacing the core.
                     return Ok(ResponseBody::Runtime(RuntimeSnapshot::Client(
-                        browser_numbers(serde_json::from_str(&reply.text)?),
+                        serde_json::to_value(snapshot)?,
                     )));
                 }
-                old::Action::Runtime {
+                SupervisorCommand::Runtime {
                     name: instance,
                     command,
                     expected_pid,
                 }
             }
-            Command::UpdateSubscriptions { instance } => old::Action::UpdateSubscriptions(instance),
+            Command::UpdateSubscriptions { instance } => {
+                SupervisorCommand::UpdateSubscriptions(instance)
+            }
             Command::Diagnostics { instance, targets } => {
                 if let Some(targets) = targets {
                     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
                     let future = self
-                        .native
-                        .get()
-                        .context("Native actor not initialized")?
+                        .supervisor()?
                         .diagnostics(&instance, targets, tx);
                     tokio::pin!(future);
                     let report = loop {
-                        tokio::select! {result=&mut future=>break result?,Some(event)=rx.recv()=>{if let Err(error)=self.store.event(Some(operation_id),"diagnostics_event",&serde_json::to_string(&browser_numbers(serde_json::to_value(event)?))?).await {eprintln!("Diagnostic progress persistence failed; operation continues: {error:#}");}}}
+                        tokio::select! {
+                            result = &mut future => break result?,
+                            Some(event) = rx.recv() => {
+                                if let Err(error) = self.store.event(Some(operation_id), "diagnostics_event", &serde_json::to_string(&event)?).await {
+                                    eprintln!("Diagnostic progress persistence failed; operation continues: {error:#}");
+                                }
+                            }
+                        }
                     };
                     while let Ok(event) = rx.try_recv() {
                         self.store
                             .event(
                                 Some(operation_id),
                                 "diagnostics_event",
-                                &serde_json::to_string(&browser_numbers(serde_json::to_value(
-                                    event,
-                                )?))?,
+                                &serde_json::to_string(&event)?,
                             )
                             .await?;
                     }
-                    return Ok(ResponseBody::Diagnostics(browser_numbers(
-                        serde_json::to_value(report)?,
-                    )));
+                    return Ok(ResponseBody::Diagnostics(serde_json::to_value(report)?));
                 }
-                let action = match targets {
-                    Some(targets) => old::Action::DiagnosticsSelected {
-                        name: instance,
-                        targets,
-                    },
-                    None => old::Action::Diagnostics(instance),
-                };
-                return Ok(ResponseBody::Diagnostics(browser_numbers(
-                    serde_json::from_str(&self.call(action).await?.text)?,
-                )));
+                let report = self.supervisor()?.diagnostics_all(&instance).await?;
+                return Ok(ResponseBody::Diagnostics(serde_json::to_value(report)?));
             }
             Command::ExplainRoute { instance, request } => {
                 let request = astra_model::RouteRequest {
@@ -1317,19 +1238,12 @@ impl AgentService {
                     destination_ip: request.destination_ip,
                     process: request.process,
                 };
-                return Ok(ResponseBody::RouteExplanation(browser_numbers(
-                    serde_json::from_str(
-                        &self
-                            .call(old::Action::ExplainRoute {
-                                name: instance,
-                                request,
-                            })
-                            .await?
-                            .text,
-                    )?,
-                )));
+                SupervisorCommand::ExplainRoute {
+                    name: instance,
+                    request,
+                }
             }
-            Command::SetLogLevel { instance, level } => old::Action::SetLogLevel {
+            Command::SetLogLevel { instance, level } => SupervisorCommand::SetLogLevel {
                 name: instance,
                 level,
             },
@@ -1340,7 +1254,7 @@ impl AgentService {
                 for target in &mut targets {
                     *target = self.store.resolve(target).await?;
                 }
-                old::Action::BindStart {
+                SupervisorCommand::BindStart {
                     name: instance,
                     targets,
                 }
@@ -1348,8 +1262,14 @@ impl AgentService {
             Command::CloneConfig {
                 instance,
                 destination,
-            } => old::Action::CloneConfig(instance, destination),
-            Command::SetConfig { instance, path } => old::Action::SetConfig(instance, path),
+            } => SupervisorCommand::CloneConfig {
+                name: instance,
+                destination,
+            },
+            Command::SetConfig { instance, path } => SupervisorCommand::SetConfig {
+                name: instance,
+                path,
+            },
             Command::NetTool { instance, request } => {
                 let request = request.into_core()?;
                 anyhow::ensure!(
@@ -1368,57 +1288,58 @@ impl AgentService {
                     "Network probe limits exceeded"
                 );
                 let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-                let future = self
-                    .native
-                    .get()
-                    .context("Native actor not initialized")?
-                    .nettool(&instance, request, tx);
+                let future = self.supervisor()?.nettool(&instance, request, tx);
                 tokio::pin!(future);
                 let events = loop {
-                    tokio::select! {result=&mut future=>break result?,Some(event)=rx.recv()=>{if let Err(error)=self.store.event(Some(operation_id),"nettool_event",&serde_json::to_string(&browser_numbers(serde_json::to_value(event)?))?).await {eprintln!("Network tool progress persistence failed; operation continues: {error:#}");}}}
+                    tokio::select! {
+                        result = &mut future => break result?,
+                        Some(event) = rx.recv() => {
+                            if let Err(error) = self.store.event(Some(operation_id), "nettool_event", &serde_json::to_string(&event)?).await {
+                                eprintln!("Network tool progress persistence failed; operation continues: {error:#}");
+                            }
+                        }
+                    }
                 };
                 while let Ok(event) = rx.try_recv() {
                     self.store
                         .event(
                             Some(operation_id),
                             "nettool_event",
-                            &serde_json::to_string(&browser_numbers(serde_json::to_value(event)?))?,
+                            &serde_json::to_string(&event)?,
                         )
                         .await?;
                 }
                 let events = events
                     .into_iter()
-                    .map(|event| Ok(browser_numbers(serde_json::to_value(event)?)))
+                    .map(|event| Ok(serde_json::to_value(event)?))
                     .collect::<Result<Vec<_>>>()?;
                 return Ok(ResponseBody::NetTool(events));
             }
-            Command::Update { request } => old::Action::UpdateTransaction { request },
+            Command::Update { request } => SupervisorCommand::UpdateTransaction(request),
             Command::UpdateArtifact { artifact_id } => {
                 let root = self.config.state_dir.join("artifacts");
                 let package = tokio::task::spawn_blocking(move || {
                     crate::artifacts::package_view(&root, &artifact_id)
                 })
                 .await??;
-                let reply = self
-                    .call(old::Action::UpdateTransaction {
-                        request: old::updates::UpdateRequest::new(
-                            old::updates::UpdateIntent::Stage {
-                                package: package.path.clone(),
-                            },
-                        ),
-                    })
-                    .await?;
-                return Ok(ResponseBody::UpdateStatus(serde_json::from_str(
-                    &reply.text,
-                )?));
+                SupervisorCommand::UpdateTransaction(astra_management::updates::UpdateRequest::new(
+                    astra_management::updates::UpdateIntent::Stage {
+                        package: package.path.clone(),
+                    },
+                ))
             }
-            Command::RecoverUpdate { operation_id } => old::Action::RecoverUpdate { operation_id },
+            Command::RecoverUpdate { operation_id } => {
+                SupervisorCommand::RecoverUpdate { operation_id }
+            }
             Command::Shutdown => {
                 let mut failures = Vec::new();
                 if let Err(error) = self.shutdown_servers().await {
                     failures.push(error.context("servers"));
                 }
-                let native = self.call(old::Action::Shutdown).await;
+                let native = match self.supervisor() {
+                    Ok(supervisor) => supervisor.shutdown().await.map(|_| ()),
+                    Err(error) => Err(error),
+                };
                 if let Err(error) = native {
                     failures.push(error.context("native instances"));
                 }
@@ -1443,29 +1364,30 @@ impl AgentService {
                 });
             }
         };
-        let removed = if let old::Action::Remove(name) = &action {
+        let removed = if let SupervisorCommand::Remove(name) = &action {
             Some(name.clone())
         } else {
             None
         };
-        let update = matches!(
-            &action,
-            old::Action::UpdateTransaction { .. } | old::Action::RecoverUpdate { .. }
-        );
-        let runtime = matches!(&action, old::Action::Runtime { .. });
-        let message = self.call(action).await?.text;
-        if update {
-            return Ok(ResponseBody::UpdateStatus(serde_json::from_str(&message)?));
-        }
-        if runtime {
-            return Ok(ResponseBody::Runtime(RuntimeSnapshot::Client(
-                browser_numbers(serde_json::from_str(&message)?),
-            )));
-        }
-        if let Some(name) = removed {
-            self.store.forget_identity(&name).await?;
-        }
-        Ok(ResponseBody::Done { message })
+        let response = match self.supervisor()?.execute(action).await? {
+            SupervisorResult::Done(message) => {
+                if let Some(name) = removed {
+                    self.store.forget_identity(&name).await?;
+                }
+                ResponseBody::Done { message }
+            }
+            SupervisorResult::Runtime(snapshot) => {
+                ResponseBody::Runtime(RuntimeSnapshot::Client(serde_json::to_value(snapshot)?))
+            }
+            SupervisorResult::RouteExplanation(explanation) => {
+                ResponseBody::RouteExplanation(serde_json::to_value(explanation)?)
+            }
+            SupervisorResult::UpdateStatus(status) => ResponseBody::UpdateStatus(status),
+            SupervisorResult::Save(_) | SupervisorResult::ElevationOffer(_) => {
+                anyhow::bail!("Unexpected supervisor command response")
+            }
+        };
+        Ok(response)
     }
     async fn ensure_unused(&self, name: &str) -> Result<()> {
         validate_name(name)?;
@@ -2042,13 +1964,6 @@ impl AgentService {
         Ok(ResponseBody::Draft(
             self.store.replace_draft(draft, expected).await.map_err(|error|{outcome.state=SaveState::OutcomeUnknown;outcome.message=format!("Configuration save completed but draft checkpoint failed: {error:#}. Read source and task before retrying");crate::save::SaveFailure{outcome, source:Some(error)}})?,
         ))
-    }
-}
-fn old_kind(kind: InstanceKind) -> Result<old::Kind> {
-    match kind {
-        InstanceKind::Proxy => Ok(old::Kind::Proxy),
-        InstanceKind::Rule => Ok(old::Kind::Rule),
-        InstanceKind::Server => anyhow::bail!("server requires server adapter"),
     }
 }
 fn model_kind(kind: InstanceKind) -> astra_model::CoreKind {

@@ -7,7 +7,7 @@
 //! flight) as soon as none is.
 use crate::{
     i18n::t,
-    protocol::{Action, Kind, Row},
+    protocol::{Kind, Row},
 };
 use anyhow::{Context, Result};
 use astra_management::v2::MonitorSnapshot;
@@ -300,19 +300,13 @@ impl View {
 }
 
 async fn sample_core(socket: &Path, module: Module, name: String, pid: u32) -> Part {
-    let result: Result<MonitorSnapshot> = async {
-        let reply = tokio::time::timeout(
-            ROUND_LIMIT,
-            crate::protocol::call(socket, Action::Monitor { name: name.clone() }),
-        )
-        .await
-        .context("Monitor request timed out")??;
-        if let Some(error) = reply.error {
-            anyhow::bail!(error);
-        }
-        serde_json::from_str(&reply.text).context("Invalid monitor response")
-    }
-    .await;
+    let result: Result<MonitorSnapshot> = tokio::time::timeout(
+        ROUND_LIMIT,
+        crate::protocol::monitor(socket, name.clone()),
+    )
+    .await
+    .context("Monitor request timed out")
+    .and_then(|r| r);
     match result {
         Ok(snapshot) => Part {
             module,

@@ -63,7 +63,7 @@ impl Default for Settings {
 }
 pub struct Feed {
     pub task: JoinHandle<()>,
-    pub receiver: mpsc::Receiver<LogEvent>,
+    pub receiver: mpsc::Receiver<LogChunk>,
 }
 impl Drop for Feed {
     fn drop(&mut self) {
@@ -200,32 +200,55 @@ impl Viewer {
                 .join(crate::tui_log::source_name(&self.name).unwrap_or(&self.name));
         }
         self.update_source();
-        let mut stream = crate::log_stream::connect(
-            socket,
-            self.name.clone(),
-            self.settings.session.clone(),
-            self.cursor,
-        )
-        .await?;
         let (sender, receiver) = mpsc::channel(16);
         let waker = self.waker.clone();
+        let socket = socket.to_owned();
+        let name = self.name.clone();
+        let session = self.settings.session.clone();
+        let mut cursor = self.cursor.clone();
         let task = tokio::spawn(async move {
             loop {
-                let event = match astra_ipc::receive_management::<LogEvent>(&mut stream).await {
-                    Ok(event) => event,
-                    Err(error) => {
-                        let _ = sender
-                            .send(LogEvent::Error(tr!("Log disconnected: {}", error)))
-                            .await;
-                        waker.wake();
-                        break;
+                let chunk = match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    crate::protocol::query(
+                        &socket,
+                        v2::Query::LogChunk {
+                            instance: name.clone(),
+                            cursor: cursor.clone(),
+                            session: session.clone(),
+                        },
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(v2::ResponseBody::LogChunk(chunk))) => chunk,
+                    Ok(Ok(other)) => {
+                        LogChunk::Error(format!("Expected log chunk, received {other:?}"))
                     }
+                    Ok(Err(error)) => {
+                        LogChunk::Error(tr!("Log disconnected: {}", format!("{error:#}")))
+                    }
+                    Err(_) => LogChunk::Error(tr!("Log disconnected: {}", "timed out")),
                 };
-                let failed = matches!(event, LogEvent::Error(_));
-                let sent = sender.send(event).await;
+                let backlog = match &chunk {
+                    LogChunk::Data {
+                        cursor: next,
+                        more,
+                        ..
+                    } => {
+                        cursor = Some(next.clone());
+                        *more
+                    }
+                    _ => false,
+                };
+                let failed = matches!(chunk, LogChunk::Error(_));
+                let sent = sender.send(chunk).await;
                 waker.wake();
                 if sent.is_err() || failed {
                     break;
+                }
+                if !backlog {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
             }
         });
@@ -377,7 +400,7 @@ impl Viewer {
             }
         }
         for event in events {
-            if let LogEvent::Error(error) = event {
+            if let LogChunk::Error(error) = event {
                 self.stop();
                 self.status = error.clone();
                 return Some(error);
@@ -390,15 +413,16 @@ impl Viewer {
         }
         None
     }
-    pub fn apply(&mut self, event: LogEvent) {
+    pub fn apply(&mut self, event: LogChunk) {
         self.revision = self.revision.wrapping_add(1);
         match event {
-            LogEvent::Waiting => self.status = t("等待实例产生日志（订阅保持连接）").into(),
-            LogEvent::Data {
+            LogChunk::Waiting => self.status = t("等待实例产生日志（订阅保持连接）").into(),
+            LogChunk::Data {
                 bytes,
                 cursor,
                 reset,
                 skip_prefix,
+                ..
             } => {
                 if reset {
                     if self.cursor.is_some() {
@@ -442,7 +466,7 @@ impl Viewer {
                     self.skip_line = true;
                 }
             }
-            LogEvent::Error(_) => {}
+            LogChunk::Error(_) => {}
         }
     }
     pub fn push(&mut self, text: String) {

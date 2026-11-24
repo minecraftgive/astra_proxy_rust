@@ -235,17 +235,24 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
     }
     let text = format!("socket={:?}\ndefault_action='direct'\n[[rules]]\nkind='rule_set'\nvalue='sites'\naction='block'\n[rule_sets.sites]\nbehavior='domain'\npayload=['+.example.test']\n", fixture.0.join("query-route.sock").to_string_lossy());
     let path = fixture.write("query-rules.toml", &text);
-    call(
+    astra_client::protocol::execute(
         &socket,
-        Action::Add(Instance {
+        astra_client::protocol::v2::Command::Add {
             name: "rules".into(),
-            kind: Kind::Rule,
+            kind: astra_client::protocol::v2::InstanceKind::Rule,
             config: path,
-        }),
+        },
     )
     .await
     .unwrap();
-    call(&socket, Action::Start("rules".into())).await.unwrap();
+    astra_client::protocol::execute(
+        &socket,
+        astra_client::protocol::v2::Command::Start {
+            instance: "rules".into(),
+        },
+    )
+    .await
+    .unwrap();
     let mut ui = Ui::new(Session::default());
     ui.kind = Kind::Rule;
     ui.page = PROFILES;
@@ -285,30 +292,27 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
     );
     assert_eq!(ui.editor.as_ref().unwrap().text(), draft);
     press(&mut ui, KeyCode::Esc);
-    call(
+    astra_client::protocol::save_document(
         &socket,
-        Action::Save {
-            name: "rules".into(),
-            original: text.clone(),
-            text: text.replace("behavior='domain'", "enabled=false\nbehavior='domain'"),
-        },
+        "rules".into(),
+        text.clone(),
+        text.replace("behavior='domain'", "enabled=false\nbehavior='domain'"),
     )
     .await
     .unwrap();
-    let reply = call(
+    let report = astra_client::protocol::explain_route(
         &socket,
-        Action::ExplainRoute {
-            name: "rules".into(),
-            request: crate::explanation::request("a.example.test").unwrap(),
-        },
+        "rules".into(),
+        crate::explanation::request("a.example.test").unwrap(),
     )
     .await
     .unwrap();
-    let report: astra_model::control::RouteExplanation = serde_json::from_str(&reply.text).unwrap();
     assert_eq!(report.action, astra_model::RouteAction::Direct);
     assert_eq!(report.path, "default_action");
     assert!(report.revision > previous_revision);
-    call(&socket, Action::Shutdown).await.unwrap();
+    astra_client::protocol::execute(&socket, astra_client::protocol::v2::Command::Shutdown)
+        .await
+        .unwrap();
     manager.await.unwrap().unwrap();
 }
 #[tokio::test]
@@ -325,30 +329,30 @@ async fn live_rule_editor_completes_a_bound_proxy_node_and_saves_valid_action() 
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    call(
+    astra_client::protocol::execute(
         &socket,
-        Action::Create {
+        astra_client::protocol::v2::Command::Create {
             name: "rules".into(),
-            kind: Kind::Rule,
+            kind: astra_client::protocol::v2::InstanceKind::Rule,
         },
     )
     .await
     .unwrap();
     let path = fixture.write("proxy.toml", "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='east-node'\nserver='127.0.0.1:1081'\nusername='test-user'\npassword='do-not-show'\n");
-    call(
+    astra_client::protocol::execute(
         &socket,
-        Action::Add(Instance {
+        astra_client::protocol::v2::Command::Add {
             name: "proxy".into(),
-            kind: Kind::Proxy,
+            kind: astra_client::protocol::v2::InstanceKind::Proxy,
             config: path,
-        }),
+        },
     )
     .await
     .unwrap();
-    call(
+    astra_client::protocol::execute(
         &socket,
-        Action::BindStart {
-            name: "proxy".into(),
+        astra_client::protocol::v2::Command::BindStart {
+            instance: "proxy".into(),
             targets: vec!["rules".into()],
         },
     )
@@ -400,15 +404,16 @@ async fn live_rule_editor_completes_a_bound_proxy_node_and_saves_valid_action() 
     };
     ui.execute(&socket, save, None).await;
     assert!(ui.recovery.is_none());
-    let saved = call(&socket, Action::Read("rules".into()))
+    let saved = astra_client::protocol::document(&socket, "rules".into())
         .await
-        .unwrap()
-        .text;
+        .unwrap();
     assert_eq!(
         toml::from_str::<toml::Value>(&saved).unwrap()["default_action"].as_str(),
         Some("proxy:east-node")
     );
-    call(&socket, Action::Shutdown).await.unwrap();
+    astra_client::protocol::execute(&socket, astra_client::protocol::v2::Command::Shutdown)
+        .await
+        .unwrap();
     manager.await.unwrap().unwrap();
 }
 #[test]
@@ -661,7 +666,9 @@ async fn live_import_saves_each_core_without_changing_source_or_binding() {
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     }
-    call(&socket, Action::Shutdown).await.unwrap();
+    astra_client::protocol::execute(&socket, astra_client::protocol::v2::Command::Shutdown)
+        .await
+        .unwrap();
     manager.await.unwrap().unwrap();
 }
 #[test]
@@ -929,9 +936,10 @@ fn instance_overview_and_overlays_render_in_all_languages_and_small_windows() {
 fn older_manager_rows_work_without_sending_an_unsupported_binding_action() {
     let mut ui = sample_ui(false);
     let rows = ui.rows.clone();
-    let mut reply = Reply::text("");
-    reply.rows = rows;
-    ui.update_rows(reply);
+    ui.update_rows(RowsSnapshot {
+        rows,
+        details: None,
+    });
     assert!(!ui.overlays.details_supported);
     assert!(matches!(ui.key(key('b')), Input::Idle));
     assert!(ui.overlays.binding_picker.is_none());
@@ -1333,7 +1341,10 @@ async fn live_recovery_and_defaults() {
         .await;
     assert!(ui.editor.is_some());
     assert!(ui.recovery.is_none());
-    assert!(call(&socket, Action::List).await.unwrap().rows[0]
+    assert!(astra_client::protocol::instances(&socket)
+        .await
+        .unwrap()
+        .rows[0]
         .pid
         .is_none());
     // Path occupied by a directory: c restores the path prompt and instance name.
@@ -1426,7 +1437,9 @@ async fn live_recovery_and_defaults() {
             & 0o777,
         0o600
     );
-    call(&socket, Action::Shutdown).await.unwrap();
+    astra_client::protocol::execute(&socket, astra_client::protocol::v2::Command::Shutdown)
+        .await
+        .unwrap();
     manager.await.unwrap().unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }

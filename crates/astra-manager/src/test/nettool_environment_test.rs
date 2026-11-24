@@ -412,14 +412,9 @@ printf '%s\n' '{started}' '{{"event":"done"}}'
             timeout_ms: 100,
             interval_ms: 0,
         };
-        let mut output = Vec::new();
-        plan.nettool(request, &mut output).await.unwrap();
-        let mut output = output.as_slice();
-        let first = astra_ipc::receive_management::<astra_management::Reply>(&mut output)
-            .await
-            .unwrap();
-        let Event::Started { running_config, .. } = serde_json::from_str(&first.text).unwrap()
-        else {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        plan.nettool(request, tx).await.unwrap();
+        let Event::Started { running_config, .. } = rx.recv().await.unwrap() else {
             panic!("missing Started event");
         };
         assert_eq!(running_config, outbound);

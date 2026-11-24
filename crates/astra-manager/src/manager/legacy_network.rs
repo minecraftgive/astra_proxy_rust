@@ -43,12 +43,12 @@ pub(super) async fn collect(child: &mut Child, payload: Vec<u8>) -> Result<std::
     result
 }
 
-pub(super) async fn pipe_events<E: serde::de::DeserializeOwned + Serialize>(
+pub(super) async fn pipe_events<E: serde::de::DeserializeOwned>(
     (executable, runtime_dir): (PathBuf, PathBuf),
     flag: &str,
     config_path: PathBuf,
     payload: Vec<u8>,
-    output: &mut (impl tokio::io::AsyncWrite + Unpin),
+    output: tokio::sync::mpsc::Sender<E>,
     outdated: &'static str,
     done: impl FnMut(&mut E) -> bool,
 ) -> Result<()> {
@@ -63,10 +63,10 @@ pub(super) async fn pipe_events<E: serde::de::DeserializeOwned + Serialize>(
     pipe_child_events(&mut child, payload, output, outdated, done).await
 }
 
-pub(super) async fn pipe_child_events<E: serde::de::DeserializeOwned + Serialize>(
+pub(super) async fn pipe_child_events<E: serde::de::DeserializeOwned>(
     child: &mut Child,
     payload: Vec<u8>,
-    output: &mut (impl tokio::io::AsyncWrite + Unpin),
+    output: tokio::sync::mpsc::Sender<E>,
     outdated: &'static str,
     mut done: impl FnMut(&mut E) -> bool,
 ) -> Result<()> {
@@ -97,14 +97,10 @@ pub(super) async fn pipe_child_events<E: serde::de::DeserializeOwned + Serialize
                 if done(&mut event) {
                     return Ok::<_, anyhow::Error>(event);
                 }
-                timeout(
-                    Duration::from_secs(2),
-                    astra_ipc::send_management(
-                        output,
-                        &Reply::text(serde_json::to_string(&event)?),
-                    ),
-                )
-                .await??;
+                timeout(Duration::from_secs(2), output.send(event))
+                    .await
+                    .context("Diagnostic receiver timed out")?
+                    .map_err(|_| anyhow::anyhow!("Diagnostic receiver closed"))?;
             }
             anyhow::bail!("Diagnostic event count exceeds limit")
         };
@@ -115,11 +111,10 @@ pub(super) async fn pipe_child_events<E: serde::de::DeserializeOwned + Serialize
             "Diagnostic core failed: {}",
             String::from_utf8_lossy(&errors)
         );
-        timeout(
-            Duration::from_secs(2),
-            astra_ipc::send_management(output, &Reply::text(serde_json::to_string(&last)?)),
-        )
-        .await??;
+        timeout(Duration::from_secs(2), output.send(last))
+            .await
+            .context("Diagnostic receiver timed out")?
+            .map_err(|_| anyhow::anyhow!("Diagnostic receiver closed"))?;
         Ok(())
     };
     let result = timeout(Duration::from_secs(180), run)

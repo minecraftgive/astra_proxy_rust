@@ -2,7 +2,7 @@
 use astra_client::{
     bootstrap::{self, Options, Prepared},
     operations::{JobResult, OperationInput},
-    protocol::{self, Action, Reply},
+    protocol::{self, Action, RowsSnapshot},
     state::Prompt,
 };
 use astra_client::{
@@ -69,7 +69,7 @@ pub enum BackendEvent {
         id: u64,
         message: String,
     },
-    Rows(Box<Reply>),
+    Rows(Box<RowsSnapshot>),
     Runtime {
         name: String,
         pid: u32,
@@ -211,9 +211,9 @@ async fn run(
         frontend_waker.wake();
     });
     let mut jobs = Jobs::new(&socket, waker.clone());
-    let mut list = Feed::start(socket.clone(), Action::WatchList, waker.clone());
-    let mut updates = Feed::start(socket.clone(), Action::WatchUpdates, waker.clone());
-    let mut runtime: Option<((String, u32), Feed)> = None;
+    let mut list = Feed::instances(socket.clone(), waker.clone());
+    let mut updates = Feed::updates(socket.clone(), waker.clone());
+    let mut runtime: Option<((String, u32), Feed<astra_model::runtime::RuntimeView>)> = None;
     let mut info_timer = tokio::time::interval(Duration::from_secs(30));
     let mut info_task: Option<tokio::task::JoinHandle<()>> = None;
     loop {
@@ -237,7 +237,7 @@ async fn run(
                 Ok(BackendCmd::Runtime(key)) => {
                     if key.as_ref() != runtime.as_ref().map(|(key, _)| key) {
                         runtime = key.map(|(name, pid)| {
-                            let feed = Feed::start(socket.clone(), Action::WatchRuntime { name: name.clone(), expected_pid: pid, interval_ms: 500 }, waker.clone());
+                            let feed = Feed::runtime(socket.clone(), name.clone(), 500, waker.clone());
                             ((name, pid), feed)
                         });
                     }
@@ -287,9 +287,9 @@ async fn run(
                 return;
             }
         }
-        if let Some(reply) = list.take() {
-            let event = match reply {
-                Ok(reply) => BackendEvent::Rows(Box::new(reply)),
+        if let Some(result) = list.take() {
+            let event = match result {
+                Ok(snapshot) => BackendEvent::Rows(Box::new(snapshot)),
                 Err(message) => BackendEvent::Disconnected {
                     source: "Manager",
                     message,
@@ -299,10 +299,8 @@ async fn run(
                 return;
             }
         }
-        if let Some(reply) = updates.take() {
-            let event = match reply.and_then(|reply| {
-                serde_json::from_str(&reply.text).map_err(|error| error.to_string())
-            }) {
+        if let Some(result) = updates.take() {
+            let event = match result {
                 Ok(status) => BackendEvent::Updates(Box::new(status)),
                 Err(message) => BackendEvent::Disconnected {
                     source: "Updates",
@@ -314,10 +312,8 @@ async fn run(
             }
         }
         if let Some(((name, pid), feed)) = &mut runtime {
-            if let Some(reply) = feed.take() {
-                let event = match reply.and_then(|reply| {
-                    serde_json::from_str(&reply.text).map_err(|error| error.to_string())
-                }) {
+            if let Some(result) = feed.take() {
+                let event = match result {
                     Ok(snapshot) => BackendEvent::Runtime {
                         name: name.clone(),
                         pid: *pid,

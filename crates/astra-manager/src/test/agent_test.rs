@@ -126,14 +126,14 @@ async fn execute_tun_carries_no_uac_policy_and_accepts_the_service_replacement_p
     .unwrap();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = seen.clone();
-    let (client, actor) = crate::manager::NativeClient::with_test_runtime_actor(
+    let (client, actor) = crate::manager::InstanceSupervisor::with_test_actor(
         root.path().join("actor"),
-        move |action, allow_uac| {
-            let old::Action::Runtime {
+        move |command, allow_uac| {
+            let SupervisorCommand::Runtime {
                 name,
                 command: astra_model::runtime::Command::Tun(true),
                 expected_pid,
-            } = action
+            } = command
             else {
                 anyhow::bail!("unexpected actor action");
             };
@@ -144,15 +144,14 @@ async fn execute_tun_carries_no_uac_policy_and_accepts_the_service_replacement_p
             if name == "missing-service" {
                 anyhow::bail!("Windows privilege service is not registered");
             }
-            Ok(old::Reply::text(serde_json::to_string(
-                &astra_model::runtime::Snapshot {
-                    pid: 456,
-                    tun: true,
-                    ..Default::default()
-                },
-            )?))
+            Ok(SupervisorResult::Runtime(astra_model::runtime::Snapshot {
+                pid: 456,
+                tun: true,
+                ..Default::default()
+            }))
         },
     )
+    .await
     .unwrap();
     assert!(agent.native.set(client).is_ok());
 
@@ -175,7 +174,7 @@ async fn execute_tun_carries_no_uac_policy_and_accepts_the_service_replacement_p
             else {
                 panic!("expected runtime snapshot");
             };
-            assert_eq!(snapshot["pid"], "456");
+            assert_eq!(snapshot["pid"], 456);
             assert_eq!(snapshot["tun"], true);
         } else {
             assert!(matches!(
@@ -232,17 +231,26 @@ async fn remote_instance_metadata_refreshes_per_config_auto_start_for_every_core
     };
     let agent = AgentService::new(config.clone()).unwrap();
     #[derive(serde::Serialize)]
-    struct RegistryFixture {
-        instances: Vec<old::Instance>,
+    struct LegacyInstanceFixture {
+        name: String,
+        kind: astra_model::CoreKind,
+        config: PathBuf,
     }
-    let instances: Vec<_> = [("proxy", old::Kind::Proxy), ("rule", old::Kind::Rule)]
-        .into_iter()
-        .map(|(name, kind)| old::Instance {
-            name: name.into(),
-            kind,
-            config: config.config_dir.join(format!("{name}.toml")),
-        })
-        .collect();
+    #[derive(serde::Serialize)]
+    struct RegistryFixture {
+        instances: Vec<LegacyInstanceFixture>,
+    }
+    let instances: Vec<_> = [
+        ("proxy", astra_model::CoreKind::Proxy),
+        ("rule", astra_model::CoreKind::Rule),
+    ]
+    .into_iter()
+    .map(|(name, kind)| LegacyInstanceFixture {
+        name: name.into(),
+        kind,
+        config: config.config_dir.join(format!("{name}.toml")),
+    })
+    .collect();
     for instance in &instances {
         std::fs::write(&instance.config, "auto_start = true\n").unwrap();
     }
@@ -302,7 +310,7 @@ async fn remote_instance_metadata_refreshes_per_config_auto_start_for_every_core
             assert!(row.pid.is_none());
         }
     }
-    agent.call(old::Action::Shutdown).await.unwrap();
+    agent.supervisor().unwrap().shutdown().await.unwrap();
     native.await.unwrap().unwrap();
 }
 
@@ -323,22 +331,16 @@ async fn monitor_queries_resolve_instance_ids_and_are_readonly_for_rule_and_serv
         astra_app::Document::template(astra_model::CoreKind::Rule),
     )
     .unwrap();
-    #[derive(serde::Serialize)]
-    struct RegistryFixture {
-        instances: Vec<old::Instance>,
-    }
-    std::fs::write(
-        config.config_dir.join("instances.toml"),
-        toml::to_string(&RegistryFixture {
-            instances: vec![old::Instance {
-                name: "rule-monitor".into(),
-                kind: old::Kind::Rule,
-                config: rule_path,
-            }],
+    agent
+        .store
+        .add_instance(crate::store::StoredInstance {
+            name: "rule-monitor".into(),
+            kind: astra_model::CoreKind::Rule,
+            config: rule_path,
+            log_level: Default::default(),
         })
-        .unwrap(),
-    )
-    .unwrap();
+        .await
+        .unwrap();
     let native = agent.start_native().await.unwrap();
     let server_path = config.config_dir.join("server-monitor.toml");
     std::fs::create_dir_all(&config.config_dir).unwrap();
@@ -382,7 +384,7 @@ async fn monitor_queries_resolve_instance_ids_and_are_readonly_for_rule_and_serv
         })
         .await
         .is_err());
-    agent.call(old::Action::Shutdown).await.unwrap();
+    agent.supervisor().unwrap().shutdown().await.unwrap();
     native.await.unwrap().unwrap();
 }
 
@@ -601,7 +603,7 @@ async fn server_logs_remain_readable_without_log_level_control() {
             operation_id: "server-capture-level".into(),
             command: Command::SetLogLevel {
                 instance: identity.clone(),
-                level: old::LogLevel::Debug,
+                level: LogLevel::Debug,
             },
         },
     ] {
@@ -668,7 +670,7 @@ async fn server_logs_remain_readable_without_log_level_control() {
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("log session not found"));
-    agent.call(old::Action::Shutdown).await.unwrap();
+    agent.supervisor().unwrap().shutdown().await.unwrap();
     native.await.unwrap().unwrap();
 }
 
@@ -770,7 +772,7 @@ async fn live_server_prepare_starts_existing_profile_and_streams_logs() {
     let stop = agent
         .execute("stop-server".into(), Command::Stop { instance })
         .await;
-    let shutdown = agent.call(old::Action::Shutdown).await;
+    let shutdown = agent.supervisor().unwrap().shutdown().await;
     native.await.unwrap().unwrap();
     result.unwrap();
     stop.unwrap();
@@ -825,12 +827,13 @@ async fn shutdown_preserves_uncertainty_from_native_receipt_loss() {
     })
     .unwrap();
     let (client, actor) =
-        crate::manager::NativeClient::with_test_runtime_actor(root.path().join("actor"), |_, _| {
+        crate::manager::InstanceSupervisor::with_test_actor(root.path().join("actor"), |_, _| {
             Err(crate::error::message(
                 ErrorCode::OutcomeUnknown,
                 "关闭确认丢失",
             ))
         })
+        .await
         .unwrap();
     assert!(agent.native.set(client).is_ok());
     let response = agent

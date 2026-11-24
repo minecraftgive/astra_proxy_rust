@@ -237,15 +237,21 @@ async fn network_job_survives_ipc_disconnect_and_reconnect_does_not_spawn_twice(
     let source = config.config_dir.join("proxy.toml");
     std::fs::write(&source, "standalone=true\nauto_start=false\n").unwrap();
     #[derive(serde::Serialize)]
+    struct LegacyInstanceFixture {
+        name: String,
+        kind: astra_model::CoreKind,
+        config: PathBuf,
+    }
+    #[derive(serde::Serialize)]
     struct RegistryFixture {
-        instances: Vec<crate::protocol::Instance>,
+        instances: Vec<LegacyInstanceFixture>,
     }
     std::fs::write(
         config.config_dir.join("instances.toml"),
         toml::to_string(&RegistryFixture {
-            instances: vec![crate::protocol::Instance {
+            instances: vec![LegacyInstanceFixture {
                 name: "proxy".into(),
-                kind: crate::protocol::Kind::Proxy,
+                kind: astra_model::CoreKind::Proxy,
                 config: source.clone(),
             }],
         })

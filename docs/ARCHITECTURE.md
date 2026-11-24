@@ -32,8 +32,8 @@ astra-tui / astra-gui ---> Agent 私有 IPC (astra-manager)
 | `astra-rule` | 规则引擎、`data`（规则集/GeoIP/GeoSite DAT 解码）与 `resource`（受限缓存/下载）；既可独立运行 Rule Core IPC 服务，也可通过 `rule_file` 嵌入 `astra-proxy` |
 | `astra-convert` | 离线 YAML/分享链接转换；下载由可选 download feature 提供；不依赖 IPC/DNS运行时 |
 | `astra-app` | TOML 文档、schema、引用更新、模板、导入、撤销/重做；以禁用下载的 converter 为依赖，无终端或 HTTP 客户端 |
-| `astra-management` | 管理 v2 DTO、客户端与部署配置，组合 model 中的公共数据；含 server/host control 客户端，不依赖 Core 或 UI |
-| `astra-manager` | Agent 生命周期、草稿/任务数据库、更新与诊断服务；Controller 路由与认证；同一个本地服务被 TUI 和远程入口调用 |
+| `astra-management` | 管理 v2 DTO 与 `updates` 协议、客户端与部署配置，组合 `model` 公共数据；含 server/host control 客户端，不依赖 Core 或 UI |
+| `astra-manager` | 本地 Agent 生命周期（`InstanceSupervisor`）、统一 `management.sqlite`（Proxy/Rule/Server 实例、草稿/任务数据库）、更新与诊断服务；远程 Controller 已标记 Abandoned |
 | `astra-update` | 版本清单、解包、校验、版本存储与事务支持；不承担界面或 Controller 路由 |
 | `astra-i18n` | 全局语言状态与本地化翻译 (`tr!`)；不依赖 Core、UI 或 OS crate |
 | `astra-editor` | 配置草稿、语法高亮、节点导入导出与终端文本编辑状态；不依赖 Core、UI 或 OS crate |

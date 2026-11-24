@@ -5,7 +5,6 @@ pub use astra_i18n::tr;
 pub use astra_platform::client_os::{clipboard, network_interfaces, terminals};
 pub mod availability;
 pub mod external_editor;
-pub mod log_stream;
 pub mod network_diagnostics;
 pub mod protocol;
 pub mod self_update;

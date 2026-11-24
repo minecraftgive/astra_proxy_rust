@@ -310,14 +310,12 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
         if shutdown {
             println!(
                 "{}",
-                protocol::call(&endpoint, protocol::Action::Shutdown)
-                    .await?
-                    .text
+                protocol::run_cli(&endpoint, protocol::Action::Shutdown).await?
             );
             return Ok(());
         }
         if let Some(action) = operation {
-            println!("{}", protocol::call(&endpoint, action).await?.text);
+            println!("{}", protocol::run_cli(&endpoint, action).await?);
             return Ok(());
         }
         let context = windows::Context {
@@ -433,8 +431,8 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
         return Ok(());
     }
     if shutdown {
-        let reply = protocol::call(&socket, protocol::Action::Shutdown).await?;
-        println!("{}", i18n::t(&reply.text));
+        let message = protocol::run_cli(&socket, protocol::Action::Shutdown).await?;
+        println!("{}", i18n::t(&message));
         return Ok(());
     }
     astra_client::bootstrap::ensure_manager(
@@ -451,8 +449,8 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
     )
     .await?;
     if let Some(action) = operation {
-        let reply = protocol::call(&socket, action).await?;
-        println!("{}", reply.text);
+        let output = protocol::run_cli(&socket, action).await?;
+        println!("{output}");
         return Ok(());
     }
     let context = windows::Context {

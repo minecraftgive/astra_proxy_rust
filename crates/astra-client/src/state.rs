@@ -510,11 +510,10 @@ impl Client {
     pub fn selected(&self) -> Option<&Row> {
         self.rows().get(self.selections[self.index()]).copied()
     }
-    pub fn update_rows(&mut self, reply: Reply) {
-        let details = serde_json::from_str(&reply.text);
-        self.overlays.details_supported = details.is_ok();
-        self.details = details.unwrap_or_default();
-        self.rows = reply.rows;
+    pub fn update_rows(&mut self, snapshot: RowsSnapshot) {
+        self.overlays.details_supported = snapshot.details.is_some();
+        self.details = snapshot.details.unwrap_or_default();
+        self.rows = snapshot.rows;
         if self.active_profile.is_none() {
             self.active_profile = self
                 .rows

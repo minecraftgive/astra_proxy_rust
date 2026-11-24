@@ -1,11 +1,11 @@
 use super::*;
 
-impl NativeClient {
-    /// Exercise the real Agent -> NativeClient -> Work path without launching
+impl InstanceSupervisor {
+    /// Exercise the real Agent -> InstanceSupervisor -> Work path without launching
     /// cores, querying SCM, or invoking UAC.
-    pub(crate) fn with_test_runtime_actor(
+    pub(crate) async fn with_test_actor(
         home: PathBuf,
-        mut handle: impl FnMut(Action, bool) -> Result<Reply> + Send + 'static,
+        mut handle: impl FnMut(SupervisorCommand, bool) -> Result<SupervisorResult> + Send + 'static,
     ) -> Result<(Self, tokio::task::JoinHandle<()>)> {
         astra_platform::storage::private_dir(&home.join("state"))?;
         let manager = Manager::load_with_runtime(
@@ -13,14 +13,16 @@ impl NativeClient {
             home.join("config"),
             home.join("bin"),
             Some(home.join("runtime")),
-        )?;
+        )
+        .await?;
         let hub = Hub::new(&manager)?;
         let (sender, mut requests) = mpsc::channel::<Work>(8);
         let (stopped, _stop) = mpsc::channel(1);
         let task = tokio::spawn(async move {
             while let Some(work) = requests.recv().await {
-                assert!(work.save.is_none());
-                let _ = work.reply.send(handle(work.action, work.allow_runtime_uac));
+                let _ = work
+                    .reply
+                    .send(handle(work.command, work.allow_runtime_uac));
             }
         });
         Ok((
@@ -40,15 +42,16 @@ impl NativeClient {
 async fn in_process_actor_preserves_typed_errors_and_context() {
     let home = tempfile::tempdir().unwrap();
     let (client, actor) =
-        NativeClient::with_test_runtime_actor(home.path().to_path_buf(), |_, _| {
+        InstanceSupervisor::with_test_actor(home.path().to_path_buf(), |_, _| {
             Err(
                 crate::error::message(astra_management::v2::ErrorCode::Conflict, "名称已被使用")
                     .context("native action"),
             )
         })
+        .await
         .unwrap();
     let error = client
-        .call(Action::Start("proxy".into()))
+        .execute(SupervisorCommand::Start("proxy".into()))
         .await
         .unwrap_err();
     assert!(matches!(
@@ -66,9 +69,10 @@ async fn ordinary_dns_telemetry_survives_runtime_query_and_live_subscription() {
     };
     let home = tempfile::tempdir().unwrap();
     let (client, actor) =
-        NativeClient::with_test_runtime_actor(home.path().to_path_buf(), |_, _| {
+        InstanceSupervisor::with_test_actor(home.path().to_path_buf(), |_, _| {
             panic!("read must not reach mutation actor")
         })
+        .await
         .unwrap();
     let core_socket = home.path().join("c.sock");
     let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -115,9 +119,9 @@ async fn ordinary_dns_telemetry_survives_runtime_query_and_live_subscription() {
         base.routes.insert(
             "proxy".into(),
             Route {
-                instance: Instance {
+                instance: SupervisedInstance {
                     name: "proxy".into(),
-                    kind: Kind::Proxy,
+                    kind: CoreKind::Proxy,
                     config: home.path().join("proxy.toml"),
                 },
                 pid: Some(std::process::id()),
@@ -125,63 +129,20 @@ async fn ordinary_dns_telemetry_survives_runtime_query_and_live_subscription() {
             },
         );
     });
-    let value = client.runtime_sample("proxy").await.unwrap();
-    assert_eq!(
-        value["telemetry"]["dns"]["records"][0]["domain"],
-        "ordinary.example"
-    );
-    assert_eq!(value["telemetry"]["dns_resolver"]["enabled"], true);
-    let socket = home.path().join("m.sock");
-    let listener = astra_platform::platform::bind_listener(&socket).unwrap();
-    let watcher = {
-        let client = client.clone();
-        tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            serve(
-                stream,
-                client.hub,
-                client.sender,
-                client.stopped,
-                client.diagnostics,
-                Arc::new(Semaphore::new(1)),
-            )
-            .await
-            .unwrap();
-        })
-    };
-    let mut stream = astra_platform::platform::connect_trusted(&socket)
-        .await
-        .unwrap();
-    astra_ipc::send_management(
-        &mut stream,
-        &Request {
-            version: astra_ipc::API_VERSION,
-            action: Action::WatchRuntime {
-                name: "proxy".into(),
-                expected_pid: std::process::id(),
-                interval_ms: 100,
-            },
-        },
-    )
-    .await
-    .unwrap();
     let mut previous = 0;
     for _ in 0..2 {
-        let reply: Reply = timeout(
-            Duration::from_secs(3),
-            astra_ipc::receive_management(&mut stream),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let view: RuntimeView = serde_json::from_str(&reply.text).unwrap();
+        let value = client.runtime_sample("proxy").await.unwrap();
+        assert_eq!(
+            value["telemetry"]["dns"]["records"][0]["domain"],
+            "ordinary.example"
+        );
+        assert_eq!(value["telemetry"]["dns_resolver"]["enabled"], true);
+        let view: RuntimeView = serde_json::from_value(value).unwrap();
         let meta = view.telemetry.unwrap();
         assert!(meta.sample_sequence > previous);
         previous = meta.sample_sequence;
         assert_eq!(meta.dns.unwrap().records[0].domain, "ordinary.example");
     }
-    drop(stream);
-    watcher.await.unwrap();
     fail.store(true, Ordering::Relaxed);
     assert!(
         format!("{:#}", client.runtime_sample("proxy").await.unwrap_err())

@@ -1,6 +1,6 @@
 //! Durable request identity and repair of committed updates. Recovery never replays activation.
 use super::*;
-use crate::protocol::updates::{
+use astra_management::updates::{
     UpdateIntent, UpdateOperation, UpdatePhase, UpdateRequest, UpdateStatus,
 };
 
@@ -88,7 +88,7 @@ impl Manager {
         home: &Path,
         mut status: UpdateStatus,
         id: &str,
-    ) -> Result<Reply> {
+    ) -> Result<UpdateStatus> {
         let path = operation_path(home, id)?;
         if status
             .operation
@@ -103,7 +103,7 @@ impl Manager {
             );
             status.operation = Some(operation);
         }
-        Ok(Reply::text(serde_json::to_string(&status)?))
+        Ok(status)
     }
     pub(in crate::manager) fn cached_update_status(&self) -> UpdateStatus {
         let mut status = self.updates.status.clone();
@@ -167,17 +167,17 @@ impl Manager {
         );
         self.persist_update_operation()
     }
-    fn operation_reply(&self) -> Result<Reply> {
+    fn operation_reply(&self) -> Result<UpdateStatus> {
         let status = self.publisher.as_ref().map_or_else(
             || self.cached_update_status(),
             |hub| hub.update_status_snapshot(),
         );
-        Ok(Reply::text(serde_json::to_string(&status)?))
+        Ok(status)
     }
     pub(in crate::manager) async fn update_transaction(
         &mut self,
         request: UpdateRequest,
-    ) -> Result<Reply> {
+    ) -> Result<UpdateStatus> {
         let path = operation_path(&self.home, &request.operation_id)?;
         if let Some(current) = self
             .updates
@@ -200,7 +200,7 @@ impl Manager {
             // Retrying an acknowledged/partially acknowledged request is an observation, not a replay.
             let mut status = self.cached_update_status();
             status.operation = Some(previous);
-            return Ok(Reply::text(serde_json::to_string(&status)?));
+            return Ok(status);
         }
         anyhow::ensure!(
             self.updates
@@ -250,7 +250,7 @@ impl Manager {
         let result = self.execute_update_operation().await;
         self.finish_update_attempt(result)
     }
-    fn finish_update_attempt(&mut self, result: Result<()>) -> Result<Reply> {
+    fn finish_update_attempt(&mut self, result: Result<()>) -> Result<UpdateStatus> {
         if let Err(error) = result {
             if let Some(operation) = &mut self.updates.status.operation {
                 operation.error = Some(format!("{error:#}"));
@@ -402,7 +402,7 @@ impl Manager {
         }
         self.update_checkpoint(UpdatePhase::Complete, |op| op.error = None)
     }
-    pub(in crate::manager) async fn recover_update(&mut self, id: &str) -> Result<Reply> {
+    pub(in crate::manager) async fn recover_update(&mut self, id: &str) -> Result<UpdateStatus> {
         anyhow::ensure!(
             self.blocked.is_empty(),
             "Unverified managed processes prevent update recovery; existing generations retained"
@@ -422,7 +422,7 @@ impl Manager {
         if operation.phase.terminal() {
             let mut status = self.cached_update_status();
             status.operation = Some(operation);
-            return Ok(Reply::text(serde_json::to_string(&status)?));
+            return Ok(status);
         }
         anyhow::ensure!(
             self.updates

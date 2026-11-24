@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 pub(super) struct Instances {
     awaiting_snapshot: bool,
     pending: VecDeque<String>,
-    refresh: Option<tokio::task::JoinHandle<Result<Reply>>>,
+    refresh: Option<tokio::task::JoinHandle<Result<RowsSnapshot>>>,
 }
 
 impl Drop for Instances {
@@ -93,7 +93,7 @@ impl Instances {
             // keep this private snapshot out of the subscription-owned UI rows.
             let socket = socket.to_owned();
             self.refresh = Some(tokio::spawn(async move {
-                let result = call(&socket, Action::List).await;
+                let result = instances(&socket).await;
                 super::wake();
                 result
             }));
@@ -103,15 +103,11 @@ impl Instances {
             return None;
         }
         let result = self.refresh.take().unwrap().await;
-        match result
-            .map_err(anyhow::Error::from)
-            .and_then(|result| result)
-            .and_then(|reply| {
-                let details = serde_json::from_str(&reply.text)
-                    .context("Refresh startup instance details")?;
-                Ok((reply, details))
-            }) {
-            Ok((reply, details)) => self.next_action(&reply.rows, &details),
+        match result.map_err(anyhow::Error::from).and_then(|r| r) {
+            Ok(snapshot) => {
+                let details = snapshot.details.unwrap_or_default();
+                self.next_action(&snapshot.rows, &details)
+            }
             Err(error) => {
                 // Do not act on stale state when the manager is unavailable.
                 self.pending.clear();

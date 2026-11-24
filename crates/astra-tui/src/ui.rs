@@ -1273,22 +1273,7 @@ async fn elevate(
     terminal: &mut astra_tui_kit::Screen,
     screen: &mut TerminalSession,
 ) {
-    let reply = match call(
-        socket,
-        Action::PrepareElevation {
-            name: name.clone(),
-            expected_pid,
-        },
-    )
-    .await
-    {
-        Ok(reply) => reply,
-        Err(error) => {
-            ui.message = format!("{error:#}");
-            return;
-        }
-    };
-    let offer: astra_platform::unix_handoff::Offer = match serde_json::from_str(&reply.text) {
+    let offer = match prepare_elevation(socket, name.clone(), expected_pid).await {
         Ok(offer) => offer,
         Err(error) => {
             ui.message = format!("{error:#}");
@@ -1348,25 +1333,11 @@ async fn elevate(
             );
         }
         Ok(_) => {
-            let _ = call(
-                socket,
-                Action::CancelElevation {
-                    name: name.clone(),
-                    ticket: offer.ticket,
-                },
-            )
-            .await;
+            let _ = cancel_elevation(socket, name.clone(), offer.ticket).await;
             ui.message = t("Administrator permission was not granted").into();
         }
         Err(error) => {
-            let _ = call(
-                socket,
-                Action::CancelElevation {
-                    name,
-                    ticket: offer.ticket,
-                },
-            )
-            .await;
+            let _ = cancel_elevation(socket, name, offer.ticket).await;
             ui.message = format!("{error:#}");
         }
     }

@@ -1,6 +1,6 @@
 use super::*;
 
-fn replacement_manager(root: &Path) -> Manager {
+async fn replacement_manager(root: &Path) -> Manager {
     let home = root.join("state");
     private_dir(&home).unwrap();
     private_dir(&home.join("processes")).unwrap();
@@ -10,18 +10,22 @@ fn replacement_manager(root: &Path) -> Manager {
         root.into(),
         Some(root.join("runtime")),
     )
+    .await
     .unwrap()
 }
 
 #[tokio::test]
 async fn force_session_replacement_retains_records_until_endpoint_is_available() {
     let root = tempfile::tempdir().unwrap();
-    let mut manager = replacement_manager(root.path());
-    manager.registry.instances.push(Instance {
-        name: "proxy".into(),
-        kind: Kind::Proxy,
-        config: root.path().join("proxy.toml"),
-    });
+    let mut manager = replacement_manager(root.path()).await;
+    manager
+        .insert_test_instance(SupervisedInstance {
+            name: "proxy".into(),
+            kind: CoreKind::Proxy,
+            config: root.path().join("proxy.toml"),
+        })
+        .await
+        .unwrap();
     let record = manager.process_record("proxy");
     fs::write(&record, b"invalid previous session").unwrap();
     manager.recover_processes().await.unwrap();
@@ -59,33 +63,39 @@ async fn force_session_replacement_retains_records_until_endpoint_is_available()
 #[tokio::test]
 async fn force_start_keeps_blocked_session_when_configuration_cannot_be_read() {
     let root = tempfile::tempdir().unwrap();
-    let mut manager = replacement_manager(root.path());
-    manager.registry.instances.push(Instance {
-        name: "rules".into(),
-        kind: Kind::Rule,
-        config: root.path().join("missing.toml"),
-    });
+    let mut manager = replacement_manager(root.path()).await;
+    manager
+        .insert_test_instance(SupervisedInstance {
+            name: "rules".into(),
+            kind: CoreKind::Rule,
+            config: root.path().join("missing.toml"),
+        })
+        .await
+        .unwrap();
     let record = manager.process_record("rules");
     fs::write(&record, b"invalid previous session").unwrap();
     manager.recover_processes().await.unwrap();
     assert!(manager
-        .action(Action::ForceStart("rules".into()))
+        .execute(SupervisorCommand::ForceStart("rules".into()))
         .await
         .is_err());
     assert!(manager.blocked.contains_key("rules"));
     assert_eq!(fs::read(record).unwrap(), b"invalid previous session");
 }
 
-#[test]
-fn force_start_plan_includes_blocked_dependencies_without_forgetting_them() {
+#[tokio::test]
+async fn force_start_plan_includes_blocked_dependencies_without_forgetting_them() {
     let root = tempfile::tempdir().unwrap();
-    let mut manager = replacement_manager(root.path());
-    for (name, kind) in [("proxy", Kind::Proxy), ("rules", Kind::Rule)] {
-        manager.registry.instances.push(Instance {
-            name: name.into(),
-            kind,
-            config: root.path().join(format!("{name}.toml")),
-        });
+    let mut manager = replacement_manager(root.path()).await;
+    for (name, kind) in [("proxy", CoreKind::Proxy), ("rules", CoreKind::Rule)] {
+        manager
+            .insert_test_instance(SupervisedInstance {
+                name: name.into(),
+                kind,
+                config: root.path().join(format!("{name}.toml")),
+            })
+            .await
+            .unwrap();
         manager.blocked.insert(name.into(), "unverified".into());
     }
     manager
@@ -140,13 +150,16 @@ async fn restart_adopts_verified_boot_and_rejects_changed_boot_without_killing_i
         root.path().into(),
         Some(runtime.clone()),
     )
+    .await
     .unwrap();
-    manager.registry.instances.push(Instance {
-        name: "proxy".into(),
-        kind: Kind::Proxy,
-        config: config.clone(),
-    });
-    manager.persist().unwrap();
+    manager
+        .insert_test_instance(SupervisedInstance {
+            name: "proxy".into(),
+            kind: CoreKind::Proxy,
+            config: config.clone(),
+        })
+        .await
+        .unwrap();
     let socket = manager.socket("proxy");
     let control = control::Control::bind(Some(socket.clone())).unwrap();
     control::applied(&config, "standalone=true");
@@ -180,7 +193,9 @@ async fn restart_adopts_verified_boot_and_rejects_changed_boot_without_killing_i
     astra_platform::storage::write_json(&manager.process_record("proxy"), &record).unwrap();
     drop(manager);
     let mut restored =
-        Manager::load_with_runtime(home, config_home, root.path().into(), Some(runtime)).unwrap();
+        Manager::load_with_runtime(home, config_home, root.path().into(), Some(runtime))
+            .await
+            .unwrap();
     restored.recover_processes().await.unwrap();
     assert!(matches!(
         &restored.running["proxy"].child,
@@ -190,11 +205,14 @@ async fn restart_adopts_verified_boot_and_rejects_changed_boot_without_killing_i
     // quarantine only that instance and forbid duplicate starts.
     let stalled = restored.socket("stalled");
     let _listener = UnixListener::bind(&stalled).unwrap();
-    restored.registry.instances.push(Instance {
-        name: "stalled".into(),
-        kind: Kind::Proxy,
-        config: record.config.clone(),
-    });
+    restored
+        .insert_test_instance(SupervisedInstance {
+            name: "stalled".into(),
+            kind: CoreKind::Proxy,
+            config: record.config.clone(),
+        })
+        .await
+        .unwrap();
     let stalled_record = Record {
         version: 1,
         name: "stalled".into(),

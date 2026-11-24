@@ -838,11 +838,11 @@ impl AppModel {
                     self.client.message = notice;
                 }
             }
-            BackendEvent::Rows(reply) => {
+            BackendEvent::Rows(snapshot) => {
                 let was_offline = !self.online;
                 self.online = true;
                 self.connection_errors.remove("Manager");
-                self.client.update_rows(*reply);
+                self.client.update_rows(*snapshot);
                 let key = self
                     .client
                     .active_profile

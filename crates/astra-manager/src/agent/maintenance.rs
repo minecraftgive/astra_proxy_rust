@@ -66,8 +66,7 @@ impl AgentService {
                 );
                 let target = std::fs::canonicalize(target_directory)?;
                 let manifest = verify_target(&target, &expected_manifest_sha256)?;
-                let status = self.call(old::Action::UpdateStatus).await?;
-                let status: old::updates::UpdateStatus = serde_json::from_str(&status.text)?;
+                let status = self.supervisor()?.update_status();
                 anyhow::ensure!(
                     !status.capabilities.operation_running
                         && status.capabilities.recovery_operation_id.is_none(),
@@ -89,15 +88,14 @@ impl AgentService {
                         instance.name
                     );
                     let runtime = if instance.kind == InstanceKind::Proxy {
-                        let reply = self
-                            .call(old::Action::Runtime {
-                                name: instance.name.clone(),
-                                command: astra_model::runtime::Command::Snapshot,
-                                expected_pid: Some(pid),
-                            })
+                        let snapshot = self
+                            .supervisor()?
+                            .runtime_command(
+                                instance.name.clone(),
+                                astra_model::runtime::Command::Snapshot,
+                                Some(pid),
+                            )
                             .await?;
-                        let snapshot: astra_model::runtime::Snapshot =
-                            serde_json::from_str(&reply.text)?;
                         Some(astra_model::runtime::Overrides {
                             mode: snapshot.mode,
                             selected: selected_overrides(snapshot.groups),
@@ -250,19 +248,25 @@ impl AgentService {
                             && i.runtime.as_ref().is_some_and(|r| r.tun == Some(true))),
                     "Invalid maintenance TUN restore"
                 );
-                let action = match ticket {
-                    Some(ticket) => old::Action::WaitElevation {
-                        name: instance,
-                        ticket,
-                    },
-                    None => old::Action::PrepareElevation {
-                        name: instance,
-                        expected_pid: None,
+                let local = match ticket {
+                    Some(ticket) => {
+                        let snapshot = self.supervisor()?.wait_elevation(&instance, &ticket).await?;
+                        serde_json::to_value(snapshot)?
+                    }
+                    None => match self
+                        .supervisor()?
+                        .execute(SupervisorCommand::PrepareElevation {
+                            name: instance,
+                            expected_pid: None,
+                        })
+                        .await?
+                    {
+                        SupervisorResult::ElevationOffer(offer) => offer,
+                        _ => anyhow::bail!("Unexpected elevation prepare response"),
                     },
                 };
-                let reply = self.call(action).await?;
                 self.record_maintenance_processes(&operation_id).await?;
-                Ok(ResponseBody::Local(serde_json::from_str(&reply.text)?))
+                Ok(ResponseBody::Local(local))
             }
             LocalCommand::AbortMaintenance { operation_id } => {
                 let record = self.maintenance_record(&operation_id)?;
@@ -299,7 +303,10 @@ impl AgentService {
                     })
                     .map(|i| i.name.clone())
                     .collect();
-                let result = self.call(old::Action::MaintenanceRestore(native)).await;
+                let result = self
+                    .supervisor()?
+                    .execute(SupervisorCommand::MaintenanceRestore(native))
+                    .await;
                 self.record_maintenance_processes(&operation_id).await?;
                 result?;
                 if dependencies_only {
@@ -331,11 +338,8 @@ impl AgentService {
                         for command in commands {
                             let is_select = matches!(command, R::Select { .. });
                             if let Err(error) = self
-                                .call(old::Action::Runtime {
-                                    name: instance.name.clone(),
-                                    command,
-                                    expected_pid: None,
-                                })
+                                .supervisor()?
+                                .runtime_command(instance.name.clone(), command, None)
                                 .await
                             {
                                 if is_select

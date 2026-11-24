@@ -53,9 +53,9 @@ impl OperationInput {
             details: self.details.get(name).cloned().unwrap_or_default(),
         }
     }
-    fn update_rows(&mut self, reply: &Reply) {
-        self.rows = reply.rows.clone();
-        self.details = serde_json::from_str(&reply.text).unwrap_or_default();
+    fn update_rows(&mut self, snapshot: &RowsSnapshot) {
+        self.rows = snapshot.rows.clone();
+        self.details = snapshot.details.clone().unwrap_or_default();
     }
     pub fn prepare(&self, name: String, disk: String) -> DocumentReady {
         let target = self.target(&name);
@@ -160,10 +160,7 @@ pub async fn metadata(socket: &std::path::Path, target: MetadataTarget) -> Metad
     let target = &result.target;
     if target.kind == Kind::Proxy {
         result.subscriptions = if target.details.subscription_nodes_supported {
-            call(socket, Action::SubscriptionNodes(target.name.clone()))
-                .await
-                .ok()
-                .and_then(|reply| serde_json::from_str(&reply.text).ok())
+            subscription_nodes(socket, target.name.clone()).await.ok()
         } else {
             let path = target.path.clone();
             tokio::task::spawn_blocking(move || crate::subscription_view::read(&path))
@@ -172,10 +169,7 @@ pub async fn metadata(socket: &std::path::Path, target: MetadataTarget) -> Metad
                 .and_then(Result::ok)
         };
     } else if target.kind == Kind::Rule && target.details.node_tags_supported {
-        result.tags = call(socket, Action::NodeTags(target.name.clone()))
-            .await
-            .ok()
-            .and_then(|reply| serde_json::from_str(&reply.text).ok());
+        result.tags = node_tags(socket, target.name.clone()).await.ok();
         result.unavailable = result.tags.is_none();
     }
     result
@@ -194,12 +188,12 @@ pub fn metadata_target(ui: &Client) -> Option<MetadataTarget> {
 pub enum JobResult {
     Done {
         message: String,
-        rows: Option<Reply>,
+        rows: Option<RowsSnapshot>,
         quit: bool,
     },
     Document {
         prepared: DocumentReady,
-        binding: Option<Reply>,
+        binding: Option<RowsSnapshot>,
     },
     Metadata {
         value: Metadata,
@@ -270,6 +264,8 @@ pub fn perform(
         Action::UpdateStatus
             | Action::UpdateOperationStatus { .. }
             | Action::UpdateTransaction { .. }
+            | Action::UpdatePackage(_)
+            | Action::Rollback
             | Action::RecoverUpdate { .. }
     ) {
         return Box::pin(perform_update(socket, action));
@@ -292,11 +288,23 @@ pub fn perform(
 
 async fn perform_update(socket: &std::path::Path, action: Action) -> JobResult {
     progress(action_description(&action));
-    match call(socket, action.clone())
-        .await
-        .and_then(|r| update::View::decode(&r.text))
-    {
-        Ok(view) => JobResult::Update(view),
+    let result = match &action {
+        Action::UpdateStatus => update_status(socket).await,
+        Action::UpdateOperationStatus { operation_id } => {
+            update_operation_status(socket, operation_id.clone()).await
+        }
+        Action::UpdateTransaction { request } => {
+            update_transaction(socket, request.clone()).await
+        }
+        Action::UpdatePackage(package) => update_package(socket, package.clone()).await,
+        Action::Rollback => rollback_update(socket).await,
+        Action::RecoverUpdate { operation_id } => {
+            recover_update(socket, operation_id.clone()).await
+        }
+        _ => unreachable!(),
+    };
+    match result {
+        Ok(status) => JobResult::Update(update::View::new(status)),
         Err(error) => {
             let operation_id = match &action {
                 Action::UpdateTransaction { request } => Some(request.operation_id.clone()),
@@ -327,10 +335,58 @@ async fn perform_runtime(socket: &std::path::Path, name: String, action: Action)
         _ => t("Runtime updated; profile unchanged"),
     }
     .into();
-    match call(socket, action)
-        .await
-        .and_then(|r| Ok(serde_json::from_str(&r.text)?))
-    {
+    let result = match action {
+        Action::WaitElevation { name, ticket } => wait_elevation(socket, name, ticket).await,
+        Action::Runtime {
+            name,
+            command: astra_model::runtime::Command::Snapshot,
+            ..
+        } => {
+            match query(socket, v2::Query::Runtime { instance: name }).await {
+                Ok(body) => decode_runtime_snapshot(body),
+                Err(error) => Err(error),
+            }
+        }
+        Action::Runtime {
+            name,
+            command: astra_model::runtime::Command::Tun(true),
+            expected_pid,
+        } if is_local_target() => {
+            match request(
+                socket,
+                v2::RequestBody::Local(v2::LocalCommand::EnableTun {
+                    instance: name,
+                    expected_pid,
+                }),
+            )
+            .await
+            {
+                Ok(body) => decode_runtime_snapshot(body),
+                Err(error) => Err(error),
+            }
+        }
+        Action::Runtime {
+            name,
+            command,
+            expected_pid,
+        } => {
+            match execute(
+                socket,
+                v2::Command::Runtime {
+                    instance: name,
+                    command: runtime_to_v2(command),
+                    expected_pid,
+                },
+            )
+            .await
+            {
+                Ok(body) => decode_runtime_snapshot(body),
+                Err(error) => Err(error),
+            }
+        }
+        _ => unreachable!(),
+    };
+    match result {
         Ok(snapshot) => JobResult::Runtime {
             name,
             snapshot,
@@ -358,10 +414,7 @@ async fn perform_logs(
     viewer.set_capture_supported(capture_supported);
     let result: Result<()> = async {
         if capture_supported {
-            viewer.capture_level = call(socket, Action::GetLogLevel(name.clone()))
-                .await?
-                .text
-                .parse()?;
+            viewer.capture_level = log_level(socket, &name).await?;
         }
         let source = match crate::tui_log::source_name(&name) {
             Some(source) => source.to_owned(),
@@ -373,10 +426,7 @@ async fn perform_logs(
             .unwrap_or(std::path::Path::new("."))
             .join("logs")
             .join(source);
-        viewer.set_sessions(
-            crate::protocol::log_sessions(socket, &name).await,
-            directory,
-        );
+        viewer.set_sessions(log_sessions(socket, &name).await, directory);
         viewer.connect(socket).await
     }
     .await;
@@ -395,11 +445,11 @@ async fn prepare_profile(
     name: &str,
 ) -> Result<Option<DocumentReady>> {
     progress(t("Checking saved configuration").into());
-    let reply = call(socket, Action::PrepareConfig(name.into())).await?;
-    if reply.text.is_empty() {
+    let text = prepare_config(socket, name.into()).await?;
+    if text.is_empty() {
         return Ok(None);
     }
-    let mut prepared = input.prepare(name.into(), reply.text);
+    let mut prepared = input.prepare(name.into(), text);
     metadata(socket, input.target(name))
         .await
         .apply_editor(&mut prepared.editor);
@@ -420,8 +470,8 @@ async fn profile_failure(
         if message.contains("File changed on disk")
             || message.contains("File changed during validation")
         {
-            if let Ok(reply) = call(socket, Action::Read(name.clone())).await {
-                observed = Some(input.prepare(name.clone(), reply.text));
+            if let Ok(text) = document(socket, name.clone()).await {
+                observed = Some(input.prepare(name.clone(), text));
                 message.push_str("\nDraft retained. Cancel this error, then F2 → Compare draft with observed disk.");
             }
         }
@@ -441,7 +491,7 @@ async fn read_profile(
     input: &OperationInput,
     name: String,
     text: String,
-    binding: Option<Reply>,
+    binding: Option<RowsSnapshot>,
 ) -> JobResult {
     let mut prepared = input.prepare(name.clone(), text);
     let metadata = metadata(socket, input.target(&name)).await;
@@ -450,6 +500,66 @@ async fn read_profile(
         prepared.message = "Node suggestions unavailable; manual entry is supported".into();
     }
     JobResult::Document { prepared, binding }
+}
+
+fn command_for_profile(action: &Action) -> Result<v2::Command> {
+    use v2::Command as C;
+    Ok(match action {
+        Action::Add(i) => C::Add {
+            name: i.name.clone(),
+            kind: kind_to_v2(i.kind),
+            config: i.config.clone(),
+        },
+        Action::Create { name, kind } => C::Create {
+            name: name.clone(),
+            kind: kind_to_v2(*kind),
+        },
+        Action::Remove(instance) => C::Remove {
+            instance: instance.clone(),
+        },
+        Action::Start(instance) => C::Start {
+            instance: instance.clone(),
+        },
+        Action::StartSilent(instance) => C::StartSilent {
+            instance: instance.clone(),
+        },
+        Action::ForceStart(instance) => C::ForceStart {
+            instance: instance.clone(),
+        },
+        Action::Stop(instance) => C::Stop {
+            instance: instance.clone(),
+        },
+        Action::Restart(instance) => C::Restart {
+            instance: instance.clone(),
+        },
+        Action::Reload(instance) => C::Reload {
+            instance: instance.clone(),
+        },
+        Action::SetConfig(instance, path) => C::SetConfig {
+            instance: instance.clone(),
+            path: path.clone(),
+        },
+        Action::CloneConfig(instance, destination) => C::CloneConfig {
+            instance: instance.clone(),
+            destination: destination.clone(),
+        },
+        Action::Validate(instance) => C::Validate {
+            instance: instance.clone(),
+        },
+        Action::Shutdown => C::Shutdown,
+        Action::SetLogLevel { name, level } => C::SetLogLevel {
+            instance: name.clone(),
+            level: *level,
+        },
+        Action::BindStart { name, targets } => C::BindStart {
+            instance: name.clone(),
+            targets: targets.clone(),
+        },
+        Action::UpdateSubscriptions(instance) => C::UpdateSubscriptions {
+            instance: instance.clone(),
+        },
+        other => anyhow::bail!("Unsupported profile action: {other:?}"),
+    })
 }
 
 async fn perform_profile(
@@ -474,80 +584,132 @@ async fn perform_profile(
             action_description(&action),
             t("Waiting for manager confirmation")
         ));
-        let reply = match call(socket, action.clone()).await {
-            Ok(reply) => reply,
-            Err(error) => {
-                return profile_failure(socket, &input, action, origin, error).await;
+        match action {
+            Action::List => match instances(socket).await {
+                Ok(snapshot) => {
+                    return JobResult::Done {
+                        message: String::new(),
+                        rows: Some(snapshot),
+                        quit: false,
+                    }
+                }
+                Err(error) => return profile_failure(socket, &input, action, origin, error).await,
+            },
+            Action::Read(name) => match document(socket, name.clone()).await {
+                Ok(text) => return read_profile(socket, &input, name, text, binding).await,
+                Err(error) => {
+                    return profile_failure(socket, &input, Action::Read(name), origin, error).await
+                }
+            },
+            Action::Save {
+                name,
+                original,
+                text,
+            } => {
+                match save_document(socket, name.clone(), original.clone(), text.clone()).await {
+                    Ok(message) => {
+                        return JobResult::Done {
+                            message,
+                            rows: None,
+                            quit: false,
+                        }
+                    }
+                    Err(error) => {
+                        return profile_failure(
+                            socket,
+                            &input,
+                            Action::Save {
+                                name,
+                                original,
+                                text,
+                            },
+                            origin,
+                            error,
+                        )
+                        .await
+                    }
+                }
             }
+            Action::ExplainRoute { name, request } => {
+                match explain_route(socket, name.clone(), request.clone()).await {
+                    Ok(report) => {
+                        return JobResult::Explanation(crate::explanation::View {
+                            report,
+                            scroll: 0,
+                        })
+                    }
+                    Err(error) => {
+                        return profile_failure(
+                            socket,
+                            &input,
+                            Action::ExplainRoute { name, request },
+                            origin,
+                            error,
+                        )
+                        .await
+                    }
+                }
+            }
+            _ => {}
+        }
+        let command = match command_for_profile(&action) {
+            Ok(command) => command,
+            Err(error) => return profile_failure(socket, &input, action, origin, error).await,
+        };
+        let message = match execute(socket, command).await.and_then(done_message) {
+            Ok(message) => message,
+            Err(error) => return profile_failure(socket, &input, action, origin, error).await,
         };
         match action {
             Action::Create { name, kind } => {
                 input.kind = kind;
-                if let Ok(reply) = call(socket, Action::List).await {
-                    input.update_rows(&reply);
-                    binding = Some(reply);
+                if let Ok(snapshot) = instances(socket).await {
+                    input.update_rows(&snapshot);
+                    binding = Some(snapshot);
                 }
                 action = Action::Read(name);
                 origin = None;
             }
             Action::Add(instance) => {
                 input.kind = instance.kind;
-                if let Ok(reply) = call(socket, Action::List).await {
-                    input.update_rows(&reply);
-                    binding = Some(reply);
+                if let Ok(snapshot) = instances(socket).await {
+                    input.update_rows(&snapshot);
+                    binding = Some(snapshot);
                 }
                 action = Action::Read(instance.name);
                 origin = None;
             }
             Action::SetConfig(name, _) => {
-                if let Ok(reply) = call(socket, Action::List).await {
-                    input.update_rows(&reply);
-                    binding = Some(reply);
+                if let Ok(snapshot) = instances(socket).await {
+                    input.update_rows(&snapshot);
+                    binding = Some(snapshot);
                 }
                 action = Action::Read(name);
                 origin = None;
-            }
-            Action::Read(name) => {
-                return read_profile(socket, &input, name, reply.text, binding).await;
-            }
-            Action::ExplainRoute { .. } => {
-                return match serde_json::from_str(&reply.text) {
-                    Ok(report) => {
-                        JobResult::Explanation(crate::explanation::View { report, scroll: 0 })
-                    }
-                    Err(error) => failure(error, Some(Resume::Request(action))),
-                }
             }
             Action::UpdateSubscriptions(_) => {
                 if let Some(name) = input.metadata_name.as_ref() {
                     return JobResult::Metadata {
                         value: metadata(socket, input.target(name)).await,
-                        message: reply.text,
+                        message,
                     };
                 }
                 return JobResult::Done {
-                    message: reply.text,
+                    message,
                     rows: None,
                     quit: false,
                 };
             }
-            Action::List => {
-                return JobResult::Done {
-                    message: String::new(),
-                    rows: Some(reply),
-                    quit: false,
-                }
-            }
             Action::BindStart { .. } => {
                 return JobResult::Done {
-                    message: reply.text,
-                    rows: call(socket, Action::List).await.ok(),
+                    message,
+                    rows: instances(socket).await.ok(),
                     quit: false,
                 }
             }
             Action::Shutdown => {
                 return JobResult::Done {
-                    message: reply.text,
+                    message,
                     rows: None,
                     quit: true,
                 }
@@ -561,7 +723,7 @@ async fn perform_profile(
             }
             _ => {
                 return JobResult::Done {
-                    message: reply.text,
+                    message,
                     rows: None,
                     quit: false,
                 }
@@ -796,7 +958,6 @@ pub fn action_description(action: &Action) -> String {
         Action::Logs(name) if name == "@gui" => ("GUI log", ""),
         Action::Logs(name) => ("Logs", name.as_str()),
         Action::Diagnostics(name) => ("Connectivity / Exit IP", name.as_str()),
-        Action::NetTool { name, .. } => ("Network tools", name.as_str()),
         Action::Runtime { name, .. } => ("Applying runtime change", name.as_str()),
         Action::PrepareElevation { name, .. } => {
             ("Enable TUN with administrator permission", name.as_str())

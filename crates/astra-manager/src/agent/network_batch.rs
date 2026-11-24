@@ -161,7 +161,7 @@ impl AgentService {
     }
 }
 struct Runner {
-    native: crate::manager::NativeClient,
+    native: crate::manager::InstanceSupervisor,
     scheduler: Arc<crate::network::Scheduler>,
     agent_id: String,
     instance: String,

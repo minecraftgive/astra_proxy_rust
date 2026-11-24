@@ -1,8 +1,9 @@
 //! A bounded dedicated SQLite executor. Filesystem/database waits never occupy a Tokio worker.
-use crate::store::{FinishOutcome, Store};
+use crate::store::{FinishOutcome, Store, StoredInstance};
 use anyhow::Result;
 use astra_management::v2::*;
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
@@ -226,6 +227,60 @@ impl Database {
         let name = name.to_owned();
         let path = path.to_owned();
         self.write(move |s| s.set_server_config(&name, &path)).await
+    }
+    pub async fn instances(&self) -> Result<Vec<StoredInstance>> {
+        self.call(|s| s.instances()).await
+    }
+    pub async fn instances_by_kind(
+        &self,
+        kind: astra_model::CoreKind,
+    ) -> Result<Vec<StoredInstance>> {
+        self.call(move |s| s.instances_by_kind(kind)).await
+    }
+    pub async fn instance(&self, name: &str) -> Result<StoredInstance> {
+        let name = name.to_owned();
+        self.call(move |s| s.instance(&name)).await
+    }
+    pub async fn add_instance(&self, instance: StoredInstance) -> Result<()> {
+        self.write(move |s| s.add_instance(instance)).await
+    }
+    pub async fn remove_instance(&self, name: &str) -> Result<()> {
+        let name = name.to_owned();
+        self.write(move |s| s.remove_instance(&name)).await
+    }
+    pub async fn set_instance_config(&self, name: &str, config: PathBuf) -> Result<()> {
+        let name = name.to_owned();
+        self.write(move |s| s.set_instance_config(&name, config))
+            .await
+    }
+    pub async fn set_instance_log_level(
+        &self,
+        name: &str,
+        level: astra_model::logging::LogLevel,
+    ) -> Result<()> {
+        let name = name.to_owned();
+        self.write(move |s| s.set_instance_log_level(&name, level))
+            .await
+    }
+    pub async fn start_bindings(&self) -> Result<BTreeMap<String, Vec<String>>> {
+        self.call(|s| s.start_bindings()).await
+    }
+    pub async fn set_start_bindings(
+        &self,
+        instance_name: &str,
+        targets: Vec<String>,
+    ) -> Result<()> {
+        let instance_name = instance_name.to_owned();
+        self.write(move |s| s.set_start_bindings(&instance_name, targets))
+            .await
+    }
+    pub async fn migrate_legacy_registry(
+        &self,
+        config_dir: PathBuf,
+        state_dir: PathBuf,
+    ) -> Result<bool> {
+        self.write(move |s| s.migrate_legacy_registry(config_dir, state_dir))
+            .await
     }
     pub async fn remember_agent(&self, agent: Agent) -> Result<()> {
         self.write(move |s| s.remember_agent(agent)).await

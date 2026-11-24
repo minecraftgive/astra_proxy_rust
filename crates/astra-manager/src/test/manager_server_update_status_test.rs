@@ -1,22 +1,5 @@
 use super::*;
-use crate::protocol::updates::{UpdateIntent, UpdateRequest, UpdateStatus};
-
-#[tokio::test]
-async fn a_subscriber_close_before_the_next_push_is_a_normal_disconnect() {
-    use tokio::io::AsyncReadExt;
-    let (client, mut server) = astra_platform::platform::stream_pair().await.unwrap();
-    drop(client);
-    // Observe the close first, then exercise a write that raced with it.
-    assert!(timeout(Duration::from_millis(500), server.read_u8())
-        .await
-        .unwrap()
-        .is_err());
-    assert!(
-        !send_subscription(&mut server, &Reply::text("next snapshot"))
-            .await
-            .unwrap()
-    );
-}
+use astra_management::updates::{UpdateInstance, UpdateIntent, UpdateRequest, UpdateStatus};
 
 #[tokio::test]
 async fn read_and_watch_update_status_do_not_enter_the_mutation_queue() {
@@ -25,75 +8,63 @@ async fn read_and_watch_update_status_do_not_enter_the_mutation_queue() {
     })
     .operation_id;
     let root = std::env::temp_dir().join(format!("astra-update-watch-{id}"));
-    let manager = Manager::load(root.join("state"), root.join("bundle")).unwrap();
+    let manager = Manager::load(root.join("state"), root.join("bundle"))
+        .await
+        .unwrap();
     let hub = Hub::new(&manager).unwrap();
     // Keep the receiver alive but deliberately never service it, as during a long update.
     let (sender, mut queued) = mpsc::channel(1);
     let (stopped, _stop) = mpsc::channel(1);
-    for action in [Action::UpdateStatus, Action::WatchUpdates] {
-        let watching = matches!(action, Action::WatchUpdates);
-        let (mut client, server) = astra_platform::platform::stream_pair().await.unwrap();
-        let task = tokio::spawn(serve(
-            server,
-            hub.clone(),
-            sender.clone(),
-            stopped.clone(),
-            Arc::new(Semaphore::new(1)),
-            Arc::new(Semaphore::new(1)),
-        ));
-        astra_ipc::send_management(
-            &mut client,
-            &Request {
-                version: astra_ipc::API_VERSION,
-                action,
-            },
-        )
-        .await
-        .unwrap();
-        let first: Reply = timeout(
-            Duration::from_millis(500),
-            astra_ipc::receive_management(&mut client),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            serde_json::from_str::<UpdateStatus>(&first.text)
-                .unwrap()
-                .schema_version,
-            1
-        );
-        if watching {
-            let mut changed = manager.cached_update_status();
-            changed.staged_release_id = Some("observed-during-work".into());
-            hub.publish_updates(changed);
-            timeout(Duration::from_millis(500), async {
-                loop {
-                    let next: Reply = astra_ipc::receive_management(&mut client).await.unwrap();
-                    let status: UpdateStatus = serde_json::from_str(&next.text).unwrap();
-                    if status.staged_release_id.as_deref() == Some("observed-during-work") {
-                        break;
-                    }
-                }
-            })
-            .await
-            .unwrap();
+    let supervisor = InstanceSupervisor {
+        hub: hub.clone(),
+        sender,
+        stopped,
+        diagnostics: Arc::new(Semaphore::new(1)),
+        probes: Default::default(),
+    };
+    let mut updates = hub.updates.subscribe();
+    let first = supervisor.update_status();
+    assert_eq!(first.schema_version, 1);
+    let initial = updates.borrow_and_update().clone();
+    assert_eq!(initial.schema_version, 1);
+    let mut changed = manager.cached_update_status();
+    changed.staged_release_id = Some("observed-during-work".into());
+    hub.publish_updates(changed);
+    timeout(Duration::from_millis(500), async {
+        loop {
+            updates.changed().await.unwrap();
+            let status = updates.borrow_and_update().clone();
+            if status.staged_release_id.as_deref() == Some("observed-during-work") {
+                break;
+            }
         }
-        drop(client);
-        timeout(Duration::from_secs(1), task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
+    })
+    .await
+    .unwrap();
     assert!(queued.try_recv().is_err());
     assert!(
         !manager.home.join("updates").exists(),
         "reads and watches must not open/recover release-store journals"
     );
+    drop(supervisor);
     drop(hub);
     drop(manager);
-    fs::remove_dir_all(root).unwrap();
+    let mut last_err = None;
+    for _ in 0..30 {
+        match fs::remove_dir_all(&root) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        panic!("failed to remove {}: {err}", root.display());
+    }
 }
 
 #[test]
@@ -103,7 +74,7 @@ fn gate_requires_observed_identity_and_idle_host() {
     status.capabilities.ordinary_user = true;
     status.instances.insert(
         "legacy".into(),
-        crate::protocol::updates::UpdateInstance {
+        UpdateInstance {
             reachable: true,
             status: Some(serde_json::json!({"active":1})),
             error: None,

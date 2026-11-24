@@ -80,6 +80,16 @@ fn missing_records_are_not_found_but_sql_failures_remain_internal() {
         store.task("absent").unwrap_err(),
         store.draft("absent").unwrap_err(),
         store.network_report("absent", None).unwrap_err(),
+        store.instance("absent").unwrap_err(),
+        store.remove_instance("absent").unwrap_err(),
+        store
+            .set_instance_config("absent", PathBuf::from("/tmp/x.toml"))
+            .unwrap_err(),
+        store
+            .set_instance_log_level("absent", LogLevel::Debug)
+            .unwrap_err(),
+        store.set_server_config("absent", Path::new("/tmp/s.toml")).unwrap_err(),
+        store.set_start_bindings("absent", vec![]).unwrap_err(),
     ] {
         assert!(matches!(crate::error::code(&error), ErrorCode::NotFound));
     }
@@ -210,4 +220,75 @@ fn completed_draft_retains_save_details_and_task_message() {
         serde_json::to_value(replayed).unwrap(),
         serde_json::to_value(draft).unwrap()
     );
+}
+
+#[test]
+fn instance_constraints_and_limits_preserve_typed_error_codes() {
+    let store = memory();
+    for bad_name in ["", "manager", "management", "server-1", "bad/name"] {
+        let error = store
+            .add_instance(StoredInstance {
+                name: bad_name.into(),
+                kind: CoreKind::Proxy,
+                config: PathBuf::from("/tmp/p.toml"),
+                log_level: LogLevel::Info,
+            })
+            .unwrap_err();
+        assert!(matches!(
+            crate::error::code(&error),
+            ErrorCode::InvalidRequest
+        ));
+    }
+
+    store
+        .add_instance(StoredInstance {
+            name: "EdgeProxy".into(),
+            kind: CoreKind::Proxy,
+            config: PathBuf::from("/tmp/edge.toml"),
+            log_level: LogLevel::Info,
+        })
+        .unwrap();
+    for error in [
+        store
+            .add_instance(StoredInstance {
+                name: "edgeproxy".into(),
+                kind: CoreKind::Rule,
+                config: PathBuf::from("/tmp/rule.toml"),
+                log_level: LogLevel::Info,
+            })
+            .unwrap_err(),
+        store
+            .add_server("EDGEPROXY", Path::new("/tmp/srv.toml"))
+            .unwrap_err(),
+    ] {
+        assert!(matches!(crate::error::code(&error), ErrorCode::Conflict));
+    }
+
+    // 63 more non-server instances succeed (64 total), 65th fails with InvalidRequest.
+    for idx in 1..64 {
+        store
+            .add_instance(StoredInstance {
+                name: format!("p-{idx}"),
+                kind: CoreKind::Proxy,
+                config: PathBuf::from(format!("/tmp/p-{idx}.toml")),
+                log_level: LogLevel::Info,
+            })
+            .unwrap();
+    }
+    let over_limit = store
+        .add_instance(StoredInstance {
+            name: "p-64".into(),
+            kind: CoreKind::Proxy,
+            config: PathBuf::from("/tmp/p-64.toml"),
+            log_level: LogLevel::Info,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        crate::error::code(&over_limit),
+        ErrorCode::InvalidRequest
+    ));
+    // Server instances are not blocked by the 64 non-server cap.
+    store
+        .add_server("srv-allowed", Path::new("/tmp/srv.toml"))
+        .unwrap();
 }

@@ -198,9 +198,9 @@ async fn scenario(manager: &mut Manager, root: &Path, bin: &Path) -> Result<()> 
         ),
     )?;
     manager
-        .action(Action::Add(Instance {
+        .execute(SupervisorCommand::Add(SupervisedInstance {
             name: "shared-rule".into(),
-            kind: Kind::Rule,
+            kind: CoreKind::Rule,
             config: rule_config,
         }))
         .await?;
@@ -220,16 +220,16 @@ async fn scenario(manager: &mut Manager, root: &Path, bin: &Path) -> Result<()> 
             ),
         )?;
         manager
-            .action(Action::Add(Instance {
+            .execute(SupervisorCommand::Add(SupervisedInstance {
                 name: name.into(),
-                kind: Kind::Proxy,
+                kind: CoreKind::Proxy,
                 config,
             }))
             .await?;
     }
     drop((reserve_one, reserve_two));
     for name in ["proxy-one", "proxy-two"] {
-        manager.action(Action::Start(name.into())).await?;
+        manager.execute(SupervisorCommand::Start(name.into())).await?;
     }
     let first = statuses(manager).await?;
     let mut original = vec![];
@@ -254,7 +254,7 @@ async fn scenario(manager: &mut Manager, root: &Path, bin: &Path) -> Result<()> 
     .as_u64()
     .context("missing reserved generation")?;
     let error = manager
-        .action(Action::UpdatePackage(package.clone()))
+        .update_package(package.clone())
         .await
         .err()
         .context("multi-instance preparation unexpectedly succeeded")?;
@@ -300,7 +300,7 @@ async fn scenario(manager: &mut Manager, root: &Path, bin: &Path) -> Result<()> 
     )
     .await?;
 
-    manager.action(Action::UpdatePackage(package)).await?;
+    manager.update_package(package).await?;
     anyhow::ensure!(
         manager.updates.rule_revisions.as_ref() == Some(&manager.source_rule_revisions().await?),
         "first activation did not capture the source Rule revision baseline"
@@ -349,7 +349,7 @@ async fn scenario(manager: &mut Manager, root: &Path, bin: &Path) -> Result<()> 
         );
     }
 
-    manager.action(Action::Rollback).await?;
+    manager.rollback_update().await?;
     let rollback = statuses(manager).await?;
     for (after, before) in rollback.iter().zip(&upgraded) {
         anyhow::ensure!(
@@ -379,7 +379,7 @@ async fn scenario(manager: &mut Manager, root: &Path, bin: &Path) -> Result<()> 
             "rollback new stream entered wrong generation"
         );
     }
-    manager.action(Action::UpdateStatus).await?;
+    manager.update_status().await?;
     anyhow::ensure!(
         manager.updates.rule_generations.len() == 2,
         "draining B still needs its rule generation"
@@ -414,7 +414,9 @@ async fn update_transaction_child() {
     let config = root.join("config");
     private_dir(&state).unwrap();
     private_dir(&config).unwrap();
-    let mut manager = Manager::load_with_config(state, config, bin.clone()).unwrap();
+    let mut manager = Manager::load_with_config(state, config, bin.clone())
+        .await
+        .unwrap();
     let result = AssertUnwindSafe(scenario(&mut manager, &root, &bin))
         .catch_unwind()
         .await;

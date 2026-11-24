@@ -11,8 +11,10 @@ impl Fixture {
         fs::create_dir_all(&path).unwrap();
         Self(path)
     }
-    fn manager(&self) -> Manager {
-        Manager::load(self.0.join("state"), self.0.join("bundle")).unwrap()
+    async fn manager(&self) -> Manager {
+        Manager::load(self.0.join("state"), self.0.join("bundle"))
+            .await
+            .unwrap()
     }
     fn package(&self) -> PathBuf {
         let directory = self.0.join("package");
@@ -54,9 +56,6 @@ impl Drop for Fixture {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-fn decoded(reply: Reply) -> UpdateStatus {
-    serde_json::from_str(&reply.text).unwrap()
-}
 fn record(request: UpdateRequest, before: PathBuf, target: PathBuf) -> UpdateOperation {
     UpdateOperation {
         request,
@@ -76,16 +75,16 @@ fn record(request: UpdateRequest, before: PathBuf, target: PathBuf) -> UpdateOpe
 #[tokio::test]
 async fn stage_is_idempotent_even_after_source_disappears_and_does_not_select_it() {
     let fixture = Fixture::new();
-    let mut manager = fixture.manager();
+    let mut manager = fixture.manager().await;
     let package = fixture.package();
     let request = UpdateRequest::new(UpdateIntent::Stage {
         package: package.clone(),
     });
-    let first = decoded(manager.update_transaction(request.clone()).await.unwrap());
+    let first = manager.update_transaction(request.clone()).await.unwrap();
     assert_eq!(first.operation.unwrap().phase, UpdatePhase::Staged);
     assert!(first.next_launch.is_none());
     fs::remove_dir_all(&package).unwrap();
-    let repeated = decoded(manager.update_transaction(request.clone()).await.unwrap());
+    let repeated = manager.update_transaction(request.clone()).await.unwrap();
     assert_eq!(repeated.operation.unwrap().phase, UpdatePhase::Staged);
     assert!(!manager.home.join("updates/current.json").exists());
     let conflict = UpdateRequest {
@@ -104,7 +103,7 @@ async fn stage_is_idempotent_even_after_source_disappears_and_does_not_select_it
 #[tokio::test]
 async fn persistence_failure_recovers_only_remaining_steps_with_fixed_rollback_target() {
     let fixture = Fixture::new();
-    let mut manager = fixture.manager();
+    let mut manager = fixture.manager().await;
     let original = manager.bin.clone();
     let target = fixture.0.join("previous-bundle");
     let request = UpdateRequest::new(UpdateIntent::Rollback {
@@ -120,25 +119,25 @@ async fn persistence_failure_recovers_only_remaining_steps_with_fixed_rollback_t
     fs::create_dir(&obstruction).unwrap();
     let result = manager.complete_committed_update().await;
     assert!(result.is_err());
-    let partial = decoded(manager.finish_update_attempt(result).unwrap());
+    let partial = manager.finish_update_attempt(result).unwrap();
     assert!(partial.operation.as_ref().unwrap().runtime_committed);
     assert_eq!(partial.operation.unwrap().phase, UpdatePhase::NeedsRecovery);
     fs::remove_dir(&obstruction).unwrap();
-    let restored = decoded(manager.recover_update(&request.operation_id).await.unwrap());
+    let restored = manager.recover_update(&request.operation_id).await.unwrap();
     let operation = restored.operation.unwrap();
     assert_eq!(operation.phase, UpdatePhase::Complete);
     assert!(operation.next_launch_saved && operation.pending_record_saved);
     assert_eq!(manager.bin, target);
     assert_eq!(manager.updates.previous_bin, Some(original)); // No second rollback/activation occurred.
-    let repeated = decoded(manager.update_transaction(request).await.unwrap());
+    let repeated = manager.update_transaction(request).await.unwrap();
     assert_eq!(repeated.operation.unwrap().target_directory, Some(target));
 }
 #[tokio::test]
 async fn status_is_read_only_and_restart_exposes_unfinished_operation() {
     let fixture = Fixture::new();
-    let mut manager = fixture.manager();
+    let mut manager = fixture.manager().await;
     assert!(!manager.home.join("updates").exists());
-    decoded(manager.update_status().await.unwrap());
+    manager.update_status().await.unwrap();
     assert!(
         !manager.home.join("updates").exists(),
         "status must not create release-store locks or recover journals"
@@ -168,7 +167,7 @@ async fn failed_resume_recovery_does_not_reactivate_or_reverse_a_committed_rollb
         Arc,
     };
     let fixture = Fixture::new();
-    let mut manager = fixture.manager();
+    let mut manager = fixture.manager().await;
     let endpoint = fixture.0.join("fake-host.sock");
     let listener = UnixListener::bind(&endpoint).unwrap();
     let resume_count = Arc::new(AtomicUsize::new(0));
@@ -210,7 +209,7 @@ async fn failed_resume_recovery_does_not_reactivate_or_reverse_a_committed_rollb
     operation.phase = UpdatePhase::Uncertain;
     operation
         .participants
-        .push(crate::protocol::updates::UpdateParticipant {
+        .push(astra_management::updates::UpdateParticipant {
             endpoint,
             host_boot_id: "stable-host".into(),
             previous_generation: 1,
@@ -219,11 +218,11 @@ async fn failed_resume_recovery_does_not_reactivate_or_reverse_a_committed_rollb
         });
     manager.updates.status.operation = Some(operation);
     manager.persist_update_operation().unwrap();
-    let first = decoded(manager.recover_update(&request.operation_id).await.unwrap());
+    let first = manager.recover_update(&request.operation_id).await.unwrap();
     assert!(first.operation.as_ref().unwrap().runtime_committed);
     assert_eq!(first.operation.unwrap().phase, UpdatePhase::NeedsRecovery);
     assert_eq!(mutation_count.load(Ordering::SeqCst), 0);
-    let second = decoded(manager.recover_update(&request.operation_id).await.unwrap());
+    let second = manager.recover_update(&request.operation_id).await.unwrap();
     assert_eq!(second.operation.unwrap().phase, UpdatePhase::Complete);
     assert_eq!(manager.bin, target);
     manager.recover_update(&request.operation_id).await.unwrap();
@@ -236,7 +235,7 @@ async fn failed_resume_recovery_does_not_reactivate_or_reverse_a_committed_rollb
 #[tokio::test]
 async fn operation_can_be_queried_by_identity_after_another_window_completes_an_update() {
     let fixture = Fixture::new();
-    let mut manager = fixture.manager();
+    let mut manager = fixture.manager().await;
     let package = fixture.package();
     let first = UpdateRequest::new(UpdateIntent::Stage {
         package: package.clone(),
@@ -244,14 +243,12 @@ async fn operation_can_be_queried_by_identity_after_another_window_completes_an_
     manager.update_transaction(first.clone()).await.unwrap();
     let next = UpdateRequest::new(UpdateIntent::Stage { package });
     manager.update_transaction(next.clone()).await.unwrap();
-    let queried = decoded(
-        Manager::lookup_update_operation(
-            &manager.home,
-            manager.cached_update_status(),
-            &first.operation_id,
-        )
-        .unwrap(),
-    );
+    let queried = Manager::lookup_update_operation(
+        &manager.home,
+        manager.cached_update_status(),
+        &first.operation_id,
+    )
+    .unwrap();
     assert_eq!(queried.operation.unwrap().request, first);
     assert_eq!(manager.updates.status.operation.unwrap().request, next);
 }

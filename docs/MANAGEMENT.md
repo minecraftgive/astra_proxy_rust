@@ -96,16 +96,16 @@ Agent 配置保留 `upstream.enabled = false` 即为本地管理模式，不建�
 
 ## 数据、断线与修改语义
 
-源配置、草稿、资源缓存和更新包保存在执行操作的 Agent。Controller 保存节点身份、最近快照和路由任务索引；浏览器通过选定 Agent 的逻辑实例 ID 请求数据。离线节点不会接收排队的写操作，旧快照必须按离线/过期状态理解。
+源配置、草稿、资源缓存和更新包均由本地 Agent 的 `management.sqlite`（v3，统一保存 Proxy / Rule / Server 实例、启动绑定、`log_level` 与 `identities`）及工作目录管理。TUI (`astra-tui`) 与 GUI (`astra-gui`) 通过 `astra-client` 直连 `astra_management::v2` 本地管理 IPC，不再经过旧版 `wire::Action`/`CallPlan` 转译层。
 
 修改操作携带 operation_id。Agent 持久记录请求指纹及结果：相同 ID 和相同输入返回既有结果，相同 ID 配不同输入产生冲突。连接中断时不会自动重放修改；无法确定结果会标记 outcome_unknown。恢复连接后先查询原 operation_id，再检查实际运行状态，不能把网络错误当成操作未执行。Agent 重启前未记录结果的操作同样保留未知结果状态。
 
-草稿使用 revision 检查并发编辑，保存还检查来源版本。TUI 和 Web 通过 astra-app 共享 schema、字段/集合编辑及引用重命名规则；TUI 的导入与文档历史也使用该库，Web 在当前浏览器编辑会话维护撤销重做。编辑过程尽量保留 TOML 注释、格式和未知字段。校验分为 TOML 解析、model 纯结构/引用校验、目标 Core 的文件/资源/平台准备。Server 候选经 `--check-stdin PATH` 校验，以原配置路径解析相对证书，校验不改写源文件。
+草稿使用 revision 检查并发编辑，保存还检查来源版本。TUI 与 GUI 通过 `astra-editor` / `astra-app` 共享 schema、字段/集合编辑及引用重命名规则；编辑过程尽量保留 TOML 注释、格式和未知字段。校验分为 TOML 解析、model 纯结构/引用校验、目标 Core 的文件/资源/平台准备。Server 候选经 `--check-stdin PATH` 校验，以原配置路径解析相对证书，校验不改写源文件。
 
 ## 更新与旧状态
 
-客户端在线 worker 切换仍受实验门控，见 [更新边界](SEAMLESS_UPDATES.md)。Server Core 的正常重载规则与客户端 worker 升级不同；Controller、Agent 管理进程、Web 的程序更新也不能表述为所有连接无缝迁移。更新包完整性校验不等于发布者签名认证。
+客户端在线 worker 切换仍受实验门控，见 [更新边界](SEAMLESS_UPDATES.md)。Server Core 的正常重载规则与客户端 worker 升级不同；更新包完整性校验不等于发布者签名认证。
 
-从旧版切换前，先正常停止旧管理服务并备份状态目录、配置目录、更新版本目录及各处私有凭据。已有保存操作的 `backups/` 只保留对应配置的旧内容，不是完整系统备份。旧 instances.toml 会复制到分离的配置目录，旧原文件保留不变，已有目标注册文件优先；已有配置引用保留，程序不会移动源文件或自动替换外部资源路径。无效注册项、未知状态字段、损坏草稿或未来数据库版本会报错并保留原数据，不会重置为空配置。旧注册表中的 Server 项目以及 manager、management、server-* 保留名称需要人工迁移，程序不自动改名或改写源配置。新管理数据库与旧部署配置格式不保证旧程序可读；回退前恢复匹配的备份与旧二进制，不让新旧管理进程同时占用同一目录。
+从旧版切换前，先正常停止旧管理服务并备份状态目录、配置目录、更新版本目录及各处私有凭据。已有保存操作的 `backups/` 只保留对应配置的旧内容，不是完整系统备份。首次启动新管理服务时，会自动且幂等地将旧 `instances.toml` + `runtime.json`（连同既有 `servers` 表）一次性迁移至 `management.sqlite`（保留原旧文件不变；无效/未知字段、损坏草稿或未来数据库版本会 fail-closed 报错并保留原数据，不会重置为空配置）。回退前恢复匹配的备份与旧二进制，不让新旧管理进程同时占用同一目录。
 
 本轮完成 Windows 本机构建、单元和本机集成测试，以及 WSL/CachyOS 的全 workspace 编译检查和 112 项基础/管理库测试，详见 [Linux 验证记录](LINUX_REFACTOR_VERIFICATION.md)。Linux 的完整程序升级、服务部署、证书安装和真实系统接管仍须在目标主机验收；macOS 本轮没有实际执行。既有协议性能或旧版本验证报告不代表新分布式管理拓扑已完成生产验收。

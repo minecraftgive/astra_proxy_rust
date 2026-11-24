@@ -490,19 +490,18 @@ impl Ui {
 }
 
 #[cfg(test)]
-use astra_client::feeds::feed_signature;
+use astra_client::feeds::update_status_signature;
 #[cfg(test)]
-struct Feed(astra_client::feeds::Feed);
+struct Feed(astra_client::feeds::Feed<RowsSnapshot>);
 #[cfg(test)]
 impl Feed {
-    fn start(socket: PathBuf, action: Action) -> Self {
-        Self(astra_client::feeds::Feed::start(
+    fn instances(socket: PathBuf) -> Self {
+        Self(astra_client::feeds::Feed::instances(
             socket,
-            action,
             astra_client::waker::Waker::new(super::wake),
         ))
     }
-    fn take(&mut self) -> Option<Result<Reply, String>> {
+    fn take(&mut self) -> Option<Result<RowsSnapshot, String>> {
         self.0.take()
     }
 }

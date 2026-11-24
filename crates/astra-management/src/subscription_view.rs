@@ -1,4 +1,4 @@
-use crate::SubscriptionNodes;
+use crate::v2::SubscriptionNodes;
 use anyhow::{ensure, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},

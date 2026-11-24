@@ -147,7 +147,7 @@ impl Manager {
         self.recover_rule_generations().await?;
         Ok(())
     }
-    async fn recover_process(&mut self, instance: &Instance) -> Result<()> {
+    async fn recover_process(&mut self, instance: &SupervisedInstance) -> Result<()> {
         let path = self.process_record(&instance.name);
         let bytes = match astra_platform::storage::read_bounded(&path, 64 * 1024) {
             Ok(bytes) => bytes,

@@ -1,5 +1,7 @@
 //! Typed management v2. All counters and revisions crossing JSON are decimal strings.
 use crate::update_json;
+pub use crate::updates;
+pub use astra_model::{logging::LogLevel, CoreKind, SubscriptionNodes};
 pub use astra_platform::program_info::ProgramInfo;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -152,6 +154,24 @@ pub enum InstanceKind {
     Rule,
     Server,
 }
+impl From<CoreKind> for InstanceKind {
+    fn from(kind: CoreKind) -> Self {
+        match kind {
+            CoreKind::Proxy => Self::Proxy,
+            CoreKind::Rule => Self::Rule,
+            CoreKind::Server => Self::Server,
+        }
+    }
+}
+impl From<InstanceKind> for CoreKind {
+    fn from(kind: InstanceKind) -> Self {
+        match kind {
+            InstanceKind::Proxy => Self::Proxy,
+            InstanceKind::Rule => Self::Rule,
+            InstanceKind::Server => Self::Server,
+        }
+    }
+}
 #[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -224,7 +244,7 @@ pub enum Command {
             feature = "bindings",
             ts(type = r#""error" | "warn" | "info" | "debug" | "trace" | "route""#)
         )]
-        level: crate::LogLevel,
+        level: LogLevel,
     },
     BindStart {
         instance: String,
@@ -513,7 +533,7 @@ pub enum ResponseBody {
     NodeTags(Vec<String>),
     SubscriptionNodes(
         #[cfg_attr(feature = "bindings", ts(type = "Record<string, unknown>"))]
-        std::collections::BTreeMap<String, crate::SubscriptionNodes>,
+        std::collections::BTreeMap<String, SubscriptionNodes>,
     ),
     DiagnosticTargets(serde_json::Value),
     Diagnostics(serde_json::Value),
@@ -531,11 +551,11 @@ pub enum ResponseBody {
             feature = "bindings",
             ts(type = r#""error" | "warn" | "info" | "debug" | "trace" | "route""#)
         )]
-        crate::LogLevel,
+        LogLevel,
     ),
     StoragePaths(
         #[cfg_attr(feature = "bindings", ts(type = "{ config: string; state: string }"))]
-        crate::StoragePaths,
+        StoragePaths,
     ),
     Draft(Draft),
     Artifact(Artifact),
@@ -697,7 +717,37 @@ pub struct Instance {
     pub changed: bool,
     #[serde(default)]
     #[cfg_attr(feature = "bindings", ts(type = "unknown"))]
-    pub details: Option<crate::InstanceDetails>,
+    pub details: Option<InstanceDetails>,
+}
+/// Optional JSON data in List replies keeps the existing bincode row layout
+/// compatible with older frontends and managers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InstanceDetails {
+    /// Explicit opt-in from this instance's top-level TOML configuration.
+    pub auto_start: bool,
+    pub network_recovery: Option<astra_model::recovery::Notice>,
+    pub server_status: Option<ServerSnapshot>,
+    pub modes: Vec<String>,
+    pub listeners: Vec<String>,
+    pub bindings: Vec<String>,
+    pub outbounds: Vec<String>,
+    pub outbound_count: usize,
+    pub rules: usize,
+    pub log_level: LogLevel,
+    pub config_unavailable: bool,
+    pub diagnostics_supported: bool,
+    pub node_tags_supported: bool,
+    pub explanation_supported: bool,
+    pub subscription_nodes_supported: bool,
+    pub runtime_supported: bool,
+    /// Enabling TUN needs the sudo hand-off on this platform and account.
+    pub elevation_supported: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoragePaths {
+    pub config: PathBuf,
+    pub state: PathBuf,
 }
 #[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]

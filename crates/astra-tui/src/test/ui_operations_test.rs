@@ -145,8 +145,8 @@ async fn server_logs_read_chunks_without_requesting_capture_control() {
         server.await.unwrap();
         loop {
             assert!(viewer.poll().is_none());
-            if let Some(cursor) = viewer.cursor {
-                assert_eq!(cursor.offset, 20);
+            if let Some(ref cursor) = viewer.cursor {
+                assert_eq!(cursor.offset, "20");
                 assert!(viewer
                     .source
                     .ends_with("logs/server-edge/20260101T000000.000Z.log"));

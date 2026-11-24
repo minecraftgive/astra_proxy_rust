@@ -1,8 +1,8 @@
-//! A serialized mutation actor with independent read, push and log connections.
+//! A serialized mutation actor with fast non-blocking reads and background status polling.
 use super::*;
 mod group_diagnostic;
 use astra_ipc::progress;
-use astra_ipc::session::Event;
+use astra_management::updates::{UpdateInstance, UpdateStatus};
 use futures_util::{stream, StreamExt};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -21,14 +21,14 @@ impl Drop for AbortTasks {
 
 #[derive(Clone)]
 struct Route {
-    instance: Instance,
+    instance: SupervisedInstance,
     pid: Option<u32>,
     socket: PathBuf,
 }
 #[derive(Clone)]
 struct Base {
     generation: u64,
-    reply: Reply,
+    rows: Vec<SupervisedRow>,
     routes: HashMap<String, Route>,
     registry: Registry,
     levels: HashMap<String, LogLevel>,
@@ -39,9 +39,10 @@ pub(super) struct Hub {
     home: PathBuf,
     config: PathBuf,
     bin: PathBuf,
+    store: crate::database::Database,
     base: watch::Sender<Base>,
-    list: watch::Sender<Reply>,
-    updates: watch::Sender<crate::protocol::updates::UpdateStatus>,
+    list: watch::Sender<Vec<SupervisedRow>>,
+    updates: watch::Sender<UpdateStatus>,
     generation: AtomicU64,
     log: Arc<crate::tui_log::Log>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -58,7 +59,7 @@ impl Hub {
     fn new(manager: &Manager) -> Result<Arc<Self>> {
         let initial = Base {
             generation: 0,
-            reply: Reply::text(""),
+            rows: Vec::new(),
             routes: HashMap::new(),
             registry: Registry::default(),
             levels: HashMap::new(),
@@ -69,8 +70,9 @@ impl Hub {
             home: manager.home.clone(),
             config: manager.config_home.clone(),
             bin: manager.bin.clone(),
+            store: manager.store.clone(),
             base: watch::channel(initial).0,
-            list: watch::channel(Reply::text("")).0,
+            list: watch::channel(Vec::new()).0,
             updates: watch::channel(manager.cached_update_status()).0,
             generation: AtomicU64::new(0),
             log: Arc::new(crate::tui_log::Log::session(&manager.home, "tui")?),
@@ -101,8 +103,7 @@ impl Hub {
     }
     pub(super) fn publish(&self, manager: &Manager) {
         let previous = self.list.borrow().clone();
-        let mut reply = Reply::text("");
-        let mut details = HashMap::new();
+        let mut rows = Vec::with_capacity(manager.registry.instances.len());
         let mut routes = HashMap::new();
         for instance in &manager.registry.instances {
             let run = manager.running.get(&instance.name);
@@ -115,8 +116,7 @@ impl Hub {
                     socket: manager.socket(&instance.name),
                 },
             );
-            details.insert(instance.name.clone(), manager.details(instance));
-            reply.rows.push(Row {
+            rows.push(SupervisedRow {
                 instance: instance.clone(),
                 pid,
                 state: if pid.is_some() {
@@ -126,10 +126,9 @@ impl Hub {
                         .exits
                         .get(&instance.name)
                         .cloned()
-                        .unwrap_or("Stopped".into())
+                        .unwrap_or_else(|| "Stopped".into())
                 },
                 uptime: previous
-                    .rows
                     .iter()
                     .find(|r| r.instance.name == instance.name && r.pid == pid)
                     .map_or(0, |r| r.uptime),
@@ -137,26 +136,26 @@ impl Hub {
                     read_config(&instance.config).is_ok_and(|s| s != r.config)
                         || instance.config != r.config_path
                 }),
+                details: manager.details(instance),
             });
         }
-        reply.text = serde_json::to_string(&details).unwrap_or_default();
         self.base.send_replace(Base {
             generation: self.generation.fetch_add(1, Ordering::Relaxed) + 1,
-            reply: reply.clone(),
+            rows: rows.clone(),
             routes,
             registry: manager.registry.clone(),
             levels: manager.runtime.log_levels.clone(),
         });
-        self.list.send_replace(reply);
+        self.list.send_replace(rows);
         self.publish_updates(manager.cached_update_status());
     }
-    pub(super) fn publish_updates(&self, mut status: crate::protocol::updates::UpdateStatus) {
+    pub(super) fn publish_updates(&self, mut status: UpdateStatus) {
         // Runtime observations are published independently of the mutation actor.
         let routes = self.base.borrow().routes.clone();
         self.updates.send_modify(|current| {
             status.instances = routes
                 .iter()
-                .filter(|(_, route)| route.instance.kind == Kind::Proxy && route.pid.is_some())
+                .filter(|(_, route)| route.instance.kind == CoreKind::Proxy && route.pid.is_some())
                 .map(|(name, route)| {
                     (
                         name.clone(),
@@ -165,7 +164,7 @@ impl Hub {
                             .get(name)
                             .filter(|instance| instance.pid == route.pid)
                             .cloned()
-                            .unwrap_or_else(|| crate::protocol::updates::UpdateInstance {
+                            .unwrap_or_else(|| UpdateInstance {
                                 pid: route.pid,
                                 error: Some("Waiting for network host status".into()),
                                 ..Default::default()
@@ -178,7 +177,7 @@ impl Hub {
             *current = status.clone();
         });
     }
-    pub(super) fn update_status_snapshot(&self) -> crate::protocol::updates::UpdateStatus {
+    pub(super) fn update_status_snapshot(&self) -> UpdateStatus {
         self.updates.borrow().clone()
     }
     fn reader(&self) -> Manager {
@@ -189,6 +188,7 @@ impl Hub {
             home: self.home.clone(),
             config_home: self.config.clone(),
             bin: self.bin.clone(),
+            store: self.store.clone(),
             registry: base.registry.clone(),
             runtime: RuntimeState {
                 log_levels: base.levels.clone(),
@@ -264,13 +264,13 @@ impl Hub {
     fn plan(&self, name: &str) -> Result<DiagnosticPlan> {
         let route = self.route(name)?;
         anyhow::ensure!(
-            route.instance.kind == Kind::Proxy,
+            route.instance.kind == CoreKind::Proxy,
             "Select a proxy instance for diagnostics"
         );
         Ok(DiagnosticPlan {
             runtime_dir: self.runtime_dir.clone(),
             log_path: astra_platform::log_sessions::latest_or_new(&self.home, name)?,
-            executable: self.bin.join(Kind::Proxy.binary()),
+            executable: self.bin.join(CoreKind::Proxy.binary()),
             config_path: route.instance.config.clone(),
             text: if route.pid.is_some() {
                 String::new()
@@ -282,17 +282,17 @@ impl Hub {
         })
     }
 }
+
 struct Work {
-    action: Action,
+    command: SupervisorCommand,
     // Internal dispatch policy, never accepted from the wire. Execute clients
     // can use a registered privilege service but cannot request UAC.
     allow_runtime_uac: bool,
-    reply: oneshot::Sender<Result<Reply>>,
+    reply: oneshot::Sender<Result<SupervisorResult>>,
     progress: progress::Sender,
-    save: Option<oneshot::Sender<Result<astra_management::v2::SaveOutcome>>>,
 }
 
-fn apply_instance_gate(status: &mut crate::protocol::updates::UpdateStatus) {
+fn apply_instance_gate(status: &mut UpdateStatus) {
     let capabilities = &mut status.capabilities;
     let reason = if !capabilities.experimental_enabled {
         Some("Online activation is disabled in this host session")
@@ -336,14 +336,15 @@ fn apply_instance_gate(status: &mut crate::protocol::updates::UpdateStatus) {
 }
 
 #[derive(Clone)]
-pub(crate) struct NativeClient {
+pub(crate) struct InstanceSupervisor {
     hub: Arc<Hub>,
     sender: mpsc::Sender<Work>,
     stopped: mpsc::Sender<()>,
     diagnostics: Arc<Semaphore>,
     probes: super::probes::Probes,
 }
-impl NativeClient {
+
+impl InstanceSupervisor {
     pub(crate) fn attach_network_scheduler(
         &self,
         scheduler: Arc<crate::network::Scheduler>,
@@ -389,37 +390,74 @@ impl NativeClient {
             .await
             .context("Exit probe owner failed")?
     }
+
     pub(crate) async fn save(
         &self,
         name: String,
         original: String,
         text: String,
-    ) -> Result<astra_management::v2::SaveOutcome> {
-        let (sender, mut receiver) = oneshot::channel();
-        let (reply, _) = oneshot::channel();
+    ) -> Result<SaveOutcome> {
+        let (reply, mut receiver) = oneshot::channel();
         let (progress, mut updates) = watch::channel(None);
         self.sender
             .send(Work {
-                action: Action::Save {
+                command: SupervisorCommand::Save {
                     name,
                     original,
                     text,
                 },
+                allow_runtime_uac: true,
                 reply,
                 progress,
-                save: Some(sender),
-                allow_runtime_uac: true,
             })
             .await
             .context("Native actor stopped")?;
-        loop {
-            tokio::select! {result=&mut receiver=>return result.map_err(|error| crate::error::classified(astra_management::v2::ErrorCode::OutcomeUnknown, anyhow::Error::new(error).context("Save outcome unknown; native actor stopped")))?,changed=updates.changed()=>{if changed.is_err(){return receiver.await.map_err(|error| crate::error::classified(astra_management::v2::ErrorCode::OutcomeUnknown, anyhow::Error::new(error).context("Save outcome unknown; native actor stopped")))?;}let update=updates.borrow_and_update().clone();if let Some(update)=update{progress::report(update.phase,update.detail);}}}
+        let result = loop {
+            tokio::select! {
+                result = &mut receiver => break result.map_err(|error| crate::error::classified(astra_management::v2::ErrorCode::OutcomeUnknown, anyhow::Error::new(error).context("Save outcome unknown; native actor stopped")))?,
+                changed = updates.changed() => {
+                    if changed.is_err() {
+                        break receiver.await.map_err(|error| crate::error::classified(astra_management::v2::ErrorCode::OutcomeUnknown, anyhow::Error::new(error).context("Save outcome unknown; native actor stopped")))?;
+                    }
+                    let update = updates.borrow_and_update().clone();
+                    if let Some(update) = update {
+                        progress::report(update.phase, update.detail);
+                    }
+                }
+            }
+        }?;
+        match result {
+            SupervisorResult::Save(outcome) => Ok(outcome),
+            _ => Err(anyhow::anyhow!("Unexpected supervisor save response")),
         }
     }
+
+    pub(crate) async fn list(&self) -> Result<Vec<SupervisedRow>> {
+        // Runtime observations can use the pushed snapshot, but startup
+        // opt-in must reflect the saved file at this explicit refresh.
+        // Keep filesystem reads independent of the mutation actor and
+        // off the async worker, including while a long action is running.
+        let rows = self.hub.list.borrow().clone();
+        tokio::task::spawn_blocking(move || refresh_startup_details(rows))
+            .await
+            .unwrap_or_else(|error| Err(error.into()))
+    }
+
+    pub(crate) async fn monitor(&self, name: &str) -> Result<MonitorSnapshot> {
+        let route = self.hub.route(name)?;
+        let snapshot =
+            crate::monitor::core(name, route.instance.kind, route.pid, &route.socket).await?;
+        anyhow::ensure!(
+            self.hub.route(name)?.pid == route.pid,
+            "Core PID changed during monitor sample"
+        );
+        Ok(snapshot)
+    }
+
     pub(crate) async fn runtime_sample(&self, name: &str) -> Result<serde_json::Value> {
         let route = self.hub.route(name)?;
         anyhow::ensure!(
-            route.instance.kind == Kind::Proxy && route.pid.is_some(),
+            route.instance.kind == CoreKind::Proxy && route.pid.is_some(),
             "Select a running proxy"
         );
         let endpoint = astra_management::host_control::endpoint(&route.socket);
@@ -447,7 +485,7 @@ impl NativeClient {
                         caps.iter()
                             .any(|v| v.as_str() == Some("runtime_telemetry_v1"))
                     });
-                anyhow::ensure!(!enhanced,"Host telemetry is temporarily unavailable; refresh before changing runtime state");
+                anyhow::ensure!(!enhanced, "Host telemetry is temporarily unavailable; refresh before changing runtime state");
                 match control::runtime_telemetry(&route.socket).await? {
                     Some(value) => value,
                     None => serde_json::to_value(
@@ -464,95 +502,285 @@ impl NativeClient {
         );
         Ok(value)
     }
-    pub(crate) async fn call(&self, action: Action) -> Result<Reply> {
-        self.call_with_runtime_policy(action, true).await
+
+    pub(crate) async fn runtime_command(
+        &self,
+        name: String,
+        command: astra_model::runtime::Command,
+        expected_pid: Option<u32>,
+    ) -> Result<astra_model::runtime::Snapshot> {
+        match self
+            .execute_with_runtime_policy(
+                SupervisorCommand::Runtime {
+                    name,
+                    command,
+                    expected_pid,
+                },
+                true,
+            )
+            .await?
+        {
+            SupervisorResult::Runtime(snapshot) => Ok(snapshot),
+            _ => Err(anyhow::anyhow!("Unexpected supervisor runtime response")),
+        }
     }
+
     pub(crate) async fn enable_tun_without_uac(
         &self,
         name: String,
         expected_pid: Option<u32>,
-    ) -> Result<Reply> {
-        self.call_with_runtime_policy(
-            Action::Runtime {
-                name,
-                command: astra_model::runtime::Command::Tun(true),
-                expected_pid,
-            },
-            false,
-        )
-        .await
-    }
-    async fn call_with_runtime_policy(
-        &self,
-        action: Action,
-        allow_runtime_uac: bool,
-    ) -> Result<Reply> {
-        let shutdown = matches!(action, Action::Shutdown);
-        let immediate = if allow_runtime_uac {
-            fast(&self.hub, &action).await
-        } else {
-            // Keep the no-UAC decision on the serialized mutation actor.
-            None
-        };
-        let result = if let Some(result) = immediate {
-            result
-        } else if matches!(
-            &action,
-            Action::Diagnostics(_)
-                | Action::DiagnosticTargets(_)
-                | Action::DiagnosticsSelected { .. }
-        ) || matches!(&action,Action::UpdateSubscriptions(name)if self.hub.route(name).is_ok_and(|r|r.pid.is_none()))
+    ) -> Result<astra_model::runtime::Snapshot> {
+        match self
+            .execute_with_runtime_policy(
+                SupervisorCommand::Runtime {
+                    name,
+                    command: astra_model::runtime::Command::Tun(true),
+                    expected_pid,
+                },
+                false,
+            )
+            .await?
         {
+            SupervisorResult::Runtime(snapshot) => Ok(snapshot),
+            _ => Err(anyhow::anyhow!("Unexpected supervisor runtime response")),
+        }
+    }
+
+    pub(crate) async fn node_tags(&self, name: &str) -> Result<Vec<String>> {
+        let reader = self.hub.reader();
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let tags = reader.node_tags(&name)?;
+            let json_len = serde_json::to_string(&tags)?.len();
+            anyhow::ensure!(
+                json_len < 900 * 1024,
+                "Node suggestions exceed response limit"
+            );
+            Ok(tags)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.into()))
+    }
+
+    pub(crate) async fn subscription_nodes(
+        &self,
+        name: &str,
+    ) -> Result<std::collections::BTreeMap<String, astra_management::v2::SubscriptionNodes>> {
+        let reader = self.hub.reader();
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let instance = reader.instance(&name)?;
+            anyhow::ensure!(instance.kind == CoreKind::Proxy, "Select a proxy instance");
+            crate::subscription_view::read_in(&reader.runtime_dir, &instance.config)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.into()))
+    }
+
+    pub(crate) async fn log_level(&self, name: &str) -> Result<LogLevel> {
+        if crate::tui_log::source_name(name).is_some() {
+            Ok(LogLevel::Info)
+        } else {
+            self.hub.route(name).map(|_| {
+                self.hub
+                    .base
+                    .borrow()
+                    .levels
+                    .get(name)
+                    .copied()
+                    .unwrap_or_default()
+            })
+        }
+    }
+
+    pub(crate) async fn logs(&self, name: &str) -> Result<String> {
+        let reader = self.hub.reader();
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || reader.read_logs(&name))
+            .await
+            .unwrap_or_else(|e| Err(e.into()))
+    }
+
+    pub(crate) fn update_status(&self) -> UpdateStatus {
+        self.hub.updates.borrow().clone()
+    }
+
+    pub(crate) async fn update_operation_status(
+        &self,
+        operation_id: &str,
+    ) -> Result<UpdateStatus> {
+        let home = self.hub.home.clone();
+        let status = self.hub.updates.borrow().clone();
+        let id = operation_id.to_owned();
+        tokio::task::spawn_blocking(move || Manager::lookup_update_operation(&home, status, &id))
+            .await
+            .unwrap_or_else(|error| Err(error.into()))
+    }
+
+    pub(crate) async fn wait_elevation(
+        &self,
+        name: &str,
+        ticket: &str,
+    ) -> Result<astra_model::runtime::Snapshot> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut updates = self.hub.wait_elevation(name, ticket)?;
+            let outcome = timeout(Duration::from_secs(150), async {
+                loop {
+                    if let Some(outcome) = updates.borrow().clone() {
+                        return outcome;
+                    }
+                    if updates.changed().await.is_err() {
+                        return super::elevation::Outcome::Failed(
+                            "Elevation request was replaced".into(),
+                        );
+                    }
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("Timed out waiting for the elevated core"))?;
+            outcome.into_result()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (name, ticket);
+            Err(anyhow::anyhow!("TUN elevation is supported on Linux only"))
+        }
+    }
+
+    pub(crate) async fn diagnostic_targets(&self, name: &str) -> Result<Vec<String>> {
+        let _permit = self
+            .diagnostics
+            .try_acquire()
+            .context("Diagnostics are busy; retry shortly")?;
+        let plan = self.hub.plan(name)?;
+        self.hub
+            .spawn_legacy(async move { plan.run_targets().await })
+            .await
+            .context("Legacy diagnostic owner failed")?
+    }
+
+    pub(crate) async fn diagnostics_all(
+        &self,
+        name: &str,
+    ) -> Result<astra_model::diagnostics::Report> {
+        let _permit = self
+            .diagnostics
+            .try_acquire()
+            .context("Diagnostics are busy; retry shortly")?;
+        let plan = self.hub.plan(name)?;
+        self.hub
+            .spawn_legacy(async move { plan.run_diagnostics(None).await })
+            .await
+            .context("Legacy diagnostic owner failed")?
+    }
+
+    pub(crate) async fn execute(&self, command: SupervisorCommand) -> Result<SupervisorResult> {
+        self.execute_with_runtime_policy(command, true).await
+    }
+
+    pub(crate) async fn shutdown(&self) -> Result<String> {
+        match self.execute(SupervisorCommand::Shutdown).await? {
+            SupervisorResult::Done(message) => Ok(message),
+            _ => Err(anyhow::anyhow!("Unexpected shutdown response")),
+        }
+    }
+
+    async fn execute_with_runtime_policy(
+        &self,
+        command: SupervisorCommand,
+        allow_runtime_uac: bool,
+    ) -> Result<SupervisorResult> {
+        if allow_runtime_uac {
+            if let SupervisorCommand::Runtime {
+                name,
+                command,
+                expected_pid,
+            } = &command
+            {
+                if let astra_model::runtime::Command::TestGroup(group) = command {
+                    return Ok(SupervisorResult::Runtime(
+                        self.hub
+                            .manual_group_test(name.clone(), group.clone(), *expected_pid)
+                            .await?,
+                    ));
+                }
+                #[cfg(windows)]
+                let defer_to_actor = matches!(command, astra_model::runtime::Command::Tun(true));
+                #[cfg(not(windows))]
+                let defer_to_actor = false;
+                if !defer_to_actor {
+                    let route = self.hub.route(name)?;
+                    anyhow::ensure!(
+                        route.instance.kind == CoreKind::Proxy && route.pid.is_some(),
+                        "Select a running proxy"
+                    );
+                    anyhow::ensure!(
+                        expected_pid.is_none() || *expected_pid == route.pid,
+                        "Core PID changed; refresh before changing runtime state"
+                    );
+                    let snapshot = control::runtime(&route.socket, command.clone()).await?;
+                    anyhow::ensure!(
+                        Some(snapshot.pid) == route.pid && self.hub.route(name)?.pid == route.pid,
+                        "Core PID changed"
+                    );
+                    return Ok(SupervisorResult::Runtime(snapshot));
+                }
+            }
+        }
+        let shutdown = matches!(command, SupervisorCommand::Shutdown);
+        let result = if matches!(
+            &command,
+            SupervisorCommand::UpdateSubscriptions(name)
+                if self.hub.route(name).is_ok_and(|r| r.pid.is_none())
+        ) {
+            let SupervisorCommand::UpdateSubscriptions(name) = &command else {
+                unreachable!();
+            };
             let _permit = self
                 .diagnostics
                 .try_acquire()
                 .context("Diagnostics are busy; retry shortly")?;
-            let name = match &action {
-                Action::Diagnostics(n)
-                | Action::DiagnosticTargets(n)
-                | Action::UpdateSubscriptions(n)
-                | Action::DiagnosticsSelected { name: n, .. } => n,
-                _ => unreachable!(),
-            };
             let plan = self.hub.plan(name)?;
-            self.hub
-                .spawn_legacy(async move {
-                    match action {
-                        Action::UpdateSubscriptions(_) => plan.run_refresh().await,
-                        Action::DiagnosticTargets(_) => plan.run_selection(None, true).await,
-                        Action::DiagnosticsSelected { targets, .. } => {
-                            plan.run_selection(Some(targets), false).await
-                        }
-                        _ => plan.run().await,
-                    }
-                })
+            let message = self
+                .hub
+                .spawn_legacy(async move { plan.run_refresh().await })
                 .await
-                .context("Legacy diagnostic owner failed")?
+                .context("Legacy diagnostic owner failed")??;
+            Ok(SupervisorResult::Done(message))
         } else {
-            let (sender, mut response) = oneshot::channel();
+            let (reply, mut response) = oneshot::channel();
             let (progress, mut updates) = watch::channel(None);
             self.sender
                 .send(Work {
-                    action,
-                    reply: sender,
-                    progress,
-                    save: None,
+                    command,
                     allow_runtime_uac,
+                    reply,
+                    progress,
                 })
                 .await
                 .context("Native actor stopped")?;
             loop {
-                tokio::select! {result=&mut response=>break result.map_err(|error| crate::error::classified(astra_management::v2::ErrorCode::OutcomeUnknown, anyhow::Error::new(error).context("Native actor outcome unknown")))?,changed=updates.changed()=>{if changed.is_err(){break response.await.map_err(|error| crate::error::classified(astra_management::v2::ErrorCode::OutcomeUnknown, anyhow::Error::new(error).context("Native actor outcome unknown")))?;}let update=updates.borrow_and_update().clone();if let Some(update)=update{progress::report(update.phase,update.detail);}}}
+                tokio::select! {
+                    result = &mut response => break result.map_err(|error| crate::error::classified(astra_management::v2::ErrorCode::OutcomeUnknown, anyhow::Error::new(error).context("Native actor outcome unknown")))?,
+                    changed = updates.changed() => {
+                        if changed.is_err() {
+                            break response.await.map_err(|error| crate::error::classified(astra_management::v2::ErrorCode::OutcomeUnknown, anyhow::Error::new(error).context("Native actor outcome unknown")))?;
+                        }
+                        let update = updates.borrow_and_update().clone();
+                        if let Some(update) = update {
+                            progress::report(update.phase, update.detail);
+                        }
+                    }
+                }
             }
-        }?;
+        };
         if shutdown {
             let _ = self.stopped.send(()).await;
         }
-        if let Some(error) = result.error {
-            anyhow::bail!(error);
-        }
-        Ok(result)
+        result
     }
+
     pub(crate) async fn nettool(
         &self,
         name: &str,
@@ -564,20 +792,14 @@ impl NativeClient {
             .try_acquire()
             .context("Diagnostics are busy; retry shortly")?;
         let plan = self.hub.plan(name)?;
-        let (reader, writer) = tokio::io::duplex(64 * 1024);
-        let producer = self.hub.spawn_legacy(async move {
-            let mut writer = writer;
-            plan.nettool(request, &mut writer).await
-        });
-        let mut reader = reader;
+        let (tx, mut rx) = mpsc::channel(64);
+        let producer = self
+            .hub
+            .spawn_legacy(async move { plan.nettool(request, tx).await });
+        let _guard = AbortTasks(vec![producer.abort_handle()]);
         let mut events = Vec::new();
         let received = async {
-            loop {
-                let reply: Reply = astra_ipc::receive_management(&mut reader).await?;
-                if let Some(error) = reply.error {
-                    anyhow::bail!(error);
-                }
-                let event: astra_model::nettool::Event = serde_json::from_str(&reply.text)?;
+            while let Some(event) = rx.recv().await {
                 let done = matches!(event, astra_model::nettool::Event::Done);
                 anyhow::ensure!(events.len() < 256, "Network event limit exceeded");
                 let _ = output.send(event.clone()).await;
@@ -589,11 +811,12 @@ impl NativeClient {
             Ok::<_, anyhow::Error>(events)
         }
         .await;
-        drop(reader);
+        drop(rx);
         let produced = producer.await.context("Legacy network tool owner failed")?;
         produced?;
         received
     }
+
     pub(crate) async fn diagnostics(
         &self,
         name: &str,
@@ -606,10 +829,11 @@ impl NativeClient {
             .try_acquire()
             .context("Diagnostics are busy; retry shortly")?;
         let plan = self.hub.plan(name)?;
-        let (mut reader, mut writer) = tokio::io::duplex(64 * 1024);
+        let (tx, mut rx) = mpsc::channel(64);
         let producer = self
             .hub
-            .spawn_legacy(async move { plan.stream(targets, &mut writer).await });
+            .spawn_legacy(async move { plan.stream(targets, tx).await });
+        let _guard = AbortTasks(vec![producer.abort_handle()]);
         let mut report = Report {
             url: String::new(),
             running_config: false,
@@ -617,12 +841,7 @@ impl NativeClient {
         };
         let mut count = 0;
         let received = async {
-            loop {
-                let reply: Reply = astra_ipc::receive_management(&mut reader).await?;
-                if let Some(error) = reply.error {
-                    anyhow::bail!(error);
-                }
-                let event: Event = serde_json::from_str(&reply.text)?;
+            while let Some(event) = rx.recv().await {
                 count += 1;
                 anyhow::ensure!(count <= 4096, "Diagnostics event limit exceeded");
                 match &event {
@@ -646,16 +865,16 @@ impl NativeClient {
             Ok::<_, anyhow::Error>(report)
         }
         .await;
-        drop(reader);
+        drop(rx);
         let produced = producer.await.context("Legacy diagnostic owner failed")?;
         produced?;
         received
     }
 }
+
 pub(super) async fn run(
     mut manager: Manager,
-    listener: Option<UnixListener>,
-    ready: Option<oneshot::Sender<NativeClient>>,
+    ready: Option<oneshot::Sender<InstanceSupervisor>>,
 ) -> Result<()> {
     let hub = Hub::new(&manager)?;
     manager.publisher = Some(hub.clone());
@@ -669,44 +888,57 @@ pub(super) async fn run(
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         loop {
             tokio::select! {
-                Some(event)=elevation_events.recv()=>{
-                    apply_elevation(&mut manager,event).await;
+                Some(event) = elevation_events.recv() => {
+                    apply_elevation(&mut manager, event).await;
                     actor_hub.publish(&manager);
                 }
-                work=requests.recv()=>{
-                    let Some(work)=work else {return Err(anyhow::anyhow!("manager command channel closed unexpectedly"));};
-                    if let Some(save)=work.save{
-                        let result=if let Action::Save{name,original,text}=work.action{progress::scope(work.progress,manager.save_typed(name,original,text)).await}else{Err(anyhow::anyhow!("Invalid typed save command"))};
-                        actor_hub.publish(&manager);let _=save.send(result);continue;
-                    }
-                    let title=crate::action_description(&work.action);
-                    let shutdown=matches!(work.action,Action::Shutdown);
-                    actor_hub.log.write("manager",&format!("started {title}"));
-                    work.progress.send_replace(Some(progress::Progress::new("Running",title.clone())));
-                    let result=progress::scope(work.progress,async {
+                work = requests.recv() => {
+                    let Some(work) = work else {
+                        return Err(anyhow::anyhow!("manager command channel closed unexpectedly"));
+                    };
+                    let title = work.command.description();
+                    let shutdown = matches!(work.command, SupervisorCommand::Shutdown);
+                    actor_hub.log.write("manager", &format!("started {title}"));
+                    work.progress.send_replace(Some(progress::Progress::new("Running", title.clone())));
+                    let result = progress::scope(work.progress, async {
                         if !work.allow_runtime_uac {
-                            let Action::Runtime{name,command,expected_pid}=work.action else {
+                            let SupervisorCommand::Runtime { name, command, expected_pid } = work.command else {
                                 anyhow::bail!("Non-interactive runtime policy requires a runtime command");
                             };
                             manager.reap()?;
-                            manager.action_runtime_with_policy(name,command,expected_pid,false).await
+                            Ok(SupervisorResult::Runtime(
+                                manager.execute_runtime_with_policy(name, command, expected_pid, false).await?
+                            ))
                         } else {
-                            manager.action(work.action).await
+                            manager.execute(work.command).await
                         }
                     }).await;
-                    let shutdown_error=if shutdown {result.as_ref().err().map(|error| format!("{error:#}")).or_else(|| result.as_ref().ok().and_then(|reply| reply.error.clone()))} else {None};
-                    let failed=result.as_ref().map_or(true, |reply| reply.error.is_some());
-                    actor_hub.log.write("manager",&format!("{} {title}",if failed{"failed"}else{"completed"}));
+                    let shutdown_error = if shutdown {
+                        result.as_ref().err().map(|error| format!("{error:#}"))
+                    } else {
+                        None
+                    };
+                    let failed = result.is_err();
+                    actor_hub.log.write("manager", &format!("{} {title}", if failed { "failed" } else { "completed" }));
                     actor_hub.publish(&manager);
-                    let _=work.reply.send(result);
-                    if shutdown{if let Some(error)=shutdown_error {return Err(anyhow::anyhow!(error));} break;}
+                    let _ = work.reply.send(result);
+                    if shutdown {
+                        if let Some(error) = shutdown_error {
+                            return Err(anyhow::anyhow!(error));
+                        }
+                        break;
+                    }
                 }
-                _=tick.tick()=>{
-                    let _=manager.reap();
-                    if manager.updates.status.operation.as_ref().is_none_or(|operation|operation.phase.terminal()) {
+                _ = tick.tick() => {
+                    let _ = manager.reap();
+                    if manager.updates.status.operation.as_ref().is_none_or(|operation| operation.phase.terminal()) {
                         manager.updates.status.rule_sync_error = match manager.refresh_rule_generations().await {
                             Ok(()) => None,
-                            Err(error) => { let message=format!("rule generation refresh deferred: {error:#}"); actor_hub.log.write("manager",&message); Some(message) }
+                            Err(error) => {
+                                let message = format!("rule generation refresh deferred: {error:#}");
+                                actor_hub.log.write("manager", &message);
+                                Some(message)
+                            }
                         };
                     }
                     actor_hub.publish(&manager);
@@ -723,9 +955,9 @@ pub(super) async fn run(
         loop {
             tick.tick().await;
             let base = poll_hub.base.borrow().clone();
-            let rows = base.reply.rows;
+            let rows = base.rows;
             let routes = &base.routes;
-            let rows: Vec<Row> = stream::iter(rows)
+            let rows: Vec<SupervisedRow> = stream::iter(rows)
                 .map(|mut row| async move {
                     if let Some(pid) = row.pid {
                         match control::request(&routes[&row.instance.name].socket, Command::Status)
@@ -744,13 +976,10 @@ pub(super) async fn run(
                 .collect()
                 .await;
             if poll_hub.base.borrow().generation == base.generation {
-                let mut reply = Reply::text(base.reply.text);
-                reply.rows = rows;
-                poll_hub.list.send_replace(reply);
+                poll_hub.list.send_replace(rows);
             }
         }
     });
-    let permits = Arc::new(Semaphore::new(64));
     owned_tasks.0.push(polling.abort_handle());
     let update_hub = hub.clone();
     let mut update_polling = tokio::spawn(async move {
@@ -763,7 +992,7 @@ pub(super) async fn run(
                 .borrow()
                 .routes
                 .iter()
-                .filter(|(_, route)| route.instance.kind == Kind::Proxy && route.pid.is_some())
+                .filter(|(_, route)| route.instance.kind == CoreKind::Proxy && route.pid.is_some())
                 .map(|(name, route)| (name.clone(), route.clone()))
                 .collect();
             let observed: Vec<_> = stream::iter(routes)
@@ -778,18 +1007,18 @@ pub(super) async fn run(
                     )
                     .await;
                     let instance = match result {
-                        Ok(Ok(value)) => crate::protocol::updates::UpdateInstance {
+                        Ok(Ok(value)) => UpdateInstance {
                             pid: route.pid,
                             reachable: true,
                             status: Some(value),
                             error: None,
                         },
-                        Ok(Err(error)) => crate::protocol::updates::UpdateInstance {
+                        Ok(Err(error)) => UpdateInstance {
                             pid: route.pid,
                             error: Some(format!("Legacy host or unavailable: {error:#}")),
                             ..Default::default()
                         },
-                        Err(_) => crate::protocol::updates::UpdateInstance {
+                        Err(_) => UpdateInstance {
                             pid: route.pid,
                             error: Some("Host status timed out".into()),
                             ..Default::default()
@@ -817,7 +1046,7 @@ pub(super) async fn run(
     let diagnostics = Arc::new(Semaphore::new(2));
     owned_tasks.0.push(update_polling.abort_handle());
     if let Some(ready) = ready {
-        let _ = ready.send(NativeClient {
+        let _ = ready.send(InstanceSupervisor {
             hub: hub.clone(),
             sender: sender.clone(),
             stopped: stopped.clone(),
@@ -825,39 +1054,29 @@ pub(super) async fn run(
             probes: Default::default(),
         });
     }
-    let followers = Arc::new(Semaphore::new(16));
-    let mut clients = tokio::task::JoinSet::new();
     let signal = astra_ipc::shutdown_signal();
     tokio::pin!(signal);
     let mut actor_joined = false;
     let outcome = loop {
         tokio::select! {
-            result=&mut actor=>{
-                actor_joined=true;
-                let result=result.context("native manager actor failed").and_then(|result|result);
+            result = &mut actor => {
+                actor_joined = true;
+                let result = result.context("native manager actor failed").and_then(|result| result);
                 if result.is_ok() {
                     // Shutdown's caller must flush its acknowledgement before
-                    // the supervisor closes the connection tasks.
-                    let _=timeout(Duration::from_secs(3),stop.recv()).await;
+                    // the supervisor finishes.
+                    let _ = timeout(Duration::from_secs(3), stop.recv()).await;
                 }
                 break result;
-            },
-            result=&mut polling=>break Err(anyhow::anyhow!("manager status observer stopped unexpectedly: {result:?}")),
-            result=&mut update_polling=>break Err(anyhow::anyhow!("manager update observer stopped unexpectedly: {result:?}")),
-            result=&mut signal=>break result.map_err(Into::into),
-            _=stop.recv()=>break Ok(()),
-            result=async{match &listener{Some(listener)=>listener.accept().await,None=>std::future::pending().await}}=>{
-                let (stream,_)=match result {Ok(value)=>value,Err(error) if astra_platform::supervision::transient_io(&error)=>{sleep(Duration::from_millis(100)).await;continue;},Err(error)=>break Err(error.into())};
-                if let Ok(permit)=permits.clone().try_acquire_owned(){let (hub,sender,stopped,diagnostics,followers)=(hub.clone(),sender.clone(),stopped.clone(),diagnostics.clone(),followers.clone());
-                    clients.spawn(async move {let _permit=permit;let _=serve(stream,hub,sender,stopped,diagnostics,followers).await;});}
             }
-            Some(_)=clients.join_next(),if !clients.is_empty()=>{},
+            result = &mut polling => break Err(anyhow::anyhow!("manager status observer stopped unexpectedly: {result:?}")),
+            result = &mut update_polling => break Err(anyhow::anyhow!("manager update observer stopped unexpectedly: {result:?}")),
+            result = &mut signal => break result.map_err(Into::into),
+            _ = stop.recv() => break Ok(()),
         }
     };
     polling.abort();
     update_polling.abort();
-    clients.abort_all();
-    while clients.join_next().await.is_some() {}
     if outcome.is_err() {
         // Aborting management detaches committed services; candidates retain RAII cleanup.
         actor.abort();
@@ -867,11 +1086,10 @@ pub(super) async fn run(
         let _ = timeout(
             Duration::from_secs(3),
             sender.send(Work {
-                action: Action::Shutdown,
+                command: SupervisorCommand::Shutdown,
+                allow_runtime_uac: true,
                 reply,
                 progress,
-                save: None,
-                allow_runtime_uac: true,
             }),
         )
         .await;
@@ -896,575 +1114,14 @@ pub(super) async fn run(
     }
     outcome
 }
-fn reply(result: Result<Reply>) -> Reply {
-    result.unwrap_or_else(|error| {
-        let mut reply = Reply::text("");
-        reply.error = Some(format!("{error:#}"));
-        reply
-    })
-}
-async fn send(
-    stream: &mut astra_platform::platform::LocalStream,
-    value: &(impl Serialize + Sync),
-) -> Result<()> {
-    timeout(
-        Duration::from_secs(3),
-        astra_ipc::send_management(stream, value),
-    )
-    .await??;
-    Ok(())
-}
 
-/// Closing a subscription can race with its next pushed snapshot. A closed
-/// peer is a normal end of subscription, including Windows ERROR_NO_DATA.
-async fn send_subscription(
-    stream: &mut astra_platform::platform::LocalStream,
-    value: &(impl Serialize + Sync),
-) -> Result<bool> {
-    match send(stream, value).await {
-        Ok(()) => Ok(true),
-        Err(error)
-            if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                matches!(
-                    error.kind(),
-                    std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::NotConnected
-                        | std::io::ErrorKind::UnexpectedEof
-                )
-            }) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
-    }
-}
-async fn serve(
-    mut stream: astra_platform::platform::LocalStream,
-    hub: Arc<Hub>,
-    sender: mpsc::Sender<Work>,
-    stopped: mpsc::Sender<()>,
-    diagnostics: Arc<Semaphore>,
-    followers: Arc<Semaphore>,
-) -> Result<()> {
-    use tokio::io::AsyncReadExt;
-    let first: Request = timeout(
-        Duration::from_secs(3),
-        astra_ipc::receive_management(&mut stream),
-    )
-    .await??;
-    if first.version != astra_ipc::API_VERSION {
-        send(
-            &mut stream,
-            &reply(Err(anyhow::anyhow!("Unsupported manager version"))),
-        )
-        .await?;
-        return Ok(());
-    }
-    let session = matches!(first.action, Action::Session);
-    let mut next = Some(first);
-    if session {
-        send(&mut stream, &Event::<Reply>::Ready(astra_ipc::API_VERSION)).await?;
-        next = None;
-    }
-    loop {
-        let request = match next.take() {
-            Some(request) => request,
-            None => astra_ipc::receive_management::<Request>(&mut stream).await?,
-        };
-        anyhow::ensure!(
-            request.version == astra_ipc::API_VERSION,
-            "Unsupported manager version"
-        );
-        match &request.action {
-            Action::WatchUpdates => {
-                let mut updates = hub.updates.subscribe();
-                let mut heartbeat = tokio::time::interval_at(
-                    tokio::time::Instant::now() + Duration::from_secs(5),
-                    Duration::from_secs(5),
-                );
-                loop {
-                    let status = updates.borrow_and_update().clone();
-                    if !send_subscription(
-                        &mut stream,
-                        &Reply::text(serde_json::to_string(&status)?),
-                    )
-                    .await?
-                    {
-                        return Ok(());
-                    }
-                    tokio::select! {result=updates.changed()=>{result?;},_=heartbeat.tick()=>{},_=stream.read_u8()=>return Ok(())}
-                }
-            }
-            Action::WatchList => {
-                let mut updates = hub.list.subscribe();
-                let mut heartbeat = tokio::time::interval_at(
-                    tokio::time::Instant::now() + Duration::from_secs(5),
-                    Duration::from_secs(5),
-                );
-                loop {
-                    let snapshot = updates.borrow_and_update().clone();
-                    if !send_subscription(&mut stream, &snapshot).await? {
-                        return Ok(());
-                    }
-                    tokio::select! {_=updates.changed()=>{},_=heartbeat.tick()=>{},_=stream.read_u8()=>return Ok(())}
-                }
-            }
-            Action::WatchRuntime {
-                name,
-                expected_pid,
-                interval_ms,
-            } => {
-                let route = hub.route(name)?;
-                anyhow::ensure!(route.pid == Some(*expected_pid), "Core PID changed");
-                let endpoint = astra_management::host_control::endpoint(&route.socket);
-                let enhanced = timeout(
-                    Duration::from_millis(750),
-                    astra_management::host_control::request(
-                        &endpoint,
-                        astra_management::host_control::Command::Status,
-                    ),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .is_some_and(|status| {
-                    status
-                        .get("capabilities")
-                        .and_then(|v| v.as_array())
-                        .is_some_and(|items| {
-                            items
-                                .iter()
-                                .any(|v| v.as_str() == Some("runtime_telemetry_v1"))
-                        })
-                });
-                let core_telemetry = if enhanced {
-                    false
-                } else {
-                    control::runtime_telemetry(&route.socket).await?.is_some()
-                };
-                if enhanced || core_telemetry {
-                    let mut tick = tokio::time::interval(Duration::from_millis(
-                        (*interval_ms).clamp(100, 5000),
-                    ));
-                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    loop {
-                        tokio::select! { _=tick.tick()=>{}, _=stream.read_u8()=>return Ok(()) }
-                        let value = if core_telemetry {
-                            control::runtime_telemetry(&route.socket).await?.context(
-                                "Core telemetry capability changed; reconnect runtime feed",
-                            )?
-                        } else {
-                            timeout(
-                                Duration::from_secs(2),
-                                astra_management::host_control::request(
-                                    &endpoint,
-                                    astra_management::host_control::Command::Telemetry,
-                                ),
-                            )
-                            .await??
-                        };
-                        anyhow::ensure!(
-                            value.get("pid").and_then(|v| v.as_u64()) == Some(*expected_pid as u64)
-                                && hub.route(name)?.pid == Some(*expected_pid),
-                            "Core PID changed"
-                        );
-                        // One atomic host sample: never splice metadata onto a separately sampled Snapshot.
-                        send(&mut stream, &Reply::text(serde_json::to_string(&value)?)).await?;
-                    }
-                }
-                let mut core = control::watch_runtime(&route.socket, *interval_ms).await?;
-                loop {
-                    let snapshot: std::result::Result<astra_model::runtime::Snapshot, String> = tokio::select! {
-                        result=timeout(Duration::from_secs(5),astra_ipc::receive_management(&mut core))=>result??,
-                        _=stream.read_u8()=>return Ok(()),
-                    };
-                    let snapshot = snapshot.map_err(anyhow::Error::msg)?;
-                    anyhow::ensure!(
-                        snapshot.pid == *expected_pid
-                            && hub.route(name)?.pid == Some(*expected_pid),
-                        "Core PID changed"
-                    );
-                    send(&mut stream, &Reply::text(serde_json::to_string(&snapshot)?)).await?;
-                }
-            }
-            Action::FollowLogs { name, cursor } => {
-                let _permit = followers
-                    .try_acquire()
-                    .context("Too many log subscribers")?;
-                let path = if let Some(source) = crate::tui_log::source_name(name) {
-                    crate::log_stream::LogPath::current(&hub.home, source)
-                } else {
-                    hub.route(name)?;
-                    crate::log_stream::LogPath::current(&hub.home, name.as_str())
-                };
-                send(&mut stream, &Reply::text("Streaming logs")).await?;
-                crate::log_stream::serve(stream, path, *cursor).await;
-                return Ok(());
-            }
-            Action::DiagnosticsStream { name, targets } => {
-                let _permit = diagnostics
-                    .try_acquire()
-                    .context("Diagnostics are busy; retry shortly")?;
-                let plan = hub.plan(name)?;
-                let targets = targets.clone();
-                return hub
-                    .spawn_legacy(async move {
-                        let mut output = stream;
-                        if let Err(error) = plan.stream(targets, &mut output).await {
-                            let cleanup = error
-                                .downcast_ref::<crate::network::CleanupUnconfirmed>()
-                                .is_some();
-                            let text = format!("{error:#}");
-                            let _ =
-                                astra_ipc::send_management(&mut output, &reply(Err(error))).await;
-                            if cleanup {
-                                return Err(crate::network::CleanupUnconfirmed(text).into());
-                            }
-                        }
-                        Ok(())
-                    })
-                    .await
-                    .context("Legacy stream owner failed")?;
-            }
-            Action::NetTool { name, request } => {
-                let _permit = diagnostics
-                    .try_acquire()
-                    .context("Diagnostics are busy; retry shortly")?;
-                let plan = hub.plan(name)?;
-                let request = request.clone();
-                return hub
-                    .spawn_legacy(async move {
-                        let mut output = stream;
-                        if let Err(error) = plan.nettool(request, &mut output).await {
-                            let cleanup = error
-                                .downcast_ref::<crate::network::CleanupUnconfirmed>()
-                                .is_some();
-                            let text = format!("{error:#}");
-                            let _ =
-                                astra_ipc::send_management(&mut output, &reply(Err(error))).await;
-                            if cleanup {
-                                return Err(crate::network::CleanupUnconfirmed(text).into());
-                            }
-                        }
-                        Ok(())
-                    })
-                    .await
-                    .context("Legacy stream owner failed")?;
-            }
-            _ => {}
-        }
-        let shutdown = matches!(request.action, Action::Shutdown);
-        let response = match fast_progress(&mut stream, &hub, &request.action, session).await {
-            Some(result) => reply(result),
-            None => {
-                if matches!(
-                    &request.action,
-                    Action::Diagnostics(_)
-                        | Action::DiagnosticTargets(_)
-                        | Action::DiagnosticsSelected { .. }
-                ) || matches!(&request.action,Action::UpdateSubscriptions(name)if hub.route(name).is_ok_and(|route|route.pid.is_none()))
-                {
-                    let title = crate::action_description(&request.action);
-                    hub.log.write("manager", &format!("started {title}"));
-                    let (progress, mut updates) = watch::channel(None);
-                    let work_hub = hub.clone();
-                    let work_diagnostics = diagnostics.clone();
-                    let action = request.action.clone();
-                    let future = hub.spawn_legacy(progress::scope(progress, async move {
-                        let _permit = work_diagnostics
-                            .try_acquire()
-                            .context("Diagnostics are busy; retry shortly")?;
-                        let name = match &action {
-                            Action::Diagnostics(n)
-                            | Action::DiagnosticTargets(n)
-                            | Action::UpdateSubscriptions(n)
-                            | Action::DiagnosticsSelected { name: n, .. } => n,
-                            _ => unreachable!(),
-                        };
-                        let plan = work_hub.plan(name)?;
-                        progress::report(
-                            if matches!(&action, Action::UpdateSubscriptions(_)) {
-                                "Refresh subscriptions"
-                            } else {
-                                "Run diagnostics"
-                            },
-                            name.clone(),
-                        );
-                        match action {
-                            Action::UpdateSubscriptions(_) => plan.run_refresh().await,
-                            Action::DiagnosticTargets(_) => plan.run_selection(None, true).await,
-                            Action::DiagnosticsSelected { targets, .. } => {
-                                plan.run_selection(Some(targets), false).await
-                            }
-                            _ => plan.run().await,
-                        }
-                    }));
-                    tokio::pin!(future);
-                    let mut open = session;
-                    let result = loop {
-                        tokio::select! {
-                            result=&mut future=>break result.context("Legacy diagnostic owner failed")?,
-                            _=stream.read_u8()=>return Ok(()),
-                            changed=updates.changed(),if open=>{
-                                if changed.is_err(){open=false;continue;}
-                                let event=updates.borrow_and_update().clone();
-                                if let Some(event)=event {send(&mut stream,&Event::<Reply>::Progress(event)).await?;}
-                            }
-                        }
-                    };
-                    hub.log.write(
-                        "manager",
-                        &format!(
-                            "{} {title}",
-                            if result.is_ok() {
-                                "completed"
-                            } else {
-                                "failed"
-                            }
-                        ),
-                    );
-                    reply(result)
-                } else {
-                    let (response, mut receiver) = oneshot::channel();
-                    let (progress, mut updates) = watch::channel(None);
-                    let queued = progress::Progress::new(
-                        "Queued",
-                        crate::action_description(&request.action),
-                    );
-                    if session {
-                        send(&mut stream, &Event::<Reply>::Progress(queued)).await?;
-                    }
-                    sender
-                        .send(Work {
-                            action: request.action,
-                            reply: response,
-                            progress,
-                            save: None,
-                            allow_runtime_uac: true,
-                        })
-                        .await?;
-                    loop {
-                        tokio::select! {
-                            result=&mut receiver=>break reply(result?),
-                            changed=updates.changed(),if session=>{
-                                if changed.is_err(){break reply(receiver.await?);}
-                                let event=updates.borrow_and_update().clone();if let Some(event)=event{hub.log.write("progress",&format!("{} {}",event.phase,event.detail));send(&mut stream,&Event::<Reply>::Progress(event)).await?;}
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        if session {
-            send(&mut stream, &Event::Reply(response)).await?;
-        } else {
-            send(&mut stream, &response).await?;
-        }
-        if shutdown {
-            let _ = stopped.send(()).await;
-            return Ok(());
-        }
-        if !session {
-            return Ok(());
-        }
-    }
-}
-fn refresh_startup_details(mut reply: Reply) -> Result<Reply> {
-    let mut details: HashMap<String, InstanceDetails> = serde_json::from_str(&reply.text)?;
-    for row in &reply.rows {
-        let entry = details.entry(row.instance.name.clone()).or_default();
+fn refresh_startup_details(mut rows: Vec<SupervisedRow>) -> Result<Vec<SupervisedRow>> {
+    for row in &mut rows {
         let auto_start = read_config_auto_start(&row.instance.config);
-        entry.config_unavailable = auto_start.is_err();
-        entry.auto_start = auto_start.unwrap_or(false);
+        row.details.config_unavailable = auto_start.is_err();
+        row.details.auto_start = auto_start.unwrap_or(false);
     }
-    reply.text = serde_json::to_string(&details)?;
-    Ok(reply)
-}
-
-async fn fast(hub: &Arc<Hub>, action: &Action) -> Option<Result<Reply>> {
-    Some(match action {
-        Action::Monitor { name } => {
-            async {
-                let route = hub.route(name)?;
-                let snapshot =
-                    crate::monitor::core(name, route.instance.kind, route.pid, &route.socket)
-                        .await?;
-                anyhow::ensure!(
-                    hub.route(name)?.pid == route.pid,
-                    "Core PID changed during monitor sample"
-                );
-                Ok(Reply::text(serde_json::to_string(&snapshot)?))
-            }
-            .await
-        }
-        Action::List => {
-            // Runtime observations can use the pushed snapshot, but startup
-            // opt-in must reflect the saved file at this explicit refresh.
-            // Keep filesystem reads independent of the mutation actor and
-            // off the async worker, including while a long action is running.
-            let reply = hub.list.borrow().clone();
-            tokio::task::spawn_blocking(move || refresh_startup_details(reply))
-                .await
-                .unwrap_or_else(|error| Err(error.into()))
-        }
-        Action::UpdateStatus => serde_json::to_string(&*hub.updates.borrow())
-            .map(Reply::text)
-            .map_err(Into::into),
-        Action::UpdateOperationStatus { operation_id } => {
-            let home = hub.home.clone();
-            let status = hub.updates.borrow().clone();
-            let id = operation_id.clone();
-            tokio::task::spawn_blocking(move || {
-                Manager::lookup_update_operation(&home, status, &id)
-            })
-            .await
-            .unwrap_or_else(|error| Err(error.into()))
-        }
-        Action::StoragePaths => serde_json::to_string(&StoragePaths {
-            config: hub.config.clone(),
-            state: hub.home.clone(),
-        })
-        .map(Reply::text)
-        .map_err(Into::into),
-        Action::WaitElevation { name, ticket } => {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            {
-                async {
-                    let mut updates = hub.wait_elevation(name, ticket)?;
-                    let outcome = timeout(Duration::from_secs(150), async {
-                        loop {
-                            if let Some(outcome) = updates.borrow().clone() {
-                                return outcome;
-                            }
-                            if updates.changed().await.is_err() {
-                                return super::elevation::Outcome::Failed(
-                                    "Elevation request was replaced".into(),
-                                );
-                            }
-                        }
-                    })
-                    .await
-                    .map_err(|_| anyhow::anyhow!("Timed out waiting for the elevated core"))?;
-                    outcome.into_reply()
-                }
-                .await
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            {
-                let _ = (name, ticket);
-                Err(anyhow::anyhow!("TUN elevation is supported on Linux only"))
-            }
-        }
-        Action::Runtime {
-            name,
-            command,
-            expected_pid,
-        } => {
-            if let astra_model::runtime::Command::TestGroup(group) = command {
-                return Some(
-                    hub.manual_group_test(name.clone(), group.clone(), *expected_pid)
-                        .await,
-                );
-            }
-            #[cfg(windows)]
-            if matches!(command, astra_model::runtime::Command::Tun(true)) {
-                return None;
-            }
-            async {
-                let route = hub.route(name)?;
-                anyhow::ensure!(
-                    route.instance.kind == Kind::Proxy && route.pid.is_some(),
-                    "Select a running proxy"
-                );
-                anyhow::ensure!(
-                    expected_pid.is_none() || *expected_pid == route.pid,
-                    "Core PID changed; refresh before changing runtime state"
-                );
-                let snapshot = control::runtime(&route.socket, command.clone()).await?;
-                anyhow::ensure!(
-                    Some(snapshot.pid) == route.pid && hub.route(name)?.pid == route.pid,
-                    "Core PID changed"
-                );
-                Ok(Reply::text(serde_json::to_string(&snapshot)?))
-            }
-            .await
-        }
-        Action::GetLogLevel(name) => {
-            if crate::tui_log::source_name(name).is_some() {
-                Ok(Reply::text("info"))
-            } else {
-                hub.route(name).map(|_| {
-                    Reply::text(
-                        hub.base
-                            .borrow()
-                            .levels
-                            .get(name)
-                            .copied()
-                            .unwrap_or_default()
-                            .as_str(),
-                    )
-                })
-            }
-        }
-        Action::Read(name) if hub.route(name).is_ok_and(|r| r.instance.config.is_file()) => {
-            let reader = hub.reader();
-            let name = name.clone();
-            tokio::task::spawn_blocking(move || {
-                let instance = reader.instance(&name)?;
-                Ok(Reply::text(read_config(&instance.config)?))
-            })
-            .await
-            .unwrap_or_else(|e| Err(e.into()))
-        }
-        Action::NodeTags(name) => {
-            let reader = hub.reader();
-            let name = name.clone();
-            tokio::task::spawn_blocking(move || {
-                Ok(Reply::text(serde_json::to_string(
-                    &reader.node_tags(&name)?,
-                )?))
-            })
-            .await
-            .unwrap_or_else(|e| Err(e.into()))
-        }
-        Action::SubscriptionNodes(name) => {
-            let reader = hub.reader();
-            let name = name.clone();
-            tokio::task::spawn_blocking(move || {
-                let instance = reader.instance(&name)?;
-                Ok(Reply::text(serde_json::to_string(
-                    &crate::subscription_view::read_in(&reader.runtime_dir, &instance.config)?,
-                )?))
-            })
-            .await
-            .unwrap_or_else(|e| Err(e.into()))
-        }
-        _ => return None,
-    })
-}
-
-async fn fast_progress(
-    stream: &mut astra_platform::platform::LocalStream,
-    hub: &Arc<Hub>,
-    action: &Action,
-    session: bool,
-) -> Option<Result<Reply>> {
-    let (sender, mut updates) = watch::channel(None);
-    let future = progress::scope(sender, fast(hub, action));
-    tokio::pin!(future);
-    let mut open = session;
-    loop {
-        tokio::select! {
-            result=&mut future=>return result,
-            changed=updates.changed(),if open=>{
-                if changed.is_err(){open=false;continue;}
-                let event=updates.borrow_and_update().clone();
-                if let Some(event)=event{hub.log.write("progress",&format!("{} {}",event.phase,event.detail));if send(stream,&Event::<Reply>::Progress(event)).await.is_err(){return Some(Err(anyhow::anyhow!("UI disconnected; the core operation may continue")));}}
-            }
-        }
-    }
+    Ok(rows)
 }
 
 #[cfg(test)]

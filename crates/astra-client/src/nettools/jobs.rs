@@ -1,10 +1,22 @@
 use super::*;
-use crate::protocol;
 use astra_management::v2 as v;
 use astra_model::nettool::Event;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+fn normalize_network_item(mut value: Value) -> Value {
+    if let Some(object) = value.as_object_mut() {
+        for key in ["seq", "sent", "received"] {
+            if let Some(Value::String(s)) = object.get(key) {
+                if let Ok(n) = s.parse::<u64>() {
+                    object.insert(key.into(), Value::Number(n.into()));
+                }
+            }
+        }
+    }
+    value
+}
 
 #[derive(Default)]
 pub struct Context {
@@ -399,14 +411,14 @@ impl View {
             Some("started") => self.note = event["note"].as_str().map(str::to_owned),
             Some("attempt") => {
                 if let Ok(Event::Attempt(attempt)) =
-                    serde_json::from_value(protocol::native_numbers(event, None))
+                    serde_json::from_value(normalize_network_item(event))
                 {
                     self.attempts.push(attempt);
                 }
             }
             Some("summary") => {
                 if let Ok(Event::Summary(summary)) =
-                    serde_json::from_value(protocol::native_numbers(event, None))
+                    serde_json::from_value(normalize_network_item(event))
                 {
                     self.summary = Some(summary);
                 }

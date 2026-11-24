@@ -1,14 +1,15 @@
 use super::*;
-fn event(bytes: &[u8], offset: u64, reset: bool) -> LogEvent {
-    LogEvent::Data {
+fn event(bytes: &[u8], offset: u64, reset: bool) -> LogChunk {
+    LogChunk::Data {
         bytes: bytes.to_vec(),
         cursor: LogCursor {
-            device: 1,
-            inode: 2,
-            offset,
+            device: "1".into(),
+            inode: "2".into(),
+            offset: offset.to_string(),
         },
         reset,
         skip_prefix: false,
+        more: false,
     }
 }
 fn key(c: char) -> KeyEvent {
@@ -56,15 +57,16 @@ fn pause_freezes_display_while_collection_and_rotation_continue() {
     assert!(view.paused());
     assert_eq!(view.visible()[0].text.as_ref(), "INFO first");
     assert_eq!(view.records[0].text.as_ref(), "INFO second");
-    view.apply(LogEvent::Data {
+    view.apply(LogChunk::Data {
         bytes: b"WARN rotated\n".to_vec(),
         cursor: LogCursor {
-            device: 1,
-            inode: 2,
-            offset: 13,
+            device: "1".into(),
+            inode: "2".into(),
+            offset: "13".into(),
         },
         reset: true,
         skip_prefix: false,
+        more: false,
     });
     assert_eq!(view.visible()[0].text.as_ref(), "INFO first");
     view.toggle_pause();
@@ -423,7 +425,7 @@ fn presentation_ignores_status_updates_and_tracks_history_eviction() {
     let mut cache = PresentationCache::default();
     cache.update(&viewer);
     let rows = cache.rows.clone();
-    viewer.apply(LogEvent::Waiting);
+    viewer.apply(LogChunk::Waiting);
     cache.update(&viewer);
     assert!(std::sync::Arc::ptr_eq(&rows, &cache.rows));
     viewer.set_memory_limit("1").unwrap();

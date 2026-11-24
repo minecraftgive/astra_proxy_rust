@@ -72,16 +72,17 @@ fn fixed_capture_logs_discard_pending_capture_and_keep_display_filtering() {
     assert_eq!(view.visible().len(), 1);
     assert_eq!(view.visible()[0].text.as_ref(), "ERROR failed");
 }
-fn event(bytes: &[u8], offset: u64, reset: bool) -> LogEvent {
-    LogEvent::Data {
+fn event(bytes: &[u8], offset: u64, reset: bool) -> LogChunk {
+    LogChunk::Data {
         bytes: bytes.to_vec(),
         cursor: LogCursor {
-            device: 1,
-            inode: 2,
-            offset,
+            device: "1".into(),
+            inode: "2".into(),
+            offset: offset.to_string(),
         },
         reset,
         skip_prefix: false,
+        more: false,
     }
 }
 fn key(c: char) -> KeyEvent {

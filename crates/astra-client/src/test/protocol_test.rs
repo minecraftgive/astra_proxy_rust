@@ -127,73 +127,64 @@ fn runtime_v2_roundtrip_preserves_dns_and_traffic_counters_and_numeric_text() {
     };
     for view in [populated, empty, legacy] {
         let native = serde_json::to_value(&view).unwrap();
-        for wire in [native.clone(), v::browser_numbers(native.clone())] {
-            let response =
-                reply(v::ResponseBody::Runtime(v::RuntimeSnapshot::Client(wire))).unwrap();
-            let decoded: RuntimeView = serde_json::from_str(&response.text).unwrap();
-            assert_eq!(serde_json::to_value(decoded).unwrap(), native);
-        }
+        let decoded = decode_runtime_view(v::ResponseBody::Runtime(
+            v::RuntimeSnapshot::Client(native.clone()),
+        ))
+        .unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), native);
     }
-    let mut wire = v::browser_numbers(serde_json::to_value(runtime_wire_fixture()).unwrap());
-    wire["telemetry"]["dns"]["records"][0]["duration_us"] = "18446744073709551616".into();
-    let response = reply(v::ResponseBody::Runtime(v::RuntimeSnapshot::Client(wire))).unwrap();
+    let mut overflow = serde_json::to_value(runtime_wire_fixture()).unwrap();
+    overflow["telemetry"]["dns"]["records"][0]["duration_us"] = "18446744073709551616".into();
     assert!(
-        serde_json::from_str::<RuntimeView>(&response.text).is_err(),
-        "overflow must remain an error instead of becoming zero or rounding"
+        decode_runtime_view(v::ResponseBody::Runtime(v::RuntimeSnapshot::Client(overflow)))
+            .is_err(),
+        "invalid counter types must error instead of becoming zero or rounding"
     );
 }
 
 #[tokio::test]
-async fn runtime_subscription_decodes_browser_formatted_dns_records() {
+async fn runtime_feed_decodes_v2_dns_records_directly() {
     let fixture = crate::import::tests::Fixture::new();
     let socket = fixture.0.join("runtime-v2.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
     let expected = serde_json::to_value(runtime_wire_fixture()).unwrap();
-    let wire = v::browser_numbers(expected.clone());
+    let payload = expected.clone();
     let server = tokio::spawn(async move {
-        for _ in 0..2 {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let request: v::Request = astra_management::client::receive(&mut stream)
-                .await
-                .unwrap();
-            assert!(
-                matches!(request.body, v::RequestBody::Query(v::Query::Runtime { instance }) if instance == "dns-profile")
-            );
-            astra_management::client::send(
-                &mut stream,
-                &v::Response::success(
-                    request.id,
-                    v::ResponseBody::Runtime(v::RuntimeSnapshot::Client(wire.clone())),
-                ),
-            )
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request: v::Request = astra_management::client::receive(&mut stream)
             .await
             .unwrap();
-        }
-    });
-    let mut stream = subscribe(
-        &socket,
-        Action::WatchRuntime {
-            name: "dns-profile".into(),
-            expected_pid: 123,
-            interval_ms: 500,
-        },
-    )
-    .await
-    .unwrap();
-    for _ in 0..2 {
-        let response: Reply = tokio::time::timeout(
-            Duration::from_secs(3),
-            astra_ipc::receive_management(&mut stream),
+        assert!(
+            matches!(request.body, v::RequestBody::Query(v::Query::Runtime { instance }) if instance == "dns-profile")
+        );
+        astra_management::client::send(
+            &mut stream,
+            &v::Response::success(
+                request.id,
+                v::ResponseBody::Runtime(v::RuntimeSnapshot::Client(payload)),
+            ),
         )
         .await
-        .unwrap()
         .unwrap();
-        assert!(response.error.is_none(), "{:?}", response.error);
-        let decoded: astra_model::runtime::RuntimeView =
-            serde_json::from_str(&response.text).unwrap();
-        assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
-    }
-    drop(stream);
+    });
+    let mut feed = crate::feeds::Feed::runtime(
+        socket.clone(),
+        "dns-profile".into(),
+        500,
+        Default::default(),
+    );
+    let view = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(result) = feed.take() {
+                break result.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(serde_json::to_value(view).unwrap(), expected);
+    drop(feed);
     server.await.unwrap();
 }
 
@@ -204,7 +195,7 @@ async fn live_runtime_subscription_decodes_dns_metadata() {
         std::env::var_os("ASTRA_RUNTIME_TEST_SOCKET").expect("management socket required"),
     );
     let name = std::env::var("ASTRA_RUNTIME_TEST_INSTANCE").expect("instance required");
-    let response = reply(
+    let first = decode_runtime_view(
         query(
             &socket,
             v::Query::Runtime {
@@ -215,27 +206,19 @@ async fn live_runtime_subscription_decodes_dns_metadata() {
         .unwrap(),
     )
     .unwrap();
-    let first: astra_model::runtime::RuntimeView = serde_json::from_str(&response.text).unwrap();
-    let mut stream = subscribe(
-        &socket,
-        Action::WatchRuntime {
-            name,
-            expected_pid: first.snapshot.pid,
-            interval_ms: 500,
-        },
-    )
-    .await
-    .unwrap();
+    assert!(first.snapshot.pid > 0);
+    let mut feed = crate::feeds::Feed::runtime(socket, name, 500, Default::default());
     for _ in 0..2 {
-        let response: Reply = tokio::time::timeout(
-            Duration::from_secs(5),
-            astra_ipc::receive_management(&mut stream),
-        )
+        let view = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(result) = feed.take() {
+                    break result.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
         .await
-        .unwrap()
         .unwrap();
-        assert!(response.error.is_none(), "{:?}", response.error);
-        let view: astra_model::runtime::RuntimeView = serde_json::from_str(&response.text).unwrap();
         let meta = view.telemetry.expect("enhanced runtime telemetry required");
         let records = meta.dns.expect("DNS history required");
         assert!(
@@ -248,147 +231,128 @@ async fn live_runtime_subscription_decodes_dns_metadata() {
 }
 
 #[test]
-fn force_start_is_explicit_for_local_and_remote_targets() {
-    for local in [true, false] {
-        assert!(matches!(
-            call_plan(Action::ForceStart("proxy".into()), local).unwrap(),
-            CallPlan::Execute {
-                command: v::Command::ForceStart { instance }, ..
-            } if instance == "proxy"
-        ));
-        assert!(matches!(
-            call_plan(Action::Start("proxy".into()), local).unwrap(),
-            CallPlan::Execute {
-                command: v::Command::Start { instance }, ..
-            } if instance == "proxy"
-        ));
-    }
-}
-
-#[test]
-fn monitor_is_a_read_only_query_for_local_and_remote_targets() {
-    for local in [true, false] {
-        assert!(matches!(
-            call_plan(Action::Monitor { name: "core".into() }, local).unwrap(),
-            CallPlan::Request(v::RequestBody::Query(v::Query::Monitor { instance })) if instance == "core"
-        ));
-    }
-}
-
-#[test]
-fn monitor_reply_maps_durable_v2_identity_to_the_tui_request_name() {
-    let snapshot = v::MonitorSnapshot {
-        instance: "cf85e3bf-f8e4-4090-b8c3-69193a0e1ff6".into(),
+fn rows_from_v2_projects_instances_and_details_directly() {
+    let snapshot = rows_from_v2(vec![v::Instance {
+        id: "uuid-1".into(),
+        name: "proxy".into(),
+        kind: v::InstanceKind::Proxy,
+        config: PathBuf::from("proxy.toml"),
         pid: Some(42),
-        memory_bytes: Some("9007199254740993".into()),
-        ..Default::default()
-    };
-    let response = reply_for_action(v::ResponseBody::Monitor(snapshot), Some("proxy")).unwrap();
-    let sample: v::MonitorSnapshot = serde_json::from_str(&response.text).unwrap();
+        state: "Running".into(),
+        uptime_secs: "123".into(),
+        capabilities: vec!["diagnostics".into()],
+        changed: true,
+        details: Some(InstanceDetails {
+            auto_start: true,
+            ..Default::default()
+        }),
+    }]);
+    assert_eq!(snapshot.rows.len(), 1);
+    assert_eq!(snapshot.rows[0].instance.name, "proxy");
+    assert_eq!(snapshot.rows[0].instance.kind, Kind::Proxy);
+    assert_eq!(snapshot.rows[0].uptime, 123);
+    assert!(snapshot.rows[0].changed);
+    assert!(snapshot.details.as_ref().unwrap()["proxy"].auto_start);
+}
+
+#[tokio::test]
+async fn monitor_maps_durable_v2_identity_to_the_tui_request_name() {
+    let fixture = crate::import::tests::Fixture::new();
+    let socket = fixture.0.join("monitor-v2.sock");
+    let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request: v::Request = astra_management::client::receive(&mut stream)
+            .await
+            .unwrap();
+        assert!(
+            matches!(request.body, v::RequestBody::Query(v::Query::Monitor { instance }) if instance == "proxy")
+        );
+        let snapshot = v::MonitorSnapshot {
+            instance: "cf85e3bf-f8e4-4090-b8c3-69193a0e1ff6".into(),
+            pid: Some(42),
+            memory_bytes: Some("9007199254740993".into()),
+            ..Default::default()
+        };
+        astra_management::client::send(
+            &mut stream,
+            &v::Response::success(request.id, v::ResponseBody::Monitor(snapshot)),
+        )
+        .await
+        .unwrap();
+    });
+    let sample = monitor(&socket, "proxy".into()).await.unwrap();
     assert_eq!(sample.instance, "proxy");
     assert_eq!(sample.pid, Some(42));
     assert_eq!(sample.memory_bytes.as_deref(), Some("9007199254740993"));
+    server.await.unwrap();
 }
 
-#[test]
-fn update_transaction_retains_the_callers_operation_identity() {
-    let request = updates::UpdateRequest::new(updates::UpdateIntent::Rollback {
-        target_directory: PathBuf::from("chosen-release"),
-    });
-    let expected = request.operation_id.clone();
-    let CallPlan::Execute {
-        operation_id,
-        command: v::Command::Update { request },
-    } = call_plan(Action::UpdateTransaction { request }, true).unwrap()
-    else {
-        panic!("An explicit update transaction must use the durable Execute path");
-    };
-    assert_eq!(operation_id, expected);
-    assert_eq!(request.operation_id, expected);
-    assert!(
-        matches!(request.intent, updates::UpdateIntent::Rollback { target_directory }
-        if target_directory == Path::new("chosen-release"))
-    );
-}
-
-#[test]
-fn save_and_rollback_defer_their_state_checks_until_execution() {
-    let CallPlan::Save {
-        name,
-        original,
-        text,
-    } = call_plan(
-        Action::Save {
-            name: "proxy".into(),
-            original: "expected source revision".into(),
-            text: "edited document".into(),
-        },
-        true,
-    )
-    .unwrap()
-    else {
-        panic!("Saving must retain the original document for the draft conflict check");
-    };
-    assert_eq!(name, "proxy");
-    assert_eq!(original, "expected source revision");
-    assert_eq!(text, "edited document");
-    assert!(matches!(
-        call_plan(Action::Rollback, true).unwrap(),
-        CallPlan::Rollback
-    ));
-}
-
-#[test]
-fn local_tun_enable_keeps_elevation_off_the_remote_execute_path() {
-    let action = Action::Runtime {
-        name: "proxy".into(),
-        command: astra_model::runtime::Command::Tun(true),
-        expected_pid: Some(123),
-    };
-    assert!(matches!(
-        call_plan(action.clone(), true).unwrap(),
-        CallPlan::Request(v::RequestBody::Local(v::LocalCommand::EnableTun {
-            instance, expected_pid: Some(123)
-        })) if instance == "proxy"
-    ));
-    assert!(matches!(
-        call_plan(action, false).unwrap(),
-        CallPlan::Execute { command: v::Command::Runtime {
-            instance, command: v::RuntimeCommand::Tun(true), expected_pid: Some(123)
-        }, .. } if instance == "proxy"
-    ));
-    assert!(matches!(
-        call_plan(
-            Action::Runtime {
-                name: "proxy".into(),
-                command: astra_model::runtime::Command::Tun(false),
-                expected_pid: Some(123),
-            },
-            true
-        )
-        .unwrap(),
-        CallPlan::Execute {
-            command: v::Command::Runtime {
-                command: v::RuntimeCommand::Tun(false),
-                ..
-            },
-            ..
-        }
-    ));
-}
-
-#[test]
-fn subscription_only_actions_cannot_be_sent_as_single_requests() {
-    for action in [
-        Action::Session,
-        Action::FollowLogs {
-            name: "proxy".into(),
-            cursor: None,
-        },
-    ] {
-        let Err(error) = call_plan(action, true) else {
-            panic!("Subscription-only actions require the stream adapter");
+#[tokio::test]
+async fn save_document_uses_drafts_open_edit_save_directly() {
+    let fixture = crate::import::tests::Fixture::new();
+    let socket = fixture.0.join("save-v2.sock");
+    let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        let draft = |original: &str, text: &str, revision: &str, last_save| v::Draft {
+            id: "d1".into(),
+            instance: "proxy".into(),
+            path: PathBuf::from("proxy.toml"),
+            original: original.into(),
+            text: text.into(),
+            revision: revision.into(),
+            source_revision: "src-1".into(),
+            kind: v::InstanceKind::Proxy,
+            last_save,
         };
-        assert!(error.to_string().contains("stream adapter"));
-    }
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let req: v::Request = astra_management::client::receive(&mut stream).await.unwrap();
+        assert!(matches!(req.body, v::RequestBody::Drafts(v::DraftCommand::Open { .. })));
+        astra_management::client::send(
+            &mut stream,
+            &v::Response::success(req.id, v::ResponseBody::Draft(draft("orig", "orig", "1", None))),
+        )
+        .await
+        .unwrap();
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let req: v::Request = astra_management::client::receive(&mut stream).await.unwrap();
+        assert!(matches!(req.body, v::RequestBody::Drafts(v::DraftCommand::Edit { ref text, .. }) if text == "edited"));
+        astra_management::client::send(
+            &mut stream,
+            &v::Response::success(req.id, v::ResponseBody::Draft(draft("orig", "edited", "2", None))),
+        )
+        .await
+        .unwrap();
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let req: v::Request = astra_management::client::receive(&mut stream).await.unwrap();
+        assert!(matches!(req.body, v::RequestBody::Drafts(v::DraftCommand::Save { .. })));
+        astra_management::client::send(
+            &mut stream,
+            &v::Response::success(
+                req.id,
+                v::ResponseBody::Draft(draft(
+                    "orig",
+                    "edited",
+                    "3",
+                    Some(v::SaveOutcome {
+                        state: v::SaveState::Applied,
+                        disk_saved: Some(true),
+                        runtime_applied: Some(true),
+                        recovery: None,
+                        operation_id: "op".into(),
+                        message: "Saved directly".into(),
+                    }),
+                )),
+            ),
+        )
+        .await
+        .unwrap();
+    });
+    let message = save_document(&socket, "proxy".into(), "orig".into(), "edited".into())
+        .await
+        .unwrap();
+    assert_eq!(message, "Saved directly");
+    server.await.unwrap();
 }

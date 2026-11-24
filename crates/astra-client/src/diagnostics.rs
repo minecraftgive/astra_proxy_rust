@@ -1,8 +1,5 @@
 use crate::input::{KeyCode, KeyEvent};
-use crate::{
-    i18n::t,
-    protocol::{self, Action},
-};
+use crate::{i18n::t, protocol};
 use astra_model::diagnostics::Event;
 use astra_model::diagnostics::Report;
 use std::{
@@ -83,19 +80,13 @@ impl View {
             task.abort();
         }
         let socket = self.socket.clone();
-        let action = if list {
-            Action::DiagnosticTargets(self.name.clone())
-        } else {
-            Action::DiagnosticsStream {
-                name: self.name.clone(),
-                targets: self
-                    .targets
-                    .iter()
-                    .filter(|t| self.checked.contains(*t))
-                    .cloned()
-                    .collect(),
-            }
-        };
+        let name = self.name.clone();
+        let targets: Vec<String> = self
+            .targets
+            .iter()
+            .filter(|t| self.checked.contains(*t))
+            .cloned()
+            .collect();
         let (sender, receiver) = mpsc::channel(64);
         if !list {
             self.submitted = self.checked.clone();
@@ -110,30 +101,11 @@ impl View {
         self.task = Some(tokio::spawn(async move {
             let result = async {
                 if list {
-                    let reply = protocol::call(&socket, action).await?;
-                    sender
-                        .send(Ok(Update::Targets(serde_json::from_str(&reply.text)?)))
-                        .await?;
+                    let targets = protocol::diagnostic_targets(&socket, name).await?;
+                    sender.send(Ok(Update::Targets(targets))).await?;
                     waker.wake();
                 } else {
-                    let mut stream = crate::protocol::subscribe(&socket, action).await?;
-                    loop {
-                        let reply: protocol::Reply = tokio::time::timeout(
-                            std::time::Duration::from_secs(45),
-                            astra_ipc::receive_management(&mut stream),
-                        )
-                        .await??;
-                        if let Some(error) = reply.error {
-                            anyhow::bail!("{error}");
-                        }
-                        let event: Event = serde_json::from_str(&reply.text)?;
-                        let done = matches!(event, Event::Done);
-                        sender.send(Ok(Update::Event(event))).await?;
-                        waker.wake();
-                        if done {
-                            break;
-                        }
-                    }
+                    stream_diagnostics(&socket, name, targets, &sender, &waker).await?;
                 }
                 Ok::<_, anyhow::Error>(())
             }
@@ -421,6 +393,97 @@ impl View {
 }
 pub fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
+}
+
+async fn stream_diagnostics(
+    socket: &Path,
+    instance: String,
+    targets: Vec<String>,
+    sender: &mpsc::Sender<anyhow::Result<Update>>,
+    waker: &crate::waker::Waker,
+) -> anyhow::Result<()> {
+    use protocol::v2;
+    let operation_id = protocol::id();
+    let operation = protocol::request(
+        socket,
+        v2::RequestBody::Execute {
+            operation_id: operation_id.clone(),
+            command: v2::Command::Diagnostics {
+                instance,
+                targets: Some(targets),
+            },
+        },
+    );
+    tokio::pin!(operation);
+    let mut timer = tokio::time::interval(std::time::Duration::from_millis(100));
+    let mut cursor = None;
+    let mut seen = std::collections::HashSet::new();
+    let mut last_activity = Instant::now();
+    let result = loop {
+        tokio::select! {
+            result = &mut operation => break result?,
+            _ = timer.tick() => {
+                anyhow::ensure!(
+                    last_activity.elapsed() <= std::time::Duration::from_secs(45),
+                    "Diagnostics timed out"
+                );
+                if let Ok(v2::ResponseBody::Events(batch)) = protocol::query(
+                    socket,
+                    v2::Query::Events {
+                        after: cursor.clone(),
+                        limit: Some(256),
+                    },
+                )
+                .await
+                {
+                    cursor = Some(batch.cursor);
+                    for event in batch.events {
+                        if event.operation_id.as_deref() == Some(&operation_id)
+                            && event.kind == "diagnostics_event"
+                        {
+                            let Some(v2::EventPayload::Diagnostics(value)) = event.payload else {
+                                continue;
+                            };
+                            let text = serde_json::to_string(&value)?;
+                            if seen.insert(text) {
+                                last_activity = Instant::now();
+                                let event: Event = serde_json::from_value(value)?;
+                                sender.send(Ok(Update::Event(event))).await?;
+                                waker.wake();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let v2::ResponseBody::Diagnostics(value) = result else {
+        anyhow::bail!("Expected diagnostics report, received {result:?}");
+    };
+    let report: Report = serde_json::from_value(value)?;
+    let mut events = vec![Event::Started {
+        targets: report.probes.iter().map(|p| p.outbound.clone()).collect(),
+        url: report.url,
+        running_config: report.running_config,
+    }];
+    for probe in report.probes {
+        if let Some(connect_ms) = probe.connect_ms {
+            events.push(Event::Connected {
+                outbound: probe.outbound.clone(),
+                connect_ms,
+            });
+        }
+        events.push(Event::Finished { probe });
+    }
+    events.push(Event::Done);
+    for event in events {
+        let text = serde_json::to_string(&serde_json::to_value(&event)?)?;
+        if seen.insert(text) {
+            sender.send(Ok(Update::Event(event))).await?;
+            waker.wake();
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]

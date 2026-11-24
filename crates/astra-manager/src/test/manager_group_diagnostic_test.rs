@@ -21,6 +21,7 @@ async fn fixture(
         root.path().join("bin"),
         Some(root.path().join("runtime")),
     )
+    .await
     .unwrap();
     let hub = Hub::new(&manager).unwrap();
     let db = crate::database::Database::open(root.path().join("jobs.sqlite"), 10000).unwrap();
@@ -34,9 +35,9 @@ async fn fixture(
         base.routes.insert(
             "proxy".into(),
             Route {
-                instance: Instance {
+                instance: SupervisedInstance {
                     name: "proxy".into(),
-                    kind: Kind::Proxy,
+                    kind: CoreKind::Proxy,
                     config: root.path().join("profile"),
                 },
                 pid: Some(pid),

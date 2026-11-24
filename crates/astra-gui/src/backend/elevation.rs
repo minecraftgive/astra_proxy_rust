@@ -2,11 +2,7 @@
 #[cfg(unix)]
 use anyhow::Context as _;
 use anyhow::Result;
-use astra_client::{
-    i18n::t,
-    installation,
-    protocol::{self, Action},
-};
+use astra_client::{i18n::t, installation, protocol};
 #[cfg(test)]
 use astra_management::v2 as v;
 use std::{
@@ -131,14 +127,7 @@ impl Control {
         let pending = Pending::new();
         self.handle.spawn(async move {
             let _pending = pending;
-            let _ = protocol::call(
-                &socket,
-                Action::CancelElevation {
-                    name: ticket.name,
-                    ticket: ticket.ticket,
-                },
-            )
-            .await;
+            let _ = protocol::cancel_elevation(&socket, ticket.name, ticket.ticket).await;
         });
     }
     #[cfg(any(unix, test))]
@@ -209,15 +198,12 @@ async fn prepare_inner(request: Request, control: &Control) -> Result<Prepared> 
         Request::Tun { name, expected_pid } => {
             #[cfg(unix)]
             {
-                let reply = protocol::call(
+                let offer = protocol::prepare_elevation(
                     &control.socket,
-                    Action::PrepareElevation {
-                        name: name.clone(),
-                        expected_pid,
-                    },
+                    name.clone(),
+                    expected_pid,
                 )
                 .await?;
-                let offer: astra_platform::unix_handoff::Offer = serde_json::from_str(&reply.text)?;
                 control.register(Ticket {
                     name: name.clone(),
                     ticket: offer.ticket.clone(),
@@ -356,16 +342,8 @@ async fn execute_inner(prepared: Prepared, control: Arc<Control>) -> Result<Outc
     match completion {
         #[cfg(unix)]
         Completion::Tun { name, ticket } => {
-            let reply = protocol::call(
-                &control.socket,
-                Action::WaitElevation {
-                    name: name.clone(),
-                    ticket,
-                },
-            )
-            .await?;
+            let snapshot = protocol::wait_elevation(&control.socket, name.clone(), ticket).await?;
             control.check()?;
-            let snapshot = serde_json::from_str(&reply.text)?;
             Ok(Outcome::Tun { name, snapshot })
         }
         Completion::Install(mut request) => {

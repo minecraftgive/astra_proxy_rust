@@ -1,5 +1,5 @@
 //! Rendering-free monitor history, sampling and keyboard controls.
-use crate::{i18n::t, input::KeyCode, protocol::Action};
+use crate::{i18n::t, input::KeyCode};
 use anyhow::{Context, Result};
 use astra_management::v2::MonitorSnapshot;
 use futures_util::FutureExt;
@@ -120,19 +120,12 @@ impl View {
             let name = self.name.clone();
             let waker = self.waker.clone();
             self.pending = Some(tokio::spawn(async move {
-                let result = async {
-                    let reply = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        crate::protocol::call(&socket, Action::Monitor { name }),
-                    )
-                    .await
-                    .context("Monitor request timed out")??;
-                    if let Some(error) = reply.error {
-                        anyhow::bail!(error);
-                    }
-                    serde_json::from_str(&reply.text).context("Invalid monitor response")
-                }
-                .await;
+                let result = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    crate::protocol::monitor(&socket, name),
+                )
+                .await
+                .context("Monitor request timed out")?;
                 waker.wake();
                 result
             }));

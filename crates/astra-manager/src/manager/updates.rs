@@ -21,7 +21,7 @@ pub(super) struct Updates {
     rule_generations: Vec<RuleGeneration>,
     #[cfg(feature = "abandoned-hosted")]
     rule_revisions: Option<HashMap<String, u64>>,
-    pub(super) status: crate::protocol::updates::UpdateStatus,
+    pub(super) status: astra_management::updates::UpdateStatus,
     tracking: bool,
 }
 #[cfg(feature = "abandoned-hosted")]
@@ -188,7 +188,7 @@ impl Manager {
             .iter()
             .filter_map(|instance| {
                 let run = self.running.get(&instance.name)?;
-                (instance.kind == Kind::Rule).then(|| {
+                (instance.kind == CoreKind::Rule).then(|| {
                     (
                         instance.name.clone(),
                         self.socket(&instance.name),
@@ -330,9 +330,12 @@ impl Manager {
         Ok(())
         }
     }
-    pub(super) async fn update_package(&mut self, package: PathBuf) -> Result<Reply> {
+    pub(super) async fn update_package(
+        &mut self,
+        package: PathBuf,
+    ) -> Result<astra_management::updates::UpdateStatus> {
         // Legacy CLI keeps its documented gate. New UIs stage and activate separately.
-        use crate::protocol::updates::{UpdateIntent, UpdatePhase, UpdateRequest};
+        use astra_management::updates::{UpdateIntent, UpdatePhase, UpdateRequest};
         let reply = self
             .update_transaction(UpdateRequest::new(UpdateIntent::Stage { package }))
             .await?;
@@ -399,7 +402,7 @@ impl Manager {
             .instances
             .iter()
             .filter(|instance| {
-                instance.kind == Kind::Proxy && self.running.contains_key(&instance.name)
+                instance.kind == CoreKind::Proxy && self.running.contains_key(&instance.name)
             })
             .cloned()
             .collect();
@@ -435,7 +438,7 @@ impl Manager {
                 let proxy:toml::Table=toml::from_str(&snapshot.configs[&instance.name].text)?;
                 let source_rule=if proxy.get("standalone").and_then(toml::Value::as_bool)==Some(true) { None } else {
                     let wanted=astra_platform::platform::endpoint_path(proxy.get("rule_socket").and_then(toml::Value::as_str).context("missing rule_socket")?);
-                    Some(self.registry.instances.iter().filter(|rule|rule.kind==Kind::Rule).find_map(|rule| {
+                    Some(self.registry.instances.iter().filter(|rule|rule.kind==CoreKind::Rule).find_map(|rule| {
                         let config:toml::Table=toml::from_str(&snapshot.configs.get(&rule.name)?.text).ok()?;
                         (astra_platform::platform::endpoint_path(config.get("socket")?.as_str()?)==wanted).then(||rule.name.clone())
                     }).context("managed seamless update requires a running registered Rule Core dependency")?)
@@ -455,8 +458,8 @@ impl Manager {
                         "managed seamless update requires a registered Rule Core dependency");
                     None
                 };
-                self.update_checkpoint(crate::protocol::updates::UpdatePhase::Preparing, |operation| {
-                    operation.uncertain_preparations.push(crate::protocol::updates::UpdatePreparation {
+                self.update_checkpoint(astra_management::updates::UpdatePhase::Preparing, |operation| {
+                    operation.uncertain_preparations.push(astra_management::updates::UpdatePreparation {
                         endpoint: endpoint.clone(), host_boot_id: host_status.boot_id.clone(),
                         previous_generation: previous,
                         known_generations: host_status.generations.iter().map(|g| g.generation).collect(),
@@ -466,9 +469,9 @@ impl Manager {
                     .as_u64().context("host returned no prepared generation")?;
                 candidates.push(Candidate {endpoint:endpoint.clone(),generation,previous,host_boot_id:host_status.boot_id.clone()});
                 if self.updates.tracking {
-                    self.update_checkpoint(crate::protocol::updates::UpdatePhase::Preparing, |operation| {
+                    self.update_checkpoint(astra_management::updates::UpdatePhase::Preparing, |operation| {
                         operation.uncertain_preparations.retain(|pending| pending.endpoint != *endpoint);
-                        operation.participants.push(crate::protocol::updates::UpdateParticipant {
+                        operation.participants.push(astra_management::updates::UpdateParticipant {
                             endpoint: endpoint.clone(), host_boot_id: host_status.boot_id.clone(),
                             previous_generation: previous, candidate_generation: generation, resume_needed: false,
                         });
@@ -509,7 +512,7 @@ impl Manager {
             );
             if !cleanup.is_empty() {
                 let _ = self
-                    .update_checkpoint(crate::protocol::updates::UpdatePhase::Uncertain, |_| {});
+                    .update_checkpoint(astra_management::updates::UpdatePhase::Uncertain, |_| {});
             }
             return Err(error).with_context(||format!("Preparation failed; previous workers remain active. Cleanup: {cleanup:?}; journal: {recorded:?}"));
         }
@@ -517,7 +520,7 @@ impl Manager {
         // host is paused, all assignments can change before any is resumed.
         let activated = async {
             self.update_checkpoint(
-                crate::protocol::updates::UpdatePhase::Activating,
+                astra_management::updates::UpdatePhase::Activating,
                 |operation| {
                     for participant in &mut operation.participants {
                         participant.resume_needed = true;
@@ -551,7 +554,7 @@ impl Manager {
         let mut operation_record_error = None;
         if activated.is_err() {
             match self.update_checkpoint(
-                crate::protocol::updates::UpdatePhase::RestoringPrevious,
+                astra_management::updates::UpdatePhase::RestoringPrevious,
                 |_| {},
             ) {
                 Ok(()) => {
@@ -583,7 +586,7 @@ impl Manager {
             self.updates.rule_revisions = Some(snapshot.revisions);
             operation_record_error = self
                 .update_checkpoint(
-                    crate::protocol::updates::UpdatePhase::Resuming,
+                    astra_management::updates::UpdatePhase::Resuming,
                     |operation| {
                         operation.runtime_committed = true;
                     },
@@ -601,7 +604,7 @@ impl Manager {
             if let Err(error) = hosted::request(&candidate.endpoint, HostCommand::Resume).await {
                 resume_error = Some(error);
             } else if let Err(error) = self.update_checkpoint(
-                crate::protocol::updates::UpdatePhase::Resuming,
+                astra_management::updates::UpdatePhase::Resuming,
                 |operation| {
                     for participant in &mut operation.participants {
                         if participant.endpoint == candidate.endpoint {
@@ -629,9 +632,9 @@ impl Manager {
                 )?,
             );
             let phase = if rollback_errors.is_empty() && resume_error.is_none() {
-                crate::protocol::updates::UpdatePhase::Failed
+                astra_management::updates::UpdatePhase::Failed
             } else {
-                crate::protocol::updates::UpdatePhase::Uncertain
+                astra_management::updates::UpdatePhase::Uncertain
             };
             let _ = self.update_checkpoint(phase, |_| {});
             return Err(error).with_context(||format!("Activation failed; {state}. Rollback: {rollback_errors:?}; resume: {resume_error:?}; journal: {recorded:?}. Inspect update-status"));
@@ -655,7 +658,7 @@ impl Manager {
     async fn start_update_rule(
         &self,
         directory: &Path,
-        instance: &Instance,
+        instance: &SupervisedInstance,
         source: &str,
     ) -> Result<RuleGeneration> {
         use tokio::io::AsyncWriteExt;
@@ -781,7 +784,7 @@ impl Manager {
             .instances
             .iter()
             .filter(|instance| {
-                instance.kind == Kind::Proxy && self.running.contains_key(&instance.name)
+                instance.kind == CoreKind::Proxy && self.running.contains_key(&instance.name)
             })
             .map(|instance| {
                 (
@@ -833,20 +836,21 @@ impl Manager {
         );
         Ok(())
     }
-    pub(super) async fn update_status(&mut self) -> Result<Reply> {
+    pub(super) async fn update_status(&mut self) -> Result<astra_management::updates::UpdateStatus> {
         // Queries never collect generations, recover journals or touch the release store.
-        Ok(Reply::text(serde_json::to_string(
-            &self.cached_update_status(),
-        )?))
+        Ok(self.cached_update_status())
     }
-    pub(super) async fn rollback_update(&mut self) -> Result<Reply> {
+    #[cfg(feature = "abandoned-hosted")]
+    pub(super) async fn rollback_update(
+        &mut self,
+    ) -> Result<astra_management::updates::UpdateStatus> {
         let directory = self
             .updates
             .previous_bin
             .clone()
             .context("没有本次宿主会话可回滚的在线更新")?;
-        self.update_transaction(crate::protocol::updates::UpdateRequest::new(
-            crate::protocol::updates::UpdateIntent::Rollback {
+        self.update_transaction(astra_management::updates::UpdateRequest::new(
+            astra_management::updates::UpdateIntent::Rollback {
                 target_directory: directory,
             },
         ))

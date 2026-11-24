@@ -95,21 +95,36 @@ fn background_disk_observation_preserves_newer_foreground_draft_and_conflict_dif
 }
 #[test]
 fn unchanged_update_heartbeat_does_not_request_another_frame() {
-    let a = Reply::text(
-        r#"{"schema_version":1,"observed_at_ms":10,"operation":{"phase":"preparing"}}"#,
-    );
-    let b = Reply::text(
-        r#"{"schema_version":1,"observed_at_ms":20,"operation":{"phase":"preparing"}}"#,
-    );
-    let c =
-        Reply::text(r#"{"schema_version":1,"observed_at_ms":20,"operation":{"phase":"complete"}}"#);
+    let status = |observed_at_ms: u64, phase: &str| -> crate::protocol::updates::UpdateStatus {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "observed_at_ms": observed_at_ms,
+            "operation": {
+                "request": {"operation_id": "op-1", "intent": {"kind": "activate", "release_id": "v2"}},
+                "phase": phase,
+                "before_directory": "old",
+                "target_directory": "new",
+                "release_id": "v2",
+                "runtime_committed": false,
+                "next_launch_saved": false,
+                "pending_record_saved": true,
+                "participants": [],
+                "error": null,
+                "updated_at_ms": 1
+            }
+        }))
+        .unwrap()
+    };
+    let a = status(10, "preparing");
+    let b = status(20, "preparing");
+    let c = status(20, "complete");
     assert_eq!(
-        feed_signature(&a, &Action::WatchUpdates).unwrap(),
-        feed_signature(&b, &Action::WatchUpdates).unwrap()
+        update_status_signature(&a).unwrap(),
+        update_status_signature(&b).unwrap()
     );
     assert_ne!(
-        feed_signature(&b, &Action::WatchUpdates).unwrap(),
-        feed_signature(&c, &Action::WatchUpdates).unwrap()
+        update_status_signature(&b).unwrap(),
+        update_status_signature(&c).unwrap()
     );
 }
 #[tokio::test]
@@ -184,10 +199,10 @@ async fn state_feed_reconnects_after_server_disconnects() {
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     });
-    let mut feed = Feed::start(path.clone(), Action::WatchList);
+    let mut feed = Feed::instances(path.clone());
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if matches!(feed.take(),Some(Ok(reply))if reply.rows.first().is_some_and(|r|r.instance.name=="reconnected")) {
+            if matches!(feed.take(),Some(Ok(snapshot))if snapshot.rows.first().is_some_and(|r|r.instance.name=="reconnected")) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;

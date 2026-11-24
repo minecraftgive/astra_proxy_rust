@@ -150,7 +150,7 @@ async fn live_network_tools_probe_through_manager_and_profile_outbound() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    protocol::call(
+    protocol::run_cli(
         &socket,
         Action::Add(protocol::Instance {
             name: "proxy".into(),
@@ -209,7 +209,7 @@ async fn live_network_tools_probe_through_manager_and_profile_outbound() {
         );
     }
     stub.abort();
-    protocol::call(&socket, Action::Shutdown).await.unwrap();
+    protocol::run_cli(&socket, Action::Shutdown).await.unwrap();
     manager.await.unwrap().unwrap();
 }
 

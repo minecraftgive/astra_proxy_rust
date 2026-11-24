@@ -100,11 +100,10 @@ pub async fn run_silent(socket: PathBuf, context: crate::windows::Context) -> Re
     anyhow::ensure!(!astra_management::maintenance::pending(&context.home)?, "Unfinished maintenance requires the recovery interface; business instances were not started");
     log_startup(&context.home, "Silent startup started")?;
     let result: Result<()> = async {
-        let initial = call(&socket, Action::List)
+        let initial = instances(&socket)
             .await
             .context("Read instances for silent startup")?;
-        let details =
-            serde_json::from_str(&initial.text).context("Read startup instance details")?;
+        let details = initial.details.unwrap_or_default();
         let mut names = candidates(&initial.rows, &details);
         if names.is_empty() {
             log_startup(
@@ -115,11 +114,10 @@ pub async fn run_silent(socket: PathBuf, context: crate::windows::Context) -> Re
         let mut failures = Vec::new();
         while !names.is_empty() {
             // Starts can also start bound instances; always recheck current state.
-            let current = call(&socket, Action::List)
+            let current = instances(&socket)
                 .await
                 .context("Refresh instances for silent startup")?;
-            let details =
-                serde_json::from_str(&current.text).context("Refresh startup instance details")?;
+            let details = current.details.unwrap_or_default();
             prioritize(&mut names, &current.rows, &details);
             let name = names.pop_front().unwrap();
             let selected = current
@@ -140,7 +138,14 @@ pub async fn run_silent(socket: PathBuf, context: crate::windows::Context) -> Re
             // This dedicated request fails closed against older managers and
             // atomically rejects interactive elevation across the whole plan.
             // Do not fall back to Start, ForceStart or PrepareConfig here.
-            match call(&socket, Action::StartSilent(name.clone())).await {
+            match execute(
+                &socket,
+                v2::Command::StartSilent {
+                    instance: name.clone(),
+                },
+            )
+            .await
+            {
                 Ok(_) => log_startup(&context.home, &format!("Started {name}"))?,
                 Err(error) => {
                     let failure = format!("{name}: {error:#}");

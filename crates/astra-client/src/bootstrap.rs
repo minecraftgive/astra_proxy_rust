@@ -395,10 +395,7 @@ pub async fn ensure_manager(
     if astra_management::maintenance::pending(&context.home)? {
         return Ok(());
     }
-    if protocol::call(socket, protocol::Action::List)
-        .await
-        .is_err()
-    {
+    if protocol::instances(socket).await.is_err() {
         anyhow::ensure!(
             manager_binary != context.executable,
             "The separate astra-host executable is required; install a complete package"
@@ -445,7 +442,7 @@ pub async fn ensure_manager(
         let mut ready = false;
         // Poll quickly at first: the manager normally binds within a few ms.
         for attempt in 0..120 {
-            if protocol::call(socket, protocol::Action::List).await.is_ok() {
+            if protocol::instances(socket).await.is_ok() {
                 ready = true;
                 break;
             }
@@ -459,9 +456,8 @@ pub async fn ensure_manager(
         }
         anyhow::ensure!(ready, "Manager did not become ready; inspect manager.log");
     }
-    let storage = protocol::call(socket, protocol::Action::StoragePaths).await
+    let storage = protocol::storage_paths(socket).await
         .context("The running manager does not support separate configuration storage. Exit it and restart the updated astra-tui")?;
-    let storage: protocol::StoragePaths = serde_json::from_str(&storage.text)?;
     anyhow::ensure!(storage.config == context.config && storage.state == context.home,
         "The manager for this state directory is using configuration directory {}. Use that --config-dir or a separate --state-dir", storage.config.display());
     Ok(())
@@ -561,7 +557,7 @@ pub async fn run_maintenance(prepared: &Prepared, options: &Options) -> Result<O
         options.operation.clone()
     };
     if let Some(action) = action {
-        return Ok(Some(protocol::call(&prepared.socket, action).await?.text));
+        return Ok(Some(protocol::run_cli(&prepared.socket, action).await?));
     }
     if options.silent {
         crate::startup_instances::run_silent(prepared.socket.clone(), prepared.context.clone())

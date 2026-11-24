@@ -91,14 +91,15 @@ async fn local_storage_failure_is_not_a_core_communication_error() {
         ..Default::default()
     })
     .unwrap();
-    let (client, actor) =
-        crate::manager::NativeClient::with_test_runtime_actor(root.path().join("actor"), |_, _| {
-            Ok(old::Reply::text("{}"))
-        })
-        .unwrap();
+    let (client, actor) = crate::manager::InstanceSupervisor::with_test_actor(
+        root.path().join("actor"),
+        |_, _| Ok(SupervisorResult::Done("{}".into())),
+    )
+    .await
+    .unwrap();
     assert!(agent.native.set(client).is_ok());
     let db = rusqlite::Connection::open(agent.config.state_dir.join("management.sqlite")).unwrap();
-    db.execute("DROP TABLE servers", []).unwrap();
+    db.execute("DROP TABLE instances", []).unwrap();
     for query in [
         Query::NetworkCore {
             instance: "proxy".into(),
