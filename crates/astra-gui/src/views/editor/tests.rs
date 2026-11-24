@@ -176,7 +176,7 @@ fn conflict_compare_and_save_keep_original_disk_guard(cx: &mut TestAppContext) {
         })
         .unwrap();
     model.read_with(cx, |model, _| {
-        let diff = model.client.help_override.as_ref().unwrap();
+        let diff = model.client.overlays.help_override.as_ref().unwrap();
         assert!(diff.contains("- standalone=true"));
         assert!(diff.contains("+ standalone=false"));
     });

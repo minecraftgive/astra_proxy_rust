@@ -73,7 +73,7 @@ impl View {
         let mut cursor = None;
         self.mutate(
             |c| {
-                if let Some(d) = c.diagnostics.as_mut().filter(|d| d.tools.is_none()) {
+                if let Some(d) = c.overlays.diagnostics.as_mut().filter(|d| d.tools.is_none()) {
                     d.key(key);
                     cursor = Some(d.cursor);
                 }
@@ -97,7 +97,7 @@ impl Render for View {
             .flex()
             .flex_col()
             .gap_3();
-        let Some(view) = self.model.read(cx).client.diagnostics.as_ref() else {
+        let Some(view) = self.model.read(cx).client.overlays.diagnostics.as_ref() else {
             return root.child(Empty::new(t("Node tests"), t("Select a proxy")));
         };
         let rows = std::sync::Arc::new(view.rows());
@@ -126,8 +126,8 @@ impl Render for View {
                         view.mutate(
                             move |c| {
                                 if action == 5 {
-                                    c.diagnostics = None;
-                                } else if let Some(d) = &mut c.diagnostics {
+                                    c.overlays.diagnostics = None;
+                                } else if let Some(d) = &mut c.overlays.diagnostics {
                                     match action {
                                         0 => d.select_all(true),
                                         1 => d.select_all(false),
@@ -195,7 +195,7 @@ impl Render for View {
                                 let _ = weak.update(cx, |view, cx| {
                                     view.mutate(
                                         |c| {
-                                            if let Some(d) = &mut c.diagnostics {
+                                            if let Some(d) = &mut c.overlays.diagnostics {
                                                 d.cursor = index;
                                                 d.toggle_target(index)
                                             }

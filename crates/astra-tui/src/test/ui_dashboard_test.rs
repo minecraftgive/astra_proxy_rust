@@ -20,7 +20,7 @@ fn escape_returns_through_page_history_after_closing_dialogs() {
     assert_eq!(ui.page, OVERVIEW);
     ui.key(escape);
     assert_eq!(ui.page, OVERVIEW);
-    assert!(ui.navigation_stack.is_empty());
+    assert!(ui.overlays.navigation_stack.is_empty());
 }
 
 fn sample() -> Ui {
@@ -153,10 +153,10 @@ fn live_sample() -> Ui {
         },
     );
     ui.accept_runtime("proxy-00".into(), ui.live().unwrap().clone());
-    ui.rates = [2_300, 762_900];
+    ui.runtime.rates = [2_300, 762_900];
     for value in 0..64u64 {
-        ui.history[0].push_back(if value % 3 == 0 { 2_300 } else { 0 });
-        ui.history[1].push_back(762_900 - value * 8_000);
+        ui.runtime.history[0].push_back(if value % 3 == 0 { 2_300 } else { 0 });
+        ui.runtime.history[1].push_back(762_900 - value * 8_000);
     }
     ui
 }
@@ -191,7 +191,10 @@ fn network_recovery_notice_keeps_conflict_evidence_visible() {
         assert!(ui.next_notice_expiry().is_none());
         let old = Instant::now().checked_sub(Duration::from_secs(16)).unwrap();
         for (_, message) in &notices {
-            ui.notice_since.borrow_mut().insert(message.clone(), old);
+            ui.overlays
+                .notice_since
+                .borrow_mut()
+                .insert(message.clone(), old);
         }
         assert_eq!(ui.notices(), notices, "conflicts never time out");
         ui.details
@@ -229,10 +232,12 @@ fn network_recovery_success_expires_without_reviving_on_redraw() {
         assert!(!ui.expire_notices(), "not due yet");
 
         let old = Instant::now().checked_sub(Duration::from_secs(16)).unwrap();
-        for shown in ui.notice_since.borrow_mut().values_mut() {
+        for shown in ui.overlays.notice_since.borrow_mut().values_mut() {
             *shown = old;
         }
-        ui.notice_expiry.set(Some(old + Duration::from_secs(15)));
+        ui.overlays
+            .notice_expiry
+            .set(Some(old + Duration::from_secs(15)));
         assert!(ui.expire_notices(), "wake even without input or telemetry");
         assert!(ui.next_notice_expiry().is_none());
         assert!(!ui.expire_notices(), "consume the idle wakeup only once");
@@ -271,7 +276,7 @@ fn overview_attention_hides_warnings_but_keeps_errors() {
         ui.rows[0].changed = true;
         assert_eq!(ui.notices().len(), 2, "error and warning both shown");
         let old = Instant::now().checked_sub(Duration::from_secs(16)).unwrap();
-        for shown in ui.notice_since.borrow_mut().values_mut() {
+        for shown in ui.overlays.notice_since.borrow_mut().values_mut() {
             *shown = old;
         }
         let notices = ui.notices();
@@ -329,8 +334,8 @@ fn header_rates_keep_columns_and_actions_stay_in_controls() {
             let mut ui = live_sample();
             let mut columns = None;
             for value in [0, 1_023, 1_048_575, 1 << 30, u64::MAX] {
-                ui.rates = [value, value / 2];
-                ui.direct_rates = [value / 3, value / 4];
+                ui.runtime.rates = [value, value / 2];
+                ui.runtime.direct_rates = [value / 3, value / 4];
                 let terminal = render(&ui, width, 30);
                 let buffer = terminal.backend().buffer();
                 let up: Vec<_> = (0..width)
@@ -394,12 +399,12 @@ fn snapshot_second_row_shows_session_totals_and_cycles_node_windows() {
     use astra_model::runtime::{Coverage, NodeTraffic, RuntimeTelemetry};
     crate::i18n::with_language(crate::i18n::Language::English, || {
         let mut ui = live_sample();
-        let snapshot = ui.runtime_snapshot.as_mut().unwrap();
+        let snapshot = ui.runtime.snapshot.as_mut().unwrap();
         snapshot.proxy_upload = 2048;
         snapshot.proxy_download = 3072;
         snapshot.upload = 6144;
         snapshot.download = 8192;
-        ui.runtime_telemetry = Some(RuntimeTelemetry {
+        ui.runtime.telemetry = Some(RuntimeTelemetry {
             coverage: Coverage::Complete,
             traffic: Some(Box::new(astra_model::runtime::TrafficTelemetry {
                 nodes: Some(
@@ -452,13 +457,13 @@ fn snapshot_second_row_shows_session_totals_and_cycles_node_windows() {
             ui.focus.region = focus::Region::Secondary;
             ui.key(event::KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
         }
-        ui.runtime_snapshot.as_mut().unwrap().groups[0].selected = Some("unknown".into());
+        ui.runtime.snapshot.as_mut().unwrap().groups[0].selected = Some("unknown".into());
         assert_eq!(
             ui.node_traffic(),
             None,
             "never attribute profile totals to another node"
         );
-        ui.runtime_telemetry = None;
+        ui.runtime.telemetry = None;
         assert_eq!(
             ui.node_traffic(),
             None,
@@ -473,12 +478,18 @@ fn traffic_period_shortcut_does_not_capture_text_input_or_modified_keys() {
     let mut ui = live_sample();
     for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
         ui.key(event::KeyEvent::new(KeyCode::Char('b'), modifiers));
-        assert_eq!(ui.traffic_period, astra_client::traffic::Period::Session);
+        assert_eq!(
+            ui.live_state.traffic_period,
+            astra_client::traffic::Period::Session
+        );
     }
-    ui.connection_filtering = true;
+    ui.live_state.connection_filtering = true;
     ui.key(event::KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
-    assert_eq!(ui.connection_filter, "b");
-    assert_eq!(ui.traffic_period, astra_client::traffic::Period::Session);
+    assert_eq!(ui.live_state.connection_filter, "b");
+    assert_eq!(
+        ui.live_state.traffic_period,
+        astra_client::traffic::Period::Session
+    );
 }
 
 #[test]
@@ -491,12 +502,12 @@ fn cumulative_traffic_fits_in_all_languages_and_keeps_missing_data_distinct_from
     ] {
         crate::i18n::with_language(language, || {
             let mut ui = live_sample();
-            let snapshot = ui.runtime_snapshot.as_mut().unwrap();
+            let snapshot = ui.runtime.snapshot.as_mut().unwrap();
             snapshot.upload = u64::MAX;
             snapshot.download = u64::MAX;
             snapshot.proxy_upload = u64::MAX / 2;
             snapshot.proxy_download = u64::MAX / 2;
-            ui.runtime_telemetry = Some(RuntimeTelemetry {
+            ui.runtime.telemetry = Some(RuntimeTelemetry {
                 coverage: Coverage::Complete,
                 traffic: Some(Box::new(astra_model::runtime::TrafficTelemetry {
                     nodes: Some(
@@ -753,9 +764,9 @@ async fn overview_opens_network_tools_and_esc_returns_to_overview() {
     assert!(matches!(&action, Action::Diagnostics(name) if name == "proxy-00"));
     ui.execute(std::path::Path::new("unused-overview.sock"), action, None)
         .await;
-    let view = ui.diagnostics.as_ref().expect("network tools open");
+    let view = ui.overlays.diagnostics.as_ref().expect("network tools open");
     assert!(view.handles_escape(), "opens straight into the tools page");
-    assert!(!ui.open_nettools, "the request flag is consumed");
+    assert!(!ui.overlays.open_nettools, "the request flag is consumed");
     let text = crate::i18n::with_language(crate::i18n::Language::English, || {
         screen(&render(&ui, 120, 30))
     });
@@ -779,9 +790,9 @@ async fn overview_opens_network_tools_and_esc_returns_to_overview() {
         row: button.y,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(matches!(click, Input::Run(Action::Diagnostics(_), _)) && ui.open_nettools);
-    ui.open_nettools = false;
-    assert!(ui.diagnostics.is_none());
+    assert!(matches!(click, Input::Run(Action::Diagnostics(_), _)) && ui.overlays.open_nettools);
+    ui.overlays.open_nettools = false;
+    assert!(ui.overlays.diagnostics.is_none());
     assert_eq!(ui.page, OVERVIEW);
     for live in [false, true] {
         let mut controls = if live { live_sample() } else { sample() };
@@ -791,7 +802,7 @@ async fn overview_opens_network_tools_and_esc_returns_to_overview() {
             press(&mut controls, KeyCode::Enter),
             Input::Run(Action::Diagnostics(_), _)
         ));
-        assert!(controls.open_nettools);
+        assert!(controls.overlays.open_nettools);
         press(&mut controls, KeyCode::Right);
         assert!(matches!(
             press(&mut controls, KeyCode::Enter),
@@ -804,7 +815,7 @@ async fn overview_opens_network_tools_and_esc_returns_to_overview() {
     };
     ui.execute(std::path::Path::new("unused-overview.sock"), action, None)
         .await;
-    assert!(!ui.diagnostics.as_ref().unwrap().handles_escape());
+    assert!(!ui.overlays.diagnostics.as_ref().unwrap().handles_escape());
 }
 #[test]
 fn overview_group_column_folds_out_nodes_without_leaving_overview() {
@@ -865,7 +876,7 @@ fn overview_group_column_folds_out_nodes_without_leaving_overview() {
 fn dns_sample() -> Ui {
     use astra_model::runtime::{Coverage, DnsQuery, DnsQueryLog, RuntimeTelemetry};
     let mut ui = live_sample();
-    ui.runtime_telemetry = Some(RuntimeTelemetry {
+    ui.runtime.telemetry = Some(RuntimeTelemetry {
         host_boot_id: "dns-test".into(),
         coverage: Coverage::Complete,
         dns_resolver: Some(Box::new(astra_model::runtime::DnsResolverStatus {
@@ -1039,7 +1050,8 @@ fn dns_filter_pause_navigation_and_identity_reset() {
         ui.key(key(KeyCode::Char(' ')));
         assert!(ui.dns_state.frozen.is_some());
         assert!(!ui.connections_paused());
-        ui.runtime_telemetry
+        ui.runtime
+            .telemetry
             .as_mut()
             .unwrap()
             .dns
@@ -1081,7 +1093,8 @@ fn dns_page_handles_small_sizes_empty_and_older_cores() {
             render(&ui, width, height);
             ui.dns_state.detail = false;
         }
-        ui.runtime_telemetry
+        ui.runtime
+            .telemetry
             .as_mut()
             .unwrap()
             .dns
@@ -1090,9 +1103,9 @@ fn dns_page_handles_small_sizes_empty_and_older_cores() {
             .records
             .clear();
         assert!(screen(&render(&ui, 100, 30)).contains("No DNS queries yet"));
-        ui.runtime_telemetry.as_mut().unwrap().dns = None;
+        ui.runtime.telemetry.as_mut().unwrap().dns = None;
         assert!(screen(&render(&ui, 100, 30)).contains("DNS history unavailable"));
-        ui.runtime_error = "offline".into();
+        ui.runtime.error = "offline".into();
         assert!(screen(&render(&ui, 100, 30)).contains("Reconnecting"));
     });
 }
@@ -1178,7 +1191,7 @@ fn chain_snapshot_follows_focus_and_never_rewrites_captured_connections() {
                 .collect(),
             ..Default::default()
         };
-        ui.runtime_telemetry = Some(RuntimeTelemetry {
+        ui.runtime.telemetry = Some(RuntimeTelemetry {
             coverage: Coverage::Complete,
             chains: Some(Box::new(ChainTelemetry {
                 connections: [(1, path("old"))].into(),
@@ -1203,7 +1216,7 @@ fn chain_snapshot_follows_focus_and_never_rewrites_captured_connections() {
         for (width, height) in [(120, 24), (140, 40), (70, 20), (20, 8)] {
             let _ = render(&ui, width, height);
         }
-        ui.runtime_telemetry = None;
+        ui.runtime.telemetry = None;
         assert!(screen(&render(&ui, 150, 70)).contains("Proxy path unavailable"));
     });
 }

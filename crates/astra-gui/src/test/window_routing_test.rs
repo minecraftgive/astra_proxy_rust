@@ -190,7 +190,7 @@ fn ordinary_view_events_keep_local_page_and_late_results_do_not_reopen_departed_
     second.0.read_with(cx, |app, _| assert_eq!(app.panel, None));
     model.read_with(cx, |model, _| {
         assert!(model.client.editor.is_none());
-        assert!(model.client.ready_editors.contains_key("proxy"));
+        assert!(model.client.overlays.ready_editors.contains_key("proxy"));
     });
 }
 
@@ -235,7 +235,7 @@ fn dialog_owner_keeps_other_window_shortcuts_and_search_targets_native_editor(
             astra_client::editor::Mode::Search(_)
         ))
     });
-    assert!(!model.read_with(cx, |model, _| model.client.connection_filtering));
+    assert!(!model.read_with(cx, |model, _| model.client.live_state.connection_filtering));
 }
 
 #[gpui::test]

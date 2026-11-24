@@ -433,7 +433,7 @@ async fn wait_for_launch_candidate(
     context: &windows::Context,
 ) {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while !client.update_launch.pending() {
+        while !client.updates.launch.pending() {
             assert!(restart
                 .poll_client(client, context, true)
                 .unwrap()
@@ -449,7 +449,7 @@ async fn wait_for_launch_candidate(
 async fn verified_update_waits_for_manual_launch_and_delivers_once() {
     let fixture = Fixture::new(false);
     let mut client = crate::state::Client::new(crate::protocol::Kind::Proxy);
-    client.update_status = Some(completed());
+    client.updates.status = Some(completed());
     crate::update::Command::ToggleAutoLaunch.run(&mut client);
     let mut restart = crate::update::Restart::new(true);
     wait_for_launch_candidate(&mut restart, &mut client, &fixture.context).await;
@@ -489,7 +489,7 @@ async fn verified_update_waits_for_manual_launch_and_delivers_once() {
 async fn launch_rechecks_all_files_after_countdown_and_clears_failed_candidate() {
     let fixture = Fixture::new(false);
     let mut client = crate::state::Client::new(crate::protocol::Kind::Proxy);
-    client.update_status = Some(completed());
+    client.updates.status = Some(completed());
     let mut restart = crate::update::Restart::new(true);
     wait_for_launch_candidate(&mut restart, &mut client, &fixture.context).await;
     let release = fixture.store.resolve_current().unwrap().unwrap();
@@ -512,18 +512,19 @@ async fn launch_rechecks_all_files_after_countdown_and_clears_failed_candidate()
     })
     .await
     .unwrap();
-    assert!(!client.update_launch.pending());
+    assert!(!client.updates.launch.pending());
 }
 
 #[tokio::test]
 async fn a_new_incomplete_transaction_cancels_the_launch_countdown() {
     let fixture = Fixture::new(false);
     let mut client = crate::state::Client::new(crate::protocol::Kind::Proxy);
-    client.update_status = Some(completed());
+    client.updates.status = Some(completed());
     let mut restart = crate::update::Restart::new(true);
     wait_for_launch_candidate(&mut restart, &mut client, &fixture.context).await;
     client
-        .update_status
+        .updates
+        .status
         .as_mut()
         .unwrap()
         .operation
@@ -534,7 +535,7 @@ async fn a_new_incomplete_transaction_cancels_the_launch_countdown() {
         .poll_client(&mut client, &fixture.context, true)
         .unwrap()
         .is_none());
-    assert!(!client.update_launch.pending());
+    assert!(!client.updates.launch.pending());
 }
 
 fn corrupt_payload(path: PathBuf, bytes: &[u8]) -> std::io::Result<()> {

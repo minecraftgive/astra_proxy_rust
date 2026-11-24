@@ -437,7 +437,7 @@ impl Client {
                 command.label(),
                 "",
                 Intent::Update(command),
-                command.unavailable(self.update_status.as_ref()),
+                command.unavailable(self.updates.status.as_ref()),
             );
         }
         add(

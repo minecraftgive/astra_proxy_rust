@@ -1,4 +1,5 @@
-use crate::{editor::Editor, protocol::Kind};
+use crate::editor::Editor;
+use astra_model::CoreKind as Kind;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 pub const KEYMAP_VERSION: u32 = 2;

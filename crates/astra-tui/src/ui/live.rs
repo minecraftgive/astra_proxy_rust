@@ -144,10 +144,10 @@ impl Ui {
     }
     pub(super) fn sync_overview_cursor(&mut self, group: Option<usize>) {
         if let Some(index) = self.selected_connection_row_index() {
-            self.connection_selection = index;
+            self.live_state.connection_selection = index;
         }
         if self.client.page == OVERVIEW {
-            self.overview_cursor = group.map_or(self.connection_selection, |group| {
+            self.overview_cursor = group.map_or(self.live_state.connection_selection, |group| {
                 self.connection_rows().len().saturating_add(group)
             });
         }
@@ -165,10 +165,10 @@ impl Ui {
             && self.prompt.is_none()
             && self.recovery.is_none()
             && self.menu.is_none()
-            && self.binding_picker.is_none()
-            && self.client.diagnostics.is_none()
-            && self.client.explanation.is_none()
-            && self.client.help_scroll.is_none()
+            && self.overlays.binding_picker.is_none()
+            && self.client.overlays.diagnostics.is_none()
+            && self.client.overlays.explanation.is_none()
+            && self.help_scroll.is_none()
     }
     /// Runtime data of the active profile; stale data from an older process is hidden.
     /// A transport reconnect preserves the view; a different profile or host PID does not.
@@ -200,7 +200,6 @@ impl Ui {
                 KeyCode::Home => self.live_state.detail_scroll = 0,
                 KeyCode::Enter => {
                     self.live_state.detail_open = true;
-                    self.animations.open(animation::Kind::Detail);
                 }
                 _ => return None,
             }
@@ -228,15 +227,15 @@ impl Ui {
     pub(super) fn overview_group_row(&self) -> (usize, Option<usize>) {
         let unfolded = self
             .live()
-            .and_then(|s| s.groups.get(self.group_selection))
+            .and_then(|s| s.groups.get(self.live_state.group_selection))
             .is_some_and(|g| self.overview_unfolded.as_deref() == Some(g.name.as_str()));
         (
-            self.group_selection,
+            self.live_state.group_selection,
             self.overview_member.filter(|_| unfolded),
         )
     }
     fn set_overview_group_row(&mut self, (group, member): (usize, Option<usize>)) {
-        self.group_selection = group;
+        self.live_state.group_selection = group;
         self.overview_member = member;
     }
     /// Unfolds a group in the Overview (or folds it again) without leaving the page.
@@ -249,7 +248,7 @@ impl Ui {
             return;
         };
         self.focus.region = focus::Region::Secondary;
-        self.group_selection = index;
+        self.live_state.group_selection = index;
         self.overview_member = None;
         self.overview_unfolded = if self.overview_unfolded.as_deref() == Some(name.as_str()) {
             None
@@ -269,7 +268,7 @@ impl Ui {
         // The Proxies page's member picker must not capture Overview keys.
         self.runtime_picker = None;
         self.focus.region = focus::Region::Secondary;
-        self.group_selection = group;
+        self.live_state.group_selection = group;
         self.overview_member = None;
         self.overview_unfolded = None;
         input
@@ -331,14 +330,13 @@ impl Ui {
         Some(Input::Idle)
     }
     pub(super) fn live_key(&mut self, key: event::KeyEvent) -> Option<Input> {
-        if !self.connection_filtering && self.disabled_live_alias(key) {
+        if !self.live_state.connection_filtering && self.disabled_live_alias(key) {
             return Some(Input::Idle);
         }
         if self.live_state.detail_open && self.client.page == CONNECTIONS {
             match key.code {
                 KeyCode::Esc | KeyCode::Enter => {
                     self.live_state.detail_open = false;
-                    self.animations.close(animation::Kind::Detail);
                     return Some(Input::Idle);
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
@@ -401,14 +399,14 @@ impl Ui {
             }
             return Some(Input::Idle);
         }
-        if self.connection_filtering {
+        if self.live_state.connection_filtering {
             match key.code {
-                KeyCode::Esc | KeyCode::Enter => self.connection_filtering = false,
+                KeyCode::Esc | KeyCode::Enter => self.live_state.connection_filtering = false,
                 KeyCode::Backspace => {
-                    self.connection_filter.pop();
+                    self.live_state.connection_filter.pop();
                 }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.connection_filter.push(c)
+                    self.live_state.connection_filter.push(c)
                 }
                 _ => return Some(Input::Idle),
             }
@@ -475,7 +473,7 @@ impl Ui {
             let count = self.overview_item_count.get().max(connection_count);
             // The narrow overview continues through the group panel after the connections.
             let current = if self.overview_cursor < connection_count {
-                self.connection_selection
+                self.live_state.connection_selection
             } else {
                 self.overview_cursor
             }
@@ -500,7 +498,7 @@ impl Ui {
             }
             match key.code {
                 KeyCode::Char('z') => {
-                    self.traffic_expanded = !self.traffic_expanded;
+                    self.live_state.traffic_expanded = !self.live_state.traffic_expanded;
                     return Some(Input::Idle);
                 }
                 KeyCode::Enter => return Some(self.navigate(CONNECTIONS)),
@@ -530,21 +528,32 @@ impl Ui {
             let page = self.live_page_size(Viewport::Groups);
             match key.code {
                 KeyCode::Down | KeyCode::Char('j') => {
-                    self.group_selection = (self.group_selection + 1).min(count.saturating_sub(1))
+                    self.live_state.group_selection =
+                        (self.live_state.group_selection + 1).min(count.saturating_sub(1))
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
-                    self.group_selection = self.group_selection.saturating_sub(1)
+                    self.live_state.group_selection =
+                        self.live_state.group_selection.saturating_sub(1)
                 }
-                KeyCode::Home | KeyCode::Char('g') => self.group_selection = 0,
-                KeyCode::End | KeyCode::Char('G') => self.group_selection = count.saturating_sub(1),
+                KeyCode::Home | KeyCode::Char('g') => self.live_state.group_selection = 0,
+                KeyCode::End | KeyCode::Char('G') => {
+                    self.live_state.group_selection = count.saturating_sub(1)
+                }
                 KeyCode::PageDown => {
-                    self.group_selection =
-                        (self.group_selection + page).min(count.saturating_sub(1))
+                    self.live_state.group_selection =
+                        (self.live_state.group_selection + page).min(count.saturating_sub(1))
                 }
-                KeyCode::PageUp => self.group_selection = self.group_selection.saturating_sub(page),
+                KeyCode::PageUp => {
+                    self.live_state.group_selection =
+                        self.live_state.group_selection.saturating_sub(page)
+                }
                 KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.open_runtime_group(),
                 KeyCode::Char('t') => {
-                    let group = snapshot.groups.get(self.group_selection)?.name.clone();
+                    let group = snapshot
+                        .groups
+                        .get(self.live_state.group_selection)?
+                        .name
+                        .clone();
                     return Some(self.runtime_action(Command::TestGroup(group)));
                 }
                 _ => return None,
@@ -555,28 +564,26 @@ impl Ui {
             let page = self.live_page_size(Viewport::Connections);
             let count = self.connection_rows().len();
             match key.code {
-                KeyCode::Char('/') => self.connection_filtering = true,
-                KeyCode::Esc => self.connection_filter.clear(),
+                KeyCode::Char('/') => self.live_state.connection_filtering = true,
+                KeyCode::Esc => self.live_state.connection_filter.clear(),
                 KeyCode::Down | KeyCode::Char('j') => self.select_connection(
-                    (self.connection_selection + 1).min(count.saturating_sub(1)),
+                    (self.live_state.connection_selection + 1).min(count.saturating_sub(1)),
                 ),
                 KeyCode::Up | KeyCode::Char('k') => {
-                    self.select_connection(self.connection_selection.saturating_sub(1))
+                    self.select_connection(self.live_state.connection_selection.saturating_sub(1))
                 }
                 KeyCode::Home | KeyCode::Char('g') => self.select_connection(0),
                 KeyCode::End | KeyCode::Char('G') => {
                     self.select_connection(count.saturating_sub(1))
                 }
                 KeyCode::PageDown => self.select_connection(
-                    (self.connection_selection + page).min(count.saturating_sub(1)),
+                    (self.live_state.connection_selection + page).min(count.saturating_sub(1)),
                 ),
-                KeyCode::PageUp => {
-                    self.select_connection(self.connection_selection.saturating_sub(page))
-                }
+                KeyCode::PageUp => self
+                    .select_connection(self.live_state.connection_selection.saturating_sub(page)),
                 KeyCode::Enter => {
                     self.live_state.detail_open = true;
                     self.live_state.detail_scroll = 0;
-                    self.animations.open(animation::Kind::Detail);
                     return Some(Input::Idle);
                 }
                 KeyCode::Char('x') | KeyCode::Delete => {
@@ -591,7 +598,7 @@ impl Ui {
                         };
                         return Some(Input::Idle);
                     };
-                    if !self.runtime_error.is_empty()
+                    if !self.runtime.error.is_empty()
                         || !self
                             .live()
                             .is_some_and(|s| s.connections.iter().any(|c| c.id == id))
@@ -789,7 +796,7 @@ impl Ui {
             Some(_) => format!(
                 "{}\n{}",
                 t("Waiting for runtime data…"),
-                self.client.runtime_error
+                self.client.runtime.error
             ),
         };
         f.render_widget(
@@ -853,7 +860,8 @@ impl Ui {
             })
             .collect();
         let mut state = ListState::default().with_selected(
-            (!items.is_empty()).then_some(self.group_selection.min(items.len().saturating_sub(1))),
+            (!items.is_empty())
+                .then_some(self.live_state.group_selection.min(items.len().saturating_sub(1))),
         );
         let groups_area = columns[0];
         self.record_live_viewport(
@@ -904,7 +912,7 @@ impl Ui {
                 0
             },
         );
-        let Some(group) = snapshot.groups.get(self.group_selection) else {
+        let Some(group) = snapshot.groups.get(self.live_state.group_selection) else {
             return;
         };
         if members_area.width == 0 {
@@ -1000,10 +1008,9 @@ impl Ui {
         let selected = selected_row.map(|row| &row.connection);
         if self.live_state.detail_open {
             self.record_live_viewport(Viewport::Details, area.height.saturating_sub(2) as usize);
-            let before = f.buffer_mut().clone();
             let mut text = selected.map(|c| format!("Target: {}:{}\nExit: {}\nNetwork: {} · {}\nSource: {}\nUpload: {}\nDownload: {}\nElapsed: {:.1}s\n{}",
                 c.host,c.port,c.outbound,c.network,c.inbound,c.source.as_deref().unwrap_or("—"),bytes(c.upload),bytes(c.download),c.elapsed_ms as f64/1000.0,
-                self.live_state.frozen_telemetry.as_ref().or(self.runtime_telemetry.as_ref()).and_then(|m| m.connection_generations.get(&c.id)).map_or(String::new(),|generation|format!("Worker generation: {generation}"))))
+                self.live_state.frozen_telemetry.as_ref().or(self.runtime.telemetry.as_ref()).and_then(|m| m.connection_generations.get(&c.id)).map_or(String::new(),|generation|format!("Worker generation: {generation}"))))
                 .unwrap_or_else(|| "Selected connection is not present in this sample".into());
             if let Some(hint) = self.connection_pause_hint() {
                 text.push_str(&format!("\n{hint}"));
@@ -1016,8 +1023,6 @@ impl Ui {
                     .block(card("Connection details · ↑↓ scroll · Esc back")),
                 area,
             );
-            self.animations
-                .surface(f, animation::Kind::Detail, area, &before);
             return;
         }
         if area.width < 80 {
@@ -1126,14 +1131,14 @@ impl Ui {
                 let split = label.rfind(&port).unwrap_or(label.len());
                 let mut target = crate::theme::mark_matches(
                     &label[..split],
-                    &self.connection_filter,
+                    &self.live_state.connection_filter,
                     Style::default(),
                 );
                 if split < label.len() {
                     target.push(Span::styled(port.clone(), muted));
                     target.extend(crate::theme::mark_matches(
                         &label[split + port.len()..],
-                        &self.connection_filter,
+                        &self.live_state.connection_filter,
                         Style::default(),
                     ));
                 }
@@ -1148,7 +1153,7 @@ impl Ui {
                     ])),
                     Cell::from(Line::from(crate::theme::mark_matches(
                         &c.outbound,
-                        &self.connection_filter,
+                        &self.live_state.connection_filter,
                         Style::default().fg(crate::theme::exit_color(&c.outbound)),
                     ))),
                     Cell::from(bytes(c.upload)).style(crate::theme::volume_style(c.upload)),
@@ -1178,18 +1183,18 @@ impl Ui {
         let footer = Line::from(
             if let Some(hint) = self
                 .connection_pause_hint()
-                .filter(|_| !self.connection_filtering)
+                .filter(|_| !self.live_state.connection_filtering)
             {
                 crate::theme::key_hints(&hint)
-            } else if self.connection_filtering {
+            } else if self.live_state.connection_filtering {
                 vec![
                     Span::styled(
-                        format!(" /{}▏", self.connection_filter),
+                        format!(" /{}▏", self.live_state.connection_filter),
                         crate::theme::matched(),
                     ),
                     Span::styled(" · Enter ", muted),
                 ]
-            } else if self.connection_filter.is_empty() {
+            } else if self.live_state.connection_filter.is_empty() {
                 let mut spans = crate::theme::key_hints(&format!(
                     " {}",
                     t("←→ fold/unfold · / filter · x close · X close all")
@@ -1200,7 +1205,7 @@ impl Ui {
                 vec![
                     Span::styled(format!(" {} ", t("Filter")), muted),
                     Span::styled(
-                        format!("“{}”", self.connection_filter),
+                        format!("“{}”", self.live_state.connection_filter),
                         crate::theme::matched(),
                     ),
                     Span::styled(format!(" · Esc {} ", t("clear")), muted),

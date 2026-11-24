@@ -694,7 +694,7 @@ impl Render for View {
             )));
         }
         if self.compare_visible {
-            if let Some(diff) = &self.model.read(cx).client.help_override {
+            if let Some(diff) = &self.model.read(cx).client.overlays.help_override {
                 let lines: Vec<_> = diff.lines().map(str::to_owned).collect();
                 body = body
                     .child(

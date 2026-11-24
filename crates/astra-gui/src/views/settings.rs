@@ -57,7 +57,7 @@ impl SettingsView {
     fn end_hold(&mut self, cx: &mut Context<Self>) {
         self.hold = None;
         self.model
-            .update(cx, |model, _| model.client.marquee_hold = None);
+            .update(cx, |model, _| model.client.overlays.marquee_hold = None);
     }
     fn start_hold(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.hold.is_some() {
@@ -78,7 +78,7 @@ impl SettingsView {
                     if !view.accent_focus.contains_focused(window, cx) {
                         view.hold = None;
                         view.model
-                            .update(cx, |model, _| model.client.marquee_hold = None);
+                            .update(cx, |model, _| model.client.overlays.marquee_hold = None);
                         return false;
                     }
                     view.model.update(cx, |model, cx| {

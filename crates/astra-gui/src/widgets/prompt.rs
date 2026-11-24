@@ -448,7 +448,7 @@ impl Render for PromptHost {
         let Some(prompt) = model.client.prompt.clone() else {
             return div().into_any_element();
         };
-        let accepted = model.client.confirmation_accept;
+        let accepted = model.client.overlays.confirmation_accept;
         let picker = node_transfer::picker(&prompt);
         let title = picker
             .as_ref()
@@ -504,7 +504,8 @@ impl Render for PromptHost {
             .w_full()
             .on_action(cx.listener(|host, _: &ConfirmationToggle, window, cx| {
                 host.model.update(cx, |model, cx| {
-                    model.client.confirmation_accept = !model.client.confirmation_accept;
+                    model.client.overlays.confirmation_accept =
+                        !model.client.overlays.confirmation_accept;
                     cx.notify();
                 });
                 window.focus(&host.focus, cx);
@@ -539,7 +540,7 @@ impl Render for PromptHost {
                         {
                             return;
                         }
-                        let accepted = host.model.read(cx).client.confirmation_accept;
+                        let accepted = host.model.read(cx).client.overlays.confirmation_accept;
                         host.submit(accepted, window, cx);
                     }
                     "tab" | "left" | "right"
@@ -552,7 +553,8 @@ impl Render for PromptHost {
                             .is_some_and(Prompt::confirmation) =>
                     {
                         host.model.update(cx, |model, cx| {
-                            model.client.confirmation_accept = !model.client.confirmation_accept;
+                            model.client.overlays.confirmation_accept =
+                        !model.client.overlays.confirmation_accept;
                             cx.notify();
                         });
                     }

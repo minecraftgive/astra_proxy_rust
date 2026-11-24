@@ -130,7 +130,7 @@ impl Ui {
         astra_client::palette::filter_and_rank_entries(entries, english_entries, current, query)
     }
     pub(super) fn command_help(&self) -> String {
-        self.help_override.clone().unwrap_or_else(|| {
+        self.overlays.help_override.clone().unwrap_or_else(|| {
             let mut text = commands::help().replace("1–7", "1–8");
             text.push_str("\nPage and profile actions · F2 opens these commands\n");
             for entry in self
@@ -172,12 +172,12 @@ impl Ui {
             && self.prompt.is_none()
             && self.recovery.is_none()
             && self.menu.is_none()
-            && self.binding_picker.is_none()
-            && self.diagnostics.is_none()
-            && self.explanation.is_none()
+            && self.overlays.binding_picker.is_none()
+            && self.overlays.diagnostics.is_none()
+            && self.overlays.explanation.is_none()
             && self.help_scroll.is_none()
             && self.palette.is_none()
-            && self.monitor.is_none()
+            && self.overlays.monitor.is_none()
             && self.viewer.as_ref().is_none_or(logs::Viewer::browsing)
     }
     /// Keys shared by every page; `None` lets the page handle the key.
@@ -198,7 +198,7 @@ impl Ui {
                 }
                 RULES => return Some(self.rule_search()),
                 CONNECTIONS => {
-                    self.connection_filtering = true;
+                    self.live_state.connection_filtering = true;
                     return Some(Input::Idle);
                 }
                 _ => {}
@@ -706,7 +706,6 @@ impl Ui {
         let Some(palette) = &self.palette else {
             return;
         };
-        let before = f.buffer_mut().clone();
         let entries = self.palette_matches();
         let area = f.area();
         let width = area.width.saturating_sub(4).min(76);
@@ -893,8 +892,6 @@ impl Ui {
         }
         self.hits.borrow_mut().clear();
         self.hits.borrow_mut().bind_rows(&geometry, Target::Palette);
-        self.animations
-            .surface(f, super::animation::Kind::Palette, popup, &before);
     }
     /// Tab-like title: the shown list is highlighted, the other one muted.
     pub(super) fn profiles_title(&self) -> Line<'static> {

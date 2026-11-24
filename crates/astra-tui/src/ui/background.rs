@@ -74,7 +74,7 @@ impl Jobs {
                 ui.kind,
                 ui.active_proxy().map(|row| row.instance.name.clone()),
             ),
-            overlay_epoch: ui.overlay_epoch,
+            overlay_epoch: ui.overlays.overlay_epoch,
         };
         let input = operations::OperationInput::capture(ui);
         if let Err(error) = self.0.start(input, action, origin, origin_context) {
@@ -158,7 +158,7 @@ impl Jobs {
                     let current = astra_client::jobs::Origin {
                         selected,
                         view_context: context,
-                        overlay_epoch: ui.overlay_epoch,
+                        overlay_epoch: ui.overlays.overlay_epoch,
                     };
                     let apply =
                         origin.apply_context(&job.action, &current, ui.tui_viewer.is_some());
@@ -166,7 +166,7 @@ impl Jobs {
                 }
                 Err(error) => {
                     if matches!(&job.action,Action::Logs(name) if name=="@tui")
-                        && job.overlay_epoch == ui.overlay_epoch
+                        && job.overlay_epoch == ui.overlays.overlay_epoch
                         && ui.tui_viewer.is_some()
                     {
                         ui.tui_viewer = None;
@@ -203,7 +203,7 @@ impl Ui {
         if let Some(error) = &self.client.tasks.update_error {
             return Some(tr!("Update status unavailable: {}", error));
         }
-        let operation = self.update_status.as_ref()?.operation.as_ref()?;
+        let operation = self.updates.status.as_ref()?.operation.as_ref()?;
         if !matches!(
             operation.phase,
             UpdatePhase::Failed | UpdatePhase::NeedsRecovery | UpdatePhase::Uncertain
@@ -246,7 +246,8 @@ impl Ui {
             } else {
                 // F6 shows the full update status, which acknowledges a failure.
                 self.acknowledged_update = self
-                    .update_status
+                    .updates
+                    .status
                     .as_ref()
                     .and_then(|status| status.operation.as_ref())
                     .filter(|operation| {
@@ -313,8 +314,7 @@ impl Ui {
             self.hits.borrow_mut().clear();
         }
         if let Some(scroll) = self.client.tasks.details {
-            let before = f.buffer_mut().clone();
-            let mut lines = if let Some(status) = &self.update_status {
+            let mut lines = if let Some(status) = &self.updates.status {
                 update::View::new(status.clone()).lines()
             } else {
                 vec![Line::from(t("Update status unavailable; F5 refresh"))]
@@ -367,12 +367,13 @@ impl Ui {
                 ratatui::layout::Rect::new(area.x, area.y, area.width, 1),
                 dashboard::Target::Back,
             );
-            self.animations
-                .surface(f, animation::Kind::Drawer, area, &before);
         } else if area.height > 0 {
             let status =
                 ratatui::layout::Rect::new(area.x, area.y + area.height - 1, area.width, 1);
-            if self.menu.is_none() && self.binding_picker.is_none() && self.prompt.is_none() {
+            if self.menu.is_none()
+                && self.overlays.binding_picker.is_none()
+                && self.prompt.is_none()
+            {
                 self.hit(status, dashboard::Target::TaskDetails);
             }
             f.render_widget(Paragraph::new(self.status_line(status.width)), status);
@@ -434,12 +435,8 @@ impl Ui {
                 _ => "•",
             };
             // Results older than a few seconds recede so a new one draws the eye.
-            // A new result appears at full color at once; only the recession is a
-            // slow one-way fade, so the line never dims and returns.
             let color = if age.is_some_and(|age| age > 6000) && color != Color::Red {
-                self.animations
-                    .progress(animation::Kind::Recede)
-                    .map_or(MUTED, |p| animation::blend(color, MUTED, p))
+                MUTED
             } else {
                 color
             };

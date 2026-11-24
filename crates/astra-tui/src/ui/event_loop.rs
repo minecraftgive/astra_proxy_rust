@@ -14,7 +14,7 @@ pub(super) async fn run_local(
     ui.load_preferences(context.home.join(settings::FILE));
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     ui.load_startup_context(&context);
-    ui.client.maintenance.register(&context)?;
+    ui.client.updates.maintenance.register(&context)?;
     let mut startup = if resume_ui || astra_management::maintenance::pending(&context.home)? {
         startup::Instances::resumed()
     } else {
@@ -43,7 +43,7 @@ pub(super) async fn run_local(
     let mut restarted = false;
     let mut opening: Vec<tokio::task::JoinHandle<Result<()>>> = Vec::new();
     ui.mouse_request = None;
-    ui.client.maintenance.terminal = cfg!(unix);
+    ui.client.updates.maintenance.terminal = cfg!(unix);
     if astra_management::maintenance::pending(&context.home)? {
         ui.client.installation.notice = false;
         ui.client.installation.open = true;
@@ -73,7 +73,6 @@ pub(super) async fn run_local(
     // Avoid wrapping this large event loop in another async future (Windows stack budget).
     let outcome = 'ui: loop {
         if refresh {
-            let previous = MotionState::of(&ui);
             redraw |= ui.poll_terminal_scan().await;
             redraw |= ui.poll_installation(&socket).await;
             redraw |= feeds.poll(&mut ui).await;
@@ -120,23 +119,23 @@ pub(super) async fn run_local(
                     break Ok(());
                 }
             }
-            if let Some(view) = &mut ui.client.diagnostics {
+            if let Some(view) = &mut ui.client.overlays.diagnostics {
                 redraw |= view.poll();
                 ui.client.remember_exit_ips();
             }
             redraw |= ui.client.poll_exit_probe(&socket);
-            if let Some(view) = &mut ui.monitor {
+            if let Some(view) = &mut ui.overlays.monitor {
                 redraw |= view.poll(&socket).await;
             }
             let idle = !quit && initial.is_none() && opening.is_empty() && ui.restart_ready();
             let previous_message = ui.client.message.clone();
-            let launch_label = ui.client.update_launch.label();
+            let launch_label = ui.client.updates.launch.label();
             match restart.poll_client(&mut ui.client, &context, idle) {
                 Ok(Some(mut target)) => {
                     // Do not relinquish the old UI until its complete draft is
                     // durable. The new process opens this exact window session.
                     if ui.checkpoint(&session_path) {
-                        match ui.client.maintenance.checkpointed(
+                        match ui.client.updates.maintenance.checkpointed(
                             &context,
                             &target,
                             Default::default(),
@@ -147,7 +146,7 @@ pub(super) async fn run_local(
                                 continue;
                             }
                             Err(error) => {
-                                ui.client.update_launch.clear();
+                                ui.client.updates.launch.clear();
                                 ui.client.message = format!("{error:#}");
                                 redraw = true;
                                 continue;
@@ -167,7 +166,7 @@ pub(super) async fn run_local(
                                 break Ok(());
                             }
                             Err(error) => {
-                                ui.client.update_launch.clear();
+                                ui.client.updates.launch.clear();
                                 if let Err(restore) = screen.resume() {
                                     break Err(
                                         error.context(format!("Restore terminal: {restore}"))
@@ -175,7 +174,6 @@ pub(super) async fn run_local(
                                 }
                                 events = Some(event::EventStream::new());
                                 terminal.backend_mut().writer_mut().invalidate();
-                                ui.animations.resize();
                                 ui.client.message = tr!(
                                     "Cannot restart updated interface: {}",
                                     format!("{error:#}")
@@ -194,14 +192,14 @@ pub(super) async fn run_local(
                     redraw = true;
                 }
             }
-            if let Some(id) = ui.client.maintenance.needs_checkpoint() {
+            if let Some(id) = ui.client.updates.maintenance.needs_checkpoint() {
                 if ui.checkpoint(&session_path) {
-                    if let Err(error) = ui.client.maintenance.acknowledge(&id) {
+                    if let Err(error) = ui.client.updates.maintenance.acknowledge(&id) {
                         ui.client.message = format!("{error:#}");
                     }
                 }
             }
-            if let Some((record, action)) = ui.client.maintenance.authorization.take() {
+            if let Some((record, action)) = ui.client.updates.maintenance.authorization.take() {
                 drop(events.take());
                 screen.suspend()?;
                 eprintln!("{}", t("Maintenance will interrupt local connections. Authorize before stopping the old backend."));
@@ -209,16 +207,17 @@ pub(super) async fn run_local(
                 screen.resume()?;
                 events = Some(event::EventStream::new());
                 terminal.backend_mut().writer_mut().invalidate();
-                ui.animations.resize();
                 if let Err(error) = result {
-                    ui.client.maintenance.error = Some(format!("{error:#}"));
+                    ui.client.updates.maintenance.error = Some(format!("{error:#}"));
                 }
                 redraw = true;
             }
             redraw |= previous_message != ui.client.message;
-            let next_label = ui.client.update_launch.label();
+            let next_label = ui.client.updates.launch.label();
             redraw |= launch_label != next_label;
-            if ui.client.update_launch.pending() && ui.recovery.is_none() && !ui.persistence_paused
+            if ui.client.updates.launch.pending()
+                && ui.recovery.is_none()
+                && !ui.overlays.persistence_paused
             {
                 redraw |= ui.client.message != next_label;
                 ui.client.message = next_label;
@@ -233,22 +232,19 @@ pub(super) async fn run_local(
             }
             // One redraw when a successful notice recedes, never a permanent idle timer.
             let notice = (ui.client.message.clone(), ui.client.tasks.notice_is_old());
-            if notice.1 && !last_notice.1 && notice.0 == last_notice.0 {
-                ui.animations.trigger(animation::Kind::Recede);
-            }
             redraw |= notice != last_notice;
             last_notice = notice;
             let health = (ui.runtime_health(), ui.runtime_rates_available());
             redraw |= health != last_health;
             last_health = health;
-            previous.apply(&ui);
             refresh = false;
         }
         if redraw && last_frame.elapsed() >= ui.animations.draw_interval() {
+            ui.sync_overlays();
             if let Err(error) = ui.draw(&mut terminal) {
                 break Err(error);
             }
-            if let Err(error) = ui.client.maintenance.mark_ready(&context) {
+            if let Err(error) = ui.client.updates.maintenance.mark_ready(&context) {
                 ui.client.message = format!("{error:#}");
             }
             if let Some(path) = restart_ready.take() {
@@ -259,12 +255,11 @@ pub(super) async fn run_local(
             last_frame = Instant::now();
             redraw = false;
         }
-        let animated = ui.animations.active();
         let spinner =
             ui.client.tasks.running() && ui.animations.mode() == animation::MotionMode::Normal;
         let marquee = ui.animations.marquee_running();
-        let scheduled = redraw || animated || spinner || marquee;
-        let frame_time = match (redraw || animated, marquee) {
+        let scheduled = redraw || spinner || marquee;
+        let frame_time = match (redraw, marquee) {
             (true, true) => ui
                 .animations
                 .frame_interval()
@@ -312,16 +307,6 @@ pub(super) async fn run_local(
             }
         };
         let checkpoint_now = matches!(&event, Event::Key(key) if key.code == KeyCode::Esc);
-        let previous = MotionState::of(&ui);
-        // Further navigation must never wait for a reveal or an outgoing overlay.
-        if matches!(&event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)) {
-            if ui.palette.is_some() {
-                ui.animations.finish(animation::Kind::Palette);
-            }
-            if ui.client.tasks.showing_details() {
-                ui.animations.finish(animation::Kind::Drawer);
-            }
-        }
         redraw = true;
         let input = match event {
             Event::Paste(text) if ui.recovery.is_none() => {
@@ -334,10 +319,6 @@ pub(super) async fn run_local(
                 Input::Idle
             }
             Event::Mouse(mouse) => ui.mouse(mouse),
-            Event::Resize(..) => {
-                ui.animations.resize();
-                Input::Idle
-            }
             _ => Input::Idle,
         };
         let quit = match input {
@@ -351,7 +332,6 @@ pub(super) async fn run_local(
                     }
                     events = Some(event::EventStream::new());
                     terminal.backend_mut().writer_mut().invalidate();
-                    ui.animations.resize();
                     result
                 } else {
                     Ok(())
@@ -382,7 +362,6 @@ pub(super) async fn run_local(
                         break Err(error.into());
                     }
                     events = Some(event::EventStream::new());
-                    ui.animations.resize();
                 } else {
                     jobs.start(&mut ui, action, origin.map(|origin| *origin));
                 }
@@ -427,14 +406,12 @@ pub(super) async fn run_local(
                     break Err(error.into());
                 }
                 events = Some(event::EventStream::new());
-                ui.animations.resize();
                 if let Err(error) = result {
                     ui.fail(format!("{error:#}"), Resume::Editor);
                 }
                 false
             }
         };
-        previous.apply(&ui);
         if let Some(mouse) = ui.mouse_request.take() {
             if let Err(error) = screen.set_mouse(mouse) {
                 ui.client.message = format!("{error:#}");
@@ -497,13 +474,13 @@ impl Ui {
     fn restart_ready(&self) -> bool {
         let ready = !self.client.tasks.running()
             && !self.client.installation.busy()
-            && (!self.client.installation.visible() || self.client.update_launch.pending() || self.client.maintenance.record.as_ref().is_some_and(|r| matches!(r.phase, astra_management::maintenance::Phase::Ready | astra_management::maintenance::Phase::Complete)))
-            && !self.persistence_paused
+            && (!self.client.installation.visible() || self.client.updates.launch.pending() || self.client.updates.maintenance.record.as_ref().is_some_and(|r| matches!(r.phase, astra_management::maintenance::Phase::Ready | astra_management::maintenance::Phase::Complete)))
+            && !self.overlays.persistence_paused
             && self.recovery.is_none()
             // Confirmation overlays are intentionally not persisted.
             && !self.prompt.as_ref().is_some_and(Prompt::confirmation);
         #[cfg(windows)]
-        let ready = ready && self.service_change.is_none();
+        let ready = ready && self.overlays.service_change.is_none();
         ready
     }
 
@@ -512,7 +489,7 @@ impl Ui {
             (crate::windows::View::TuiLog, None)
         } else if let Some(viewer) = &self.client.viewer {
             (crate::windows::View::Logs, Some(viewer.name.clone()))
-        } else if let Some(view) = &self.client.diagnostics {
+        } else if let Some(view) = &self.client.overlays.diagnostics {
             (crate::windows::View::Diagnostics, Some(view.name.clone()))
         } else {
             (
@@ -546,34 +523,6 @@ fn finish_session(
     }
     anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
     Ok(())
-}
-
-/// Only overlays entering or leaving are animated; page, focus, fold and
-/// message changes are instant (see the rules in `animation`).
-struct MotionState {
-    palette: bool,
-    drawer: bool,
-}
-impl MotionState {
-    fn of(ui: &Ui) -> Self {
-        Self {
-            palette: ui.palette.is_some(),
-            drawer: ui.client.tasks.showing_details(),
-        }
-    }
-    fn apply(self, ui: &Ui) {
-        use animation::Kind;
-        match (self.palette, ui.palette.is_some()) {
-            (false, true) => ui.animations.open(Kind::Palette),
-            (true, false) => ui.animations.close(Kind::Palette),
-            _ => {}
-        }
-        match (self.drawer, ui.client.tasks.showing_details()) {
-            (false, true) => ui.animations.open(Kind::Drawer),
-            (true, false) => ui.animations.close(Kind::Drawer),
-            _ => {}
-        }
-    }
 }
 
 #[cfg(test)]

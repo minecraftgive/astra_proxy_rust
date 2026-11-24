@@ -19,7 +19,7 @@ fn shared_models_can_spawn_and_wake_from_the_gpui_thread(cx: &mut TestAppContext
                     .with_waker(waker.clone()),
             );
             // Viewer::new is pure; Diagnostics also exercises the real spawn path.
-            client.diagnostics = Some(astra_client::diagnostics::View::start_with_waker(
+            client.overlays.diagnostics = Some(astra_client::diagnostics::View::start_with_waker(
                 &missing_socket,
                 "test".into(),
                 waker,
@@ -32,7 +32,7 @@ fn shared_models_can_spawn_and_wake_from_the_gpui_thread(cx: &mut TestAppContext
     model.update(cx, |model, _| {
         assert!(model.poll_views());
         assert!(model.client.viewer.is_some());
-        assert!(model.client.diagnostics.as_ref().unwrap().error.is_some());
+        assert!(model.client.overlays.diagnostics.as_ref().unwrap().error.is_some());
     });
 }
 
@@ -64,7 +64,7 @@ fn bridge_applies_current_results_and_drops_stale_runtime(cx: &mut TestAppContex
             },
             cx,
         );
-        assert_eq!(model.client.runtime_snapshot.as_ref().unwrap().active, 12);
+        assert_eq!(model.client.runtime.snapshot.as_ref().unwrap().active, 12);
         model.client.page = 5;
         model.apply(
             BackendEvent::JobDone {
@@ -75,7 +75,7 @@ fn bridge_applies_current_results_and_drops_stale_runtime(cx: &mut TestAppContex
             },
             cx,
         );
-        assert_eq!(model.client.runtime_snapshot.as_ref().unwrap().active, 12);
+        assert_eq!(model.client.runtime.snapshot.as_ref().unwrap().active, 12);
         model.apply(
             BackendEvent::Disconnected {
                 source: "Manager",
@@ -85,7 +85,7 @@ fn bridge_applies_current_results_and_drops_stale_runtime(cx: &mut TestAppContex
         );
         assert!(!model.online);
         assert_eq!(model.connection_errors["Manager"], "offline");
-        assert!(model.client.runtime_snapshot.is_some());
+        assert!(model.client.runtime.snapshot.is_some());
     });
 }
 

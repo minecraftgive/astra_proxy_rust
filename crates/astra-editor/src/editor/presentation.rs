@@ -35,7 +35,7 @@ impl Editor {
             .and_then(Item::as_table_like)
             .and_then(|table| table.get("name"))
             .and_then(Item::as_str);
-        crate::network_interfaces::names(exclude)
+        astra_platform::client_os::network_interfaces::names(exclude)
             .context(t("Could not list local network adapters"))
     }
     pub fn presentation(&self) -> Result<Presentation> {

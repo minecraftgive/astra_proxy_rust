@@ -77,7 +77,7 @@ impl Render for InstallationView {
                 state.error.is_some() && !busy,
             )
         });
-        let maintenance = &client.maintenance;
+        let maintenance = &client.updates.maintenance;
         let maintenance_label = maintenance.label();
         let maintenance_log = maintenance.log.clone();
         let show_maintenance = maintenance.active()
@@ -89,12 +89,12 @@ impl Render for InstallationView {
                 .record
                 .as_ref()
                 .is_some_and(|r| !r.phase.terminal());
-        let can_cancel = client.update_launch.pending()
+        let can_cancel = client.updates.launch.pending()
             || maintenance
                 .record
                 .as_ref()
                 .map_or(maintenance.active(), |r| r.cancellable());
-        let launch = &client.update_launch;
+        let launch = &client.updates.launch;
         let launch_label = launch.label();
         let launch_pending = launch.pending();
         let mut card = Card::new(t(if notice {

@@ -630,8 +630,8 @@ pub fn apply_operation<H: OperationHost>(
         message,
     } = result
     {
-        host.client_mut().operation_failed = false;
-        host.client_mut().refresh_paused = false;
+        host.client_mut().overlays.operation_failed = false;
+        host.client_mut().overlays.refresh_paused = false;
         if context.same {
             host.accept_runtime(name, snapshot);
         }
@@ -647,11 +647,11 @@ pub fn apply_operation<H: OperationHost>(
     }
     let mut message = result.message();
     let mut quit = false;
-    ui.operation_failed = failed;
+    ui.overlays.operation_failed = failed;
     if failed {
-        ui.search_on_open = false;
+        ui.overlays.search_on_open = false;
     } else {
-        ui.refresh_paused = false;
+        ui.overlays.refresh_paused = false;
     }
     if let Action::Save {
         name,
@@ -718,14 +718,14 @@ pub fn apply_operation<H: OperationHost>(
                 ui.editor = Some(prepared.editor);
                 ui.apply_pending_search();
             } else {
-                ui.ready_editors.insert(name, prepared.editor);
+                ui.overlays.ready_editors.insert(name, prepared.editor);
             }
         }
         JobResult::Metadata { value, .. } => value.apply(ui),
         JobResult::Runtime { .. } => unreachable!(),
         JobResult::Update(view) => {
-            ui.update_status = Some(view.status.clone());
-            ui.update_view = Some(view);
+            ui.updates.status = Some(view.status.clone());
+            ui.updates.view = Some(view);
         }
         JobResult::Logs(viewer) => {
             if crate::tui_log::source_name(&viewer.name).is_some() {
@@ -739,15 +739,15 @@ pub fn apply_operation<H: OperationHost>(
         }
         JobResult::Diagnostics { mut view } => {
             if context.same {
-                if std::mem::take(&mut ui.open_nettools) {
+                if std::mem::take(&mut ui.overlays.open_nettools) {
                     view.open_tools();
                 }
-                ui.diagnostics = Some(view);
+                ui.overlays.diagnostics = Some(view);
             }
         }
         JobResult::Explanation(view) => {
             if context.same {
-                ui.explanation = Some(view);
+                ui.overlays.explanation = Some(view);
             }
         }
         JobResult::Failed {

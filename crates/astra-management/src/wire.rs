@@ -65,11 +65,7 @@ pub struct InstanceDetails {
     /// Enabling TUN needs the sudo hand-off on this platform and account.
     pub elevation_supported: bool,
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct SubscriptionNodes {
-    pub url: String,
-    pub tags: Vec<String>,
-}
+pub use astra_model::SubscriptionNodes;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoragePaths {
     pub config: PathBuf,

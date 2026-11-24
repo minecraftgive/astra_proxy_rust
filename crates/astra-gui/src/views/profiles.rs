@@ -149,7 +149,7 @@ impl View {
     }
     fn bindings(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let model = self.model.read(cx);
-        let picker = model.client.binding_picker.as_ref()?;
+        let picker = model.client.overlays.binding_picker.as_ref()?;
         let choices: Arc<[_]> = picker
             .choices
             .iter()

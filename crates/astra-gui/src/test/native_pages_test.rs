@@ -328,7 +328,7 @@ fn large_connection_and_profile_tables_render_through_virtual_lists(cx: &mut Tes
             row.instance.name = format!("profile-{index}");
             model.client.rows.push(row);
         }
-        let snapshot = model.client.runtime_snapshot.as_mut().unwrap();
+        let snapshot = model.client.runtime.snapshot.as_mut().unwrap();
         let template = snapshot.connections[0].clone();
         for index in 1..2001 {
             let mut connection = template.clone();
@@ -442,11 +442,11 @@ fn observability_monitor_and_network_tools_use_shared_models(cx: &mut TestAppCon
     let model = model(cx);
     let (_, window, _) = fixture(cx, model.clone(), monitor::View::new);
     assert_eq!(
-        model.read_with(cx, |m, _| m.client.monitor.as_ref().unwrap().name.clone()),
+        model.read_with(cx, |m, _| m.client.overlays.monitor.as_ref().unwrap().name.clone()),
         "proxy"
     );
     cx.simulate_keystrokes(window.into(), "space c");
-    assert!(model.read_with(cx, |m, _| m.client.monitor.as_ref().unwrap().paused));
+    assert!(model.read_with(cx, |m, _| m.client.overlays.monitor.as_ref().unwrap().paused));
     model.update(cx, |model, _| {
         model.tokio(|c| {
             let mut diagnostics = astra_client::diagnostics::View::start(
@@ -460,12 +460,12 @@ fn observability_monitor_and_network_tools_use_shared_models(cx: &mut TestAppCon
             diagnostics.loading = false;
             diagnostics.targets = vec!["first".into(), "second".into()];
             diagnostics.select_all(true);
-            c.diagnostics = Some(diagnostics);
+            c.overlays.diagnostics = Some(diagnostics);
         })
     });
     fixture(cx, model.clone(), diagnostics::View::new);
     model.update(cx, |model, _| {
-        model.tokio(|c| c.diagnostics.as_mut().unwrap().open_tools_page())
+        model.tokio(|c| c.overlays.diagnostics.as_mut().unwrap().open_tools_page())
     });
     let (view, window, _) = fixture(cx, model.clone(), nettools::View::new);
     window
@@ -477,6 +477,7 @@ fn observability_monitor_and_network_tools_use_shared_models(cx: &mut TestAppCon
         .unwrap();
     assert!(model.read_with(cx, |m, _| m
         .client
+        .overlays
         .diagnostics
         .as_ref()
         .unwrap()
@@ -488,6 +489,7 @@ fn observability_monitor_and_network_tools_use_shared_models(cx: &mut TestAppCon
     view.update(cx, |view, cx| view.start(cx));
     assert!(model.read_with(cx, |m, _| m
         .client
+        .overlays
         .diagnostics
         .as_ref()
         .unwrap()
@@ -509,7 +511,7 @@ fn idle_diagnostics(model: &Entity<AppModel>, cx: &mut TestAppContext) {
             diagnostics.receiver = None;
             diagnostics.loading = false;
             diagnostics.targets = vec!["first".into(), "second".into()];
-            c.diagnostics = Some(diagnostics);
+            c.overlays.diagnostics = Some(diagnostics);
         })
     });
 }
@@ -522,7 +524,7 @@ fn diagnostics_keys_drive_the_shared_node_test_list(cx: &mut TestAppContext) {
     let (_, window, _) = fixture(cx, model.clone(), diagnostics::View::new);
     let checked = |cx: &mut TestAppContext| {
         model.read_with(cx, |m, _| {
-            let d = m.client.diagnostics.as_ref().unwrap();
+            let d = m.client.overlays.diagnostics.as_ref().unwrap();
             let mut checked = d.checked.iter().cloned().collect::<Vec<String>>();
             checked.sort();
             (d.cursor, checked)
@@ -540,6 +542,7 @@ fn diagnostics_keys_drive_the_shared_node_test_list(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(window.into(), "n");
     assert!(model.read_with(cx, |m, _| m
         .client
+        .overlays
         .diagnostics
         .as_ref()
         .unwrap()
@@ -554,12 +557,12 @@ fn network_tool_keys_move_fields_and_hand_text_to_native_boxes(cx: &mut TestAppC
     let model = model(cx);
     idle_diagnostics(&model, cx);
     model.update(cx, |model, _| {
-        model.tokio(|c| c.diagnostics.as_mut().unwrap().open_tools_page())
+        model.tokio(|c| c.overlays.diagnostics.as_mut().unwrap().open_tools_page())
     });
     let (_, window, _) = fixture(cx, model.clone(), nettools::View::new);
     let tools = |cx: &mut TestAppContext| {
         model.read_with(cx, |m, _| {
-            let v = m.client.diagnostics.as_ref()?.tools.as_ref()?;
+            let v = m.client.overlays.diagnostics.as_ref()?.tools.as_ref()?;
             Some((v.field, v.kind, v.target.clone()))
         })
     };
@@ -595,14 +598,14 @@ fn header_exit_probe_fields_show_found_results_and_enabled_places(cx: &mut TestA
         assert_eq!(header.exit_ip, None);
         assert_eq!(header.exit_latency, Some(ExitLatency::Pending));
         // The connect/switch probe found the IP: it shows with the setting off.
-        client.exit_ips.insert(
+        client.runtime.exit_ips.insert(
             ("proxy".into(), "first".into()),
             "203.0.113.7".parse().unwrap(),
         );
         assert_eq!(client.header().exit_ip.as_deref(), Some("203.0.113.7"));
         client.preferences.exit_latency = false;
         assert_eq!(client.header().exit_latency, None);
-        client.exit_ips.clear();
+        client.runtime.exit_ips.clear();
         client.preferences.exit_ip = true;
         assert_eq!(client.header().exit_ip.as_deref(), Some("—"));
     });
@@ -673,16 +676,16 @@ fn debug_panel_samples_memory_only_while_mounted(cx: &mut TestAppContext) {
     use crate::views::debug;
     cx.update(gpui_component::init);
     let model = model(cx);
-    assert!(model.read_with(cx, |m, _| m.client.memory.is_none()));
+    assert!(model.read_with(cx, |m, _| m.client.overlays.memory.is_none()));
     let (view, window, _) = fixture(cx, model.clone(), debug::View::new);
-    assert!(model.read_with(cx, |m, _| m.client.memory.is_some()));
+    assert!(model.read_with(cx, |m, _| m.client.overlays.memory.is_some()));
     cx.simulate_keystrokes(window.into(), "space");
-    assert!(model.read_with(cx, |m, _| m.client.memory.as_ref().unwrap().paused));
-    assert!(!model.read_with(cx, |m, _| m.client.memory.as_ref().unwrap().active()));
+    assert!(model.read_with(cx, |m, _| m.client.overlays.memory.as_ref().unwrap().paused));
+    assert!(!model.read_with(cx, |m, _| m.client.overlays.memory.as_ref().unwrap().active()));
     drop(view);
     window
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
     cx.run_until_parked();
-    assert!(model.read_with(cx, |m, _| m.client.memory.is_none()));
+    assert!(model.read_with(cx, |m, _| m.client.overlays.memory.is_none()));
 }

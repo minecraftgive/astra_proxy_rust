@@ -28,10 +28,10 @@ fn settings_controls_apply_shared_preferences_and_cancel_marquee_hold(cx: &mut T
                 window.focus(&view.accent_focus, cx);
                 view.start_hold(window, cx);
                 assert!(view.hold.is_some());
-                assert!(model.read(cx).client.marquee_hold.is_some());
+                assert!(model.read(cx).client.overlays.marquee_hold.is_some());
                 view.end_hold(cx);
                 assert!(view.hold.is_none());
-                assert!(model.read(cx).client.marquee_hold.is_none());
+                assert!(model.read(cx).client.overlays.marquee_hold.is_none());
                 view.choose(Field::Installation, 0, window, cx);
                 assert!(model.read(cx).client.installation.open);
             })

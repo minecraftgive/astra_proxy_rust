@@ -138,7 +138,7 @@ impl AppModel {
             return;
         }
         if let Some(context) = &self.context {
-            if let Err(error) = self.client.maintenance.mark_ready(context) {
+            if let Err(error) = self.client.updates.maintenance.mark_ready(context) {
                 self.client.message = format!("{error:#}");
             }
         }
@@ -174,15 +174,15 @@ impl AppModel {
             && !self.client.tasks.running()
             && !self.client.installation.busy()
             && (!self.client.installation.visible()
-                || self.client.update_launch.pending()
-                || self.client.maintenance.record.as_ref().is_some_and(|r| {
+                || self.client.updates.launch.pending()
+                || self.client.updates.maintenance.record.as_ref().is_some_and(|r| {
                     matches!(
                         r.phase,
                         astra_management::maintenance::Phase::Ready
                             | astra_management::maintenance::Phase::Complete
                     )
                 }))
-            && !self.client.persistence_paused
+            && !self.client.overlays.persistence_paused
             && self.client.recovery.is_none()
             && !self
                 .client
@@ -190,7 +190,7 @@ impl AppModel {
                 .as_ref()
                 .is_some_and(astra_client::state::Prompt::confirmation);
         #[cfg(windows)]
-        let ready = ready && self.client.service_change.is_none();
+        let ready = ready && self.client.overlays.service_change.is_none();
         ready
     }
     fn checkpoint_restart(&mut self, mut target: astra_client::windows::Context) {
@@ -223,14 +223,15 @@ impl AppModel {
         }) {
             Ok(()) => {
                 self.restart_pending = Some(PendingRestart {
-                    launch_key: self.client.update_launch.identity(),
+                    launch_key: self.client.updates.launch.identity(),
                     id,
                     target,
                     launch,
                     snapshot: bytes,
                     release: self
                         .client
-                        .update_status
+                        .updates
+                        .status
                         .as_ref()
                         .and_then(astra_client::self_update::completed_release)
                         .map(str::to_owned),
@@ -272,11 +273,12 @@ impl AppModel {
         }
         if !self.restart_idle()
             || (pending.launch_key.is_some()
-                && (pending.launch_key != self.client.update_launch.identity()
-                    || !self.client.update_launch.due(std::time::Instant::now())))
+                && (pending.launch_key != self.client.updates.launch.identity()
+                    || !self.client.updates.launch.due(std::time::Instant::now())))
             || self
                 .client
-                .update_status
+                .updates
+                .status
                 .as_ref()
                 .and_then(astra_client::self_update::completed_release)
                 .map(str::to_owned)
@@ -292,7 +294,7 @@ impl AppModel {
         }
         if let Some(context) = &self.context {
             let _guard = self.handle.enter();
-            match self.client.maintenance.checkpointed(
+            match self.client.updates.maintenance.checkpointed(
                 context,
                 &pending.target,
                 self.waker.clone(),
@@ -303,7 +305,7 @@ impl AppModel {
                     return;
                 }
                 Err(error) => {
-                    self.client.update_launch.clear();
+                    self.client.updates.launch.clear();
                     self.client.message = format!("{error:#}");
                     cx.notify();
                     return;
@@ -358,6 +360,7 @@ impl AppModel {
         let waker = self.client.waker.clone();
         self.tokio(|client| {
             client
+                .overlays
                 .memory
                 .get_or_insert_with(|| astra_client::memory::View::new(waker))
                 .watch(id, visible)
@@ -367,11 +370,12 @@ impl AppModel {
     pub fn unwatch_memory(&mut self, id: u64) {
         if self
             .client
+            .overlays
             .memory
             .as_mut()
             .is_some_and(|memory| memory.unwatch(id))
         {
-            self.client.memory = None;
+            self.client.overlays.memory = None;
         }
     }
     pub fn tokio<R>(&mut self, f: impl FnOnce(&mut Client) -> R) -> R {
@@ -444,14 +448,14 @@ impl AppModel {
                 }
                 changed |= revision != viewer.revision();
             }
-            if let Some(view) = &mut client.diagnostics {
+            if let Some(view) = &mut client.overlays.diagnostics {
                 changed |= view.poll();
                 client.remember_exit_ips();
             }
-            if let Some(view) = &mut client.monitor {
+            if let Some(view) = &mut client.overlays.monitor {
                 changed |= view.poll_ready(&socket);
             }
-            if let Some(view) = &mut client.memory {
+            if let Some(view) = &mut client.overlays.memory {
                 changed |= view.poll_ready(&socket, &client.rows);
             }
             if !socket.as_os_str().is_empty() {
@@ -486,7 +490,7 @@ impl AppModel {
                 let idle = self.restart_idle();
                 let _guard = self.handle.enter();
                 let previous_message = self.client.message.clone();
-                let launch_label = self.client.update_launch.label();
+                let launch_label = self.client.updates.launch.label();
                 match self.restart.poll_client(&mut self.client, context, idle) {
                     Ok(Some(target)) => {
                         drop(_guard);
@@ -503,11 +507,11 @@ impl AppModel {
                     }
                 }
                 changed |= self.client.message != previous_message;
-                let next_label = self.client.update_launch.label();
+                let next_label = self.client.updates.launch.label();
                 changed |= launch_label != next_label;
-                if self.client.update_launch.pending()
+                if self.client.updates.launch.pending()
                     && self.client.recovery.is_none()
-                    && !self.client.persistence_paused
+                    && !self.client.overlays.persistence_paused
                 {
                     changed |= self.client.message != next_label;
                     self.client.message = next_label;
@@ -515,7 +519,7 @@ impl AppModel {
             }
         }
         if self.maintenance_checkpoint.is_none() {
-            if let Some(id) = self.client.maintenance.needs_checkpoint() {
+            if let Some(id) = self.client.updates.maintenance.needs_checkpoint() {
                 let snapshot = self.session_snapshot();
                 if let Ok(bytes) = serde_json::to_vec(&snapshot) {
                     if self
@@ -573,7 +577,7 @@ impl AppModel {
                     .map(|row| row.instance.name.clone()),
             ),
             selected: self.client.selected().map(|r| r.instance.name.clone()),
-            overlay_epoch: self.client.overlay_epoch,
+            overlay_epoch: self.client.overlays.overlay_epoch,
         }
     }
     pub(crate) fn prepare_quit(&mut self) {
@@ -584,7 +588,7 @@ impl AppModel {
         // Before Ready the client still contains defaults. Saving those while
         // bootstrap is pending would overwrite the session being loaded.
         self.restart_pending = None;
-        if self.ready && !self.client.persistence_paused {
+        if self.ready && !self.client.overlays.persistence_paused {
             let session = self.session_snapshot();
             // The backend inbox is unbounded, so this cannot fail because of a
             // full queue. Closing it afterward still lets the backend drain
@@ -611,7 +615,7 @@ impl AppModel {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
-        if !self.ready || self.client.persistence_paused {
+        if !self.ready || self.client.overlays.persistence_paused {
             self.quit_prepared = true;
             self.commands.close();
             crate::lifecycle::finish(cx);
@@ -737,7 +741,7 @@ impl AppModel {
                             if serde_json::to_vec(&self.session_snapshot()).ok().as_ref()
                                 == Some(&saved) =>
                         {
-                            if let Err(error) = self.client.maintenance.acknowledge(&id) {
+                            if let Err(error) = self.client.updates.maintenance.acknowledge(&id) {
                                 self.client.message = format!("{error:#}");
                             }
                         }
@@ -764,8 +768,8 @@ impl AppModel {
                 self.ready = true;
                 session.kind = prepared.launch.kind.unwrap_or(session.kind);
                 self.client = Client::from_session(session).with_waker(self.waker.clone());
-                if let Err(error) = self.client.maintenance.register(&prepared.context) {
-                    self.client.maintenance.error = Some(format!("{error:#}"));
+                if let Err(error) = self.client.updates.maintenance.register(&prepared.context) {
+                    self.client.updates.maintenance.error = Some(format!("{error:#}"));
                 }
                 let preferences_path = prepared.context.home.join(astra_client::preferences::FILE);
                 let (preferences, notice) =
@@ -805,7 +809,7 @@ impl AppModel {
                 }
                 self.client.preferences = preferences;
                 self.client.vim_keys = self.client.preferences.vim_keys;
-                self.client.preferences_path = Some(preferences_path);
+                self.client.overlays.preferences_path = Some(preferences_path);
                 self.client.apply_preferences(None);
                 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 self.client.load_startup_context(&prepared.context);
@@ -856,13 +860,14 @@ impl AppModel {
                     key
                 };
                 if was_offline && key.is_none() {
-                    self.client.runtime_error.clear();
+                    self.client.runtime.error.clear();
                 }
                 let old = self
                     .client
-                    .runtime_snapshot
+                    .runtime
+                    .snapshot
                     .as_ref()
-                    .map(|snapshot| (self.client.runtime_instance.clone(), snapshot.pid));
+                    .map(|snapshot| (self.client.runtime.instance.clone(), snapshot.pid));
                 if old.is_some() && old != key {
                     self.client.reset_runtime_identity();
                 }
@@ -886,7 +891,7 @@ impl AppModel {
                 }
             }
             BackendEvent::Updates(status) => {
-                self.client.update_status = Some(*status);
+                self.client.updates.status = Some(*status);
                 self.connection_errors.remove("Updates");
             }
             BackendEvent::ProgramInfo(info) => {

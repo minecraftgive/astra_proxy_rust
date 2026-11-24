@@ -79,7 +79,7 @@ fn nettools_chords_bypass_global_bindings_and_keep_overlay_shortcuts(cx: &mut Te
             }
             diagnostics.receiver = None;
             diagnostics.open_tools();
-            client.diagnostics = Some(diagnostics);
+            client.overlays.diagnostics = Some(diagnostics);
         })
     });
     let mut app = None;
@@ -105,6 +105,7 @@ fn nettools_chords_bypass_global_bindings_and_keep_overlay_shortcuts(cx: &mut Te
     model.read_with(cx, |model, _| {
         let tools = model
             .client
+            .overlays
             .diagnostics
             .as_ref()
             .unwrap()
@@ -267,7 +268,7 @@ fn printable_shortcuts_are_text_in_search_fields(cx: &mut TestAppContext) {
         for chord in ["ctrl-z", "ctrl-y"] {
             cx.simulate_keystrokes(handle.into(), chord);
             model.update(cx, |model, _| {
-                assert!(!model.client.refresh_paused);
+                assert!(!model.client.overlays.refresh_paused);
                 let editor = model.client.editor.as_ref().unwrap();
                 assert_eq!(editor.text(), "standalone = true\n");
                 assert_eq!(editor.history.len(), 1);
@@ -352,7 +353,7 @@ fn only_the_visible_focused_editor_receives_keys_and_undo_runs_once(cx: &mut Tes
             panic!("the focused editor must receive its search key");
         };
         assert_eq!(input.text, "qp 1234567");
-        assert!(!model.client.refresh_paused);
+        assert!(!model.client.overlays.refresh_paused);
     });
     app.update(cx, |app, _| {
         assert_eq!(app.page, Some(0));

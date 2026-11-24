@@ -26,18 +26,18 @@ pub const PAGES: [&str; 7] = [
 impl Client {
     pub fn remember_page(&mut self, page: usize) {
         if self.page != page {
-            self.navigation_stack.push(self.page);
+            self.overlays.navigation_stack.push(self.page);
             self.page = page;
         }
     }
     pub fn navigate_back(&mut self) -> Input {
-        let Some(page) = self.navigation_stack.pop() else {
+        let Some(page) = self.overlays.navigation_stack.pop() else {
             return Input::Idle;
         };
         // navigate performs normal page setup; returning must not push history.
-        let history_len = self.navigation_stack.len();
+        let history_len = self.overlays.navigation_stack.len();
         let input = self.navigate(page);
-        self.navigation_stack.truncate(history_len);
+        self.overlays.navigation_stack.truncate(history_len);
         input
     }
     pub fn navigate(&mut self, page: usize) -> Input {
@@ -53,7 +53,7 @@ impl Client {
         if page == CONNECTIONS {
             self.reveal_selected_connection();
         }
-        self.connection_filtering = false;
+        self.live_state.connection_filtering = false;
         self.dns_state.filtering = false;
         self.dns_state.query_open = false;
         self.dns_state.status_open = false;
@@ -110,7 +110,7 @@ impl Client {
         let instance = match view {
             View::TuiLog => None,
             View::Logs if self.viewer.is_some() => self.viewer.as_ref().map(|v| v.name.clone()),
-            View::Diagnostics => self.diagnostics.as_ref().map(|v| v.name.clone()),
+            View::Diagnostics => self.overlays.diagnostics.as_ref().map(|v| v.name.clone()),
             View::Profiles => self.selected().map(|r| r.instance.name.clone()),
             _ => self.active_proxy().map(|r| r.instance.name.clone()),
         };
@@ -121,14 +121,14 @@ impl Client {
             View::TuiLog
         } else if self.viewer.is_some() {
             View::Logs
-        } else if self.diagnostics.is_some() {
+        } else if self.overlays.diagnostics.is_some() {
             View::Diagnostics
         } else if self.editor.is_some()
             || self.prompt.is_some()
             || self.recovery.is_some()
             || self.tasks.showing_details()
-            || self.explanation.is_some()
-            || self.help_scroll.is_some()
+            || self.overlays.explanation.is_some()
+            || self.overlays.help_open
         {
             self.message =
                 crate::i18n::t("Use Alt+1–7 to open a page; the current draft stays here").into();

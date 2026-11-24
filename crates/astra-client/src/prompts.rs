@@ -61,7 +61,7 @@ impl Client {
             }
             Prompt::Find(page) => {
                 if !input.is_empty() {
-                    self.last_find = input.clone();
+                    self.overlays.last_find = input.clone();
                     self.searches.insert(page, input.clone());
                     if !self.find(page, &input) {
                         self.message = tr!("No match for \"{}\"", input);
@@ -119,7 +119,8 @@ impl Client {
                         text: imported.text,
                         notices: notices.join("\n\n"),
                     });
-                    self.scroll = 0;
+                    self.overlays.scroll_reset_epoch =
+                        self.overlays.scroll_reset_epoch.wrapping_add(1);
                 } else {
                     self.editor.as_mut().unwrap().import(imported.text)?;
                     self.message = "Imported to draft · Ctrl-S save".into();
@@ -210,10 +211,10 @@ impl Client {
                     return Input::Idle;
                 };
                 if matches!(recovery.resume, Resume::Session) {
-                    self.persistence_paused = true;
+                    self.overlays.persistence_paused = true;
                 }
                 if matches!(recovery.resume, Resume::Request(Action::List)) {
-                    self.refresh_paused = true;
+                    self.overlays.refresh_paused = true;
                 }
                 if matches!(recovery.resume, Resume::Editor) {
                     if let Some(editor) = &mut self.editor {
@@ -231,7 +232,7 @@ impl Client {
                     }
                 }
                 self.prompt = None;
-                self.message = if self.persistence_paused {
+                self.message = if self.overlays.persistence_paused {
                     "Operation ended; draft retained in memory; session saving disabled until next launch"
                 } else { "Operation ended; editor draft retained" }.into();
             }
@@ -239,13 +240,14 @@ impl Client {
                 let Some(recovery) = self.recovery.take() else {
                     return Input::Idle;
                 };
-                self.scroll = 0;
+                self.overlays.scroll_reset_epoch =
+                    self.overlays.scroll_reset_epoch.wrapping_add(1);
                 match recovery.resume {
                     Resume::Prompt(prompt, input) => {
                         self.prompt = Some(prompt);
                         self.input = input;
                         self.input_cursor = self.input.chars().count();
-                        self.confirmation_accept = false;
+                        self.overlays.confirmation_accept = false;
                     }
                     Resume::Request(Action::Save { .. }) if self.editor.is_some() => {
                         self.message =

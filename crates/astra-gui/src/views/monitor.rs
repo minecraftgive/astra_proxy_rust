@@ -25,7 +25,7 @@ impl View {
     pub fn new(model: Entity<AppModel>, _: &mut Window, cx: &mut Context<Self>) -> Self {
         model.update(cx, |model, cx| {
             model.tokio(|c| {
-                if c.monitor.is_none() {
+                if c.overlays.monitor.is_none() {
                     c.open_monitor();
                 }
             });
@@ -62,7 +62,7 @@ impl Render for View {
             .flex()
             .flex_col()
             .gap_4();
-        let Some(view) = self.model.read(cx).client.monitor.as_ref() else {
+        let Some(view) = self.model.read(cx).client.overlays.monitor.as_ref() else {
             return root.child(Empty::new(t("Monitor"), t("Waiting for monitor sample")));
         };
         let series = view.series();
@@ -84,7 +84,7 @@ impl Render for View {
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.mutate(
                                     |c| {
-                                        if let Some(m) = &mut c.monitor {
+                                        if let Some(m) = &mut c.overlays.monitor {
                                             m.set_paused(!m.paused)
                                         }
                                     },
@@ -98,7 +98,7 @@ impl Render for View {
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.mutate(
                                     |c| {
-                                        if let Some(m) = &mut c.monitor {
+                                        if let Some(m) = &mut c.overlays.monitor {
                                             m.clear()
                                         }
                                     },
@@ -110,7 +110,7 @@ impl Render for View {
                         Button::new("monitor-close")
                             .label(t("Close"))
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.mutate(|c| c.monitor = None, cx);
+                                view.mutate(|c| c.overlays.monitor = None, cx);
                                 cx.emit(ViewEvent::Dismiss);
                             })),
                     ),
@@ -156,7 +156,7 @@ impl Render for View {
             match event.keystroke.key.as_str() {
                 "space" => view.mutate(
                     |c| {
-                        if let Some(m) = &mut c.monitor {
+                        if let Some(m) = &mut c.overlays.monitor {
                             m.set_paused(!m.paused)
                         }
                     },
@@ -164,7 +164,7 @@ impl Render for View {
                 ),
                 "c" => view.mutate(
                     |c| {
-                        if let Some(m) = &mut c.monitor {
+                        if let Some(m) = &mut c.overlays.monitor {
                             m.clear()
                         }
                     },

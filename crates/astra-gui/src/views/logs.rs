@@ -191,7 +191,7 @@ impl View {
         self.model.update(cx, |model, cx| {
             model.tokio(|c| {
                 c.active_log = Some(source.clone());
-                c.overlay_epoch = c.overlay_epoch.wrapping_add(1);
+                c.overlays.overlay_epoch = c.overlays.overlay_epoch.wrapping_add(1);
             });
             cx.notify();
         });

@@ -417,7 +417,7 @@ impl Client {
     /// Load preferences at startup and apply all of them.
     pub fn load_preferences(&mut self, path: PathBuf) {
         let (preferences, error) = load(&path, &self.session);
-        self.preferences_path = Some(path);
+        self.overlays.preferences_path = Some(path);
         self.preferences = preferences;
         self.apply_preferences(None);
         if let Some(error) = error {
@@ -426,7 +426,7 @@ impl Client {
     }
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub fn load_startup_context(&mut self, context: &crate::windows::Context) {
-        self.startup_context = Some(context.clone());
+        self.overlays.startup_context = Some(context.clone());
         match context
             .for_frontend(self.preferences.startup_frontend)
             .and_then(|context| startup_registration::enabled(&context))
@@ -445,14 +445,14 @@ impl Client {
 
     #[cfg(windows)]
     pub fn change_windows_service(&mut self, enabled: bool) {
-        if self.service_change.is_some() {
+        if self.overlays.service_change.is_some() {
             self.message = t("Windows service registration is in progress").into();
             return;
         }
         if self.preferences.windows_service == enabled {
             return;
         }
-        let Some(context) = &self.startup_context else {
+        let Some(context) = &self.overlays.startup_context else {
             self.message = tr!(
                 "Cannot change Windows service: {}",
                 "Startup context is unavailable"
@@ -465,7 +465,7 @@ impl Client {
         }
         let bin = context.bin.clone();
         let waker = self.waker.clone();
-        self.service_change = Some(tokio::task::spawn_blocking(move || {
+        self.overlays.service_change = Some(tokio::task::spawn_blocking(move || {
             let result = astra_platform::windows_service::set_installed(&bin, enabled)
                 .and_then(|_| astra_platform::windows_service::installed())
                 .map_err(|error| error.to_string());
@@ -483,6 +483,7 @@ impl Client {
     #[cfg(windows)]
     pub fn poll_service_change_ready(&mut self) -> bool {
         if !self
+            .overlays
             .service_change
             .as_ref()
             .is_some_and(|task| task.is_finished())
@@ -490,6 +491,7 @@ impl Client {
             return false;
         }
         let result = self
+            .overlays
             .service_change
             .take()
             .unwrap()
@@ -531,7 +533,7 @@ impl Client {
         true
     }
     pub fn save_preferences(&self) -> Result<()> {
-        let Some(path) = &self.preferences_path else {
+        let Some(path) = &self.overlays.preferences_path else {
             return Ok(());
         };
         let data = serde_json::to_vec_pretty(&self.preferences)?;
@@ -555,7 +557,7 @@ impl Client {
         }
     }
     pub fn marquee_hold_at(&mut self, now: Instant) -> Option<bool> {
-        let (start, done) = match self.marquee_hold {
+        let (start, done) = match self.overlays.marquee_hold {
             Some((start, last, done)) if now.saturating_duration_since(last) <= HOLD_GAP => {
                 (start, done)
             }
@@ -563,7 +565,7 @@ impl Client {
         };
         let held = now.saturating_duration_since(start);
         let finished = !done && held >= HOLD;
-        self.marquee_hold = Some((start, now, done || finished));
+        self.overlays.marquee_hold = Some((start, now, done || finished));
         if finished {
             let unlock = !self.preferences.marquee.unlocked;
             if !self.change_preferences(|p| {
@@ -621,6 +623,7 @@ impl Client {
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         if field == Field::StartupRegistration {
             let result = self
+                .overlays
                 .startup_context
                 .as_ref()
                 .context("Startup context is unavailable")
@@ -643,7 +646,7 @@ impl Client {
             match result {
                 Ok(()) => self.preferences.startup_enabled = index == 0,
                 Err(error) => {
-                    if let Some(context) = &self.startup_context {
+                    if let Some(context) = &self.overlays.startup_context {
                         if let Ok(enabled) = context
                             .for_frontend(self.preferences.startup_frontend)
                             .and_then(|context| startup_registration::enabled(&context))
@@ -664,7 +667,7 @@ impl Client {
                 field.value_label(&self.preferences)
             );
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            if let Some(context) = &self.startup_context {
+            if let Some(context) = &self.overlays.startup_context {
                 if let Ok(path) = context
                     .for_frontend(self.preferences.startup_frontend)
                     .and_then(|context| startup_registration::managed_path(&context))
@@ -678,6 +681,7 @@ impl Client {
         if field == Field::SilentStartup && self.preferences.startup_enabled {
             let previous = self.preferences.silent_startup;
             let result = self
+                .overlays
                 .startup_context
                 .as_ref()
                 .context("Startup context is unavailable")
@@ -696,7 +700,7 @@ impl Client {
                 return;
             }
             if !self.change_preferences(|p| p.silent_startup = index == 0) {
-                if let Some(context) = &self.startup_context {
+                if let Some(context) = &self.overlays.startup_context {
                     if let Err(error) = context
                         .for_frontend(self.preferences.startup_frontend)
                         .and_then(|context| {
@@ -729,7 +733,7 @@ impl Client {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if field == Field::StartupRegistration {
             let mut details = Vec::new();
-            if let Some(context) = &self.startup_context {
+            if let Some(context) = &self.overlays.startup_context {
                 if let Ok(path) = context
                     .for_frontend(self.preferences.startup_frontend)
                     .and_then(|context| startup_registration::managed_path(&context))
@@ -763,7 +767,8 @@ impl Client {
         }
         let _ = field;
         Some(
-            self.preferences_path
+            self.overlays
+                .preferences_path
                 .as_ref()
                 .map(|path| {
                     let path = path.display().to_string();
@@ -784,6 +789,7 @@ impl Client {
         let result = (|| -> Result<()> {
             if self.preferences.startup_enabled {
                 let base = self
+                    .overlays
                     .startup_context
                     .as_ref()
                     .context("Startup context is unavailable")?;
@@ -835,6 +841,7 @@ impl Client {
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub fn start_terminal_interface(&mut self) -> Result<()> {
         let context = self
+            .overlays
             .startup_context
             .as_ref()
             .context("Startup context is unavailable")?

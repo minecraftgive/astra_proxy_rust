@@ -42,16 +42,20 @@ def reachable(name, visiting=()):
 
 
 frontends = {'astra-tui', 'astra-tui-kit', 'ratatui', 'crossterm'}
+ui_crates = {'astra-tui', 'astra-gui', 'astra-tui-kit', 'astra-web'}
+libraries = ('astra-i18n', 'astra-editor')
 application_cores = {'astra-proxy', 'astra-server-core', 'astra-rule', 'astra-manager'}
 for name in graph:
     all_deps = reachable(name)
     if name not in ('astra-tui', 'astra-tui-kit') and all_deps & frontends:
         errors.append(f'Non-TUI package depends on terminal rendering: {name}: {sorted(all_deps & frontends)}')
-    if name in ('astra-model', 'astra-platform', 'astra-resource', 'astra-protocols', 'astra-nettool', 'astra-management', 'astra-app', 'astra-client', 'astra-tui', 'astra-gui', 'astra-web', 'astra-tui-kit'):
+    if name in ('astra-model', 'astra-platform', 'astra-resource', 'astra-protocols', 'astra-nettool', 'astra-management', 'astra-app', 'astra-client', 'astra-tui', 'astra-gui', 'astra-web', 'astra-tui-kit', *libraries):
         forbidden = all_deps & application_cores
         if forbidden:
             errors.append(f'Library/frontend depends on application core: {name}: {sorted(forbidden)}')
-    if name in ('astra-client', 'astra-tui') and (graph.get(name, set()) & {'windows', 'windows-sys', 'libc'}):
+    if name in libraries and (all_deps & ui_crates):
+        errors.append(f'Library depends on UI crate: {name}: {sorted(all_deps & ui_crates)}')
+    if name in ('astra-client', 'astra-tui', *libraries) and (graph.get(name, set()) & {'windows', 'windows-sys', 'libc'}):
         errors.append(f'Frontend/client directly depends on OS crate: {name}: {sorted(graph.get(name, set()) & {"windows", "windows-sys", "libc"})}')
     if name == 'astra-model' and 'tokio' in all_deps:
         errors.append('astra-model must remain a synchronous data model')

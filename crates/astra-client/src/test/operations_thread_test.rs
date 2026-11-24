@@ -27,7 +27,7 @@ fn diagnostics_result_applies_without_entering_a_tokio_runtime() {
             background: true,
         },
     );
-    assert_eq!(client.diagnostics.as_ref().unwrap().name, "proxy");
+    assert_eq!(client.overlays.diagnostics.as_ref().unwrap().name, "proxy");
 }
 
 #[test]
@@ -53,5 +53,5 @@ fn stale_diagnostics_result_does_not_open_a_view() {
             background: true,
         },
     );
-    assert!(client.diagnostics.is_none());
+    assert!(client.overlays.diagnostics.is_none());
 }

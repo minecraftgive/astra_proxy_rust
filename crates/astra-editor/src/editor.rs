@@ -1,7 +1,7 @@
 //! Entry-oriented configuration forms. TOML stays an implementation detail of saving.
 use crate::input::{KeyCode, KeyEvent, KeyModifiers};
-use crate::protocol::Kind as CoreKind;
-use crate::{i18n::t, tr};
+use astra_model::CoreKind;
+use astra_i18n::{t, tr};
 use anyhow::{bail, Context, Result};
 use astra_app::edit::*;
 use serde::{Deserialize, Serialize};
@@ -98,7 +98,7 @@ pub struct Editor {
     #[serde(default)]
     pub node_tags: Vec<String>,
     #[serde(default)]
-    pub subscription_nodes: std::collections::BTreeMap<String, crate::protocol::SubscriptionNodes>,
+    pub subscription_nodes: std::collections::BTreeMap<String, astra_model::SubscriptionNodes>,
     #[serde(skip)]
     pub history: Vec<String>,
     #[serde(skip)]
@@ -174,7 +174,7 @@ impl FlatRow {
 }
 pub fn expanded_proxy_groups(
     doc: &DocumentMut,
-    snapshots: &std::collections::BTreeMap<String, crate::protocol::SubscriptionNodes>,
+    snapshots: &std::collections::BTreeMap<String, astra_model::SubscriptionNodes>,
 ) -> Result<std::collections::BTreeMap<String, astra_model::groups::Group>> {
     let value: toml::Value = toml::from_str(&doc.to_string())?;
     let mut groups: std::collections::BTreeMap<String, astra_model::groups::Group> = value
@@ -280,7 +280,7 @@ impl Editor {
     }
     pub fn set_subscription_nodes(
         &mut self,
-        nodes: std::collections::BTreeMap<String, crate::protocol::SubscriptionNodes>,
+        nodes: std::collections::BTreeMap<String, astra_model::SubscriptionNodes>,
     ) {
         self.subscription_nodes = nodes;
     }
@@ -576,7 +576,7 @@ impl Editor {
                 }
             }
         }
-        let platform = crate::availability::Platform::current();
+        let platform = astra_model::document::Platform::current();
         if self
             .form
             .path
@@ -814,7 +814,7 @@ impl Editor {
             } else {
                 CoreKind::Rule
             }),
-            crate::availability::Platform::current(),
+            astra_model::document::Platform::current(),
             t,
         )
     }

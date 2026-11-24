@@ -22,9 +22,9 @@ fn replacement_rejects_unreadable_session_without_overwriting_the_draft() {
 fn restart_waits_for_recovery_and_never_treats_paused_persistence_as_saved() {
     let mut ui = Ui::new(Session::default());
     assert!(ui.restart_ready());
-    ui.persistence_paused = true;
+    ui.overlays.persistence_paused = true;
     assert!(!ui.restart_ready());
-    ui.persistence_paused = false;
+    ui.overlays.persistence_paused = false;
     ui.fail("disk full", Resume::Session);
     assert!(!ui.restart_ready());
     ui.recovery = None;

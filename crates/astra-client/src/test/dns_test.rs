@@ -60,7 +60,8 @@ fn query_uses_observed_listener_and_rejects_missing_or_stale_settings() {
         }
         client.dns_state.target = "_dns.example.com".into();
         client
-            .runtime_telemetry
+            .runtime
+            .telemetry
             .as_mut()
             .unwrap()
             .dns_resolver
@@ -72,7 +73,8 @@ fn query_uses_observed_listener_and_rejects_missing_or_stale_settings() {
             "tcp://[::1]:1053"
         );
         client
-            .runtime_telemetry
+            .runtime
+            .telemetry
             .as_mut()
             .unwrap()
             .dns_resolver
@@ -86,7 +88,8 @@ fn query_uses_observed_listener_and_rejects_missing_or_stale_settings() {
             .unwrap()
             .contains("No DNS listener"));
         client
-            .runtime_telemetry
+            .runtime
+            .telemetry
             .as_mut()
             .unwrap()
             .dns_resolver
@@ -98,13 +101,13 @@ fn query_uses_observed_listener_and_rejects_missing_or_stale_settings() {
             .err()
             .unwrap()
             .contains("disabled"));
-        client.runtime_telemetry.as_mut().unwrap().dns_resolver = None;
+        client.runtime.telemetry.as_mut().unwrap().dns_resolver = None;
         assert!(client
             .prepare_dns_query()
             .err()
             .unwrap()
             .contains("unavailable"));
-        client.runtime_telemetry.as_mut().unwrap().sample_age_ms = u64::MAX;
+        client.runtime.telemetry.as_mut().unwrap().sample_age_ms = u64::MAX;
         assert!(client
             .prepare_dns_query()
             .err()
@@ -118,7 +121,7 @@ fn changed_profile_generation_and_cancel_never_dispatch_a_pending_query() {
     let mut client = client();
     client.request_dns_query();
     assert!(client.dns_query_running());
-    client.runtime_telemetry.as_mut().unwrap().active_generation = Some(6);
+    client.runtime.telemetry.as_mut().unwrap().active_generation = Some(6);
     assert!(client.poll_dns_query(Path::new("unused.sock")));
     assert!(!client.dns_query_running());
     assert!(client.dns_state.query.is_none());

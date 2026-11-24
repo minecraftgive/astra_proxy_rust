@@ -128,7 +128,7 @@ fn terminal_picker_saves_ids_handles_escape_and_keeps_choice_on_save_failure() {
         "wezterm"
     );
     // Save failures must keep both the displayed and persisted choice intact.
-    ui.preferences_path = Some(dir.path().to_owned());
+    ui.overlays.preferences_path = Some(dir.path().to_owned());
     ui.choose_setting(Field::Terminal, 0);
     assert_eq!(ui.preferences.terminal, "wezterm");
     assert_eq!(ui.setting_index(Field::Terminal), index);
@@ -372,12 +372,12 @@ fn holding_ctrl_home_on_accent_unlocks_and_hides_the_marquee() {
     ui.marquee_hold_at(start + Duration::from_millis(3600));
     assert!(!ui.preferences.marquee.unlocked);
     // Another key in between starts over too.
-    ui.marquee_hold = None;
+    ui.overlays.marquee_hold = None;
     hold(&mut ui, 2900);
     assert!(ui
         .marquee_hold_key(event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
         .is_none());
-    assert!(ui.marquee_hold.is_none());
+    assert!(ui.overlays.marquee_hold.is_none());
     ui.settings_cursor = 1;
     hold(&mut ui, 3000);
     assert!(ui.preferences.marquee.unlocked);
@@ -391,7 +391,7 @@ fn holding_ctrl_home_on_accent_unlocks_and_hides_the_marquee() {
     assert!(ui.preferences.marquee.unlocked);
     // A new hold on the accent row hides and turns everything off.
     ui.settings_cursor = 1;
-    ui.marquee_hold = None;
+    ui.overlays.marquee_hold = None;
     let start = start + Duration::from_secs(10);
     for ms in (0..=3000).step_by(50) {
         ui.marquee_hold_at(start + Duration::from_millis(ms));

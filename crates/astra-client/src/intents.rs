@@ -30,7 +30,7 @@ impl Client {
         else {
             return;
         };
-        if !self.details_supported {
+        if !self.overlays.details_supported {
             self.message = "Restart manager to enable startup bindings".into();
             return;
         }
@@ -55,7 +55,7 @@ impl Client {
                 .map(|details| details.bindings.clone())
                 .unwrap_or_default()
         });
-        self.binding_picker = Some(BindingPicker {
+        self.overlays.binding_picker = Some(BindingPicker {
             name,
             choices,
             selected: 0,
@@ -121,7 +121,7 @@ impl Client {
                 self.suspend_editor();
                 // A cached editor's original is a baseline, not the current source file.
                 // Re-read through the manager so external changes and conflict metadata survive.
-                self.ready_editors.remove(&name);
+                self.overlays.ready_editors.remove(&name);
                 Some(Action::Read(name))
             }
             Operation::Logs => return self.open_logs(name),
@@ -137,7 +137,7 @@ impl Client {
                     self.message = "Restart manager to enable diagnostics".into();
                     None
                 } else {
-                    self.open_nettools = matches!(operation, Operation::NetTools);
+                    self.overlays.open_nettools = matches!(operation, Operation::NetTools);
                     Some(Action::Diagnostics(name))
                 }
             }
@@ -290,7 +290,7 @@ impl Client {
             self.message = t("No rule core for this profile · bind one with b in Profiles").into();
             return Input::Idle;
         }
-        self.search_on_open = true;
+        self.overlays.search_on_open = true;
         let input = self.rule_operation(Operation::Edit);
         self.apply_pending_search();
         input
@@ -319,7 +319,7 @@ impl Client {
             }
             let order = |g: usize, m: Option<usize>| (g, m.map_or(0, |m| m + 1));
             let current = order(
-                self.group_selection,
+                self.live_state.group_selection,
                 self.runtime_picker.as_ref().map(|(_, cursor)| *cursor),
             );
             let candidate = if backwards {
@@ -337,7 +337,7 @@ impl Client {
             let Some((g, m, name)) = candidate.cloned() else {
                 return false;
             };
-            self.group_selection = g;
+            self.live_state.group_selection = g;
             self.runtime_picker = m.map(|m| (name, m));
             return true;
         }
@@ -412,7 +412,7 @@ impl Client {
 
 impl Client {
     pub fn activate_profile(&mut self, name: String) {
-        self.pending_proxy_selection = None;
+        self.runtime.pending_proxy_selection = None;
         self.suspend_editor();
         self.active_profile = Some(name);
         self.runtime_picker = None;
@@ -437,7 +437,7 @@ impl Client {
             })
             .and_then(|text| crate::export::current_shell_commands(&text))
             .and_then(|text| copy(&text));
-        self.operation_failed = result.is_err();
+        self.overlays.operation_failed = result.is_err();
         self.message = match result {
             Ok(()) => t("Terminal proxy commands copied to clipboard").into(),
             Err(error) => tr!(
@@ -446,7 +446,7 @@ impl Client {
             ),
         };
         self.tasks
-            .notice_result(&self.message, self.operation_failed);
+            .notice_result(&self.message, self.overlays.operation_failed);
         Input::Idle
     }
 }
@@ -463,12 +463,13 @@ pub enum BindingAction {
 impl Client {
     pub fn binding_action(&mut self, action: BindingAction) -> Input {
         if let BindingAction::ToggleAt(index) = action {
-            if let Some(picker) = &mut self.binding_picker {
+            if let Some(picker) = &mut self.overlays.binding_picker {
                 picker.selected = index;
             }
             return self.binding_action(BindingAction::Toggle);
         }
         let binding_is_proxy = self
+            .overlays
             .binding_picker
             .as_ref()
             .and_then(|picker| {
@@ -479,10 +480,10 @@ impl Client {
             .map_or(self.kind == Kind::Proxy, |row| {
                 row.instance.kind == Kind::Proxy
             });
-        if let Some(picker) = &mut self.binding_picker {
+        if let Some(picker) = &mut self.overlays.binding_picker {
             match action {
                 BindingAction::ToggleAt(_) => unreachable!("handled above"),
-                BindingAction::Cancel => self.binding_picker = None,
+                BindingAction::Cancel => self.overlays.binding_picker = None,
                 BindingAction::Previous => picker.selected = picker.selected.saturating_sub(1),
                 BindingAction::Next => {
                     picker.selected =
@@ -501,7 +502,7 @@ impl Client {
                     }
                 }
                 BindingAction::Confirm => {
-                    let picker = self.binding_picker.take().unwrap();
+                    let picker = self.overlays.binding_picker.take().unwrap();
                     return Input::Run(
                         Action::BindStart {
                             name: picker.name,
@@ -518,7 +519,7 @@ impl Client {
     pub fn test_selected_group(&mut self) -> Input {
         let Some(name) = self
             .live()
-            .and_then(|s| s.groups.get(self.group_selection))
+            .and_then(|s| s.groups.get(self.live_state.group_selection))
             .map(|g| g.name.clone())
         else {
             return Input::Idle;
@@ -585,7 +586,7 @@ impl Client {
                     }
                 } else if matches!(page, OVERVIEW | CONNECTIONS) {
                     self.page = CONNECTIONS;
-                    self.connection_filtering = true;
+                    self.live_state.connection_filtering = true;
                 } else if page == RULES {
                     return self.rule_search();
                 } else {
@@ -601,10 +602,10 @@ impl Client {
                             viewer.find_again(backwards);
                         }
                     }
-                } else if page == CONNECTIONS && !self.connection_filter.is_empty() {
+                } else if page == CONNECTIONS && !self.live_state.connection_filter.is_empty() {
                     let count = self.connection_rows().len();
                     if count > 0 {
-                        let current = self.connection_selection.min(count - 1);
+                        let current = self.live_state.connection_selection.min(count - 1);
                         self.select_connection(if backwards {
                             (current + count - 1) % count
                         } else {
@@ -639,7 +640,7 @@ impl Client {
             viewer.begin_search();
         } else if matches!(self.page, OVERVIEW | CONNECTIONS) {
             self.page = CONNECTIONS;
-            self.connection_filtering = true;
+            self.live_state.connection_filtering = true;
         } else if self.page == crate::navigation::DNS {
             self.dns_state.filtering = true;
             self.dns_state.query_open = false;
@@ -661,10 +662,10 @@ impl Client {
             if viewer.browsing() {
                 viewer.find_again(backwards);
             }
-        } else if self.page == CONNECTIONS && !self.connection_filter.is_empty() {
+        } else if self.page == CONNECTIONS && !self.live_state.connection_filter.is_empty() {
             let count = self.connection_rows().len();
             if count > 0 {
-                let current = self.connection_selection.min(count - 1);
+                let current = self.live_state.connection_selection.min(count - 1);
                 self.select_connection(if backwards {
                     (current + count - 1) % count
                 } else {
@@ -691,7 +692,7 @@ impl Client {
         if let Some(name) = self.monitor_target() {
             let mut monitor = crate::monitor::View::new(name);
             monitor.waker = self.waker.clone();
-            self.monitor = Some(monitor);
+            self.overlays.monitor = Some(monitor);
         } else {
             self.message = t("Select an instance to monitor").into();
         }
@@ -729,7 +730,7 @@ impl Client {
             self.log_settings.insert(name, settings);
         }
 
-        if self.persistence_paused {
+        if self.overlays.persistence_paused {
             return true;
         }
         if let Err(error) = self.session.save(path) {
@@ -1019,6 +1020,6 @@ impl Client {
 
 impl Client {
     pub fn close_explanation(&mut self) {
-        self.explanation = None;
+        self.overlays.explanation = None;
     }
 }

@@ -65,12 +65,12 @@ impl Ui {
             || self.prompt.is_some()
             || self.recovery.is_some()
             || self.menu.is_some()
-            || self.binding_picker.is_some()
-            || self.diagnostics.is_some()
-            || self.explanation.is_some()
+            || self.overlays.binding_picker.is_some()
+            || self.overlays.diagnostics.is_some()
+            || self.overlays.explanation.is_some()
             || self.help_scroll.is_some()
             || self.palette.is_some()
-            || self.connection_filtering
+            || self.live_state.connection_filtering
             || self.editor.as_ref().is_some_and(|e| !e.browsing())
             || self.viewer.as_ref().is_some_and(|v| !v.browsing())
         {
@@ -82,7 +82,7 @@ impl Ui {
             && key.modifiers.is_empty()
             && key.code == KeyCode::Char('b')
         {
-            self.traffic_period = self.traffic_period.next();
+            self.live_state.traffic_period = self.live_state.traffic_period.next();
             return Some(Input::Idle);
         }
         let regions: &[Region] = if self.editor.is_some() {

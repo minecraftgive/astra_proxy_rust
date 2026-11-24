@@ -73,6 +73,10 @@ use astra_client::state::*;
 
 struct Ui {
     client: Client,
+    scroll: u16,
+    help_scroll: Option<u16>,
+    synced_help_open: bool,
+    synced_scroll_reset_epoch: u64,
     focus: focus::Focus,
     animations: animation::Motion,
     live_view: live::Viewports,
@@ -138,8 +142,28 @@ impl Ui {
         self.client.binding_action(action)
     }
 
+    fn sync_overlays(&mut self) {
+        if self.client.overlays.scroll_reset_epoch != self.synced_scroll_reset_epoch {
+            self.scroll = 0;
+            self.synced_scroll_reset_epoch = self.client.overlays.scroll_reset_epoch;
+        }
+        if self.client.overlays.help_open != self.synced_help_open {
+            self.synced_help_open = self.client.overlays.help_open;
+            self.help_scroll = self.synced_help_open.then_some(0);
+        } else if self.help_scroll.is_some() != self.synced_help_open {
+            self.synced_help_open = self.help_scroll.is_some();
+            self.client.overlays.help_open = self.synced_help_open;
+        }
+    }
+
+    fn set_help_scroll(&mut self, value: Option<u16>) {
+        self.help_scroll = value;
+        self.synced_help_open = value.is_some();
+        self.client.overlays.help_open = self.synced_help_open;
+    }
+
     fn submit_prompt_with_recovery(&mut self, input: String) -> Input {
-        match self.client.submit_prompt(input) {
+        let out = match self.client.submit_prompt(input) {
             Ok(input) => input,
             Err(error) => {
                 self.prompt = None;
@@ -149,12 +173,14 @@ impl Ui {
                 );
                 Input::Idle
             }
-        }
+        };
+        self.sync_overlays();
+        out
     }
 
     fn recover_key(&mut self, key: KeyCode) -> Input {
         use astra_client::prompts::RecoveryAction;
-        match key {
+        let out = match key {
             KeyCode::Esc | KeyCode::Char('b') => self.client.recover(RecoveryAction::Back),
             KeyCode::Char('c') => self.client.recover(RecoveryAction::Continue),
             KeyCode::Up => {
@@ -166,13 +192,23 @@ impl Ui {
                 Input::Idle
             }
             _ => Input::Idle,
-        }
+        };
+        self.sync_overlays();
+        out
     }
 
     fn new(session: Session) -> Self {
         let animations = animation::Motion::new(session.motion);
+        let client = Client::from_session(session).with_waker(astra_client::waker::Waker::new(wake));
+        let help_scroll = client.overlays.help_open.then_some(0);
+        let synced_help_open = client.overlays.help_open;
+        let synced_scroll_reset_epoch = client.overlays.scroll_reset_epoch;
         Self {
-            client: Client::from_session(session).with_waker(astra_client::waker::Waker::new(wake)),
+            client,
+            scroll: 0,
+            help_scroll,
+            synced_help_open,
+            synced_scroll_reset_epoch,
             focus: Default::default(),
             animations,
             live_view: Default::default(),
@@ -203,7 +239,8 @@ impl Ui {
     }
     /// Switches the Profiles list between proxy instances and rule cores.
     fn paste(&mut self, text: &str) {
-        if self.monitor.is_some() {
+        self.sync_overlays();
+        if self.overlays.monitor.is_some() {
             return;
         }
         if self.background_paste(text) {
@@ -218,9 +255,9 @@ impl Ui {
         }
         if self.recovery.is_some()
             || self.menu.is_some()
-            || self.binding_picker.is_some()
-            || self.diagnostics.is_some()
-            || self.explanation.is_some()
+            || self.overlays.binding_picker.is_some()
+            || self.overlays.diagnostics.is_some()
+            || self.overlays.explanation.is_some()
             || self.prompt.as_ref().is_some_and(Prompt::confirmation)
         {
             return;
@@ -242,13 +279,17 @@ impl Ui {
         } else {
             self.client.paste_content(text);
         }
+        self.sync_overlays();
     }
     fn key(&mut self, mut key: event::KeyEvent) -> Input {
+        self.sync_overlays();
         if key.kind == KeyEventKind::Release {
             return Input::Idle;
         }
         if self.installation.visible() {
-            return self.installation_key(key);
+            let out = self.installation_key(key);
+            self.sync_overlays();
+            return out;
         }
         if key.kind == KeyEventKind::Repeat {
             let navigation = matches!(
@@ -273,18 +314,19 @@ impl Ui {
             }
         }
         if let Some(input) = self.marquee_hold_key(key) {
+            self.sync_overlays();
             return input;
         }
         if self.keymap_notice_pending
             && matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::F(1))
         {
             self.keymap_notice_pending = false;
-            self.help_override = None;
-            self.help_scroll = if key.code == KeyCode::F(1) {
+            self.overlays.help_override = None;
+            self.set_help_scroll(if key.code == KeyCode::F(1) {
                 Some(0)
             } else {
                 None
-            };
+            });
             return Input::Idle;
         }
         // NetTool owns its page shortcuts before global navigation. Overlays
@@ -292,16 +334,17 @@ impl Ui {
         if !self.keymap_notice_pending
             && self.palette.is_none()
             && self.help_scroll.is_none()
-            && self.monitor.is_none()
+            && self.overlays.monitor.is_none()
             && !self.client.tasks.showing_details()
             && self.tui_viewer.is_none()
-            && self.explanation.is_none()
+            && self.overlays.explanation.is_none()
             && self.recovery.is_none()
             && self.prompt.is_none()
             && self.menu.is_none()
-            && self.binding_picker.is_none()
+            && self.overlays.binding_picker.is_none()
         {
             if let Some(tools) = self
+                .overlays
                 .diagnostics
                 .as_mut()
                 .and_then(|view| view.tools.as_mut())
@@ -326,6 +369,7 @@ impl Ui {
         }
         // Window shortcuts are global, including when task/log overlays own input.
         if let Some(input) = self.window_key(key) {
+            self.sync_overlays();
             return input;
         }
         // Alt-page chords above are the only Alt bindings. Do not reinterpret
@@ -336,12 +380,13 @@ impl Ui {
             return Input::Idle;
         }
         if let Some(input) = self.command_key(key) {
+            self.sync_overlays();
             return input;
         }
         let max_scroll = self.monitor_max_scroll.get();
-        if let Some(view) = &mut self.monitor {
+        if let Some(view) = &mut self.overlays.monitor {
             if key.code == KeyCode::Esc {
-                self.monitor = None;
+                self.overlays.monitor = None;
             } else {
                 view.max_scroll = max_scroll;
                 view.key(crate::input::key(key));
@@ -350,15 +395,19 @@ impl Ui {
         }
         if self.client.tasks.showing_details() || self.tui_viewer.is_some() {
             if let Some(input) = self.background_key(key) {
+                self.sync_overlays();
                 return input;
             }
         }
         // Editable palette text must never pass through underlying editor aliases.
         if self.palette.is_some() {
-            return self.palette_key(key);
+            let out = self.palette_key(key);
+            self.sync_overlays();
+            return out;
         }
         if self.page == shell::SETTINGS && self.terminals.picker.is_some() && self.live_input() {
             if let Some(input) = self.settings_key(key) {
+                self.sync_overlays();
                 return input;
             }
         }
@@ -366,9 +415,12 @@ impl Ui {
             && self.live_input()
             && (self.dns_state.filtering || self.dns_state.query_open)
         {
-            return self.dns_key(key).unwrap_or(Input::Idle);
+            let out = self.dns_key(key).unwrap_or(Input::Idle);
+            self.sync_overlays();
+            return out;
         }
         if let Some(input) = self.focus_key(key) {
+            self.sync_overlays();
             return input;
         }
         if !self.text_input_active()
@@ -388,44 +440,54 @@ impl Ui {
             }
         }
         if let Some(input) = self.background_key(key) {
+            self.sync_overlays();
             return input;
         }
         if self.page == shell::DNS && self.live_input() {
             if let Some(input) = self.dns_key(key) {
+                self.sync_overlays();
                 return input;
             }
         }
         // Dialogs and local input modes consume Escape before page history.
         if key.code == KeyCode::Esc
             && self.can_switch_page()
-            && !self.connection_filtering
+            && !self.live_state.connection_filtering
             && self.runtime_picker.is_none()
             && self.terminals.picker.is_none()
             && !self.live_detail_open()
             && self.editor.is_none()
-            && !(self.page == shell::CONNECTIONS && !self.connection_filter.is_empty())
+            && !(self.page == shell::CONNECTIONS && !self.live_state.connection_filter.is_empty())
         {
-            return self.navigate_back();
+            let out = self.navigate_back();
+            self.sync_overlays();
+            return out;
         }
         if let Some(input) = self.viewer_page_key(key) {
+            self.sync_overlays();
             return input;
         }
         if self.page == shell::SETTINGS && self.live_input() {
             if let Some(input) = self.settings_key(key) {
+                self.sync_overlays();
                 return input;
             }
         }
         if self.live_input() {
             if let Some(input) = self.live_key(key) {
+                self.sync_overlays();
                 return input;
             }
         }
         if self.overview_input() {
             if let Some(input) = self.page_key(key) {
+                self.sync_overlays();
                 return input;
             }
         }
-        self.key_context(key)
+        let out = self.key_context(key);
+        self.sync_overlays();
+        out
     }
 
     fn key_context(&mut self, key: event::KeyEvent) -> Input {
@@ -437,7 +499,7 @@ impl Ui {
         }
         if let Some(scroll) = &mut self.help_scroll {
             match key.code {
-                KeyCode::Esc | KeyCode::Char('?') => self.help_scroll = None,
+                KeyCode::Esc | KeyCode::Char('?') => self.set_help_scroll(None),
                 KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                 KeyCode::PageDown => *scroll = scroll.saturating_add(10),
@@ -453,7 +515,7 @@ impl Ui {
             && self.editor.as_ref().is_none_or(Editor::browsing)
             && self.viewer.as_ref().is_none_or(logs::Viewer::browsing)
         {
-            self.help_scroll = Some(0);
+            self.set_help_scroll(Some(0));
             return Input::Idle;
         }
         if self.recovery.is_some() && !key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -466,9 +528,9 @@ impl Ui {
         if self.recovery.is_some() {
             return Input::Idle;
         }
-        if let Some(view) = &mut self.explanation {
+        if let Some(view) = &mut self.overlays.explanation {
             match key.code {
-                KeyCode::Esc => self.explanation = None,
+                KeyCode::Esc => self.overlays.explanation = None,
                 KeyCode::Down | KeyCode::Char('j') => view.scroll = view.scroll.saturating_add(1),
                 KeyCode::Up | KeyCode::Char('k') => view.scroll = view.scroll.saturating_sub(1),
                 KeyCode::PageDown => view.scroll = view.scroll.saturating_add(10),
@@ -477,18 +539,18 @@ impl Ui {
             }
             return Input::Idle;
         }
-        if let Some(view) = &mut self.diagnostics {
+        if let Some(view) = &mut self.overlays.diagnostics {
             if key.code == KeyCode::Esc && !view.handles_escape() {
-                self.diagnostics = None;
+                self.overlays.diagnostics = None;
             } else {
                 view.key(crate::input::key(key));
                 if view.closed() {
-                    self.diagnostics = None;
+                    self.overlays.diagnostics = None;
                 }
             }
             return Input::Idle;
         }
-        if self.binding_picker.is_some() {
+        if self.overlays.binding_picker.is_some() {
             return self.key_binding_picker(key);
         }
         if self.menu.is_some() {
@@ -546,9 +608,9 @@ impl Ui {
             match key.code {
                 KeyCode::Esc => self.prompt = None,
                 KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
-                    self.confirmation_accept = !self.confirmation_accept
+                    self.overlays.confirmation_accept = !self.overlays.confirmation_accept
                 }
-                KeyCode::Enter if !self.confirmation_accept => self.prompt = None,
+                KeyCode::Enter if !self.overlays.confirmation_accept => self.prompt = None,
                 KeyCode::Enter => {
                     return self.submit_prompt_with_recovery("yes".into());
                 }
@@ -566,29 +628,29 @@ impl Ui {
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.input.clear();
                 self.input_cursor = 0;
-                self.prefilled_input = false;
+                self.overlays.prefilled_input = false;
             }
             KeyCode::Esc => self.client.cancel_prompt(),
             KeyCode::Left => {
-                self.prefilled_input = false;
+                self.overlays.prefilled_input = false;
                 self.input_cursor = self.input_cursor.saturating_sub(1);
             }
             KeyCode::Right => {
-                self.prefilled_input = false;
+                self.overlays.prefilled_input = false;
                 self.input_cursor = (self.input_cursor + 1).min(self.input.chars().count());
             }
             KeyCode::Home => {
-                self.prefilled_input = false;
+                self.overlays.prefilled_input = false;
                 self.input_cursor = 0;
             }
             KeyCode::End => {
-                self.prefilled_input = false;
+                self.overlays.prefilled_input = false;
                 self.input_cursor = self.input.chars().count();
             }
-            KeyCode::Backspace | KeyCode::Delete if self.prefilled_input => {
+            KeyCode::Backspace | KeyCode::Delete if self.overlays.prefilled_input => {
                 self.input.clear();
                 self.input_cursor = 0;
-                self.prefilled_input = false;
+                self.overlays.prefilled_input = false;
             }
             KeyCode::Backspace if self.input_cursor > 0 => {
                 self.input_cursor -= 1;
@@ -604,10 +666,10 @@ impl Ui {
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                if self.prefilled_input {
+                if self.overlays.prefilled_input {
                     self.input.clear();
                     self.input_cursor = 0;
-                    self.prefilled_input = false;
+                    self.overlays.prefilled_input = false;
                 }
                 let byte = self.prompt_byte();
                 self.input.insert(byte, c);
@@ -864,11 +926,11 @@ impl Ui {
     }
     fn render(&self, f: &mut Frame<'_>) {
         self.hits.borrow_mut().clear();
-        if let Some(view) = &self.monitor {
+        if let Some(view) = &self.overlays.monitor {
             self.monitor_max_scroll.set(view.render(f, f.area()));
             return;
         }
-        if let Some(view) = &self.diagnostics {
+        if let Some(view) = &self.overlays.diagnostics {
             view.render(f, f.area());
             self.render_palette(f);
             if let Some(scroll) = self.help_scroll {
@@ -880,7 +942,7 @@ impl Ui {
                     &text,
                     scroll,
                     Block::default().borders(Borders::ALL).title(t("Help")),
-                    self.help_override.is_none(),
+                    self.overlays.help_override.is_none(),
                 );
             }
             self.render_background(f);
@@ -911,10 +973,10 @@ impl Ui {
         self.render_force_start_confirmation(f);
         self.render_node_transfer(f);
         self.render_update_confirmation(f);
-        if let Some(view) = &self.diagnostics {
+        if let Some(view) = &self.overlays.diagnostics {
             view.render(f, f.area());
         }
-        if let Some(view) = &self.explanation {
+        if let Some(view) = &self.overlays.explanation {
             view.render(f, f.area());
         }
         self.render_selection_menu(f);
@@ -964,12 +1026,12 @@ impl Ui {
                 format!(
                     "{}\n{}   {} · Tab / ←→ select · Enter apply · Esc cancel",
                     prompt.title(),
-                    if self.confirmation_accept {
+                    if self.overlays.confirmation_accept {
                         "  Cancel  "
                     } else {
                         "[ Cancel ]"
                     },
-                    if self.confirmation_accept {
+                    if self.overlays.confirmation_accept {
                         "[ Confirm ]"
                     } else {
                         "  Confirm  "
@@ -1015,7 +1077,7 @@ impl Ui {
                         Block::default()
                             .borders(Borders::ALL)
                             .title(t("Replace editor draft?"))
-                            .title_bottom(if self.confirmation_accept {
+                            .title_bottom(if self.overlays.confirmation_accept {
                                 t("Cancel   [Confirm] · Tab select · Enter apply · Esc cancel")
                             } else {
                                 t("[Cancel]   Confirm · Tab select · Enter apply · Esc cancel")
@@ -1039,7 +1101,7 @@ impl Ui {
                         Block::default()
                             .borders(Borders::ALL)
                             .title(t("Force start and replace previous sessions?"))
-                            .title_bottom(if self.confirmation_accept {
+                            .title_bottom(if self.overlays.confirmation_accept {
                                 t("Cancel   [Confirm] · Tab select · Enter apply · Esc cancel")
                             } else {
                                 t("[Cancel]   Confirm · Tab select · Enter apply · Esc cancel")
@@ -1060,7 +1122,7 @@ impl Ui {
                     Block::default()
                         .borders(Borders::ALL)
                         .title(t("Confirm update"))
-                        .title_bottom(if self.confirmation_accept {
+                        .title_bottom(if self.overlays.confirmation_accept {
                             t("Cancel   [Confirm] · Tab select · Enter apply · Esc cancel")
                         } else {
                             t("[Cancel]   Confirm · Tab select · Enter apply · Esc cancel")
@@ -1072,8 +1134,8 @@ impl Ui {
     }
 
     fn render_selection_menu(&self, f: &mut Frame<'_>) {
-        if self.menu.is_some() || self.binding_picker.is_some() {
-            let height = if let Some(picker) = &self.binding_picker {
+        if self.menu.is_some() || self.overlays.binding_picker.is_some() {
+            let height = if let Some(picker) = &self.overlays.binding_picker {
                 picker.choices.len() + 2
             } else {
                 self.operations().len() + 2
@@ -1090,7 +1152,7 @@ impl Ui {
             f.render_widget(Clear, popup);
             self.hits.borrow_mut().clear();
             let (items, selected, title, help): (Vec<ListItem>, usize, String, &str) =
-                if let Some(picker) = &self.binding_picker {
+                if let Some(picker) = &self.overlays.binding_picker {
                     (
                         picker
                             .choices
@@ -1165,7 +1227,7 @@ impl Ui {
                         "↑↓ scroll · ? / Esc close",
                     ))))
                     .borders(Borders::ALL),
-                self.help_override.is_none(),
+                self.overlays.help_override.is_none(),
             );
         }
     }

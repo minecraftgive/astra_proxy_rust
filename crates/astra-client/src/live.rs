@@ -24,6 +24,26 @@ pub struct State {
     pub frozen_at: Option<String>,
     pub detail_open: bool,
     pub detail_scroll: u16,
+    pub group_selection: usize,
+    pub connection_selection: usize,
+    pub connection_filter: String,
+    pub connection_filtering: bool,
+    pub traffic_expanded: bool,
+    pub traffic_period: crate::traffic::Period,
+}
+impl State {
+    pub fn reset_runtime(&mut self) {
+        self.selected = None;
+        self.selected_target = None;
+        self.expanded_targets.clear();
+        self.fresh_connections.clear();
+        self.frozen = None;
+        self.frozen_telemetry = None;
+        self.frozen_at = None;
+        self.detail_open = false;
+        self.detail_scroll = 0;
+        self.connection_selection = 0;
+    }
 }
 
 pub fn bytes(value: u64) -> String {
@@ -98,12 +118,13 @@ pub fn exit_chain(snapshot: &Snapshot) -> (Vec<String>, Option<u64>, Option<bool
 impl Client {
     /// Keep exit IPs from node tests after the diagnostics page closes.
     pub fn remember_exit_ips(&mut self) {
-        let Some(view) = &self.diagnostics else {
+        let Some(view) = &self.overlays.diagnostics else {
             return;
         };
         for probe in view.report.iter().flat_map(|r| &r.probes) {
             if let Some(ip) = probe.ip {
-                self.exit_ips
+                self.runtime
+                    .exit_ips
                     .insert((view.name.clone(), probe.outbound.clone()), ip);
             }
         }
@@ -143,15 +164,18 @@ impl Client {
         };
         let target = self.exit_probe_target();
         let waker = self.waker.clone();
-        let changed = self.exit_probe.tick(socket, target, plan, &waker);
-        if let Some((exit, ip)) = self.exit_probe.found_ip.take() {
-            self.exit_ips.insert((exit.profile, exit.outbound), ip);
+        let changed = self.runtime.exit_probe.tick(socket, target, plan, &waker);
+        if let Some((exit, ip)) = self.runtime.exit_probe.found_ip.take() {
+            self.runtime
+                .exit_ips
+                .insert((exit.profile, exit.outbound), ip);
         }
         changed
     }
     /// Last measured exit IP of `outbound` in `profile`, if a node test found one.
     pub fn exit_ip(&self, profile: &str, outbound: &str) -> Option<std::net::IpAddr> {
-        self.exit_ips
+        self.runtime
+            .exit_ips
             .get(&(profile.to_owned(), outbound.to_owned()))
             .copied()
     }
@@ -160,12 +184,12 @@ impl Client {
     }
     pub fn sync_connection_selection(&mut self) {
         if let Some(index) = self.selected_connection_row_index() {
-            self.connection_selection = index;
+            self.live_state.connection_selection = index;
         }
     }
 
     pub fn track_new_connections(&mut self, snapshot: &Snapshot) {
-        let Some(previous) = &self.runtime_snapshot else {
+        let Some(previous) = &self.runtime.snapshot else {
             return;
         };
         let known: HashSet<_> = previous.connections.iter().map(|c| c.id).collect();
@@ -200,22 +224,24 @@ impl Client {
 
     pub fn live(&self) -> Option<&Snapshot> {
         let row = self.active_proxy()?;
-        self.runtime_snapshot
+        self.runtime
+            .snapshot
             .as_ref()
-            .filter(|s| self.runtime_instance == row.instance.name && Some(s.pid) == row.pid)
+            .filter(|s| self.runtime.instance == row.instance.name && Some(s.pid) == row.pid)
     }
 
     pub fn runtime_health(&self) -> String {
-        if !self.runtime_error.is_empty() {
+        if !self.runtime.error.is_empty() {
             return t("Reconnecting · last received data").into();
         }
         if self
-            .runtime_received
+            .runtime
+            .received
             .is_some_and(|at| at.elapsed() > Duration::from_secs(3))
         {
             return t("Runtime data stale").into();
         }
-        match &self.runtime_telemetry {
+        match &self.runtime.telemetry {
             Some(meta) if meta.ingress_paused => t("Update: new connections paused").into(),
             Some(meta) if meta.coverage == Coverage::Partial => {
                 t("Partial worker telemetry").into()
@@ -223,7 +249,8 @@ impl Client {
             Some(meta)
                 if matches!(meta.coverage, Coverage::Stale | Coverage::Unknown)
                     || meta.sample_age_ms.saturating_add(
-                        self.runtime_received
+                        self.runtime
+                            .received
                             .map_or(0, |at| at.elapsed().as_millis() as u64),
                     ) > 3000 =>
             {
@@ -252,20 +279,22 @@ impl Client {
         if self.connections_paused() {
             badges.push(paused.as_str());
         }
-        if !self.runtime_error.is_empty() {
+        if !self.runtime.error.is_empty() {
             badges.push(t("RECONNECTING"));
         } else if self
-            .runtime_received
+            .runtime
+            .received
             .is_some_and(|at| at.elapsed() > Duration::from_secs(3))
         {
             badges.push(t("STALE"));
-        } else if let Some(meta) = &self.runtime_telemetry {
+        } else if let Some(meta) = &self.runtime.telemetry {
             if meta.ingress_paused {
                 badges.push(t("INGRESS PAUSED"));
             }
             if matches!(meta.coverage, Coverage::Stale | Coverage::Unknown)
                 || meta.sample_age_ms.saturating_add(
-                    self.runtime_received
+                    self.runtime
+                        .received
                         .map_or(0, |at| at.elapsed().as_millis() as u64),
                 ) > 3000
             {
@@ -293,7 +322,7 @@ impl Client {
     pub fn toggle_live_pause(&mut self) -> Input {
         if self.live_state.frozen.take().is_none() {
             self.live_state.frozen = self.live().cloned();
-            self.live_state.frozen_telemetry = self.runtime_telemetry.clone();
+            self.live_state.frozen_telemetry = self.runtime.telemetry.clone();
             self.live_state.frozen_at = self
                 .live_state
                 .frozen
@@ -387,7 +416,7 @@ impl Client {
         } else {
             self.live_state.selected = None;
             self.live_state.selected_target = None;
-            self.connection_selection = 0;
+            self.live_state.connection_selection = 0;
         }
     }
 
@@ -397,7 +426,7 @@ impl Client {
                 .connection_snapshot()
                 .is_some_and(|s| s.connections.iter().any(|c| c.id == id))
         {
-            self.connection_filter.clear();
+            self.live_state.connection_filter.clear();
         }
         if let Some(target) = self
             .visible_connections()
@@ -417,7 +446,7 @@ impl Client {
                     .connection_snapshot()
                     .is_some_and(|s| s.connections.iter().any(|c| c.id == id))
             {
-                self.connection_filter.clear();
+                self.live_state.connection_filter.clear();
             }
         }
         self.sync_connection_selection();
@@ -507,7 +536,10 @@ impl Client {
     }
 
     pub fn open_runtime_group(&mut self) {
-        if let Some(group) = self.live().and_then(|s| s.groups.get(self.group_selection)) {
+        if let Some(group) = self
+            .live()
+            .and_then(|s| s.groups.get(self.live_state.group_selection))
+        {
             let selected = group
                 .members
                 .iter()
@@ -556,7 +588,7 @@ impl Client {
     }
     pub fn visible_connections_at(&self, page: usize) -> Vec<&astra_model::runtime::Connection> {
         let filter = if page == CONNECTIONS {
-            self.connection_filter.to_lowercase()
+            self.live_state.connection_filter.to_lowercase()
         } else {
             String::new()
         };
@@ -613,7 +645,7 @@ impl Client {
             .unwrap_or_default()
     }
     pub fn selected_proxy_group(&self) -> Option<&astra_model::runtime::Group> {
-        self.live()?.groups.get(self.group_selection)
+        self.live()?.groups.get(self.live_state.group_selection)
     }
     pub fn select_proxy_group(&mut self, name: &str) -> bool {
         let Some(index) = self
@@ -622,7 +654,7 @@ impl Client {
         else {
             return false;
         };
-        self.group_selection = index;
+        self.live_state.group_selection = index;
         self.runtime_picker = None;
         true
     }
@@ -647,7 +679,7 @@ impl Client {
             _,
         ) = &input
         {
-            self.pending_proxy_selection = Some(PendingProxySelection {
+            self.runtime.pending_proxy_selection = Some(PendingProxySelection {
                 instance: name.clone(),
                 pid: *pid,
                 group: group.clone(),
@@ -657,7 +689,8 @@ impl Client {
         input
     }
     pub fn proxy_member_pending(&self, group: &str, member: &str) -> bool {
-        self.pending_proxy_selection
+        self.runtime
+            .pending_proxy_selection
             .as_ref()
             .is_some_and(|pending| {
                 self.active_proxy().is_some_and(|row| {
@@ -668,6 +701,7 @@ impl Client {
     }
     pub fn reconcile_proxy_selection(&mut self, name: &str, snapshot: &Snapshot) {
         if self
+            .runtime
             .pending_proxy_selection
             .as_ref()
             .is_some_and(|pending| {
@@ -680,7 +714,7 @@ impl Client {
                             .is_none_or(|group| group.selected.as_ref() == Some(&pending.member)))
             })
         {
-            self.pending_proxy_selection = None;
+            self.runtime.pending_proxy_selection = None;
         }
     }
     pub fn reject_proxy_selection(&mut self, action: &Action) {
@@ -691,6 +725,7 @@ impl Client {
         } = action
         {
             if self
+                .runtime
                 .pending_proxy_selection
                 .as_ref()
                 .is_some_and(|pending| {
@@ -700,12 +735,12 @@ impl Client {
                         && &pending.member == member
                 })
             {
-                self.pending_proxy_selection = None;
+                self.runtime.pending_proxy_selection = None;
             }
         }
     }
     pub fn filter_connections(&mut self, query: String) {
-        self.connection_filter = query;
+        self.live_state.connection_filter = query;
         self.sync_connection_selection();
     }
     pub fn show_connection(&mut self, key: ConnectionRowKey) -> Input {
@@ -719,7 +754,7 @@ impl Client {
         Input::Idle
     }
     pub fn close_connection(&mut self, id: u64) -> Input {
-        if !self.runtime_error.is_empty()
+        if !self.runtime.error.is_empty()
             || !self.live().is_some_and(|snapshot| {
                 snapshot
                     .connections
@@ -736,7 +771,7 @@ impl Client {
         self.live_state.detail_open = false;
     }
     pub fn toggle_traffic_panel(&mut self) {
-        self.traffic_expanded = !self.traffic_expanded;
+        self.live_state.traffic_expanded = !self.live_state.traffic_expanded;
     }
     pub fn cycle_mode(&mut self) -> Input {
         let Some(snapshot) = self.live() else {
@@ -769,10 +804,14 @@ impl Client {
 }
 impl Client {
     pub fn move_proxy_group(&mut self, delta: isize) {
-        self.group_selection = self.group_selection.saturating_add_signed(delta).min(
-            self.live()
-                .map_or(0, |snapshot| snapshot.groups.len().saturating_sub(1)),
-        );
+        self.live_state.group_selection = self
+            .live_state
+            .group_selection
+            .saturating_add_signed(delta)
+            .min(
+                self.live()
+                    .map_or(0, |snapshot| snapshot.groups.len().saturating_sub(1)),
+            );
         self.runtime_picker = None;
     }
     pub fn proxy_members(&self, query: &str) -> Vec<astra_model::runtime::Member> {
@@ -863,7 +902,7 @@ impl Client {
             .iter()
             .any(|connection| connection.id == *id)
             .then(|| ConnectionActionTarget {
-                instance: self.runtime_instance.clone(),
+                instance: self.runtime.instance.clone(),
                 pid: snapshot.pid,
                 id: *id,
             })
@@ -880,7 +919,9 @@ impl Client {
     }
     pub fn direct_rate_values(&self) -> [Option<u64>; 2] {
         let available = self.live_rates_available();
-        self.direct_rates.map(|value| available.then_some(value))
+        self.runtime
+            .direct_rates
+            .map(|value| available.then_some(value))
     }
 }
 

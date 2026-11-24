@@ -35,8 +35,10 @@ astra-tui / astra-gui ---> Agent 私有 IPC (astra-manager)
 | `astra-management` | 管理 v2 DTO、客户端与部署配置，组合 model 中的公共数据；含 server/host control 客户端，不依赖 Core 或 UI |
 | `astra-manager` | Agent 生命周期、草稿/任务数据库、更新与诊断服务；Controller 路由与认证；同一个本地服务被 TUI 和远程入口调用 |
 | `astra-update` | 版本清单、解包、校验、版本存储与事务支持；不承担界面或 Controller 路由 |
+| `astra-i18n` | 全局语言状态与本地化翻译 (`tr!`)；不依赖 Core、UI 或 OS crate |
+| `astra-editor` | 配置草稿、语法高亮、节点导入导出与终端文本编辑状态；不依赖 Core、UI 或 OS crate |
 | `astra-tui-kit` | ratatui 终端会话、输入、列表、面板和布局工具；不依赖管理业务 |
-| `astra-client` | TUI 与 GUI 共享的非渲染客户端状态、操作协调与诊断任务模型；不直接依赖 OS crate 或 Core |
+| `astra-client` | TUI 与 GUI 共享的非渲染客户端状态（分组为 `runtime`、`updates`、`overlays`、`live_state`）、操作协调与诊断任务模型，并重导出 `astra-i18n` / `astra-editor`；不直接依赖 OS crate 或 Core |
 | `astra-tui` | UI 状态、命令与终端渲染，调用 client/app/management/tui-kit；不包含管理 daemon 或 OS crate 依赖 |
 | `astra-gui` | GPUI 原生桌面界面与窗口模型，共享 `astra-client` 服务；不依赖 Core |
 | `astra-process-routing` | Windows/Linux/macOS 进程归属识别与分应用转发捕获；不依赖 Core/UI |

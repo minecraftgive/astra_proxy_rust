@@ -13,14 +13,14 @@ impl Ui {
         self.prompt
             .as_ref()
             .is_some_and(|p| !p.confirmation() && !p.picker())
-            || self.connection_filtering
+            || self.live_state.connection_filtering
             || (self.page == shell::DNS && (self.dns_state.filtering || self.dns_state.query_open))
             || self.editor.as_ref().is_some_and(|e| !e.browsing())
             || self.viewer.as_ref().is_some_and(|v| !v.browsing())
             || self.palette.is_some()
     }
     pub(super) fn repeat_text_input_active(&self) -> bool {
-        if self.monitor.is_some() {
+        if self.overlays.monitor.is_some() {
             return false;
         }
         if self.client.tasks.showing_details()
@@ -38,10 +38,10 @@ impl Ui {
         if let Some(prompt) = &self.prompt {
             return !prompt.confirmation() && !prompt.picker();
         }
-        if self.binding_picker.is_some() || self.menu.is_some() {
+        if self.overlays.binding_picker.is_some() || self.menu.is_some() {
             return false;
         }
-        self.connection_filtering
+        self.live_state.connection_filtering
             || (self.page == shell::DNS && (self.dns_state.filtering || self.dns_state.query_open))
             || self.editor.as_ref().is_some_and(Editor::accepts_text_input)
             || self
@@ -65,7 +65,7 @@ impl Ui {
             Id::Help => {
                 let was_open = self.help_scroll.is_some();
                 self.close_replaceable_overlays();
-                self.help_scroll = (!was_open).then_some(0);
+                self.set_help_scroll((!was_open).then_some(0));
             }
             Id::Profiles => {
                 self.close_replaceable_overlays();
@@ -84,7 +84,7 @@ impl Ui {
                 }
             }
             Id::Monitor => {
-                let was_open = self.monitor.is_some();
+                let was_open = self.overlays.monitor.is_some();
                 self.close_replaceable_overlays();
                 if !was_open {
                     self.client.open_monitor();
@@ -109,13 +109,13 @@ impl Ui {
         Input::Idle
     }
     fn close_replaceable_overlays(&mut self) {
-        self.overlay_epoch = self.overlay_epoch.wrapping_add(1);
+        self.overlays.overlay_epoch = self.overlays.overlay_epoch.wrapping_add(1);
         self.palette = None;
-        self.help_scroll = None;
-        self.help_override = None;
+        self.set_help_scroll(None);
+        self.overlays.help_override = None;
         self.client.tasks.details = None;
         self.tui_viewer = None;
-        self.monitor = None;
+        self.overlays.monitor = None;
     }
     pub(super) fn command_key(&mut self, key: event::KeyEvent) -> Option<Input> {
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
@@ -128,9 +128,9 @@ impl Ui {
             && self.help_scroll.is_none()
             && !self.client.tasks.showing_details()
             && self.tui_viewer.is_none()
-            && self.monitor.is_none()
+            && self.overlays.monitor.is_none()
             && self.prompt.is_none()
-            && self.binding_picker.is_none()
+            && self.overlays.binding_picker.is_none()
             && self.menu.is_none()
             && self.recovery.is_none()
             && self
@@ -152,7 +152,7 @@ impl Ui {
             || self.help_scroll.is_some()
             || self.client.tasks.showing_details()
             || self.tui_viewer.is_some()
-            || self.monitor.is_some()
+            || self.overlays.monitor.is_some()
         {
             return None;
         }
@@ -160,7 +160,7 @@ impl Ui {
             .prompt
             .as_ref()
             .is_some_and(|prompt| prompt.confirmation() || prompt.picker())
-            || self.binding_picker.is_some()
+            || self.overlays.binding_picker.is_some()
             || self.menu.is_some()
             || self.recovery.is_some()
         {
@@ -172,8 +172,8 @@ impl Ui {
         }
         if self.text_input_active()
             || self.help_scroll.is_some()
-            || self.diagnostics.is_some()
-            || self.explanation.is_some()
+            || self.overlays.diagnostics.is_some()
+            || self.overlays.explanation.is_some()
         {
             return None;
         }

@@ -97,6 +97,7 @@ impl View {
             let value = model
                 .read(cx)
                 .client
+                .overlays
                 .diagnostics
                 .as_ref()
                 .and_then(|d| d.tools.as_ref())
@@ -155,7 +156,8 @@ impl View {
     ) {
         self.error = self.model.update(cx, |model, cx| {
             let result = model.tokio(|c| {
-                c.diagnostics
+                c.overlays
+                    .diagnostics
                     .as_mut()
                     .and_then(|d| d.tools.as_mut())
                     .map(action)
@@ -185,6 +187,7 @@ impl View {
         self.model
             .read(cx)
             .client
+            .overlays
             .diagnostics
             .as_ref()
             .and_then(|d| d.tools.as_ref())
@@ -213,10 +216,10 @@ impl View {
     fn back(&mut self, cx: &mut Context<Self>) {
         self.model.update(cx, |model, cx| {
             model.tokio(|c| {
-                if let Some(d) = &mut c.diagnostics {
+                if let Some(d) = &mut c.overlays.diagnostics {
                     d.tools = None;
                     if d.tools_only {
-                        c.diagnostics = None;
+                        c.overlays.diagnostics = None;
                     }
                 }
             });
@@ -383,6 +386,7 @@ impl Render for View {
             .model
             .read(cx)
             .client
+            .overlays
             .diagnostics
             .as_ref()
             .and_then(|d| d.tools.as_ref())

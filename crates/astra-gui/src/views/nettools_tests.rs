@@ -18,7 +18,7 @@ fn fixture(cx: &mut TestAppContext) -> (Entity<AppModel>, Entity<View>, WindowHa
             }
             diagnostics.receiver = None;
             diagnostics.open_tools();
-            client.diagnostics = Some(diagnostics);
+            client.overlays.diagnostics = Some(diagnostics);
         })
     });
     let mut view = None;
@@ -41,6 +41,7 @@ fn tools_mut(
         edit(
             model
                 .client
+                .overlays
                 .diagnostics
                 .as_mut()
                 .unwrap()
@@ -67,6 +68,7 @@ fn all_tools_sync_inputs_and_render_in_compact_native_window(cx: &mut TestAppCon
             assert_eq!(
                 model
                     .client
+                    .overlays
                     .diagnostics
                     .as_ref()
                     .unwrap()
@@ -113,6 +115,7 @@ fn live_chain_and_single_result_column_render_together(cx: &mut TestAppContext) 
     model.read_with(&visual, |model, _| {
         let tools = model
             .client
+            .overlays
             .diagnostics
             .as_ref()
             .unwrap()

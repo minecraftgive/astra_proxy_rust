@@ -198,16 +198,16 @@ fn shortcut_captures_input_and_preserves_the_underlying_draft() {
     ui.paste_prompt("pending name");
     let editor = serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap();
     ui.key(event::KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE));
-    assert_eq!(ui.monitor.as_ref().unwrap().name, "proxy");
+    assert_eq!(ui.overlays.monitor.as_ref().unwrap().name, "proxy");
     ui.paste("must not reach the draft");
     ui.key(event::KeyEvent::new(
         KeyCode::Char('s'),
         KeyModifiers::CONTROL,
     ));
     ui.key(event::KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
-    assert!(ui.monitor.as_ref().unwrap().paused);
+    assert!(ui.overlays.monitor.as_ref().unwrap().paused);
     ui.key(event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(ui.monitor.is_none());
+    assert!(ui.overlays.monitor.is_none());
     assert_eq!(ui.input, "pending name");
     assert_eq!(
         serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap(),
@@ -215,6 +215,6 @@ fn shortcut_captures_input_and_preserves_the_underlying_draft() {
     );
     ui.key(event::KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE));
     ui.key(event::KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
-    assert!(ui.monitor.is_none());
+    assert!(ui.overlays.monitor.is_none());
     assert!(ui.palette.is_some());
 }

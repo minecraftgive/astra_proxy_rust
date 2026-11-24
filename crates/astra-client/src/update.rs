@@ -140,8 +140,8 @@ impl Restart {
             return Ok(None);
         }
         if let Some(release) =
-            (idle && !client.maintenance.active() && !client.maintenance.failed())
-                .then(|| client.maintenance.staged.take())
+            (idle && !client.updates.maintenance.active() && !client.updates.maintenance.failed())
+                .then(|| client.updates.maintenance.staged.take())
                 .flatten()
         {
             let directory = astra_update::ReleaseStore::new(&context.home).release_dir(&release)?;
@@ -156,11 +156,11 @@ impl Restart {
                 return Ok(Some(target));
             }
         }
-        if let Some(target) = client.maintenance.poll(context)? {
-            client.update_launch.clear();
+        if let Some(target) = client.updates.maintenance.poll(context)? {
+            client.updates.launch.clear();
             return Ok(idle.then_some(target));
         }
-        if client.maintenance.record.as_ref().is_some_and(|r| {
+        if client.updates.maintenance.record.as_ref().is_some_and(|r| {
             r.phase == astra_management::maintenance::Phase::Complete
                 && r.new_process.as_ref().is_some_and(|process| {
                     astra_platform::lifecycle::matches_live(process).is_ok_and(|live| live)
@@ -182,9 +182,9 @@ impl Restart {
                 .as_ref()
                 .map(|_| crate::installation::Activation::Waiting);
         }
-        if client.maintenance.active() || client.maintenance.failed() {
-            client.update_launch.clear();
-            client.message = client.maintenance.label();
+        if client.updates.maintenance.active() || client.updates.maintenance.failed() {
+            client.updates.launch.clear();
+            client.message = client.updates.maintenance.label();
             return Ok(None);
         }
         if client.installation.busy() {
@@ -195,7 +195,8 @@ impl Restart {
             return Ok(None);
         }
         let operation = client
-            .update_status
+            .updates
+            .status
             .as_ref()
             .and_then(|s| s.operation.as_ref())
             .map(|o| o.request.operation_id.clone());
@@ -212,33 +213,34 @@ impl Restart {
             self.ready = None;
             self.attempted = None;
             self.observed = true;
-            client.update_launch.clear();
+            client.updates.launch.clear();
         } else if self.installation.is_some() && operation != self.installation_update {
             self.installation = None;
             self.installation_key = None;
         }
-        let result = self.poll_ready(client.update_status.as_ref(), context, false);
+        let result = self.poll_ready(client.updates.status.as_ref(), context, false);
         if result.is_err() {
-            client.update_launch.clear();
+            client.updates.launch.clear();
         }
         result?;
         let key = if self.installation.is_some() {
             self.installation_key.clone()
         } else {
             client
-                .update_status
+                .updates
+                .status
                 .as_ref()
                 .and_then(|s| self.candidate(s))
         };
-        if client.update_launch.key != key {
-            client.update_launch.clear();
+        if client.updates.launch.key != key {
+            client.updates.launch.clear();
         }
         if self.ready.is_some() {
             if let Some(key) = key {
-                client.update_launch.schedule(key, Instant::now());
+                client.updates.launch.schedule(key, Instant::now());
             }
         }
-        if idle && client.update_launch.due(Instant::now()) && self.ready.is_some() {
+        if idle && client.updates.launch.due(Instant::now()) && self.ready.is_some() {
             // The payload/selection may have changed during the countdown.
             // Revalidate off the UI thread immediately before checkpointing.
             if !self.launch_checked {
@@ -406,50 +408,53 @@ impl Command {
     pub fn run(self, ui: &mut Client) -> Input {
         match self {
             Self::MaintenanceStaged => {
-                if let Some(status) = &ui.update_status {
+                if let Some(status) = &ui.updates.status {
                     if !status.capabilities.operation_running
                         && status.capabilities.recovery_operation_id.is_none()
                     {
-                        ui.maintenance.staged = status.staged_release_id.clone();
+                        ui.updates.maintenance.staged = status.staged_release_id.clone();
                     }
                 }
                 return Input::Idle;
             }
             Self::CancelMaintenance => {
-                if !ui.maintenance.active()
+                if !ui.updates.maintenance.active()
                     && ui
+                        .updates
                         .maintenance
                         .record
                         .as_ref()
                         .is_none_or(|r| r.phase.terminal())
                 {
-                    ui.maintenance.error = None;
+                    ui.updates.maintenance.error = None;
                 }
-                ui.update_launch.automatic = false;
-                ui.update_launch.deadline = None;
-                ui.update_launch.requested = false;
+                ui.updates.launch.automatic = false;
+                ui.updates.launch.deadline = None;
+                ui.updates.launch.requested = false;
                 if ui
+                    .updates
                     .maintenance
                     .record
                     .as_ref()
-                    .map_or(ui.maintenance.active(), |r| r.cancellable())
+                    .map_or(ui.updates.maintenance.active(), |r| r.cancellable())
                 {
-                    ui.maintenance.cancel = true;
+                    ui.updates.maintenance.cancel = true;
                 }
                 return Input::Idle;
             }
             Self::RetryMaintenance | Self::RestorePrevious => {
-                if ui.maintenance.failed() {
-                    ui.maintenance.recovery = Some(if matches!(self, Self::RestorePrevious) {
-                        "previous"
-                    } else {
-                        "retry"
-                    });
+                if ui.updates.maintenance.failed() {
+                    ui.updates.maintenance.recovery =
+                        Some(if matches!(self, Self::RestorePrevious) {
+                            "previous"
+                        } else {
+                            "retry"
+                        });
                 }
                 return Input::Idle;
             }
             Self::MaintenanceLog => {
-                if let Some(record) = &ui.maintenance.record {
+                if let Some(record) = &ui.updates.maintenance.record {
                     use std::io::{Read, Seek, SeekFrom};
                     let path = astra_management::maintenance::directory(&record.config.state_dir)
                         .join("operation.log");
@@ -461,7 +466,7 @@ impl Command {
                         file.take(64 * 1024).read_to_end(&mut bytes)?;
                         Ok(String::from_utf8_lossy(&bytes).into_owned())
                     })();
-                    ui.maintenance.log = Some(match read {
+                    ui.updates.maintenance.log = Some(match read {
                         Ok(text) => format!("{}\n{text}", path.display()),
                         Err(error) => format!("{}: {error}", path.display()),
                     });
@@ -470,20 +475,20 @@ impl Command {
                 return Input::Idle;
             }
             Self::LaunchNow => {
-                if ui.update_launch.pending() {
-                    ui.update_launch.requested = true;
+                if ui.updates.launch.pending() {
+                    ui.updates.launch.requested = true;
                 }
-                ui.message = ui.update_launch.label();
+                ui.message = ui.updates.launch.label();
                 return Input::Idle;
             }
             Self::ToggleAutoLaunch => {
-                ui.update_launch.toggle();
-                ui.message = ui.update_launch.label();
+                ui.updates.launch.toggle();
+                ui.message = ui.updates.launch.label();
                 return Input::Idle;
             }
             _ => {}
         }
-        if let Some(reason) = self.unavailable(ui.update_status.as_ref()) {
+        if let Some(reason) = self.unavailable(ui.updates.status.as_ref()) {
             ui.message = reason.into();
             return Input::Idle;
         }
@@ -502,7 +507,8 @@ impl Command {
             Self::Status => Input::Run(Action::UpdateStatus, None),
             Self::Activate | Self::Rollback => {
                 let request = ui
-                    .update_status
+                    .updates
+                    .status
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("Read update status first"))
                     .and_then(|status| self.request(status));
@@ -513,7 +519,8 @@ impl Command {
                 Input::Idle
             }
             Self::Recover => match ui
-                .update_status
+                .updates
+                .status
                 .as_ref()
                 .and_then(|status| status.capabilities.recovery_operation_id.clone())
             {

@@ -415,6 +415,8 @@ dependencies = [
  "anyhow",
  "astra-app",
  "astra-convert",
+ "astra-editor",
+ "astra-i18n",
  "astra-ipc",
  "astra-management",
  "astra-manager",
@@ -430,7 +432,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml 0.9.12+spec-1.1.0",
- "toml_edit 0.23.10+spec-1.0.0",
  "unicode-segmentation",
  "unicode-width 0.2.0",
 ]
@@ -472,6 +473,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "astra-editor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "astra-app",
+ "astra-convert",
+ "astra-i18n",
+ "astra-model",
+ "astra-platform",
+ "serde",
+ "serde_json",
+ "toml 0.9.12+spec-1.1.0",
+ "toml_edit 0.23.10+spec-1.0.0",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "astra-gui"
 version = "0.1.0"
 dependencies = [
@@ -493,6 +511,13 @@ dependencies = [
  "serde_json",
  "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "astra-i18n"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]

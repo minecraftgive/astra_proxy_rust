@@ -76,7 +76,11 @@ fn extra_modifiers_do_not_trigger_global_shortcuts() {
                 ui.key(event::KeyEvent::new(KeyCode::F(number), modifiers)),
                 Input::Idle
             ));
-            assert!(ui.palette.is_none() && ui.help_scroll.is_none() && ui.monitor.is_none());
+            assert!(
+                ui.palette.is_none()
+                    && ui.help_scroll.is_none()
+                    && ui.overlays.monitor.is_none()
+            );
             assert!(ui.tui_viewer.is_none() && !ui.tasks.showing_details());
         }
     }
@@ -260,7 +264,7 @@ fn connection_search_cycles_filtered_results_by_identity_and_wraps() {
             ..Default::default()
         },
     );
-    ui.connection_filter = "match".into();
+    ui.live_state.connection_filter = "match".into();
     ui.select_connection(0);
     press(&mut ui, KeyCode::F(3));
     assert!(ui.connection_is_selected(33));
@@ -268,7 +272,7 @@ fn connection_search_cycles_filtered_results_by_identity_and_wraps() {
     assert!(ui.connection_is_selected(11));
     ui.key(event::KeyEvent::new(KeyCode::F(3), KeyModifiers::SHIFT));
     assert!(ui.connection_is_selected(33));
-    ui.connection_filter = "no matches".into();
+    ui.live_state.connection_filter = "no matches".into();
     press(&mut ui, KeyCode::F(3));
     assert!(ui.visible_connections().is_empty());
 }

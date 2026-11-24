@@ -108,3 +108,10 @@ pub mod recovery;
 
 pub mod monitor;
 pub mod observe;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+pub struct SubscriptionNodes {
+    pub url: String,
+    pub tags: Vec<String>,
+}

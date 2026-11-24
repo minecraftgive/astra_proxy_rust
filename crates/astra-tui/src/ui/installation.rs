@@ -141,7 +141,7 @@ impl Ui {
             return;
         }
         let installation = &self.client.installation;
-        let maintenance = &self.client.maintenance;
+        let maintenance = &self.client.updates.maintenance;
         let maintenance_label = maintenance.label();
         let show_maintenance = maintenance.active()
             || maintenance.failed()
@@ -238,7 +238,7 @@ impl Ui {
             self.render_installation_progress(frame, sections[2]);
         }
         let mut extra = vec![Line::from(vec![
-            Span::raw(self.client.update_launch.label()),
+            Span::raw(self.client.updates.launch.label()),
             Span::styled("  [l / a]", muted),
         ])];
         if show_maintenance {
@@ -264,7 +264,7 @@ impl Ui {
             Click::Install,
             installation.can_install(),
         )];
-        if self.client.update_launch.pending() {
+        if self.client.updates.launch.pending() {
             buttons.push(("Launch now", Click::LaunchNow, true));
         }
         buttons.push(("Refresh", Click::Refresh, !busy));

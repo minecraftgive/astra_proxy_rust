@@ -60,8 +60,8 @@ impl Client {
 
     pub fn node_traffic(&self) -> Option<u64> {
         let snapshot = self.live()?;
-        let telemetry = self.runtime_telemetry.as_ref()?.traffic.as_ref()?;
-        if self.traffic_period != Period::Session && telemetry.history_error.is_some() {
+        let telemetry = self.runtime.telemetry.as_ref()?.traffic.as_ref()?;
+        if self.live_state.traffic_period != Period::Session && telemetry.history_error.is_some() {
             return None;
         }
         let nodes = telemetry.nodes.as_ref()?;
@@ -75,6 +75,6 @@ impl Client {
                 .then(|| nodes.values().next())
                 .flatten()
         })?;
-        Some(self.traffic_period.bytes(*traffic))
+        Some(self.live_state.traffic_period.bytes(*traffic))
     }
 }

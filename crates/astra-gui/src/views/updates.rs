@@ -48,7 +48,7 @@ impl UpdatesView {
 }
 impl Render for UpdatesView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let status = self.model.read(cx).client.update_status.clone();
+        let status = self.model.read(cx).client.updates.status.clone();
         let mut toolbar = div().flex().flex_wrap().gap_2();
         for (index, command) in Command::ALL.iter().copied().enumerate() {
             let reason = command.unavailable(status.as_ref());
@@ -56,7 +56,7 @@ impl Render for UpdatesView {
                 .label(t(command.label()))
                 .disabled(reason.is_some());
             if matches!(command, Command::LaunchNow) {
-                button = button.disabled(!self.model.read(cx).client.update_launch.pending());
+                button = button.disabled(!self.model.read(cx).client.updates.launch.pending());
             }
             if matches!(command, Command::Import) {
                 button = button.primary();
@@ -90,8 +90,8 @@ impl Render for UpdatesView {
             .p_4()
             .gap_3()
             .child(Card::new(t("Updates")).child(toolbar))
-            .child(div().child(self.model.read(cx).client.update_launch.label()))
-            .child(div().child(self.model.read(cx).client.maintenance.label()))
+            .child(div().child(self.model.read(cx).client.updates.launch.label()))
+            .child(div().child(self.model.read(cx).client.updates.maintenance.label()))
             .child(
                 div()
                     .flex_1()

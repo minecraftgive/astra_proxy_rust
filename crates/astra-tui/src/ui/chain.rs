@@ -40,15 +40,15 @@ impl Ui {
         };
         let mut saved = self.chain_focus.borrow_mut();
         if saved.as_ref().is_none_or(|(instance, pid, _)| {
-            instance != &self.runtime_instance || *pid != snapshot.pid
+            instance != &self.runtime.instance || *pid != snapshot.pid
         }) {
-            *saved = Some((self.runtime_instance.clone(), snapshot.pid, default()));
+            *saved = Some((self.runtime.instance.clone(), snapshot.pid, default()));
         }
         if let Some(source) = source {
             saved.as_mut().unwrap().2 = source;
         }
         let source = &saved.as_ref().unwrap().2;
-        let telemetry = self.runtime_telemetry.as_ref();
+        let telemetry = self.runtime.telemetry.as_ref();
         let chains = telemetry.and_then(|meta| meta.chains.as_deref());
         let (label, path, detail) = match source {
             Source::Connection(id) => {
@@ -75,9 +75,10 @@ impl Ui {
                 t("Select a connection to view its path").into(),
             ),
         };
-        let stale = !self.runtime_error.is_empty()
+        let stale = !self.runtime.error.is_empty()
             || self
-                .runtime_received
+                .runtime
+                .received
                 .is_none_or(|at| at.elapsed() > Duration::from_secs(3))
             || telemetry.is_some_and(|meta| {
                 meta.coverage != astra_model::runtime::Coverage::Complete

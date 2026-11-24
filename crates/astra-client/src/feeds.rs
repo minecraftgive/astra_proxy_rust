@@ -197,7 +197,7 @@ impl Feeds {
             .is_some_and(|task| task.is_finished())
         {
             if let Ok(Some(status)) = self.update_probe.take().unwrap().await {
-                ui.update_status = Some(status);
+                ui.updates.status = Some(status);
                 self.updates = Some(Feed::start(
                     self.socket.clone(),
                     Action::WatchUpdates,
@@ -213,7 +213,7 @@ impl Feeds {
                     .and_then(|reply| serde_json::from_str(&reply.text).map_err(|e| e.to_string()))
                 {
                     Ok(status) => {
-                        ui.update_status = Some(status);
+                        ui.updates.status = Some(status);
                         ui.tasks.update_error = None;
                     }
                     Err(error) => ui.tasks.update_error = Some(error),
@@ -232,7 +232,7 @@ impl Feeds {
                     self.list_online = true;
                     ui.update_rows(reply);
                     if was_offline && ui.active_proxy().and_then(|r| r.pid).is_none() {
-                        ui.runtime_error.clear();
+                        ui.runtime.error.clear();
                     }
                 }
                 Err(error) => {
@@ -242,7 +242,7 @@ impl Feeds {
                     if ui.program_info.data.is_some() {
                         ui.program_info.error = Some(error.clone());
                     }
-                    ui.runtime_error = error;
+                    ui.runtime.error = error;
                 }
             }
         }

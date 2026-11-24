@@ -159,7 +159,7 @@ pub fn message(source: &str, args: &[String]) -> String {
 }
 #[macro_export]
 macro_rules! tr {
-    ($source:literal $(, $arg:expr)* $(,)?) => { $crate::i18n::message($source, &[$(format!("{}", $arg)),*]) };
+    ($source:literal $(, $arg:expr)* $(,)?) => { $crate::message($source, &[$(format!("{}", $arg)),*]) };
 }
 const CATALOG: &[(&str, &str, &str, &str)] = &[
     ("Maintenance prepared", "Maintenance prepared", "维护已准备，正在等待授权", "維護已準備，正在等待授權"),

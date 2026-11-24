@@ -73,22 +73,22 @@ fn optimistic_member_selection_is_bound_to_the_instance_pid_and_confirmed_by_sna
     let mut confirmed = snapshot;
     confirmed.groups[0].selected = Some("second".into());
     client.accept_runtime("proxy".into(), confirmed);
-    assert!(client.pending_proxy_selection.is_none());
+    assert!(client.runtime.pending_proxy_selection.is_none());
     client.select_proxy_member("PROXY", "first");
     client.reject_proxy_selection(&action);
     assert!(client.proxy_member_pending("PROXY", "first"));
     client.activate_profile("different".into());
-    assert!(client.pending_proxy_selection.is_none());
+    assert!(client.runtime.pending_proxy_selection.is_none());
 }
 #[test]
 fn automatic_groups_do_not_dispatch_manual_selection_or_mark_it_pending() {
     let mut client = client();
-    client.runtime_snapshot.as_mut().unwrap().groups[0].mode = "url-test".into();
+    client.runtime.snapshot.as_mut().unwrap().groups[0].mode = "url-test".into();
     assert!(matches!(
         client.select_proxy_member("PROXY", "second"),
         Input::Idle
     ));
-    assert!(client.pending_proxy_selection.is_none());
+    assert!(client.runtime.pending_proxy_selection.is_none());
     assert_eq!(
         client.message,
         crate::i18n::t("Automatic groups choose members by latency")
@@ -115,7 +115,7 @@ fn connection_context_menu_target_cannot_close_a_reused_id_after_host_restart() 
     let mut replacement = client
         .live()
         .cloned()
-        .unwrap_or_else(|| client.runtime_snapshot.clone().unwrap());
+        .unwrap_or_else(|| client.runtime.snapshot.clone().unwrap());
     replacement.pid = 43;
     client.accept_runtime("proxy".into(), replacement);
     assert!(matches!(
@@ -128,7 +128,7 @@ fn connection_context_menu_target_cannot_close_a_reused_id_after_host_restart() 
             port: 443
         }))
         .is_none());
-    client.runtime_error = "offline".into();
+    client.runtime.error = "offline".into();
     assert!(matches!(client.close_connection(7), Input::Idle));
 }
 #[test]
@@ -139,7 +139,8 @@ fn paused_connection_keeps_identity_and_revalidates_against_current_live_sample(
         .connection_action_target(&ConnectionRowKey::Connection(7))
         .unwrap();
     client
-        .runtime_snapshot
+        .runtime
+        .snapshot
         .as_mut()
         .unwrap()
         .connections

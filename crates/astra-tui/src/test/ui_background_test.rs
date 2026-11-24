@@ -12,11 +12,12 @@ fn remote_update_failure_is_visible_without_a_local_job() {
                 "pending_record_saved":true, "participants":[], "error":"save failed", "updated_at_ms":1
             }
         })).unwrap();
-        ui.update_status = Some(status);
+        ui.updates.status = Some(status);
         let line = ui.status_line(180).to_string();
         assert!(line.contains("remote-op") && line.contains("save failed"));
         assert!(ui.tasks.records.is_empty());
-        ui.update_status
+        ui.updates
+            .status
             .as_mut()
             .unwrap()
             .operation
@@ -46,10 +47,10 @@ fn not_applied_update_failure_alerts_once_per_session_until_acknowledged() {
             .unwrap()
         };
         // A failure journaled before this UI started does not nag on launch.
-        ui.update_status = Some(failed("old-op", ui.update_alert_since_ms - 1));
+        ui.updates.status = Some(failed("old-op", ui.update_alert_since_ms - 1));
         assert!(ui.update_alert().is_none());
         // A fresh failure alerts until F6 shows its details.
-        ui.update_status = Some(failed("new-op", ui.update_alert_since_ms + 1));
+        ui.updates.status = Some(failed("new-op", ui.update_alert_since_ms + 1));
         assert!(ui.status_line(180).to_string().contains("new-op"));
         let f6 = event::KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE);
         ui.background_key(f6);
@@ -57,7 +58,7 @@ fn not_applied_update_failure_alerts_once_per_session_until_acknowledged() {
         ui.background_key(f6);
         assert!(ui.update_alert().is_none());
         // A later failure is a new operation and alerts again.
-        ui.update_status = Some(failed("next-op", ui.update_alert_since_ms + 2));
+        ui.updates.status = Some(failed("next-op", ui.update_alert_since_ms + 2));
         assert!(ui.update_alert().is_some());
     });
 }
@@ -87,6 +88,7 @@ fn background_disk_observation_preserves_newer_foreground_draft_and_conflict_dif
     assert!(draft.observed_disk.as_ref().unwrap().contains("external"));
     ui.compare_draft();
     assert!(ui
+        .overlays
         .help_override
         .as_ref()
         .is_some_and(|text| text.contains("external") && text.contains("newer local")));

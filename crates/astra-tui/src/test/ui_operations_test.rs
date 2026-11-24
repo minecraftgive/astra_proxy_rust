@@ -193,7 +193,7 @@ fn late_document_is_cached_without_replacing_a_newer_view_or_save_baseline() {
         },
     );
     assert_eq!(ui.editor.as_ref().unwrap().original, newer);
-    assert!(ui.ready_editors.contains_key("proxy"));
+    assert!(ui.overlays.ready_editors.contains_key("proxy"));
     ui.apply_operation(
         JobResult::Done {
             message: "saved".into(),

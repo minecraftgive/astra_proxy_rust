@@ -98,9 +98,9 @@ impl Ui {
             && self.palette.is_none()
             && self.prompt.is_none()
             && self.menu.is_none()
-            && self.client.help_scroll.is_none();
+            && self.help_scroll.is_none();
         if !(chord && here) {
-            self.marquee_hold = None;
+            self.overlays.marquee_hold = None;
             return None;
         }
         self.marquee_hold_at(Instant::now());
@@ -114,7 +114,7 @@ impl Ui {
             key.code,
             KeyCode::Home | KeyCode::Modifier(LeftControl | RightControl)
         ) {
-            self.marquee_hold = None;
+            self.overlays.marquee_hold = None;
         }
     }
     pub(super) fn click_setting(&mut self, row: usize, choice: Option<usize>) -> Input {

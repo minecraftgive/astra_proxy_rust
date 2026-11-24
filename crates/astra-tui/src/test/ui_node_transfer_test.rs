@@ -45,7 +45,7 @@ fn node_transfer_exports_selected_nodes_to_new_folders_and_never_overwrites() {
     let documents = astra_platform::platform::documents_dir().unwrap();
     assert_eq!(ui.working_dir, documents);
     assert_eq!(PathBuf::from(&ui.input), documents.join("nodes.toml"));
-    assert!(ui.prefilled_input);
+    assert!(ui.overlays.prefilled_input);
     let prompt = ui.prompt.take().unwrap();
     assert!(matches!(prompt, Prompt::ExportNode { share: false, .. }));
     ui.working_dir = fixture.0.clone();

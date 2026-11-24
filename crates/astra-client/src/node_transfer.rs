@@ -1,37 +1,10 @@
 //! Configuration-node import and export intent, shared by every frontend.
+pub use astra_editor::node_transfer::*;
 use crate::{
     protocol::Kind,
     state::{Client, Input, Prompt, Resume},
 };
 use anyhow::{Context, Result};
-use std::path::PathBuf;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TransferAction {
-    Previous,
-    Next,
-    First,
-    Last,
-    PagePrevious,
-    PageNext,
-    Toggle,
-    ToggleAll,
-    ToggleIndex(usize),
-    SetCursor(usize),
-    SetDestination(bool),
-    SwitchDestination,
-    Confirm,
-    Cancel,
-}
-pub fn export_path(input: &str, directory: &std::path::Path, share: bool) -> Result<PathBuf> {
-    let mut path = crate::import::path(input, directory)?;
-    if path.is_dir()
-        || (!path.is_file() && path.extension().is_none())
-        || input.trim_end_matches(['\'', '"']).ends_with(['/', '\\'])
-    {
-        path.push(if share { "nodes.txt" } else { "nodes.toml" });
-    }
-    Ok(path)
-}
 
 impl Client {
     pub fn start_node_export(&mut self, share: bool) -> Input {
@@ -243,18 +216,6 @@ impl Client {
 #[path = "test/node_transfer_test.rs"]
 mod tests;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PickerKind {
-    Export,
-    Import,
-}
-pub struct Picker {
-    pub items: Vec<String>,
-    pub cursor: usize,
-    pub title: String,
-    pub warnings: String,
-    pub kind: PickerKind,
-}
 pub fn picker(prompt: &Prompt) -> Option<Picker> {
     use crate::i18n::t;
     Some(match prompt {

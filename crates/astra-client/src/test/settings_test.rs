@@ -144,7 +144,7 @@ fn privilege_service_is_os_state_and_missing_context_cannot_install_it() {
     let (mut ui, dir) = settings_ui();
     ui.choose_setting(Field::WindowsService, 0);
     assert!(!ui.preferences.windows_service);
-    assert!(ui.service_change.is_none());
+    assert!(ui.overlays.service_change.is_none());
     assert!(ui.message.contains("Startup context is unavailable"));
     assert!(!dir.0.as_path().join(FILE).exists());
 }
@@ -153,13 +153,13 @@ fn privilege_service_is_os_state_and_missing_context_cannot_install_it() {
 #[tokio::test]
 async fn privilege_service_result_updates_without_persisting_authorization() {
     let (mut ui, dir) = settings_ui();
-    ui.service_change = Some(tokio::spawn(async { Ok(true) }));
-    while !ui.service_change.as_ref().unwrap().is_finished() {
+    ui.overlays.service_change = Some(tokio::spawn(async { Ok(true) }));
+    while !ui.overlays.service_change.as_ref().unwrap().is_finished() {
         tokio::task::yield_now().await;
     }
     assert!(ui.poll_service_change().await);
     assert!(ui.preferences.windows_service);
-    assert!(ui.service_change.is_none());
+    assert!(ui.overlays.service_change.is_none());
     assert!(!dir.0.as_path().join(FILE).exists());
 }
 #[test]
@@ -195,13 +195,13 @@ fn startup_interface_is_persisted_without_registering_and_failed_save_rolls_back
             .startup_frontend,
         StartupFrontend::Gui
     );
-    client.preferences_path = Some(dir.0.clone());
+    client.overlays.preferences_path = Some(dir.0.clone());
     client.choose_setting(Field::StartupFrontend, 0);
     assert_eq!(client.preferences.startup_frontend, StartupFrontend::Gui);
     assert!(client
         .message
         .contains(t("Cannot save preferences: {}").split("{}").next().unwrap()));
-    client.preferences_path = Some(dir.0.join(FILE));
+    client.overlays.preferences_path = Some(dir.0.join(FILE));
     client.preferences.startup_enabled = true;
     client.choose_setting(Field::StartupFrontend, 0);
     assert_eq!(client.preferences.startup_frontend, StartupFrontend::Gui);

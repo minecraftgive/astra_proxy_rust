@@ -192,9 +192,9 @@ impl AppWindow {
     fn overlay_flags(client: &astra_client::state::Client) -> (bool, bool, bool, bool) {
         (
             client.editor.is_some(),
-            client.diagnostics.is_some(),
-            client.explanation.is_some(),
-            client.binding_picker.is_some(),
+            client.overlays.diagnostics.is_some(),
+            client.overlays.explanation.is_some(),
+            client.overlays.binding_picker.is_some(),
         )
     }
     fn record_page(&self, cx: &mut Context<Self>) {

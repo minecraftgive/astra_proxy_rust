@@ -141,7 +141,7 @@ fn connection_lists_scroll_only_when_selection_crosses_visible_edges() {
             assert_eq!(draw_connections(&ui, &mut terminal), first);
 
             key(&mut ui, KeyCode::PageDown);
-            assert_eq!(ui.connection_selection, capacity);
+            assert_eq!(ui.live_state.connection_selection, capacity);
             assert_eq!(draw_connections(&ui, &mut terminal)[0], 1);
             key(&mut ui, KeyCode::End);
             assert_eq!(draw_connections(&ui, &mut terminal).last(), Some(&79));
@@ -317,7 +317,7 @@ fn grouped_connections_expand_keep_selection_and_only_close_individual_flows() {
         ui.selected_connection_row_key(),
         Some(ConnectionRowKey::Target(_))
     ));
-    ui.connection_filter = "second-source".into();
+    ui.live_state.connection_filter = "second-source".into();
     ui.select_connection(0);
     assert_eq!(ui.connection_rows().len(), 1);
     assert_eq!(ui.selected_connection().unwrap().id, 8);
@@ -341,7 +341,7 @@ fn fresh_connections_pin_for_five_seconds_without_resetting_on_updates() {
     assert_eq!(ui.connection_rows()[0].connection.id, 9);
     assert!(ui.connection_rows()[0].fresh);
     assert_eq!(ui.selected_connection().unwrap().id, 7);
-    assert_eq!(ui.connection_selection, 1);
+    assert_eq!(ui.live_state.connection_selection, 1);
     ui.accept_runtime("proxy".into(), snapshot);
     assert_eq!(ui.next_connection_expiry(), Some(deadline));
     ui.live_state
@@ -351,7 +351,7 @@ fn fresh_connections_pin_for_five_seconds_without_resetting_on_updates() {
     assert_eq!(ui.next_connection_expiry(), None);
     assert_eq!(ui.connection_rows()[0].connection.id, 7);
     assert!(ui.connection_rows().iter().all(|r| !r.fresh));
-    assert_eq!(ui.connection_selection, 0);
+    assert_eq!(ui.live_state.connection_selection, 0);
     assert!(!ui.expire_connection_highlights());
 }
 #[test]
@@ -432,9 +432,9 @@ fn live_paging_tracks_rendered_viewports_and_two_line_rows() {
             .draw(|f| ui.render_connections(f, f.area()))
             .unwrap();
         key(&mut ui, KeyCode::PageDown);
-        assert_eq!(ui.connection_selection, step);
+        assert_eq!(ui.live_state.connection_selection, step);
         key(&mut ui, KeyCode::PageUp);
-        assert_eq!(ui.connection_selection, 0);
+        assert_eq!(ui.live_state.connection_selection, 0);
     }
     ui.navigate(PROXIES);
     let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
@@ -442,7 +442,7 @@ fn live_paging_tracks_rendered_viewports_and_two_line_rows() {
         .draw(|f| ui.render_live_groups(f, f.area()))
         .unwrap();
     key(&mut ui, KeyCode::PageDown);
-    assert_eq!(ui.group_selection, 9);
+    assert_eq!(ui.live_state.group_selection, 9);
     key(&mut ui, KeyCode::PageUp);
     key(&mut ui, KeyCode::Enter);
     terminal
@@ -465,19 +465,19 @@ fn live_paging_tracks_rendered_viewports_and_two_line_rows() {
     }
     ui.focus.region = focus::Region::Secondary;
     key(&mut ui, KeyCode::PageDown);
-    assert_eq!(ui.group_selection, 3);
+    assert_eq!(ui.live_state.group_selection, 3);
 }
 #[test]
 fn live_aliases_respect_opt_in_and_delete_never_repeats_or_edits_filters() {
     let mut ui = sample();
     ui.navigate(PROXIES);
     ui.live_key(event::KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
-    assert_eq!(ui.group_selection, 0);
+    assert_eq!(ui.live_state.group_selection, 0);
     ui.live_secondary_key(event::KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
-    assert_eq!(ui.group_selection, 0);
+    assert_eq!(ui.live_state.group_selection, 0);
     ui.vim_keys = true;
     ui.live_key(event::KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
-    assert_eq!(ui.group_selection, 1);
+    assert_eq!(ui.live_state.group_selection, 1);
     assert!(ui
         .live_key(event::KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE))
         .is_none());
@@ -496,9 +496,9 @@ fn live_aliases_respect_opt_in_and_delete_never_repeats_or_edits_filters() {
     repeated.kind = KeyEventKind::Repeat;
     assert!(matches!(ui.key(repeated), Input::Idle));
     ui.vim_keys = false;
-    ui.connection_filtering = true;
+    ui.live_state.connection_filtering = true;
     ui.live_key(event::KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
-    assert_eq!(ui.connection_filter, "j");
+    assert_eq!(ui.live_state.connection_filter, "j");
     assert!(matches!(key(&mut ui, KeyCode::Delete), Input::Idle));
 }
 #[test]
@@ -510,27 +510,27 @@ fn hosted_source_clock_deduplicates_cached_responses_and_resets_on_boot() {
         "proxy".into(),
         telemetry(snapshot.clone(), "first", 1, 1000),
     );
-    let count = ui.history[0].len();
+    let count = ui.runtime.history[0].len();
     ui.accept_runtime_view(
         "proxy".into(),
         telemetry(snapshot.clone(), "first", 1, 1000),
     );
-    assert_eq!(ui.history[0].len(), count);
+    assert_eq!(ui.runtime.history[0].len(), count);
     snapshot.proxy_upload = 1100;
     ui.accept_runtime_view(
         "proxy".into(),
         telemetry(snapshot.clone(), "first", 2, 2000),
     );
-    assert_eq!(ui.rates[0], 1000);
+    assert_eq!(ui.runtime.rates[0], 1000);
     assert!(ui.runtime_rates_available());
-    let count = ui.history[0].len();
+    let count = ui.runtime.history[0].len();
     ui.accept_runtime_view(
         "proxy".into(),
         telemetry(snapshot.clone(), "first", 2, 2000),
     );
-    assert_eq!(ui.history[0].len(), count);
+    assert_eq!(ui.runtime.history[0].len(), count);
     ui.accept_runtime_view("proxy".into(), telemetry(snapshot, "restarted", 1, 10));
-    assert!(ui.history[0].is_empty());
+    assert!(ui.runtime.history[0].is_empty());
     assert!(!ui.runtime_rates_available());
 }
 #[test]
@@ -546,9 +546,9 @@ fn feed_identity_change_clears_frozen_targets_before_legacy_snapshot_arrives() {
         // Feeds calls this exactly when its (profile, host PID) key changes.
         ui.reset_live_identity();
         assert!(ui.live_state.selected.is_none());
-        assert!(ui.runtime_telemetry.is_none());
+        assert!(ui.runtime.telemetry.is_none());
         assert!(!ui.connections_paused());
-        assert!(ui.history.iter().all(|lane| lane.is_empty()));
+        assert!(ui.runtime.history.iter().all(|lane| lane.is_empty()));
         ui.rows[0].pid = Some(84);
         next.pid = 84;
         next.connections[0].host = "replacement.test".into();
@@ -575,7 +575,7 @@ fn same_host_reconnect_and_worker_generation_change_preserve_frozen_view() {
     assert_eq!(ui.selected_connection().unwrap().host, "example.test");
     assert_eq!(ui.live().unwrap().connections[0].host, "latest.test");
     assert_eq!(
-        ui.runtime_telemetry.as_ref().unwrap().active_generation,
+        ui.runtime.telemetry.as_ref().unwrap().active_generation,
         Some(2)
     );
 }
@@ -591,7 +591,7 @@ fn selection_survives_reorder_and_missing_sample_never_closes_another_flow() {
     snapshot.connections.insert(0, newer);
     ui.accept_runtime("proxy".into(), snapshot.clone());
     assert_eq!(ui.selected_connection().unwrap().id, 7);
-    assert_eq!(ui.connection_selection, 1);
+    assert_eq!(ui.live_state.connection_selection, 1);
     snapshot.connections.retain(|c| c.id != 7);
     snapshot.truncated = true;
     ui.accept_runtime("proxy".into(), snapshot);
@@ -605,13 +605,13 @@ fn selection_survives_reorder_and_missing_sample_never_closes_another_flow() {
 #[test]
 fn overview_selection_is_revealed_on_connections_despite_an_old_filter() {
     let mut ui = sample();
-    ui.connection_filter = "unrelated.test".into();
+    ui.live_state.connection_filter = "unrelated.test".into();
     ui.navigate(OVERVIEW);
     assert_eq!(ui.visible_connections().len(), 1);
     ui.select_connection_id(7);
     ui.navigate(CONNECTIONS);
     assert_eq!(ui.selected_connection().unwrap().id, 7);
-    assert!(ui.connection_filter.is_empty());
+    assert!(ui.live_state.connection_filter.is_empty());
     key(&mut ui, KeyCode::Enter);
     assert!(ui.live_detail_open());
     key(&mut ui, KeyCode::Esc);
@@ -645,16 +645,16 @@ fn partial_samples_do_not_fabricate_rates_and_late_samples_do_not_rewind() {
     ui.accept_runtime_view("proxy".into(), telemetry(snapshot.clone(), "boot", 1, 1000));
     snapshot.proxy_download = 2000;
     ui.accept_runtime_view("proxy".into(), telemetry(snapshot.clone(), "boot", 2, 2000));
-    let count = ui.history[1].len();
+    let count = ui.runtime.history[1].len();
     let mut partial = telemetry(snapshot.clone(), "boot", 3, 3000);
     partial.telemetry.as_mut().unwrap().coverage = Coverage::Partial;
     ui.accept_runtime_view("proxy".into(), partial);
     assert!(!ui.runtime_rates_available());
-    assert_eq!(ui.history[1].len(), count);
+    assert_eq!(ui.runtime.history[1].len(), count);
     snapshot.proxy_download = 1;
     ui.accept_runtime_view("proxy".into(), telemetry(snapshot, "boot", 2, 2000));
     assert_eq!(ui.live().unwrap().proxy_download, 2000);
-    assert_eq!(ui.runtime_telemetry.as_ref().unwrap().sample_sequence, 3);
+    assert_eq!(ui.runtime.telemetry.as_ref().unwrap().sample_sequence, 3);
 }
 #[test]
 fn narrow_views_keep_pause_and_transport_health_visible() {
@@ -776,7 +776,7 @@ fn cursor_tabs_and_states_are_highlighted_on_every_list_page() {
         assert_eq!(fg("x close"), Some(Color::Cyan));
         assert_eq!(styles(&buffer, "x close")[2].fg, Some(MUTED));
         // An active filter is marked in the footer and in unselected matching rows.
-        ui.connection_filter = "test".into();
+        ui.live_state.connection_filter = "test".into();
         let buffer = draw(&ui);
         let matched = crate::theme::matched().bg;
         assert_eq!(styles(&buffer, "“test”")[0].bg, matched);
@@ -792,7 +792,7 @@ fn status_bar_colors_state_and_drops_detail_instead_of_cutting_words() {
     ui.accept_runtime("proxy".into(), snapshot);
     // Every page shares the same header; test it away from Overview's panels.
     ui.navigate(PROXIES);
-    ui.rates = [0, 48_000];
+    ui.runtime.rates = [0, 48_000];
     let bar = |ui: &Ui, width: u16| {
         let mut t = ratatui::Terminal::new(TestBackend::new(width, 12)).unwrap();
         t.draw(|f| ui.render(f)).unwrap();
@@ -891,18 +891,18 @@ fn find_jumps_to_matching_groups_and_members() {
         key(ui, KeyCode::Enter);
     };
     find(&mut ui, "sing");
-    assert_eq!(ui.group_selection, 0);
+    assert_eq!(ui.live_state.group_selection, 0);
     assert_eq!(ui.runtime_picker, Some(("PROXY".into(), 1)));
     // Inside the member list, / searches again and finds members of other groups.
     find(&mut ui, "tokyo");
-    assert_eq!(ui.group_selection, 1);
+    assert_eq!(ui.live_state.group_selection, 1);
     assert_eq!(ui.runtime_picker, Some(("auto".into(), 0)));
     // "auto" is a member of PROXY and a group; after the last match the search wraps.
     find(&mut ui, "auto");
     assert_eq!(ui.runtime_picker, Some(("PROXY".into(), 0)));
     find(&mut ui, "auto");
     assert_eq!(ui.runtime_picker, None);
-    assert_eq!(ui.group_selection, 1);
+    assert_eq!(ui.live_state.group_selection, 1);
     find(&mut ui, "nothing");
     assert!(ui.message.contains("nothing"));
 }
@@ -1007,7 +1007,7 @@ fn runtime_navigation_never_changes_hidden_instances_or_disconnects_on_ctrl_d() 
         ));
         assert_eq!(ui.selections[0], 0);
     }
-    ui.runtime_snapshot = None;
+    ui.runtime.snapshot = None;
     assert!(matches!(key(&mut ui, KeyCode::Char('x')), Input::Idle));
     assert!(ui.prompt.is_none());
     key(&mut ui, KeyCode::Down);
@@ -1021,9 +1021,9 @@ fn runtime_navigation_never_changes_hidden_instances_or_disconnects_on_ctrl_d() 
 #[test]
 fn page_navigation_clears_search_capture() {
     let mut ui = sample();
-    ui.connection_filtering = true;
+    ui.live_state.connection_filtering = true;
     ui.navigate(CONNECTIONS);
-    assert!(!ui.connection_filtering);
+    assert!(!ui.live_state.connection_filtering);
     key(&mut ui, KeyCode::Char('2'));
     assert_eq!(ui.page, PROXIES);
     key(&mut ui, KeyCode::Char('1'));
@@ -1140,8 +1140,8 @@ fn live_cards_groups_and_connections_resize_and_old_process_data_is_hidden() {
                 && std::env::var_os("ASTRA_TUI_PREVIEW").is_some()
             {
                 ui.page = OVERVIEW;
-                ui.rates = [1024, 8192];
-                ui.history = [
+                ui.runtime.rates = [1024, 8192];
+                ui.runtime.history = [
                     std::collections::VecDeque::from(vec![0, 100, 300, 800, 1024]),
                     std::collections::VecDeque::from(vec![0, 600, 2800, 4096, 8192]),
                 ];
@@ -1187,7 +1187,7 @@ fn header_shows_found_exit_results_and_keeps_places_for_enabled_probes() {
         // By default only the latency keeps a place; no round has finished yet.
         assert!(header(&ui).contains("Tokyo (—)"));
         // The connect/switch probe found an IP: it shows with the setting off.
-        ui.client.exit_ips.insert(
+        ui.client.runtime.exit_ips.insert(
             ("proxy".into(), "Tokyo".into()),
             "203.0.113.7".parse().unwrap(),
         );
@@ -1199,7 +1199,7 @@ fn header_shows_found_exit_results_and_keeps_places_for_enabled_probes() {
         );
         ui.client.preferences.exit_latency = false;
         assert!(header(&ui).contains("Tokyo (ip: 203.0.113.7)"));
-        ui.client.exit_ips.clear();
+        ui.client.runtime.exit_ips.clear();
         let text = header(&ui);
         assert!(text.contains("Tokyo │") && !text.contains("ip:"), "{text}");
         // An enabled IP setting keeps its place until a lookup succeeds.

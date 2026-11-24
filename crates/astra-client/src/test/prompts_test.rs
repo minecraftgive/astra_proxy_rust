@@ -61,7 +61,7 @@ fn recovery_back_preserves_draft_and_stops_session_retries() {
     ));
     client.fail("disk full", Resume::Session);
     assert!(matches!(client.recover(RecoveryAction::Back), Input::Idle));
-    assert!(client.persistence_paused);
+    assert!(client.overlays.persistence_paused);
     assert!(client.editor.is_some());
     assert!(client.recovery.is_none());
 }

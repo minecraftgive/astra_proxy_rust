@@ -279,7 +279,7 @@ async fn failed_installation_never_arms_a_launch() {
     }
     ui.poll_installation_ready(std::path::Path::new("unused.sock"), true);
     assert!(ui.installation.completed.is_none());
-    assert!(!ui.update_launch.pending());
+    assert!(!ui.updates.launch.pending());
     ui.installation.query.take().unwrap().abort();
 }
 

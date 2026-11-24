@@ -15,7 +15,7 @@ fn page_commands_do_not_edit_hidden_documents_or_logs() {
     ));
     client.viewer = Some(Viewer::new("profile".into(), Settings::default()));
     client.run_page_command(crate::navigation::CONNECTIONS, Id::Search);
-    assert!(client.connection_filtering);
+    assert!(client.live_state.connection_filtering);
     assert!(client.editor.as_ref().unwrap().browsing());
     assert!(client.viewer.as_ref().unwrap().browsing());
     client.run_page_command(crate::navigation::LOGS, Id::Pause);

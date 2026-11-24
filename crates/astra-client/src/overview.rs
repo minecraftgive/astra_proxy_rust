@@ -87,6 +87,7 @@ impl Client {
             exit_ip,
             exit_latency,
             rates: self
+                .runtime
                 .rates
                 .map(|rate| self.live_rates_available().then_some(rate)),
         }
@@ -105,7 +106,7 @@ impl Client {
             .exit_ip(profile, exit)
             .map(|ip| ip.to_string())
             .or_else(|| self.preferences.exit_ip.then(|| "—".to_owned()));
-        let latency = match self.exit_probe.latency(profile, exit) {
+        let latency = match self.runtime.exit_probe.latency(profile, exit) {
             Some(Latency::Measured(ms)) => Some(ExitLatency::Measured(ms)),
             Some(Latency::Failed) => Some(ExitLatency::Failed),
             None => self
@@ -139,7 +140,7 @@ pub fn indicator_state(row: &Row) -> InstanceState {
 }
 impl Client {
     pub fn notices(&self) -> Vec<(Severity, String)> {
-        self.notice_expiry.set(None);
+        self.overlays.notice_expiry.set(None);
         let mut notices = Vec::new();
         let Some(row) = self.active_proxy() else {
             return notices;
@@ -206,8 +207,8 @@ impl Client {
                 ));
             }
         }
-        if row.pid.is_some() && !self.runtime_error.is_empty() {
-            notices.push((Severity::Error, self.runtime_error.clone()));
+        if row.pid.is_some() && !self.runtime.error.is_empty() {
+            notices.push((Severity::Error, self.runtime.error.clone()));
         }
         if self
             .details
@@ -221,7 +222,7 @@ impl Client {
         }
         // Successes and warnings recede after 15 seconds; errors stay until fixed.
         let now = Instant::now();
-        let mut seen = self.notice_since.borrow_mut();
+        let mut seen = self.overlays.notice_since.borrow_mut();
         seen.retain(|message, _| notices.iter().any(|(_, text)| text == message));
         notices.retain(|(color, message)| {
             if !matches!(color, Severity::Warning | Severity::Success) {
@@ -231,8 +232,9 @@ impl Client {
             if deadline <= now {
                 return false;
             }
-            self.notice_expiry.set(Some(
-                self.notice_expiry
+            self.overlays.notice_expiry.set(Some(
+                self.overlays
+                    .notice_expiry
                     .get()
                     .map_or(deadline, |next| next.min(deadline)),
             ));
@@ -243,7 +245,7 @@ impl Client {
 
     pub fn next_notice_expiry(&self) -> Option<Instant> {
         if self.page == crate::navigation::OVERVIEW && self.kind != Kind::Server {
-            self.notice_expiry.get()
+            self.overlays.notice_expiry.get()
         } else {
             None
         }
@@ -255,7 +257,7 @@ impl Client {
             .is_some_and(|deadline| deadline <= Instant::now())
         {
             // Keep first-seen times so a later redraw cannot revive expired notices.
-            self.notice_expiry.set(None);
+            self.overlays.notice_expiry.set(None);
             true
         } else {
             false

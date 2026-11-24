@@ -91,6 +91,7 @@ impl AppWindow {
             Screen::Panel(
                 if panel == Panel::Diagnostics
                     && client
+                        .overlays
                         .diagnostics
                         .as_ref()
                         .is_some_and(|view| view.tools.is_some())

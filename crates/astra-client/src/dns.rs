@@ -25,7 +25,7 @@ pub struct State {
 impl Client {
     pub fn dns_live(&self) -> Option<&DnsQueryLog> {
         self.live()?;
-        self.runtime_telemetry.as_ref()?.dns.as_deref()
+        self.runtime.telemetry.as_ref()?.dns.as_deref()
     }
     pub fn dns_log(&self) -> Option<&DnsQueryLog> {
         self.live()?;
@@ -104,7 +104,7 @@ struct PendingQuery {
 impl Client {
     pub fn dns_resolver(&self) -> Option<&astra_model::runtime::DnsResolverStatus> {
         self.live()?;
-        self.runtime_telemetry.as_ref()?.dns_resolver.as_deref()
+        self.runtime.telemetry.as_ref()?.dns_resolver.as_deref()
     }
     pub fn dns_query_running(&self) -> bool {
         self.dns_state.pending.is_some()
@@ -167,12 +167,13 @@ impl Client {
             .live()
             .ok_or_else(|| t("Connect a profile before querying DNS").to_owned())?;
         let meta = self
-            .runtime_telemetry
+            .runtime
+            .telemetry
             .as_ref()
             .ok_or_else(|| t("Current DNS settings unavailable").to_owned())?;
-        let stale = self.runtime_received.is_none_or(|at| {
+        let stale = self.runtime.received.is_none_or(|at| {
             (at.elapsed().as_millis() as u64).saturating_add(meta.sample_age_ms) > 3000
-        }) || !self.runtime_error.is_empty()
+        }) || !self.runtime.error.is_empty()
             || meta.coverage != astra_model::runtime::Coverage::Complete
             || meta.ingress_paused;
         if stale {
@@ -196,7 +197,7 @@ impl Client {
             });
         }
         Ok(PendingQuery {
-            instance: self.runtime_instance.clone(),
+            instance: self.runtime.instance.clone(),
             pid: snapshot.pid,
             boot: meta.host_boot_id.clone(),
             generation: meta.active_generation,
@@ -214,8 +215,8 @@ impl Client {
         if let Some(request) = self.dns_state.pending.take() {
             changed = true;
             let current = self.live().is_some_and(|s| s.pid == request.pid)
-                && self.runtime_instance == request.instance
-                && self.runtime_telemetry.as_ref().is_some_and(|m| {
+                && self.runtime.instance == request.instance
+                && self.runtime.telemetry.as_ref().is_some_and(|m| {
                     m.host_boot_id == request.boot && m.active_generation == request.generation
                 });
             if current {

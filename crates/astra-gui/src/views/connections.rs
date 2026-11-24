@@ -60,12 +60,12 @@ impl View {
 
 impl View {
     pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let value = model.read(cx).client.connection_filter.clone();
+        let value = model.read(cx).client.live_state.connection_filter.clone();
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter")));
         filter.update(cx, |input, cx| input.set_value(value, window, cx));
         let observations = vec![
             cx.observe_in(&model, window, |view, _, window, cx| {
-                let value = view.model.read(cx).client.connection_filter.clone();
+                let value = view.model.read(cx).client.live_state.connection_filter.clone();
                 if view.filter.read(cx).value().as_ref() != value {
                     view.filter
                         .update(cx, |input, cx| input.set_value(value, window, cx));

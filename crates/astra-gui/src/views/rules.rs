@@ -66,7 +66,7 @@ impl Render for View {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _ = &self.observation;
         let client = &self.model.read(cx).client;
-        let explanation = client.explanation.as_ref().map(|view| view.lines());
+        let explanation = client.overlays.explanation.as_ref().map(|view| view.lines());
         let summary = client.rule_summary();
         let empty = client.rule_empty_message();
         let mut content = div()

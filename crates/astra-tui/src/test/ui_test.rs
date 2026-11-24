@@ -15,7 +15,7 @@ async fn nettools_shortcuts_precede_global_navigation_but_not_overlays() {
     }
     diagnostics.receiver = None;
     diagnostics.open_tools();
-    ui.diagnostics = Some(diagnostics);
+    ui.overlays.diagnostics = Some(diagnostics);
     let page = ui.page;
     let ctrl = |code| event::KeyEvent::new(code, KeyModifiers::CONTROL);
     // Former page chords are inert on the simplified page.
@@ -24,6 +24,7 @@ async fn nettools_shortcuts_precede_global_navigation_but_not_overlays() {
     assert!(ui.palette.is_none());
     ui.key(ctrl(KeyCode::Char('d')));
     assert!(!ui
+        .overlays
         .diagnostics
         .as_ref()
         .unwrap()
@@ -36,7 +37,7 @@ async fn nettools_shortcuts_precede_global_navigation_but_not_overlays() {
     }
     assert!(ui.palette.is_none());
     assert!(ui.help_scroll.is_none());
-    assert!(ui.monitor.is_none());
+    assert!(ui.overlays.monitor.is_none());
     assert!(!ui.client.tasks.showing_details());
     assert!(ui.tui_viewer.is_none());
     // The palette is above NetTool, so its global F1 keeps its original meaning.
@@ -45,7 +46,7 @@ async fn nettools_shortcuts_precede_global_navigation_but_not_overlays() {
     ui.key(key('x'));
     press(&mut ui, KeyCode::F(1));
     assert!(ui.help_scroll.is_some());
-    assert!(ui.diagnostics.as_ref().unwrap().tools.is_some());
+    assert!(ui.overlays.diagnostics.as_ref().unwrap().tools.is_some());
 }
 
 fn sample_ui(running: bool) -> Ui {
@@ -76,7 +77,7 @@ fn sample_ui(running: bool) -> Ui {
             changed: false,
         },
     ];
-    ui.details_supported = true;
+    ui.overlays.details_supported = true;
     ui.details.insert(
         "proxy".into(),
         InstanceDetails {
@@ -121,7 +122,7 @@ fn help_is_context_specific_and_popups_fit_content_and_small_terminals() {
                 && running.contains("All other actions are in the command palette")
         );
         let mut ui = sample_ui(false);
-        ui.help_override = Some("Context help\nSpecific action".into());
+        ui.overlays.help_override = Some("Context help\nSpecific action".into());
         let context = ui.command_help();
         assert_eq!(context, "Context help\nSpecific action");
         let area = ratatui::layout::Rect::new(0, 0, 200, 60);
@@ -257,7 +258,7 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
     };
     ui.execute(&socket, action, origin.map(|origin| *origin))
         .await;
-    let report = &ui.explanation.as_ref().unwrap().report;
+    let report = &ui.overlays.explanation.as_ref().unwrap().report;
     assert_eq!(report.action, astra_model::RouteAction::Block);
     assert!(report.path.starts_with("rules[1] -> rule_set(\"sites\")"));
     assert_eq!(
@@ -279,7 +280,7 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
     ui.execute(&socket, action, origin.map(|origin| *origin))
         .await;
     assert_eq!(
-        ui.explanation.as_ref().unwrap().report.default_action,
+        ui.overlays.explanation.as_ref().unwrap().report.default_action,
         "direct"
     );
     assert_eq!(ui.editor.as_ref().unwrap().text(), draft);
@@ -444,7 +445,7 @@ fn profiles_and_rules_pages_search() {
     );
     ui.apply_pending_search();
     assert!(!ui.editor.as_ref().unwrap().browsing());
-    assert!(!ui.search_on_open);
+    assert!(!ui.overlays.search_on_open);
 }
 #[test]
 fn editor_search_takes_every_key_until_closed() {
@@ -632,7 +633,7 @@ async fn live_import_saves_each_core_without_changing_source_or_binding() {
         ui.paste(path.to_str().unwrap());
         assert!(matches!(ui.prompt, Some(Prompt::ImportConfirm { .. })));
         assert!(
-            !ui.confirmation_accept,
+            !ui.overlays.confirmation_accept,
             "each import starts with Cancel selected"
         );
         press(&mut ui, KeyCode::Tab);
@@ -701,16 +702,16 @@ fn context_menu_only_offers_applicable_actions_and_keeps_shortcuts() {
 fn bindings_are_selected_without_typing_and_cancel_does_not_save() {
     let mut ui = sample_ui(false);
     ui.key(key('b'));
-    assert_eq!(ui.binding_picker.as_ref().unwrap().targets, ["rules"]);
+    assert_eq!(ui.overlays.binding_picker.as_ref().unwrap().targets, ["rules"]);
     press(&mut ui, KeyCode::Char(' '));
-    assert!(ui.binding_picker.as_ref().unwrap().targets.is_empty());
+    assert!(ui.overlays.binding_picker.as_ref().unwrap().targets.is_empty());
     assert!(
         matches!(press(&mut ui, KeyCode::Enter), Input::Run(Action::BindStart { name, targets }, None) if name == "proxy" && targets.is_empty())
     );
     ui.key(key('b'));
     press(&mut ui, KeyCode::Char(' '));
     press(&mut ui, KeyCode::Esc);
-    assert!(ui.binding_picker.is_none());
+    assert!(ui.overlays.binding_picker.is_none());
     assert_eq!(ui.details["proxy"].bindings, ["rules"]);
 }
 #[test]
@@ -723,7 +724,7 @@ fn force_start_requires_confirmation_and_is_only_offered_for_stopped_cores() {
         .any(|op| matches!(op, Operation::ForceStart)));
     assert!(matches!(ui.operation(Operation::ForceStart), Input::Idle));
     assert!(matches!(&ui.prompt, Some(Prompt::ForceStart(name)) if name == "proxy"));
-    assert!(!ui.confirmation_accept);
+    assert!(!ui.overlays.confirmation_accept);
     assert!(matches!(press(&mut ui, KeyCode::Enter), Input::Idle));
     assert!(ui.prompt.is_none());
 
@@ -736,7 +737,7 @@ fn force_start_requires_confirmation_and_is_only_offered_for_stopped_cores() {
     ));
     ui.operation(Operation::ForceStart);
     assert!(
-        !ui.confirmation_accept,
+        !ui.overlays.confirmation_accept,
         "Each replacement requires fresh confirmation"
     );
     press(&mut ui, KeyCode::Esc);
@@ -801,8 +802,9 @@ fn binding_picker_selects_one_rule_or_multiple_proxies() {
     other_rule.instance.name = "other-rule".into();
     ui.rows.push(other_rule);
     ui.key(key('b'));
-    assert_eq!(ui.binding_picker.as_ref().unwrap().choices.len(), 2);
+    assert_eq!(ui.overlays.binding_picker.as_ref().unwrap().choices.len(), 2);
     assert!(ui
+        .overlays
         .binding_picker
         .as_ref()
         .unwrap()
@@ -811,7 +813,7 @@ fn binding_picker_selects_one_rule_or_multiple_proxies() {
         .all(|(_, kind)| *kind == Kind::Rule));
     press(&mut ui, KeyCode::Down);
     press(&mut ui, KeyCode::Char(' '));
-    assert_eq!(ui.binding_picker.as_ref().unwrap().targets, ["other-rule"]);
+    assert_eq!(ui.overlays.binding_picker.as_ref().unwrap().targets, ["other-rule"]);
     press(&mut ui, KeyCode::Esc);
     ui.kind = Kind::Rule;
     assert!(ui
@@ -820,6 +822,7 @@ fn binding_picker_selects_one_rule_or_multiple_proxies() {
         .any(|operation| matches!(operation, Operation::Bind)));
     ui.key(key('b'));
     assert!(ui
+        .overlays
         .binding_picker
         .as_ref()
         .unwrap()
@@ -830,7 +833,7 @@ fn binding_picker_selects_one_rule_or_multiple_proxies() {
     press(&mut ui, KeyCode::Down);
     press(&mut ui, KeyCode::Char(' '));
     assert_eq!(
-        ui.binding_picker.as_ref().unwrap().targets,
+        ui.overlays.binding_picker.as_ref().unwrap().targets,
         ["proxy", "other-proxy"]
     );
 }
@@ -929,9 +932,9 @@ fn older_manager_rows_work_without_sending_an_unsupported_binding_action() {
     let mut reply = Reply::text("");
     reply.rows = rows;
     ui.update_rows(reply);
-    assert!(!ui.details_supported);
+    assert!(!ui.overlays.details_supported);
     assert!(matches!(ui.key(key('b')), Input::Idle));
-    assert!(ui.binding_picker.is_none());
+    assert!(ui.overlays.binding_picker.is_none());
     assert!(!ui.message.is_empty());
 }
 #[test]
@@ -1034,6 +1037,7 @@ async fn save_conflicts_read_disk_once_and_keep_original_and_draft() {
         ui.recover_key(KeyCode::Esc);
         ui.compare_draft();
         assert!(ui
+            .overlays
             .help_override
             .as_ref()
             .unwrap()
@@ -1090,8 +1094,8 @@ fn invalid_entry_uses_c_to_resume_and_b_to_cancel_the_field_only() {
         "proxy".into(),
         include_str!("../../../../configs/proxy.toml").into(),
     );
-    // Select IPC connections after standalone settings, socket, listeners and authentication.
-    for _ in 0..7 {
+    // Select IPC connections after standalone settings, socket, rule_file, listeners and authentication.
+    for _ in 0..8 {
         editor
             .key(crate::input::key(event::KeyEvent::new(
                 KeyCode::Down,

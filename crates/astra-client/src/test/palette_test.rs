@@ -183,7 +183,7 @@ fn force_start_palette_targets_the_selected_core_or_active_profile() {
         assert!(entries[index].label.ends_with(expected));
         assert!(matches!(ui.palette_run(index), Input::Idle));
         assert!(matches!(&ui.prompt, Some(Prompt::ForceStart(name)) if name == expected));
-        assert!(!ui.confirmation_accept);
+        assert!(!ui.overlays.confirmation_accept);
         ui.cancel_prompt();
     }
     ui.rows.iter_mut().for_each(|row| row.pid = Some(42));

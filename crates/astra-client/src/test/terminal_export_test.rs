@@ -50,7 +50,7 @@ fn terminal_export_copies_shell_commands_without_a_path_prompt() {
         );
         assert!(ui.prompt.is_none());
         assert!(ui.recovery.is_none());
-        assert!(!ui.operation_failed);
+        assert!(!ui.overlays.operation_failed);
         assert_eq!(ui.message, "Terminal proxy commands copied to clipboard");
         assert!(!ui.tasks.notice_is_old());
     });
@@ -61,7 +61,7 @@ fn terminal_export_reports_clipboard_errors_without_claiming_success() {
         let config = Config::new("failure", "mixed_listen = '127.0.0.1:7890'\n");
         let mut ui = config.ui();
         ui.copy_terminal_commands_with(|_| anyhow::bail!("clipboard busy"));
-        assert!(ui.operation_failed);
+        assert!(ui.overlays.operation_failed);
         assert_eq!(
             ui.message,
             "Cannot copy terminal proxy commands: clipboard busy"
@@ -76,7 +76,7 @@ fn terminal_export_rejects_invalid_config_before_touching_clipboard() {
         let config = Config::new("invalid", "standalone = true\n");
         let mut ui = config.ui();
         ui.copy_terminal_commands_with(|_| panic!("must not replace clipboard"));
-        assert!(ui.operation_failed);
+        assert!(ui.overlays.operation_failed);
         assert!(ui.message.contains("Configuration has no proxy listener"));
         assert!(ui.prompt.is_none());
     });

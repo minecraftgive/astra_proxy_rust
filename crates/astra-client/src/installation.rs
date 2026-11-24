@@ -408,7 +408,7 @@ impl Client {
             && self.prompt.is_none()
             && self.recovery.is_none()
             && self.editor.is_none()
-            && self.help_scroll.is_none()
+            && !self.overlays.help_open
             && overlay_clear
         {
             self.installation.notice = true;
@@ -566,7 +566,7 @@ impl Client {
         }
         self.installation.error = None;
         self.installation.completed = None;
-        self.update_launch.clear();
+        self.updates.launch.clear();
         let package = request.package.as_ref().clone();
         self.installation.activation = None;
         self.installation.pending_digest = match &request.origin {

@@ -996,7 +996,7 @@ impl crate::state::Client {
                 let viewer = self.tui_viewer.take().unwrap();
                 self.log_settings.insert(name, viewer.settings);
                 self.active_log = None;
-                self.overlay_epoch = self.overlay_epoch.wrapping_add(1);
+                self.overlays.overlay_epoch = self.overlays.overlay_epoch.wrapping_add(1);
             }
             Command::Reconnect => return crate::state::Input::Run(Action::Logs(name), None),
             Command::Session(session) => {

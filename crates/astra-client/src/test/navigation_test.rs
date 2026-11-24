@@ -60,8 +60,8 @@ fn navigation_retains_draft_and_does_not_push_history_when_returning() {
     assert!(client.editor.is_none());
     assert_eq!(client.drafts.len(), 1);
     client.navigate(crate::navigation::RULES);
-    assert_eq!(client.navigation_stack, vec![0, 1]);
+    assert_eq!(client.overlays.navigation_stack, vec![0, 1]);
     client.navigate_back();
     assert_eq!(client.page, 1);
-    assert_eq!(client.navigation_stack, vec![0]);
+    assert_eq!(client.overlays.navigation_stack, vec![0]);
 }

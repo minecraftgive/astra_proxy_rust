@@ -359,81 +359,109 @@ impl Session {
     }
 }
 
-pub struct Client {
-    pub pending_proxy_selection: Option<crate::live::PendingProxySelection>,
-    pub monitor: Option<crate::monitor::View>,
-    /// Memory composition; present only while a debug view is registered.
-    pub memory: Option<crate::memory::View>,
-    pub marquee_hold: Option<(Instant, Instant, bool)>,
-    pub terminals: crate::settings::TerminalState,
-    #[cfg(windows)]
-    pub service_change: Option<tokio::task::JoinHandle<std::result::Result<bool, String>>>,
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-    pub startup_context: Option<crate::windows::Context>,
-    pub navigation_stack: Vec<usize>,
-    pub group_selection: usize,
-    pub connection_selection: usize,
-    pub traffic_expanded: bool,
-    pub traffic_period: crate::traffic::Period,
-    pub connection_filter: String,
-    pub connection_filtering: bool,
-    pub runtime_picker: Option<(String, usize)>,
-    pub persistence_paused: bool,
-    pub binding_picker: Option<BindingPicker>,
-    pub last_find: String,
-    pub live_state: crate::live::State,
-    pub dns_state: crate::dns::State,
-    pub notice_since: std::cell::RefCell<HashMap<String, Instant>>,
-    pub notice_expiry: std::cell::Cell<Option<Instant>>,
-    pub installation: crate::installation::State,
-    pub update_launch: crate::update::LaunchControl,
-    pub maintenance: Box<crate::maintenance::State>,
-    pub tasks: crate::tasks::Tasks,
-    pub confirmation_accept: bool,
-    pub prefilled_input: bool,
-    pub program_info: crate::tasks::ProgramInformation,
-    pub waker: crate::waker::Waker,
-    pub tui_viewer: Option<logs::Viewer>,
-    pub runtime_baseline: Option<(
+pub struct RuntimeState {
+    pub snapshot: Option<astra_model::runtime::Snapshot>,
+    pub instance: String,
+    pub error: String,
+    pub telemetry: Option<astra_model::runtime::RuntimeTelemetry>,
+    pub received: Option<Instant>,
+    pub baseline: Option<(
         astra_model::runtime::Snapshot,
         astra_model::runtime::RuntimeTelemetry,
     )>,
-    pub runtime_rates_valid: bool,
-    pub runtime_received: Option<Instant>,
-    pub runtime_telemetry: Option<astra_model::runtime::RuntimeTelemetry>,
-    pub session: Session,
-    pub update_status: Option<crate::protocol::updates::UpdateStatus>,
-    pub update_view: Option<update::View>,
-    pub page: usize,
-    pub overlay_epoch: u64,
-    pub runtime_snapshot: Option<astra_model::runtime::Snapshot>,
-    pub runtime_instance: String,
-    pub runtime_error: String,
-    pub runtime_sample: Instant,
+    pub rates_valid: bool,
+    pub sample: Instant,
     pub rates: [u64; 2],
     pub direct_rates: [u64; 2],
     pub history: [std::collections::VecDeque<u64>; 2],
-    pub rows: Vec<Row>,
-    pub message: String,
-    pub viewer: Option<logs::Viewer>,
-    pub scroll: u16,
-    pub refresh_paused: bool,
-    pub details: HashMap<String, InstanceDetails>,
-    pub details_supported: bool,
-    pub diagnostics: Option<crate::diagnostics::View>,
+    pub pending_proxy_selection: Option<crate::live::PendingProxySelection>,
     /// Exit IPs measured by node tests, keyed by (profile, outbound); shown in the header.
     pub exit_ips: HashMap<(String, String), std::net::IpAddr>,
     /// Background exit IP and TCP latency rounds for the header.
     pub exit_probe: crate::exit_probe::Prober,
-    pub open_nettools: bool,
+}
+impl Default for RuntimeState {
+    fn default() -> Self {
+        Self {
+            snapshot: None,
+            instance: String::new(),
+            error: String::new(),
+            telemetry: None,
+            received: None,
+            baseline: None,
+            rates_valid: false,
+            sample: Instant::now(),
+            rates: [0, 0],
+            direct_rates: [0, 0],
+            history: Default::default(),
+            pending_proxy_selection: None,
+            exit_ips: HashMap::new(),
+            exit_probe: Default::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct UpdateState {
+    pub status: Option<crate::protocol::updates::UpdateStatus>,
+    pub view: Option<update::View>,
+    pub launch: crate::update::LaunchControl,
+    pub maintenance: Box<crate::maintenance::State>,
+}
+
+#[derive(Default)]
+pub struct OverlayState {
+    pub monitor: Option<crate::monitor::View>,
+    /// Memory composition; present only while a debug view is registered.
+    pub memory: Option<crate::memory::View>,
+    pub diagnostics: Option<crate::diagnostics::View>,
     pub explanation: Option<crate::explanation::View>,
-    pub help_scroll: Option<u16>,
+    pub binding_picker: Option<BindingPicker>,
+    pub open_nettools: bool,
+    pub overlay_epoch: u64,
+    pub scroll_reset_epoch: u64,
+    pub help_open: bool,
     pub help_override: Option<String>,
-    pub operation_failed: bool,
+    pub marquee_hold: Option<(Instant, Instant, bool)>,
+    pub confirmation_accept: bool,
+    pub prefilled_input: bool,
+    pub persistence_paused: bool,
+    pub refresh_paused: bool,
+    pub notice_since: std::cell::RefCell<HashMap<String, Instant>>,
+    pub notice_expiry: std::cell::Cell<Option<Instant>>,
+    pub navigation_stack: Vec<usize>,
     pub ready_editors: HashMap<String, Editor>,
     pub search_on_open: bool,
-    pub preferences: crate::preferences::Preferences,
+    pub details_supported: bool,
+    pub operation_failed: bool,
+    pub last_find: String,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    pub startup_context: Option<crate::windows::Context>,
+    #[cfg(windows)]
+    pub service_change: Option<tokio::task::JoinHandle<std::result::Result<bool, String>>>,
     pub preferences_path: Option<PathBuf>,
+}
+
+pub struct Client {
+    pub terminals: crate::settings::TerminalState,
+    pub runtime_picker: Option<(String, usize)>,
+    pub live_state: crate::live::State,
+    pub dns_state: crate::dns::State,
+    pub installation: crate::installation::State,
+    pub tasks: crate::tasks::Tasks,
+    pub program_info: crate::tasks::ProgramInformation,
+    pub waker: crate::waker::Waker,
+    pub tui_viewer: Option<logs::Viewer>,
+    pub session: Session,
+    pub page: usize,
+    pub rows: Vec<Row>,
+    pub message: String,
+    pub viewer: Option<logs::Viewer>,
+    pub details: HashMap<String, InstanceDetails>,
+    pub preferences: crate::preferences::Preferences,
+    pub runtime: RuntimeState,
+    pub updates: UpdateState,
+    pub overlays: OverlayState,
 }
 impl Client {
     pub fn new(kind: Kind) -> Self {
@@ -445,76 +473,29 @@ impl Client {
     pub fn from_session(session: Session) -> Self {
         let migration = session.keymap_notice_pending;
         Self {
-            monitor: None,
-            memory: None,
-            pending_proxy_selection: None,
-            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-            startup_context: None,
-            #[cfg(windows)]
-            service_change: None,
             terminals: Default::default(),
-            marquee_hold: None,
             installation: Default::default(),
-            update_launch: Default::default(),
-            maintenance: Default::default(),
-            navigation_stack: Vec::new(),
-            group_selection: 0,
-            connection_selection: 0,
-            traffic_expanded: false,
-            traffic_period: Default::default(),
-            connection_filter: String::new(),
-            connection_filtering: false,
             runtime_picker: None,
-            persistence_paused: false,
-            binding_picker: None,
-            last_find: String::new(),
             live_state: Default::default(),
             dns_state: Default::default(),
-            notice_since: Default::default(),
-            notice_expiry: Default::default(),
-
-            confirmation_accept: false,
-            prefilled_input: false,
             program_info: Default::default(),
             tasks: Default::default(),
             waker: Default::default(),
             tui_viewer: None,
-            runtime_baseline: None,
-            runtime_rates_valid: false,
-            runtime_received: None,
-            runtime_telemetry: None,
             session,
-            update_status: None,
-            update_view: None,
             page: 0,
-            overlay_epoch: 0,
-            runtime_snapshot: None,
-            runtime_instance: String::new(),
-            runtime_error: String::new(),
-            runtime_sample: Instant::now(),
-            rates: [0, 0],
-            direct_rates: [0, 0],
-            history: Default::default(),
             rows: vec![],
             message: String::new(),
             viewer: None,
-            scroll: 0,
-            refresh_paused: false,
             details: HashMap::new(),
-            details_supported: false,
-            diagnostics: None,
-            exit_ips: HashMap::new(),
-            exit_probe: Default::default(),
-            open_nettools: false,
-            explanation: None,
-            help_scroll: migration.then_some(0),
-            help_override: migration.then(|| t("Keyboard layout updated\n\nTab / Shift-Tab now moves focus. Enter activates the focused item.\nSpace pauses connections and logs, or toggles a checkbox.\nF2 / Ctrl-K opens every command. Q, R and 0 no longer run destructive actions.\nEsc, page changes and quitting retain configuration drafts.\n\nF1 opens the complete key map. Enter / Esc dismisses this notice.").into()),
-            operation_failed: false,
-            ready_editors: HashMap::new(),
-            search_on_open: false,
             preferences: Default::default(),
-            preferences_path: None,
-
+            runtime: Default::default(),
+            updates: Default::default(),
+            overlays: OverlayState {
+                help_open: migration,
+                help_override: migration.then(|| t("Keyboard layout updated\n\nTab / Shift-Tab now moves focus. Enter activates the focused item.\nSpace pauses connections and logs, or toggles a checkbox.\nF2 / Ctrl-K opens every command. Q, R and 0 no longer run destructive actions.\nEsc, page changes and quitting retain configuration drafts.\n\nF1 opens the complete key map. Enter / Esc dismisses this notice.").into()),
+                ..Default::default()
+            },
         }
     }
     pub fn index(&self) -> usize {
@@ -531,7 +512,7 @@ impl Client {
     }
     pub fn update_rows(&mut self, reply: Reply) {
         let details = serde_json::from_str(&reply.text);
-        self.details_supported = details.is_ok();
+        self.overlays.details_supported = details.is_ok();
         self.details = details.unwrap_or_default();
         self.rows = reply.rows;
         if self.active_profile.is_none() {
@@ -556,12 +537,12 @@ impl Client {
         }
     }
     pub fn fail(&mut self, error: impl std::fmt::Display, resume: Resume) {
-        self.operation_failed = true;
+        self.overlays.operation_failed = true;
         self.recovery = Some(Recovery {
             message: error.to_string(),
             resume,
         });
-        self.scroll = 0;
+        self.overlays.scroll_reset_epoch = self.overlays.scroll_reset_epoch.wrapping_add(1);
     }
 }
 impl std::ops::Deref for Client {
@@ -629,7 +610,7 @@ impl Client {
         if let Some(editor) = self.editor.take() {
             let (key, _) = self.draft_key(&editor.name);
             self.drafts.remove(&key);
-            self.ready_editors.remove(&editor.name);
+            self.overlays.ready_editors.remove(&editor.name);
         }
     }
     pub fn compare_draft(&mut self) {
@@ -721,12 +702,13 @@ impl Client {
                 "\nPreview limited to 2000 lines; use the external editor for the complete file.\n",
             );
         }
-        self.help_override = Some(
+        self.overlays.help_override = Some(
             text.chars()
                 .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
                 .collect(),
         );
-        self.help_scroll = Some(0);
+        self.overlays.help_open = true;
+        self.overlays.scroll_reset_epoch = self.overlays.scroll_reset_epoch.wrapping_add(1);
     }
     pub fn active_proxy(&self) -> Option<&Row> {
         if self.kind == Kind::Server {
@@ -744,11 +726,11 @@ impl Client {
         }
     }
     pub fn apply_pending_search(&mut self) {
-        if !self.search_on_open {
+        if !self.overlays.search_on_open {
             return;
         }
         if self.editor.as_ref().is_some_and(Editor::browsing) {
-            self.search_on_open = false;
+            self.overlays.search_on_open = false;
             if let Some(editor) = self.editor.as_mut() {
                 editor.begin_search();
             }
@@ -762,26 +744,25 @@ impl Client {
         self
     }
     pub fn reset_runtime_identity(&mut self) {
-        self.pending_proxy_selection = None;
-        self.live_state = Default::default();
+        self.runtime.pending_proxy_selection = None;
+        self.live_state.reset_runtime();
         self.dns_state = Default::default();
-        self.connection_selection = 0;
-        self.runtime_instance.clear();
-        self.runtime_snapshot = None;
-        self.runtime_telemetry = None;
-        self.runtime_baseline = None;
-        self.runtime_rates_valid = false;
-        self.runtime_received = None;
-        self.runtime_sample = Instant::now();
-        self.runtime_error.clear();
-        self.history = Default::default();
-        self.rates = [0; 2];
-        self.direct_rates = [0; 2];
+        self.runtime.instance.clear();
+        self.runtime.snapshot = None;
+        self.runtime.telemetry = None;
+        self.runtime.baseline = None;
+        self.runtime.rates_valid = false;
+        self.runtime.received = None;
+        self.runtime.sample = Instant::now();
+        self.runtime.error.clear();
+        self.runtime.history = Default::default();
+        self.runtime.rates = [0; 2];
+        self.runtime.direct_rates = [0; 2];
     }
     pub fn runtime_disconnected(&mut self, error: String) {
-        self.runtime_rates_valid = false;
-        self.runtime_baseline = None;
-        self.runtime_error = error;
+        self.runtime.rates_valid = false;
+        self.runtime.baseline = None;
+        self.runtime.error = error;
     }
     pub fn accept_runtime(&mut self, name: String, snapshot: astra_model::runtime::Snapshot) {
         self.accept_runtime_view(
@@ -798,17 +779,18 @@ impl Client {
             snapshot,
             telemetry,
         } = view;
-        let identity_changed = self.runtime_instance != name
+        let identity_changed = self.runtime.instance != name
             || self
-                .runtime_snapshot
+                .runtime
+                .snapshot
                 .as_ref()
                 .is_some_and(|old| old.pid != snapshot.pid)
             || telemetry
                 .as_ref()
-                .zip(self.runtime_telemetry.as_ref())
+                .zip(self.runtime.telemetry.as_ref())
                 .is_some_and(|(new, old)| new.host_boot_id != old.host_boot_id);
         if identity_changed {
-            if self.runtime_snapshot.is_some() && self.runtime_instance == name {
+            if self.runtime.snapshot.is_some() && self.runtime.instance == name {
                 self.message =
                     t("Host restarted; previous connection targets and paused data were cleared")
                         .into();
@@ -817,17 +799,18 @@ impl Client {
             self.reset_runtime_identity();
         }
         // An immediate command result is not a sample from the host clock.
-        if telemetry.is_none() && self.runtime_telemetry.is_some() && !identity_changed {
+        if telemetry.is_none() && self.runtime.telemetry.is_some() && !identity_changed {
             self.reconcile_proxy_selection(&name, &snapshot);
             self.track_new_connections(&snapshot);
-            self.runtime_instance = name;
-            self.runtime_snapshot = Some(snapshot);
+            self.runtime.instance = name;
+            self.runtime.snapshot = Some(snapshot);
             self.sync_connection_selection();
             return;
         }
         if let Some(meta) = telemetry {
             if self
-                .runtime_baseline
+                .runtime
+                .baseline
                 .as_ref()
                 .is_some_and(|(_, old)| meta.sample_sequence < old.sample_sequence)
             {
@@ -835,13 +818,15 @@ impl Client {
             }
             let valid = meta.coverage == Coverage::Complete && meta.sample_age_ms <= 3000;
             let fresh = self
-                .runtime_baseline
+                .runtime
+                .baseline
                 .as_ref()
                 .is_none_or(|(_, old)| old.sample_sequence != meta.sample_sequence);
             if fresh {
-                self.runtime_rates_valid = false;
+                self.runtime.rates_valid = false;
                 let previous = self
-                    .runtime_baseline
+                    .runtime
+                    .baseline
                     .as_ref()
                     .filter(|(_, old)| {
                         old.host_boot_id == meta.host_boot_id && old.coverage == Coverage::Complete
@@ -855,44 +840,47 @@ impl Client {
                         / 1000.0;
                     if elapsed > 0.0 {
                         self.set_runtime_rates(&old, &snapshot, elapsed);
-                        self.runtime_rates_valid = true;
+                        self.runtime.rates_valid = true;
                         self.record_runtime_rates();
                     }
                 }
-                self.runtime_baseline = Some((snapshot.clone(), meta.clone()));
+                self.runtime.baseline = Some((snapshot.clone(), meta.clone()));
             }
             if !valid {
-                self.runtime_rates_valid = false;
+                self.runtime.rates_valid = false;
             }
-            self.runtime_telemetry = Some(meta);
+            self.runtime.telemetry = Some(meta);
         } else {
             self.accept_legacy_rates(&name, &snapshot);
         }
-        self.runtime_received = Some(Instant::now());
-        self.runtime_sample = Instant::now();
+        self.runtime.received = Some(Instant::now());
+        self.runtime.sample = Instant::now();
         self.reconcile_proxy_selection(&name, &snapshot);
         self.track_new_connections(&snapshot);
-        self.runtime_instance = name;
-        self.runtime_snapshot = Some(snapshot);
-        self.group_selection = self
+        self.runtime.instance = name;
+        self.runtime.snapshot = Some(snapshot);
+        self.live_state.group_selection = self
+            .live_state
             .group_selection
             .min(self.live().map_or(0, |s| s.groups.len().saturating_sub(1)));
         if self.live_state.selected.is_none() && self.live_state.selected_target.is_none() {
             self.select_connection(0);
         }
         self.sync_connection_selection();
-        self.runtime_error.clear();
+        self.runtime.error.clear();
     }
     pub fn runtime_rates_available(&self) -> bool {
-        self.runtime_snapshot.is_some()
-            && self.runtime_rates_valid
-            && self.runtime_error.is_empty()
+        self.runtime.snapshot.is_some()
+            && self.runtime.rates_valid
+            && self.runtime.error.is_empty()
             && self
-                .runtime_received
+                .runtime
+                .received
                 .is_some_and(|at| at.elapsed() <= std::time::Duration::from_secs(3))
-            && self.runtime_telemetry.as_ref().is_none_or(|meta| {
+            && self.runtime.telemetry.as_ref().is_none_or(|meta| {
                 meta.sample_age_ms.saturating_add(
-                    self.runtime_received
+                    self.runtime
+                        .received
                         .map_or(0, |at| at.elapsed().as_millis() as u64),
                 ) <= 3000
             })
@@ -903,11 +891,11 @@ impl Client {
         snapshot: &astra_model::runtime::Snapshot,
         elapsed: f64,
     ) {
-        self.rates = [
+        self.runtime.rates = [
             (snapshot.proxy_upload.saturating_sub(old.proxy_upload) as f64 / elapsed) as u64,
             (snapshot.proxy_download.saturating_sub(old.proxy_download) as f64 / elapsed) as u64,
         ];
-        self.direct_rates = [
+        self.runtime.direct_rates = [
             (snapshot
                 .upload
                 .saturating_sub(snapshot.proxy_upload)
@@ -923,19 +911,20 @@ impl Client {
     }
     pub fn record_runtime_rates(&mut self) {
         for index in 0..2 {
-            self.history[index].push_back(self.rates[index]);
-            if self.history[index].len() > 64 {
-                self.history[index].pop_front();
+            self.runtime.history[index].push_back(self.runtime.rates[index]);
+            if self.runtime.history[index].len() > 64 {
+                self.runtime.history[index].pop_front();
             }
         }
     }
     pub fn accept_legacy_rates(&mut self, name: &str, snapshot: &astra_model::runtime::Snapshot) {
         let previous = self
-            .runtime_snapshot
+            .runtime
+            .snapshot
             .as_ref()
-            .filter(|old| name == self.runtime_instance && old.pid == snapshot.pid);
-        let elapsed = self.runtime_sample.elapsed().as_secs_f64();
-        self.direct_rates = if let Some(old) = previous {
+            .filter(|old| name == self.runtime.instance && old.pid == snapshot.pid);
+        let elapsed = self.runtime.sample.elapsed().as_secs_f64();
+        self.runtime.direct_rates = if let Some(old) = previous {
             if elapsed > 0.1 {
                 [
                     (snapshot
@@ -952,13 +941,13 @@ impl Client {
                         / elapsed) as u64,
                 ]
             } else {
-                self.direct_rates
+                self.runtime.direct_rates
             }
         } else {
-            self.history = Default::default();
+            self.runtime.history = Default::default();
             [0, 0]
         };
-        self.rates = if let Some(old) = previous {
+        self.runtime.rates = if let Some(old) = previous {
             if elapsed > 0.1 {
                 [
                     (snapshot.proxy_upload.saturating_sub(old.proxy_upload) as f64 / elapsed)
@@ -967,20 +956,20 @@ impl Client {
                         as u64,
                 ]
             } else {
-                self.rates
+                self.runtime.rates
             }
         } else {
-            self.history = Default::default();
+            self.runtime.history = Default::default();
             [0, 0]
         };
         for index in 0..2 {
-            self.history[index].push_back(self.rates[index]);
-            if self.history[index].len() > 64 {
-                self.history[index].pop_front();
+            self.runtime.history[index].push_back(self.runtime.rates[index]);
+            if self.runtime.history[index].len() > 64 {
+                self.runtime.history[index].pop_front();
             }
         }
-        self.runtime_sample = Instant::now();
-        self.runtime_rates_valid = previous.is_some();
+        self.runtime.sample = Instant::now();
+        self.runtime.rates_valid = previous.is_some();
     }
 }
 
@@ -1011,7 +1000,8 @@ impl Client {
             }
             Id::Save
                 if self
-                    .update_status
+                    .updates
+                    .status
                     .as_ref()
                     .and_then(|status| status.operation.as_ref())
                     .is_some_and(|operation| !operation.phase.terminal()) =>
@@ -1114,7 +1104,7 @@ impl Client {
         Ok(())
     }
     pub fn prompt(&mut self, prompt: Prompt) {
-        self.confirmation_accept = false;
+        self.overlays.confirmation_accept = false;
         if matches!(prompt, Prompt::ExportNode { .. }) {
             match astra_platform::platform::documents_dir() {
                 Ok(directory) => self.working_dir = directory,
@@ -1175,7 +1165,7 @@ impl Client {
             Prompt::Find(page) => self.searches.get(page).cloned().unwrap_or_default(),
             _ => String::new(),
         };
-        self.prefilled_input = !self.input.is_empty();
+        self.overlays.prefilled_input = !self.input.is_empty();
         self.input_cursor = self.input.chars().count();
         self.prompt = Some(prompt);
     }
@@ -1183,10 +1173,10 @@ impl Client {
         if self.prompt.as_ref().is_some_and(Prompt::picker) {
             return;
         }
-        if self.prefilled_input {
+        if self.overlays.prefilled_input {
             self.input.clear();
             self.input_cursor = 0;
-            self.prefilled_input = false;
+            self.overlays.prefilled_input = false;
         }
         let multiline = matches!(self.prompt, Some(Prompt::ImportNode(_)))
             || matches!(self.prompt, Some(Prompt::Import)) && astra_convert::share::is_share(text);

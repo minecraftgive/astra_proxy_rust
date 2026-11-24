@@ -38,13 +38,13 @@ fn snapshot(client: &Client) -> BTreeMap<Overlay, String> {
     if let Some(editor) = &client.editor {
         result.insert(Overlay::Editor, editor.name.clone());
     }
-    if let Some(view) = &client.diagnostics {
+    if let Some(view) = &client.overlays.diagnostics {
         result.insert(Overlay::Diagnostics, view.name.clone());
     }
-    if client.explanation.is_some() {
+    if client.overlays.explanation.is_some() {
         result.insert(Overlay::Explanation, String::new());
     }
-    if let Some(picker) = &client.binding_picker {
+    if let Some(picker) = &client.overlays.binding_picker {
         result.insert(Overlay::Bindings, picker.name.clone());
     }
     if let Some(prompt) = &client.prompt {

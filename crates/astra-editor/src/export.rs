@@ -3,7 +3,7 @@
 //! The functions in this module only parse and format text. In particular,
 //! shell snippets are returned as data and are never passed to a shell.
 
-use crate::shell::{fish_quote, shell_quote};
+use astra_platform::client_os::{fish_quote, shell_quote};
 use anyhow::{bail, ensure, Context, Result};
 use astra_platform::platform::OpenOptionsExt;
 use std::{

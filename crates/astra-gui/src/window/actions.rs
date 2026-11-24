@@ -36,7 +36,7 @@ impl AppWindow {
                 model.client.suspend_editor();
             }
             model.client.page = index;
-            model.client.overlay_epoch += 1;
+            model.client.overlays.overlay_epoch += 1;
             model.window_context(self.id, index, true);
             model.route_window_effects(self.id);
             cx.notify();

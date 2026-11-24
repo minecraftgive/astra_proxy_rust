@@ -219,7 +219,7 @@ fn nested_subscription_picker_exposes_nodes_and_update_entry() {
     editor.set_subscription_nodes(
         [(
             "remote".into(),
-            crate::protocol::SubscriptionNodes {
+            astra_model::SubscriptionNodes {
                 url: "https://example.com/sub".into(),
                 tags: vec!["node-a".into(), "node-b".into()],
             },
@@ -260,14 +260,14 @@ fn subscription_nodes_are_read_only_source_scoped_and_hide_after_draft_url_chang
         [
             (
                 "a".into(),
-                crate::protocol::SubscriptionNodes {
+                astra_model::SubscriptionNodes {
                     url: "https://example.com/a".into(),
                     tags: vec!["a-node".into()],
                 },
             ),
             (
                 "b".into(),
-                crate::protocol::SubscriptionNodes {
+                astra_model::SubscriptionNodes {
                     url: "https://example.com/b".into(),
                     tags: vec!["b-node".into()],
                 },
@@ -679,7 +679,7 @@ fn proxy_modes_and_route_lists_keep_toml_types() {
     field(&mut e, "watch_config", "true");
     e.form.path = path(&["tun"]);
     field(&mut e, "routes", "[\"0.0.0.0/1\", \"128.0.0.0/1\"]");
-    let interface = crate::network_interfaces::names(None).unwrap().remove(0);
+    let interface = astra_platform::client_os::network_interfaces::names(None).unwrap().remove(0);
     field(&mut e, "interface", &interface);
     if cfg!(target_os = "macos") {
         e.form.path = path(&["system_proxy"]);
@@ -697,7 +697,7 @@ fn proxy_modes_and_route_lists_keep_toml_types() {
 #[test]
 fn hidden_platform_fields_are_preserved_and_not_reintroduced() {
     let mut e = Editor::new("proxy".into(), "# preserve platform settings\nstandalone = true\n[tproxy]\nlisten = '127.0.0.1:7893'\n[redirect]\nlisten = '127.0.0.1:7894'\n[system_proxy]\nservices = ['Wi-Fi']\n".into());
-    let platform = crate::availability::Platform::current();
+    let platform = astra_model::document::Platform::current();
     let doc = e.document().unwrap();
     let rows = e.visible_rows(&doc);
     for key in ["tproxy", "redirect"] {

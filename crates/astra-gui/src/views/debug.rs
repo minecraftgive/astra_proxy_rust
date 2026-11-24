@@ -83,7 +83,7 @@ impl View {
     ) {
         self.model.update(cx, |model, cx| {
             model.tokio(|client| {
-                if let Some(memory) = &mut client.memory {
+                if let Some(memory) = &mut client.overlays.memory {
                     action(memory);
                 }
             });
@@ -201,7 +201,7 @@ impl Render for View {
                 cx.stop_propagation();
             }));
         let model = self.model.read(cx);
-        let Some(memory) = model.client.memory.as_ref() else {
+        let Some(memory) = model.client.overlays.memory.as_ref() else {
             return root.child(Empty::new(
                 t("Memory composition"),
                 t("Waiting for memory sample"),

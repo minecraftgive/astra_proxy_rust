@@ -8,7 +8,7 @@ use std::path::PathBuf;
 fn update_palette_actions_work_without_an_instance() {
     with_language(Language::English, || {
         let mut ui = Ui::new(Session::default());
-        ui.update_status = Some(UpdateStatus::default());
+        ui.updates.status = Some(UpdateStatus::default());
         for (query, expected) in [("Update status", 0), ("Import local update package", 2)] {
             let palette = Palette {
                 query: query.into(),

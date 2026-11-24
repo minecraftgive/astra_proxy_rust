@@ -30,11 +30,11 @@ fn update_controls_use_capabilities_and_freeze_confirmation_target(cx: &mut Test
             ..Default::default()
         };
         status.capabilities.activation_allowed = true;
-        model.client.update_status = Some(status);
+        model.client.updates.status = Some(status);
     });
     view.update(cx, |view, cx| view.command(Command::Activate, cx));
     model.update(cx, |model, _| {
-        model.client.update_status.as_mut().unwrap().staged_release_id = Some("new-target".into());
+        model.client.updates.status.as_mut().unwrap().staged_release_id = Some("new-target".into());
         assert!(matches!(&model.client.prompt, Some(Prompt::UpdateConfirm(request)) if matches!(&request.intent, UpdateIntent::Activate { release_id } if release_id == "verified-target")));
     });
     cx.run_until_parked();

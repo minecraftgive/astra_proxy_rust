@@ -332,7 +332,7 @@ impl Render for View {
         };
         let snapshot = client.live().cloned();
         let notices = client.notices();
-        let expanded = client.traffic_expanded;
+        let expanded = client.live_state.traffic_expanded;
         let paused = client.connections_paused();
         let health = client.runtime_health();
         let row = client.active_proxy().cloned();
@@ -347,7 +347,7 @@ impl Render for View {
             .as_ref()
             .map(|row| row.instance.config.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let histories = client.history.clone();
+        let histories = client.runtime.history.clone();
         let direct = client.direct_rate_values();
         let connections: Arc<[_]> = client
             .visible_connections_at(navigation::OVERVIEW)

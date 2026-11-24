@@ -5,11 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-test-support = []
+test-support = ["astra-i18n/test-support", "astra-editor/test-support"]
 
 [dependencies]
 unicode-segmentation = "1"
 unicode-width = "=0.2.0"
+astra-i18n = { path = "../astra-i18n" }
+astra-editor = { path = "../astra-editor" }
 astra-platform = { path = "../astra-platform" }
 astra-app = { path = "../astra-app" }
 astra-model = { path = "../astra-model" }
@@ -24,10 +26,11 @@ astra-management = { path = "../astra-management" }
 astra-update = { path = "../astra-update" }
 astra-convert = { path = "../astra-convert" }
 serde_json = "1"
-toml_edit = "0.23"
 sha2 = "0.10"
 
 [dev-dependencies]
+astra-i18n = { path = "../astra-i18n", features = ["test-support"] }
+astra-editor = { path = "../astra-editor", features = ["test-support"] }
 astra-manager = { path = "../astra-manager" }
 rcgen = "0.14"
 tokio-rustls = "0.26"
