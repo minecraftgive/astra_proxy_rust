@@ -41,7 +41,7 @@ fn report_windows_elevation_warning(
     if let Some(progress) = progress {
         progress.send_replace(Some(astra_ipc::progress::Progress::new(
             "Waiting for administrator approval",
-            format!("{name} · WARN {warning} · approve the Windows UAC prompt to run TUN"),
+            format!("{name} · WARN {warning} · approve the Windows UAC prompt for network routing"),
         )));
     }
 }
@@ -943,7 +943,7 @@ impl Manager {
                 // Recheck at spawn as well so silent starts can never reach UAC.
                 anyhow::ensure!(
                     allow_uac || !self.needs_elevation(&instance)? || Self::elevation_service_installed()?,
-                    "Silent startup requires manual action: {item} needs administrator permission for TUN; register the Windows privilege service or start it in the TUI"
+                    "Silent startup requires manual action: {item} needs administrator permission for TUN or application routing; register the Windows privilege service or start it in the TUI"
                 );
                 if instance.kind != Kind::Rule {
                     checks.push((instance.kind, instance.config));
@@ -998,9 +998,13 @@ impl Manager {
     fn needs_elevation(&self, instance: &Instance) -> Result<bool> {
         #[cfg(windows)]
         return Ok(instance.kind == Kind::Proxy
-            && astra_platform::runtime::load_overrides_in(&self.runtime_dir, &instance.config)?
+            && (astra_platform::runtime::load_overrides_in(&self.runtime_dir, &instance.config)?
                 .tun
                 == Some(true)
+                || toml::from_str::<toml::Table>(&read_config(&instance.config)?)?
+                    .get("process_bindings")
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|bindings| !bindings.is_empty()))
             && !astra_platform::elevation::is_elevated()?);
         #[cfg(not(windows))]
         {
@@ -1050,7 +1054,7 @@ impl Manager {
         } else {
             astra_ipc::progress::report(
                 "Waiting for administrator approval",
-                format!("{name} · approve the Windows UAC prompt to run TUN"),
+                format!("{name} · approve the Windows UAC prompt for network routing"),
             );
         }
         let progress = astra_ipc::progress::sender();
@@ -1120,7 +1124,7 @@ impl Manager {
         let elevate = false;
         anyhow::ensure!(
             !elevate || adopted || allow_uac || Self::elevation_service_installed()?,
-            "Silent startup requires manual action: {name} needs administrator permission for TUN; register the Windows privilege service or start it in the TUI"
+            "Silent startup requires manual action: {name} needs administrator permission for TUN or application routing; register the Windows privilege service or start it in the TUI"
         );
         #[cfg(windows)]
         let elevated = match prepared {

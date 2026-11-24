@@ -3,18 +3,9 @@ use super::group_sessions::Lease;
 use crate::{egress, native, outbound, proxy, App};
 use anyhow::{bail, Context, Result};
 use astra_model::{Inbound, Network, RouteAction, Target};
-use serde::Deserialize;
+pub(crate) use astra_model::config::proxy::ProcessEgress as Binding;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::time::timeout;
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum Binding {
-    Block,
-    Direct,
-    Interface { name: String },
-    Proxy { tag: String },
-}
 
 pub(crate) struct Session {
     pub(crate) action: RouteAction,
@@ -96,9 +87,10 @@ impl Session {
     }
 }
 
-impl Binding {
-    pub(crate) async fn resolve(self, app: &App) -> Result<(RouteAction, Lease)> {
-        match self {
+impl App {
+    pub(crate) async fn resolve_binding(&self, binding: Binding) -> Result<(RouteAction, Lease)> {
+        let app = self;
+        match binding {
             Binding::Block => bail!("process binding blocks this connection"),
             Binding::Proxy { tag } => app.resolve_session(&RouteAction::Proxy(tag)).await,
             Binding::Direct => Ok((RouteAction::Direct, app.groups.sessions.lease(&[]))),

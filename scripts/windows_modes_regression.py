@@ -125,13 +125,34 @@ def system_proxy(args, directory):
 
 
 
+def soak_udp(targets, seconds):
+    sequence = 0
+    with contextlib.ExitStack() as resources:
+        peers = []
+        for host in targets:
+            family = socket.AF_INET6 if ':' in host else socket.AF_INET
+            udp = resources.enter_context(socket.socket(family, socket.SOCK_DGRAM))
+            udp.settimeout(5)
+            peers.append((udp, (host, 18082)))
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            sequence += 1
+            data = sequence.to_bytes(8, 'big') + bytes([sequence % 251]) * (4096 if sequence % 2 else 1200)
+            for udp, destination in peers:
+                udp.sendto(data, destination)
+                received, peer = udp.recvfrom(65535)
+                assert received == data and peer[:2] == destination, (destination, sequence)
+    return f'{sequence} verified UDP round trips per address family over {seconds}s'
+
+
 def tun(args, directory):
     if not C.windll.shell32.IsUserAnAdmin():
         raise PermissionError('Wintun integration test requires an elevated process')
     interface = args.interface
     if not interface or not interface.isdigit():
         raise ValueError('--interface must be a physical interface index')
-    targets = ('198.19.253.2', 'fd00:198:19:253::2')
+    # Numeric echo destinations must be outside the reserved Fake IP pools.
+    targets = ('192.0.2.231', 'fd00:198:19:253::2')
     prefixes = (targets[0]+'/32', targets[1]+'/128')
     query = "@(Get-NetRoute -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -in @('"+"','".join(prefixes)+"') }).Count"
     assert powershell(query) == '0', 'test prefixes already routed'
@@ -152,6 +173,7 @@ routes={json.dumps(list(prefixes))}
         core = Core(args, directory, config, 'tun')
         try:
             core.ready()
+            subprocess.run([core.binary, '--runtime', str(core.control), 'tun', 'on'], check=True, timeout=60)
             assert powershell(query) == '2'
             checks.append('signed Wintun adapter creation and IPv4/IPv6 owned host routes')
             for host in targets:
@@ -165,13 +187,19 @@ routes={json.dumps(list(prefixes))}
                 family = socket.AF_INET6 if ':' in host else socket.AF_INET
                 with socket.socket(family, socket.SOCK_DGRAM) as udp:
                     udp.settimeout(5)
-                    for n in (0, 1, 64, 1200):
+                    for n in (0, 1, 64, 1200, 1473, 4096, 32000):
                         data = bytes([n % 251])*n
                         udp.sendto(data, (host, 18082))
-                        received, peer = udp.recvfrom(65535)
+                        try:
+                            received, peer = udp.recvfrom(65535)
+                        except TimeoutError as error:
+                            raise TimeoutError(f'{host}: no UDP reply for {n} bytes') from error
                         assert received == data and peer[0] == host and peer[1] == 18082
-                checks.append(f'{host}: native TCP 1..1MiB + EOF; UDP 0..1200')
+                checks.append(f'{host}: native TCP 1..1MiB + EOF; UDP 0..32000 including fragments')
                 print('PASS',checks[-1],flush=True)
+            if args.soak_seconds:
+                checks.append(soak_udp(targets, args.soak_seconds))
+                print('PASS', checks[-1], flush=True)
             with socket.create_connection((targets[0], 18081), timeout=5) as existing:
                 existing.sendall(b'before-reload')
                 assert exact(existing,13) == b'before-reload'
@@ -202,11 +230,17 @@ def main():
     parser.add_argument('--bin-dir', type=pathlib.Path, default=None)
     parser.add_argument('--output-dir', type=pathlib.Path, required=True)
     parser.add_argument('--interface')
+    parser.add_argument('--soak-seconds', type=int, default=0, help='additional duration of UDP traffic per address family')
     parser.add_argument('--test-cert-dir', type=pathlib.Path, help='existing temporary test certificate directory; avoids invoking a certificate generator')
     args = parser.parse_args(); args.bin_dir = resolve_binary_dir(args.bin_dir, profile='debug')
     args.bin_dir = args.bin_dir.resolve()
     directory = args.output_dir.resolve()
-    directory.mkdir(parents=True, exist_ok=True)
+    if args.mode == 'tun' and not directory.exists() and C.windll.shell32.IsUserAnAdmin():
+        from astra_tools.windows import private_directory
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        private_directory(directory)
+    else:
+        directory.mkdir(parents=True, exist_ok=True)
     report = {'mode':args.mode, 'passed':False, 'platform':platform.platform(),
               'program':str(args.bin_dir/'astra-proxy.exe'),
               'program_sha256':hashlib.sha256((args.bin_dir/'astra-proxy.exe').read_bytes()).hexdigest()}

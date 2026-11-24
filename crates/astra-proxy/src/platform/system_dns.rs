@@ -12,12 +12,12 @@
 //! commands below are accepted from a recovery document.
 mod ownership;
 mod search;
-#[cfg(target_os = "macos")]
-pub(super) use search::mac_service_id;
 use super::mode_config::Tun;
 use anyhow::{bail, ensure, Context, Result};
 use astra_model::config::dns::valid_search_domain;
 pub(super) use ownership::Setting;
+#[cfg(target_os = "macos")]
+pub(super) use search::mac_service_id;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -219,6 +219,9 @@ pub(crate) fn allowed(argv: &[String]) -> bool {
 }
 
 fn run(argv: &[String]) -> Result<String> {
+    run_with_marker(argv, None)
+}
+fn run_with_marker(argv: &[String], marker: Option<&std::fs::File>) -> Result<String> {
     ensure!(!argv.is_empty(), "empty system DNS command");
     #[cfg(target_os = "macos")]
     if argv[0] == search::MAC_DYNAMIC {
@@ -235,7 +238,16 @@ fn run(argv: &[String]) -> Result<String> {
         command
     };
     command.env("LC_ALL", "C").env("SYSTEMD_COLORS", "0");
-    let output = astra_platform::command::output(&mut command)?;
+    #[cfg(windows)]
+    let output = match marker {
+        Some(held) => astra_platform::command::output_holding_marker(&mut command, held)?,
+        None => astra_platform::command::output(&mut command)?,
+    };
+    #[cfg(not(windows))]
+    let output = {
+        let _ = marker;
+        astra_platform::command::output(&mut command)?
+    };
     ensure!(
         output.status.success(),
         "system DNS command {} failed: {}{}",

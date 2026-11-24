@@ -194,7 +194,7 @@ pub fn recover_abandoned() -> Result<()> {
         if path.extension().is_some_and(|v| v == "json") {
             let lock = open_lock(&path.with_extension("lock"))?;
             match lock.try_lock() {
-                Ok(()) => recover_locked(&path)?,
+                Ok(()) => recover_remaining_locked(&path)?,
                 Err(std::fs::TryLockError::WouldBlock) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -203,7 +203,7 @@ pub fn recover_abandoned() -> Result<()> {
     Ok(())
 }
 pub fn finish(result: Result<()>) -> Result<()> {
-    match (result, cleanup_status()) {
+    match (result, finish_cleanup()) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) => Err(error),
         (Ok(()), Err(error)) => Err(error),
@@ -350,7 +350,7 @@ pub(super) fn unrecorded_failure(error: &anyhow::Error) {
         .get_or_insert_with(|| format!("{error:#}"));
 }
 
-pub fn cleanup_status() -> Result<()> {
+fn finish_cleanup() -> Result<()> {
     if let Some(error) = UNRECORDED_FAILURE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -358,10 +358,10 @@ pub fn cleanup_status() -> Result<()> {
     {
         anyhow::bail!("network cleanup failed with recovery disabled: {error}");
     }
-    let guard = owner()
+    let mut guard = owner()
         .lock()
         .map_err(|_| anyhow::anyhow!("network recovery coordinator panicked"))?;
-    if let Some(owner) = guard.as_ref() {
+    if let Some(owner) = guard.as_mut() {
         ensure!(
             owner.journal.checkpoint_error.is_none(),
             "network recovery checkpoint remains pending: {}",
@@ -384,6 +384,7 @@ pub fn cleanup_status() -> Result<()> {
             owner.path.display(),
             failures.join("; ")
         );
+        finalize_record(&owner.path, &mut owner.journal)?;
     }
     Ok(())
 }
@@ -532,26 +533,28 @@ fn recover_locked(path: &Path) -> Result<()> {
         );
     }
     let restored = restore_items(path, &mut journal, |item| match &item.resource {
-        Resource::SystemProxy { path, snapshot } => match std::fs::symlink_metadata(path) {
-            Ok(metadata) => {
-                ensure!(
+        Resource::SystemProxy { path, snapshot } => {
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) => ensure!(
                     metadata.is_file() && !metadata.file_type().is_symlink(),
                     "system proxy snapshot must be a regular file"
-                );
-                if let Some(snapshot) = snapshot {
-                    super::system_proxy::recover_snapshot(path, snapshot)
-                } else {
-                    super::system_proxy::recover_owned(path)
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => ensure!(
+                    snapshot.is_some(),
+                    "system proxy snapshot is missing; recovery remains pending"
+                ),
+                Err(error) => return Err(error.into()),
+            }
+            if let Some(snapshot) = snapshot {
+                #[cfg(windows)]
+                if !item.committed {
+                    return super::system_proxy::recover_prepared(path, snapshot);
                 }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let snapshot = snapshot
-                    .as_ref()
-                    .context("system proxy snapshot is missing; recovery remains pending")?;
                 super::system_proxy::recover_snapshot(path, snapshot)
+            } else {
+                super::system_proxy::recover_owned(path)
             }
-            Err(error) => Err(error.into()),
-        },
+        }
         #[cfg(windows)]
         Resource::WindowsRoute(route) => {
             super::windows_network::recover_route(route, item.committed)
@@ -589,17 +592,30 @@ fn recover_locked(path: &Path) -> Result<()> {
             .collect::<Vec<_>>()
             .join("; ")
     );
+    finalize_record(path, &mut journal)
+}
+
+fn recover_remaining_locked(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => recover_locked(path),
+    }
+}
+
+fn finalize_record(path: &Path, journal: &mut Journal) -> Result<()> {
     let completion = (|| {
+        record_notice(path, journal)?;
         std::fs::remove_file(path)?;
         astra_platform::storage::sync_directory(path.parent().context("recovery directory")?)?;
-        record_notice(path, &journal)
+        Ok::<_, anyhow::Error>(())
     })();
     if let Err(error) = completion {
         // Preserve an empty retryable record when deleting/syncing the journal
         // or persisting its final outcome fails. The OS cleanup is idempotent.
         journal.checkpoint_error = Some(format!("finalize network recovery: {error:#}"));
-        let checkpoint = save(path, &journal);
-        let notice = record_notice(path, &journal);
+        let checkpoint = save(path, journal);
+        let notice = record_notice(path, journal);
         let mut message = format!("finalize network recovery: {error:#}");
         if let Err(error) = checkpoint {
             message.push_str(&format!("; retain recovery record: {error:#}"));
@@ -758,7 +774,7 @@ fn guardian(path: &Path) -> Result<()> {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    recover_locked(path)
+    recover_remaining_locked(path)
 }
 
 #[cfg(test)]

@@ -133,7 +133,7 @@ async fn session(mut stream: LocalStream, app: Arc<App>) -> Result<()> {
             let idle = Duration::from_secs(app.config.udp_idle_timeout_secs);
             drop(app);
             stream.write_u8(1).await?;
-            let (mut read, mut write) = stream.split();
+            let (mut read, mut write) = tokio::io::split(stream);
             let (activity, mut last) = tokio::sync::watch::channel(tokio::time::Instant::now());
             let upload = async {
                 let mut data = vec![0; 65535];

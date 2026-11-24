@@ -11,6 +11,85 @@ import SchemaEditor from "./SchemaEditor";
 import { request, type Draft } from "../api";
 vi.mock("../api", () => ({ request: vi.fn() }));
 afterEach(cleanup);
+it("edits the selected remote executable when two programs share a name", async () => {
+  const apps = [{ Key: "process_bindings" }];
+  const paths = ["C:\\Apps\\client.exe", "D:\\Tools\\client.exe"];
+  const schema = (path: typeof apps, rows: unknown[]) =>
+    ({
+      data: { core: "proxy", path, collection: false, rows },
+    }) as never;
+  vi.mocked(request)
+    .mockResolvedValueOnce(
+      schema(
+        [],
+        [{ kind: "group", key: "process_bindings", label: "分应用代理" }],
+      ),
+    )
+    .mockResolvedValueOnce(schema(apps, []))
+    .mockResolvedValueOnce({
+      data: {
+        programs: paths.map((path, pid) => ({ pid, path, name: "client.exe" })),
+      },
+    } as never)
+    .mockResolvedValueOnce(
+      schema(
+        [...apps, { Key: paths[1] }],
+        [
+          {
+            kind: "field",
+            field: {
+              key: "kind",
+              label: "应用出口",
+              required: true,
+              secret: false,
+              field_type: { kind: "choice", values: ["direct", "proxy"] },
+              default: "proxy",
+            },
+          },
+        ],
+      ),
+    );
+  const onCommand = vi.fn().mockResolvedValue(undefined);
+  render(
+    <SchemaEditor
+      agent="remote-windows"
+      draft={{ id: "remote-instance", revision: "1" } as Draft}
+      busy={false}
+      onCommand={onCommand}
+      onError={vi.fn()}
+    />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "分应用代理 →" }));
+  const picker = await screen.findByLabelText("目标主机上的可执行文件");
+  fireEvent.change(picker, { target: { value: "client" } });
+  await waitFor(() =>
+    expect(vi.mocked(request)).toHaveBeenCalledWith(
+      "remote-windows",
+      {
+        type: "query",
+        data: { type: "running_processes", data: { filter: "client" } },
+      },
+      expect.any(AbortSignal),
+    ),
+  );
+  const options = (picker as HTMLInputElement).list!.options;
+  await waitFor(() =>
+    expect(Array.from(options, (item) => item.value)).toEqual(paths),
+  );
+  fireEvent.change(picker, { target: { value: paths[1] } });
+  fireEvent.click(screen.getByRole("button", { name: "设置出口" }));
+  fireEvent.change(await screen.findByLabelText(/应用出口/), {
+    target: { value: "direct" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "写入草稿" }));
+  expect(onCommand).toHaveBeenCalledWith({
+    command: "set_field",
+    path: [...apps, { Key: paths[1] }],
+    key: "kind",
+    input: "direct",
+  });
+});
+
 it("reorders relay members in the draft without silently changing the saved path", async () => {
   vi.mocked(request).mockResolvedValue({
     data: {

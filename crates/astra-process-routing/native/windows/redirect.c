@@ -1,5 +1,5 @@
 // Astra WFP ALE_CONNECT_REDIRECT TCP callouts. The Agent supplies app-ID
-// filters in a dynamic BFE session. This driver has no user-openable device.
+// filters in a dynamic BFE session. The UDP channel is restricted to administrators and SYSTEM.
 #include <ntddk.h>
 #include <fwpsk.h>
 
@@ -114,8 +114,12 @@ static NTSTATUS NTAPI notify_filter(FWPS_CALLOUT_NOTIFY_TYPE type, const GUID *i
     return STATUS_SUCCESS;
 }
 
+void udp_stop(void);
+NTSTATUS udp_start(PDRIVER_OBJECT driver, PDEVICE_OBJECT *device);
+
 static void unload(PDRIVER_OBJECT driver)
 {
+    udp_stop();
     for (ULONG i = 0; i < RTL_NUMBER_OF(callout_ids); ++i) {
         if (callout_ids[i]) FwpsCalloutUnregisterById0(callout_ids[i]);
     }
@@ -128,9 +132,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
 {
     UNREFERENCED_PARAMETER(registry);
     PDEVICE_OBJECT device = NULL;
-    NTSTATUS status = IoCreateDevice(driver, 0, NULL, FILE_DEVICE_NETWORK, FILE_DEVICE_SECURE_OPEN,
-        FALSE, &device);
-    if (!NT_SUCCESS(status)) return status;
+    NTSTATUS status = udp_start(driver, &device);
+    if (!NT_SUCCESS(status)) goto fail;
     status = FwpsRedirectHandleCreate0(&provider_id, 0, &redirect_handle);
     if (!NT_SUCCESS(status)) goto fail;
     for (ULONG i = 0; i < RTL_NUMBER_OF(callout_ids); ++i) {

@@ -10,6 +10,10 @@ pub trait ProxyConfigExt {
 impl ProxyConfigExt for ProxyConfig {
     fn validate(&self) -> Result<HashMap<String, OutboundConfig>> {
         let map = self.validate_structure()?;
+        anyhow::ensure!(
+            cfg!(windows) || self.process_bindings.is_empty(),
+            "process_bindings require the Windows capture backend"
+        );
         crate::mode_config::validate(self)?;
         anyhow::ensure!(
             self.max_connections <= tokio::sync::Semaphore::MAX_PERMITS,

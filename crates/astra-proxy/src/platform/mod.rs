@@ -14,6 +14,7 @@ pub mod system_proxy;
 pub mod transparent;
 pub mod tun;
 mod tun_ingress;
+mod tun_fragments;
 #[cfg(not(windows))]
 mod unix_network;
 #[cfg(windows)]

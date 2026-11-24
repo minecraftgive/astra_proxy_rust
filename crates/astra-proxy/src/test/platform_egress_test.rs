@@ -41,6 +41,23 @@ async fn concurrent_group_scopes_bind_real_tcp_and_udp_sockets_independently() {
     );
     let check = |(name, index): (String, u32)| async move {
         meow_common::outbound_iface::with_outbound_interface(Some(&name), async {
+            for ip in ["127.0.0.1", "::1"] {
+                let relay = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+                let udp = meow_common::connect_udp(relay.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                udp.send(b"local relay").await.unwrap();
+                let mut packet = [0; 32];
+                let (size, peer) = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    relay.recv_from(&mut packet),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(peer.ip().is_loopback());
+                assert_eq!(&packet[..size], b"local relay");
+            }
             for _ in 0..8 {
                 tokio::task::yield_now().await;
                 assert_eq!(

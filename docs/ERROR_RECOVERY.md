@@ -35,6 +35,8 @@ DNS 按属性记录目标身份、原值和预期写入值。macOS 保留已有�
 
 正常清理与助手恢复由独占锁串行化。助手确认核心死亡后逆序恢复；核心与助手同时退出或机器重启后，下次需要接管网络的启动先处理遗留记录。恢复失败不会覆盖旧记录或继续接管。
 
+正常退出时，核心在持锁期间写入最终状态并移除已经清空的 JSON，然后才返回成功。旧助手或启动扫描稍后取得同一把锁时，已经移除的记录无需重放。诊断日志、生命周期锁文件和最近一次恢复通知不属于待恢复记录。Windows 的 DNS 写入子进程也持有对应属性的标记句柄；原核心先退出时，恢复方需等写入者释放句柄。超过等待期限仍不能取得标记就保留记录。
+
 只恢复身份可验证、当前值仍符合本次修改的资源。外部修改保留并报告冲突。创建路由后尚未写入成功检查点就被强杀时，单凭相同路由值不能确定归属，记录保留为待处理。界面实例详情显示最近的恢复状态、原因和记录路径；“待恢复”或“冲突”不表示恢复成功。
 
 需要重试时，以原用户及所需权限执行：
@@ -111,6 +113,32 @@ sudo python3 scripts/network_recovery_linux.py --binary /absolute/path/to/astra-
 ```
 
 三平台原生验收完成前，崩溃恢复继续由 `experimental.network_recovery` 显式开启。
+
+### Windows 完整核心与原生验收
+
+2026-11-19 在具有单一物理出口的 Windows 11 x64 上验证了全局 TUN 接管后的正常退出和强杀恢复。强杀用例开启了 `experimental.network_recovery`，恢复助手报告 `recovered`，31 个网卡条目的 DNS、搜索后缀及 81 条路由与测试前一致。[Windows 全局 TUN 验收记录](WINDOWS_MODES_VERIFICATION.md)
+
+2026-11-19 在 Windows x64 MSVC 上完成 `cargo build --locked -p astra-proxy` 的 dev 构建和链接，并运行 `astra-proxy --program-info` 核对产物可启动。在基于提交 `6b4be6b`、只叠加本次恢复改动的源码副本上，31 项定向回归通过，3 个标记为 ignored 的子进程入口由父测试调用。回归使用临时文件、子进程及内存中的设置；没有运行下述实机网络用例。另在 WSL2 独立网络、挂载和 PID 命名空间中，以真实 TUN、iproute2 和私有 systemd-resolved 完成 Linux 脚本的 15 个场景。该结果不包含 Linux 桌面系统代理、Windows 或 macOS 原生网络验收。
+
+**仅在可还原快照的专用 Windows VM 内运行。** 需要管理员 PowerShell、Python 3、`psutil`、与核心同架构的可信 Wintun DLL。用专用账户预设四个 WinINet 项：开关组合与接管值 3 不同，非默认代理地址、自定义绕过列表和非空 PAC URL。保持一个由测试夹具创建的 `AstraRecoveryTest*` Wintun 网卡存在，但不要占用它的数据会话。记下其 GUID、原出口接口索引和 IPv4 默认网关。一次使用两条有明确顺序的不同静态 IPv4 DNS 和手动后缀；再改为自动 DNS 和自动后缀，重复验收。每轮从预置基线开始。
+
+```powershell
+python scripts/network_recovery_windows.py --disposable-vm --case on-stop --dns-mode static `
+  --binary C:\test\astra-proxy.exe --wintun C:\test\wintun.dll --adapter-guid $testGuid `
+  --egress-index $egressIndex --gateway $gateway --output-dir C:\test\evidence\static-on-stop
+```
+
+每种 DNS 模式依次运行以下场景；每次指定一个**尚不存在**的输出目录，其父目录须已存在。保留 `result.json`、核心日志及任何未解决的记录，失败时回到 VM 快照，不要在同一份现场继续下一例。
+
+| `--case` | 验收证据 |
+|---|---|
+| `off-stop`、`on-stop` | 两者核心退出码均为 0；关闭时没有助手与日志记录。开启时暂停助手，核对核心已经独立恢复网络、移除记录，再放行助手。 |
+| `kill`、`double-kill` | 强杀核心后由原助手恢复；暂停核心、先杀助手再杀核心时保留未恢复状态，再以同一运行目录和新的未接管配置启动，验证启动恢复。 |
+| `partial-kill` | 观察原 GUID 对应的 DNS 值变为测试值，暂停核心并证明后缀尚未写入、日志只含一个 DNS 属性。外部写入另一后缀后强杀，须只恢复服务器并保留外部后缀；核对后才复原测试基线。错过检查点算失败。 |
+| `compete` | 第二个核心使用自己的控制端点、端口和运行目录，分别请求系统代理和同一 Wintun；两次均应被拒绝，第一个实例的状态不变。 |
+| `proxy-conflict` | 外部只改绕过列表。其余三项和网络必须恢复；冲突保留、核心非零退出且只剩代理资源。验证现场之后才将该字段调回基线，并显式重试，核对记录清空。 |
+
+脚本按 GUID 读取手动 DNS 列表及后缀；列表为空表示自动模式。它检查接管路由的接口、绕过路由的接口与下一跳，对照退出前后的接口、地址、MTU、metric、活动路由表和 WinINet 四项。成功必须同时满足现场与记录断言，手动修复不计入自动恢复通过。
 
 ### macOS 单服务验收
 

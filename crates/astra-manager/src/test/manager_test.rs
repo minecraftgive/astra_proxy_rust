@@ -145,9 +145,26 @@ async fn silent_start_rejects_tun_for_entire_dependency_plan_before_spawning() {
             "{error:#}"
         );
         assert!(manager.running.is_empty());
-        assert!(!manager.log("proxy").exists());
-        assert!(!manager.log("rules").exists());
+        assert!(astra_platform::log_sessions::current(&manager.home, "proxy").is_none());
+        assert!(astra_platform::log_sessions::current(&manager.home, "rules").is_none());
     }
+    // A WFP-only instance needs the same preflight with the TUN switch off.
+    fs::remove_file(&overrides).unwrap();
+    fs::write(
+        temp.0.join("proxy.toml"),
+        r"[process_bindings.'C:\Apps\example.exe']
+kind='block'
+",
+    )
+    .unwrap();
+    let error = manager
+        .action(Action::StartSilent("proxy".into()))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("needs administrator permission"),
+        "{error:#}"
+    );
     // Also guard the final spawn path independently of plan preflight.
     let error = manager
         .start_with_options("proxy", None, false, false)

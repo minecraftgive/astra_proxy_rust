@@ -489,6 +489,20 @@ pub fn rows(
                 auto_start(t),
             ]
         }
+    } else if matches!(path, [Part::Key(root), Part::Key(_)] if root == "process_bindings") {
+        let mut fields = vec![choice(
+            "kind",
+            t("应用出口"),
+            "proxy",
+            &["proxy", "interface", "direct", "block"],
+            true,
+        )];
+        match get("kind") {
+            "interface" => fields.push(text("name", t("出口网卡名称或索引"), "", true)),
+            "proxy" => fields.push(text("tag", t("节点或代理组"), "", true)),
+            _ => {}
+        }
+        fields
     } else if last_key(path) == Some("subscription")
         || (path.len() == 2 && path.first() == Some(&Part::Key("subscriptions".into())))
     {
@@ -1114,6 +1128,7 @@ pub fn rows(
                 ("dns", "DNS / Fake IP"),
                 ("tproxy", "TPROXY (TCP/UDP)"),
                 ("redirect", "REDIRECT (TCP)"),
+                ("process_bindings", t("分应用代理")),
                 ("outbounds", t("出站节点")),
                 ("proxy_groups", t("Proxy groups")),
                 ("subscriptions", t("Subscriptions")),

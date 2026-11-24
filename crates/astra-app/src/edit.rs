@@ -134,7 +134,15 @@ pub fn proxy_targets(doc: &DocumentMut) -> Vec<String> {
     tags
 }
 pub fn proxy_references(doc: &DocumentMut, target: &str) -> bool {
-    doc.get("outbounds")
+    doc.get("process_bindings")
+        .and_then(Item::as_table_like)
+        .is_some_and(|bindings| {
+            bindings.iter().any(|(_, b)| {
+                b.get("kind").and_then(Item::as_str) == Some("proxy")
+                    && b.get("tag").and_then(Item::as_str) == Some(target)
+            })
+        })
+        || doc.get("outbounds")
         .and_then(Item::as_array_of_tables)
         .is_some_and(|nodes| {
             nodes.iter().any(|node| {
@@ -163,6 +171,20 @@ pub fn proxy_references(doc: &DocumentMut, target: &str) -> bool {
             })
 }
 pub fn rename_proxy_references(doc: &mut DocumentMut, previous: &str, next: &str) {
+    if let Some(bindings) = doc
+        .get_mut("process_bindings")
+        .and_then(Item::as_table_like_mut)
+    {
+        for (_, binding) in bindings.iter_mut() {
+            if let Some(b) = binding.as_table_like_mut() {
+                if b.get("kind").and_then(Item::as_str) == Some("proxy")
+                    && b.get("tag").and_then(Item::as_str) == Some(previous)
+                {
+                    replace_field(b, "tag", value(next));
+                }
+            }
+        }
+    }
     if let Some(nodes) = doc
         .get_mut("outbounds")
         .and_then(Item::as_array_of_tables_mut)

@@ -224,6 +224,8 @@ async fn connect_inner(
                 interface.filter(|_| strict || !address.ip().is_loopback()),
                 address.is_ipv4(),
             )?;
+            #[cfg(windows)]
+            meow_common::apply_windows_tcp_setup(&socket)?;
             let stream = socket.connect(address).await?;
             stream.set_nodelay(true)?;
             Ok(stream)

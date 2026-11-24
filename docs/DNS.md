@@ -232,3 +232,5 @@ Mihomo 字段参照[官方 DNS 配置](https://wiki.metacubex.one/config/dns/)�
 TUN DNS/UDP 回包还原、TCP/UDP 域名规则 IPC；本地 DoH/DoT TLS 交换及不可信证书拒绝。
 独立代理 DNS 覆盖规则绕过、不可用代理、关闭 DNS 服务、引导解析、独立缓存及可选备用上游。
 这些验证不创建或修改用户当前的系统 TUN/网卡设置。
+
+2026-11-19 在 Windows 11 x64 的实际网卡上验证了系统解析器查询、Fake IP 域名规则和代理组出站。正常退出和开启实验性恢复后的强杀用例均恢复了原 DNS、搜索后缀及路由。[全局 TUN 验收记录](WINDOWS_MODES_VERIFICATION.md)

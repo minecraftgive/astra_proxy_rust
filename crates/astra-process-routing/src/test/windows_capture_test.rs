@@ -13,28 +13,36 @@ fn child_connect() {
     let udp_ports = std::env::var("ASTRA_WFP_TEST_UDP").unwrap();
     let peers: Vec<SocketAddr> = udp_ports.split(',').map(|s| s.parse().unwrap()).collect();
     let blocked = std::env::var("ASTRA_WFP_TEST_EXPECT").unwrap() == "block";
-    let check = |result: io::Result<()>| {
-        if blocked {
-            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        } else {
-            result.unwrap();
-        }
+    let tcp = TcpStream::connect_timeout(&endpoint, Duration::from_secs(3));
+    if blocked {
+        assert_eq!(
+            tcp.expect_err("blocked TCP connected to the listener")
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    } else {
+        tcp.unwrap();
+    }
+    // Winsock can accept a UDP send before ALE drops its datagram. The
+    // receiving sockets in the parent verify actual delivery for every probe.
+    let check_udp = |result: io::Result<()>| match result {
+        Err(error) if blocked => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
+        other => other.unwrap(),
     };
-    check(TcpStream::connect_timeout(&endpoint, Duration::from_secs(3)).map(drop));
     let bind = if endpoint.is_ipv4() {
         "127.0.0.1:0"
     } else {
         "[::1]:0"
     };
     let connected = UdpSocket::bind(bind).unwrap();
-    check(
+    check_udp(
         connected
             .connect(peers[0])
             .and_then(|_| connected.send(b"connected").map(drop)),
     );
     let socket = UdpSocket::bind(bind).unwrap();
     for peer in peers {
-        check(socket.send_to(b"sendto", peer).map(drop));
+        check_udp(socket.send_to(b"sendto", peer).map(drop));
     }
 }
 
@@ -68,6 +76,34 @@ fn native_block_lease() -> io::Result<()> {
                 .env("ASTRA_WFP_TEST_EXPECT", expect)
                 .status()?;
             assert!(status.success());
+            let mut body = [0; 32];
+            for (socket, expected) in [
+                (&first, vec![b"connected".as_slice(), b"sendto"]),
+                (&second, vec![b"sendto".as_slice()]),
+            ] {
+                if expect == "block" {
+                    socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+                    let error = socket
+                        .recv_from(&mut body)
+                        .expect_err("blocked UDP reached the receiver");
+                    assert!(
+                        matches!(
+                            error.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ),
+                        "{error}"
+                    );
+                } else {
+                    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+                    let mut received = Vec::new();
+                    for _ in &expected {
+                        let (n, _) = socket.recv_from(&mut body)?;
+                        received.push(body[..n].to_vec());
+                    }
+                    received.sort();
+                    assert_eq!(received, expected);
+                }
+            }
             Ok(())
         };
         let lease = BlockLease::acquire(&binaries[0])?;

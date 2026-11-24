@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import ProcessPicker from "./ProcessPicker";
 import { request, Draft } from "../api";
 import type {
   EditCommand,
@@ -170,6 +171,7 @@ export default function SchemaEditor({
       });
     return () => abort.abort();
   }, [agent, draft.id, draft.revision, JSON.stringify(path)]);
+  const bindingRoot = path.length === 1 && "Key" in path[0] && path[0].Key === "process_bindings";
   const navigate = (next: PathPart[]) => setPath(next);
   return (
     <div className="schema-editor">
@@ -197,6 +199,7 @@ export default function SchemaEditor({
           ).length;
           return (
             <>
+              {bindingRoot && <ProcessPicker key={agent} agent={agent} busy={busy} edit={exe => navigate([...path, { Key: exe }])} />}
               {schema.rows.map((row) =>
                 row.kind === "field" ? (
                   <FieldEditor
@@ -219,6 +222,11 @@ export default function SchemaEditor({
                       })
                     }
                   />
+                ) : row.kind === "group" && bindingRoot ? (
+                  <div key={row.key} className="toolbar">
+                    <button className="btn" disabled={busy} onClick={() => navigate([...path, { Key: row.key }])}>{row.label}</button>
+                    <button className="btn sm danger" disabled={busy} onClick={() => void onCommand({ command: "remove_field", path, key: row.key })}>移除绑定</button>
+                  </div>
                 ) : row.kind === "group" ? (
                   <button
                     key={row.key}

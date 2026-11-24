@@ -241,3 +241,34 @@ fn udp_packet_canonicalizes_ipv4_mapped_ipv6_and_rejects_true_family_mismatch() 
     )
     .is_err());
 }
+
+#[test]
+fn fragmented_udp_round_trips_at_mtu_in_reverse_order() {
+    use crate::platform::tun_fragments::{split, Reassembly};
+    for (src, dst) in [
+        ("198.18.1.2:4411", "198.19.2.1:2222"),
+        ("[fd01::1]:4411", "[fd01::2]:2222"),
+    ] {
+        let src = src.parse().unwrap();
+        let dst = dst.parse().unwrap();
+        let body = (0..64000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let original = udp_packet(&body, src, dst).unwrap();
+        let parts = split(&original, 1280, 0x89abcdef).unwrap();
+        let mut reassembly = Reassembly::default();
+        assert!(parts.iter().all(|p| p.len() <= 1280));
+        for (index, p) in parts.iter().enumerate().rev() {
+            let result = reassembly.accept(p);
+            if index > 0 {
+                assert!(result.is_none());
+            } else {
+                let packet = result.unwrap();
+                let header = if src.is_ipv4() { 20 } else { 40 };
+                assert_eq!(&packet[header..], &original[header..]);
+                assert_eq!(
+                    u16::from_be_bytes(packet[header..header + 2].try_into().unwrap()),
+                    4411
+                );
+            }
+        }
+    }
+}

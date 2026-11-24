@@ -679,7 +679,7 @@ mod windows {
                 .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE | WRITE_OWNER)
                 .create_new(true)
                 .open(&marker)?;
-            let result = crate::elevation::set_new_marker_owner(&file, &marker)
+            let result = crate::elevation::set_new_file_owner(&file, &marker)
                 .and_then(|()| set_private(&marker))
                 .and_then(|()| server(&name, true));
             match result {

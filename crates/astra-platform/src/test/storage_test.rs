@@ -124,3 +124,23 @@ fn profiles_with_same_basename_have_independent_runtime_files() {
     );
     assert!(!a.starts_with(std::path::absolute("profiles").unwrap()));
 }
+#[cfg(windows)]
+#[test]
+fn private_runtime_writes_replace_files_in_new_and_existing_directories() -> io::Result<()> {
+    let root = std::env::temp_dir().join(format!("astra-runtime-{}", uuid::Uuid::new_v4()));
+    crate::elevation::create_private_directory(&root)?;
+    // Under an elevated token create_dir reproduces the owner assigned by
+    // older releases. The second category exercises first startup.
+    std::fs::create_dir(root.join("existing"))?;
+    for category in ["existing", "new"] {
+        let state = root.join(category).join("profile.cache");
+        for bytes in [b"first".as_slice(), b"replacement"] {
+            atomic_write(&state, bytes, WritePolicy::runtime())?;
+            assert_eq!(std::fs::read(&state)?, bytes);
+            crate::elevation::validate_user_file(&std::fs::File::open(&state)?, &state)?;
+        }
+        std::fs::remove_file(state)?;
+        std::fs::remove_dir(root.join(category))?;
+    }
+    std::fs::remove_dir(root)
+}

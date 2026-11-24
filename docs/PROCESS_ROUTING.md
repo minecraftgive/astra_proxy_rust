@@ -2,7 +2,7 @@
 
 `astra-process-routing` 提供目标主机上的进程枚举、连接归属查询和平台接管原语。管理协议 v2 的 `running_processes_v1` 能力支持 `running_processes` 查询。可执行路径和 PID 来自收到查询的 Agent。搜索先过滤再截取最多 128 项，响应的 `truncated` 表示还有匹配项。
 
-现有 `process_path`、`process_name` 继续用于已经进入核心的连接。系统接管需要显式安装接管策略。由系统 DNS 服务代发的请求归属于该服务。当前 Agent 仅提供进程发现，实例绑定表、跨端编辑及自动启用仍待接入。
+现有 `process_path`、`process_name` 继续用于已经进入核心的连接。系统接管需要显式安装接管策略。由系统 DNS 服务代发的请求归属于该服务。Windows 的绑定保存在各代理实例的配置中，Agent 提供远端进程列表和配置编辑。实例启动时安装该实例的系统策略。
 
 ## Linux
 
@@ -60,18 +60,52 @@ python3 scripts/process_capture_macos_regression.py \
 
 ## Windows
 
-WFP 模块以动态会话在 IPv4/IPv6 ALE 层事务性安装按应用标识匹配的 TCP/UDP BLOCK 过滤器。`AstraRoute` 的两个 TCP callout 将连接重定向到指定 PID 的本机监听器。接收方用 `RedirectContext::read` 获取原始 IP、端口、IPv6 scope、PID 和 WFP 重定向记录，在连接出站 socket 前可调用 `apply_to_outgoing`。只有两个 callout 均已向 WFP 注册后 `TcpRedirector::open` 才成功。UDP 转发尚未实现。
+在目标 Agent 的代理实例中打开「分应用代理」。Web 可以搜索该主机上的进程或手动输入完整路径，TUI 可以按路径新增和编辑。路径采用目标 Windows 主机的本地盘符绝对路径。同名程序放在不同目录可以选择不同出口。仅使用分应用绑定的配置可以独立运行，最小示例如下。
+
+~~~toml
+[process_bindings.'C:\Apps\Browser\browser.exe']
+kind = "proxy"
+tag = "work"
+
+[process_bindings.'D:\Tools\sync.exe']
+kind = "interface"
+name = "Ethernet"
+
+[proxy_groups.work]
+members = ["edge"]
+
+[[outbounds]]
+kind = "socks5"
+tag = "edge"
+server = "127.0.0.1:1080"
+~~~
+
+出口还可选 direct 和 block。在本机安装并启动 AstraRoute 后启动该实例，或使用实例的自动启动设置。运行时需要管理员权限，无人值守启动沿用现有 Windows 权限服务。两个实例争用同一应用时后启动的实例会报错。修改已绑定路径的转发出口可以热重载，新建流使用新出口。新增、删除路径或切换阻断与转发时，先停止实例、保存配置再启动。实验性托管 worker 模式目前不支持这些绑定。
+
+- **TCP** 在双栈回环监听器上读取 WFP 提供的原始目的地址、端口、IPv6 作用域和源 PID，按该路径的绑定选择出口。在新建出站 TCP socket 连接前写入 WFP 重定向记录。
+- **UDP** 在 ALE 层按应用标识关联新流，在数据报层接收选中流的出站数据。启用策略前已经建立的会话需要重新连接。核心按绑定打开 UDP 会话。驱动仅接受该核心持有的活动流的回包，按原对端地址、端口及接口送回应用。使用代理节点时出口必须支持 UDP。[Microsoft WFP 的 UDP 层顺序](https://learn.microsoft.com/en-us/windows/win32/fwp/udp-packet-flows)
+- **阻断** 使用系统 WFP 的双栈 TCP/UDP 过滤器，无需安装 AstraRoute。绑定由运行该配置的核心持有，核心停止或退出时 WFP 释放动态策略。若开启自动启动，下次启动会重新安装。
 
 驱动工程位于 `crates/astra-process-routing/native/windows`，面向 Windows 10 2004 及以后版本的 x64。在安装了匹配版本 Visual Studio、SDK 和 WDK 的开发命令行构建。
 
 ```powershell
-msbuild AstraRoute.vcxproj /p:Configuration=Release /p:Platform=x64
+$build = Join-Path $PWD 'target\AstraRoute'
+msbuild crates\astra-process-routing\native\windows\AstraRoute.vcxproj /p:Configuration=Release /p:Platform=x64 "/p:OutDir=$build/"
 ```
 
-正式发布使用组织的 Windows Hardware Developer Program 帐户。在目标 Windows 版本完成适用的 HLK 测试，用关联的签名证书签署提交包，通过 Hardware Dashboard 提交认证。使用返回的 Microsoft 签名包验证目录签名和 SYS 文件。签名依赖组织的帐户、证书和测试结果。[Microsoft 驱动签名要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/code-signing-reqs)
+本次构建使用 x64 MSBuild。若使用 Visual Studio 18 搭配仅提供 `Microsoft.DriverKit.Build.Tasks.17.0.dll` 的 WDK 10.0.26100，给上述命令附加 `/p:VisualStudioVersion=17.0`。
+
+在仓库根目录可生成用于测试场景的 attestation 提交包。打包器运行 WDK 的 INF、Universal API 和符号匹配检查，把 INF、SYS、CAT 和 PDB 放在 CAB 的同一子目录，再解包逐一核对内容。输出路径须为新文件。组织使用已关联的证书签署 CAB 后，可通过 Partner Center 提交。[Microsoft 测试场景 attestation 签名说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/code-signing-attestation)
+
+```powershell
+python scripts/package_windows_driver.py --build-dir target/AstraRoute --output target/AstraRoute/AstraRoute-x64-attestation-unsigned.cab
+```
+
+正式发布使用组织的 Windows Hardware Developer Program 帐户。在目标 Windows 版本完成适用的 HLK 测试，用关联的签名证书签署 HLK 提交包，通过 Hardware Dashboard 提交认证。安装前，在返回的 Microsoft 签名包中验证 SYS 和 INF 都属于该签名目录。[Microsoft 硬件认证提交流程](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/hardware-submission-create)
 
 ```powershell
 signtool verify /kp /c AstraRoute.cat AstraRoute.sys
+signtool verify /kp /c AstraRoute.cat AstraRoute.inf
 .\manage-driver.ps1 -PackageDirectory C:\Astra\signed-driver
 ```
 
@@ -82,4 +116,16 @@ cargo test --locked -p astra-process-routing --lib -- --ignored --exact windows:
 cargo test --locked -p astra-process-routing --lib -- --ignored --exact windows::tests::native_tcp_redirect --nocapture
 ```
 
-卸载前关闭使用该驱动的接管会话，从 `pnputil /enum-drivers` 确认其发布名称。例如 `.\manage-driver.ps1 -RemovePublishedInf oem42.inf`，脚本会核对原始 INF 文件名和提供商，并通过 Windows 的 primitive driver API 卸载该包。当前仓库交付源码、安装脚本和测试，正式签名及 Windows 原生运行结果仍待取得。[Microsoft primitive driver 安装接口](https://learn.microsoft.com/en-us/windows-hardware/drivers/develop/creating-a-primitive-driver)
+正式核心的端到端回归还需要 Python、aioquic、OpenSSL 和 rustc。脚本使用两个同名可执行文件和两个回环 SOCKS 出口，核对双栈 TCP、connected UDP、多目标 sendto、回包来源和热重载后的出口。QUIC 用独立的程序路径，通过选定的 SOCKS 出口完成 TLS 握手和 64 KiB 回传。
+
+~~~powershell
+python scripts/process_capture_windows_regression.py --bin-dir target/x86_64-pc-windows-msvc/debug --output-dir target/wfp-native-run
+~~~
+
+2026-11-19 在 Windows x64 使用 WDK 10.0.26100 构建了 SYS、INF 和 CAT，Inf2Cat 的可签名性检查为零错误、零警告。InfVerif 的 WHQL 规则检查、Universal DDI 检查和 SYS/PDB 匹配检查均通过，测试提交 CAB 的解包校验通过。CAB 和目录文件均未签名。
+
+同日在 Windows 上运行分应用用户态回归。IPv4 和 IPv6 的 TCP 连接分别经直连、指定回环网卡、指定 SOCKS 节点和代理组传输。每条路径都在出站 socket 连接前执行一次重定向记录设置回调，代理收到原目标，客户端半关闭后仍收到完整响应。回调返回错误时直连和代理组均未建立出站连接。UDP 经指定代理组回传空包与二进制数据，并完成真实 QUIC 握手和 64 KiB 双向回传。TCP 回调与 UDP 通道在这些测试中替代驱动接口。
+
+2026-11-19，在 Windows 11 x64（10.0.26340）的管理员会话通过了 `native_block_lease`。IPv4 与 IPv6 上，已绑定程序的 TCP 建连返回拒绝访问，两个 UDP 接收端均未收到该程序的 connected UDP 或 sendto 数据。同名未绑定程序能正常通信，释放策略后原程序恢复通信。验收以接收端观察的数据为准，因为 Winsock 的 UDP 发送调用可以先返回成功。TCP 重定向和 UDP 截获回注的内核测试仍需要已签名的 AstraRoute。
+
+卸载前关闭使用该驱动的接管会话，从 `pnputil /enum-drivers` 确认其发布名称。例如 `.\manage-driver.ps1 -RemovePublishedInf oem42.inf`，脚本会核对原始 INF 文件名和提供商，并通过 Windows 的 primitive driver API 卸载该包。[Microsoft primitive driver 安装接口](https://learn.microsoft.com/en-us/windows-hardware/drivers/develop/creating-a-primitive-driver)

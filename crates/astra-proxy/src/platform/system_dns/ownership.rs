@@ -182,7 +182,7 @@ impl Setting {
         );
         Ok(true)
     }
-    fn restore(&self) -> Result<()> {
+    fn restore(&self, marker: &File) -> Result<()> {
         if !self.present()? {
             return Ok(());
         }
@@ -190,7 +190,7 @@ impl Setting {
             return Ok(());
         };
         restore_if_owned(&self.change, &current, |cmd| {
-            run(cmd)?;
+            super::run_with_marker(cmd, Some(marker))?;
             let actual = self.change.current()?;
             ensure!(
                 actual.as_ref().is_none_or(|v| v == cmd),
@@ -231,7 +231,7 @@ impl Setting {
                 owner == self.token.to_string(),
                 "another DNS takeover owns this setting"
             );
-            self.restore()?;
+            self.restore(&file)?;
         }
         release(&file, &path)?;
         flush();
@@ -269,7 +269,21 @@ fn lock(path: &Path, create: bool) -> Result<Option<(File, String)>> {
             .open(path)
     };
     #[cfg(windows)]
-    let opened = astra_platform::elevation::open_dns_marker(path, create);
+    let opened = {
+        let deadline = std::time::Instant::now() + astra_platform::command::SYSTEM_COMMAND_TIMEOUT;
+        loop {
+            match astra_platform::elevation::open_dns_marker(path, create) {
+                Err(error)
+                    if !create
+                        && error.raw_os_error() == Some(32)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => break other,
+            }
+        }
+    };
     let mut file = match opened {
         Ok(file) => file,
         Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -382,7 +396,7 @@ impl Active {
         };
         let change = &active.setting.change;
         if change.apply != change.restore {
-            run(&change.apply)?;
+            super::run_with_marker(&change.apply, Some(&active.file))?;
             ensure!(
                 change.current()?.as_ref() == Some(&change.apply),
                 "DNS takeover readback failed"
@@ -394,7 +408,7 @@ impl Active {
 }
 impl Drop for Active {
     fn drop(&mut self) {
-        let restored = self.setting.restore();
+        let restored = self.setting.restore(&self.file);
         // A failed recorded change needs its token for retry. An unrecorded
         // failure is reported by finish() and has no guardian to retry it.
         let release_marker = restored.is_ok() || !network_recovery::enabled();

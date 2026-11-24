@@ -134,7 +134,7 @@ impl<'a> Flow<'a> {
             astra_observe::counter!("routing.block", "路由：拦截决策").add(1);
             (RouteAction::Block, app.groups.sessions.lease(&[]))
         } else if let Some(binding) = binding {
-            binding.resolve(app).await?
+            app.resolve_binding(binding).await?
         } else {
             let action = self.decision(app, route).await?;
             if explicit && self.network == Network::Tcp && action == RouteAction::Block {

@@ -571,7 +571,8 @@ pub async fn run() -> Result<()> {
     }
     if platform::privilege::delegate(
         std::path::Path::new(&path),
-        astra_platform::runtime::load_overrides(std::path::Path::new(&path))?.tun == Some(true),
+        astra_platform::runtime::load_overrides(std::path::Path::new(&path))?.tun == Some(true)
+            || (cfg!(windows) && !app.config.process_bindings.is_empty()),
     )
     .await?
     {

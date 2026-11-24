@@ -8,19 +8,19 @@ use std::sync::Arc;
 use tokio::{sync::mpsc, task::JoinSet};
 
 pub struct Prepared {
+    #[cfg(windows)]
+    adapter: Option<Arc<super::windows_network::AdapterGuard>>,
     device: Arc<tun_rs::AsyncDevice>,
     config: Tun,
     routes: Routes,
-    #[cfg(windows)]
-    adapter: Option<Arc<super::windows_network::AdapterGuard>>,
 }
 pub struct Guard {
     task: Option<astra_platform::supervision::Task>,
+    #[cfg(windows)]
+    adapter: Option<Arc<super::windows_network::AdapterGuard>>,
     _device: Arc<tun_rs::AsyncDevice>,
     routes: Routes,
     config: Tun,
-    #[cfg(windows)]
-    adapter: Option<Arc<super::windows_network::AdapterGuard>>,
 }
 impl Guard {
     pub(crate) fn name(&self) -> Result<String> {
@@ -507,6 +507,7 @@ async fn run(device: Arc<tun_rs::AsyncDevice>, mtu: u16, current: Current) -> Re
     let (raw_send, mut raw_receive) = mpsc::channel::<Vec<u8>>(256);
     jobs.spawn(async move {
         let mut packet = vec![0; 65536];
+        let mut fragments = super::tun_fragments::Reassembly::default();
         let mut warned_scope = false;
         let mut self_exclusion = super::tun_ingress::SelfExclusion::default();
         loop {
@@ -525,16 +526,18 @@ async fn run(device: Arc<tun_rs::AsyncDevice>, mtu: u16, current: Current) -> Re
                 }
                 continue;
             }
-            if self_exclusion.excludes(&packet[..count]).await {
+            let Some(packet) = fragments.accept(&packet[..count]) else { continue; };
+            if self_exclusion.excludes(&packet).await {
                 tracing::debug!(target: "astra_route", phase = "self_excluded", "TUN excluded a proxy-core packet before stack allocation");
                 continue;
             }
-            sink.send(packet[..count].to_vec()).await?;
+            sink.send(packet.into_owned()).await?;
         }
         #[allow(unreachable_code)]
         Ok::<_, anyhow::Error>(())
     });
     jobs.spawn(async move {
+        let mut identification = uuid::Uuid::new_v4().as_u128() as u32;
         loop {
             // UDP replies are already complete host-bound IP packets. Writing
             // them back into the stack treats them as new inbound requests.
@@ -542,6 +545,13 @@ async fn run(device: Arc<tun_rs::AsyncDevice>, mtu: u16, current: Current) -> Re
                 packet = packets.next() => (packet.context("TUN output closed")??, false),
                 Some(packet) = raw_receive.recv() => (packet, true),
             };
+            if is_raw_udp && packet.len() > usize::from(mtu) {
+                identification = identification.wrapping_add(1);
+                for fragment in super::tun_fragments::split(&packet, mtu, identification)? {
+                    ensure!(device.send(&fragment).await? == fragment.len(), "partial TUN fragment write");
+                }
+                continue;
+            }
             let len = packet.len();
             match device.send(&packet).await {
                 Ok(sent) => ensure!(sent == len, "partial TUN write"),

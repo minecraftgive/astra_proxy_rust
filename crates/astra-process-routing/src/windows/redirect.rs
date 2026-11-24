@@ -7,6 +7,8 @@ use std::{
 };
 use windows_sys::{core::GUID, Win32::Networking::WinSock::*};
 
+pub(super) const ROUTING_SUBLAYER: GUID = GUID::from_u128(0x10b9d442_91fa_411e_a92c_b390df27de20);
+
 const CALLOUTS: [(GUID, GUID); 2] = [
     (
         FWPM_LAYER_ALE_CONNECT_REDIRECT_V4,
@@ -18,7 +20,10 @@ const CALLOUTS: [(GUID, GUID); 2] = [
     ),
 ];
 
-fn transaction<T>(engine: &Engine, apply: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+pub(super) fn transaction<T>(
+    engine: &Engine,
+    apply: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
     checked(unsafe { FwpmTransactionBegin0(engine.0, 0) })?;
     let result = apply().and_then(|value| {
         checked(unsafe { FwpmTransactionCommit0(engine.0) })?;
@@ -32,8 +37,68 @@ fn transaction<T>(engine: &Engine, apply: impl FnOnce() -> io::Result<T>) -> io:
     result
 }
 
-/// A single Agent-owned session for all TCP redirect bindings. Dropping it
-/// removes its filters. A core may exit while the Agent keeps this session.
+pub(super) fn ensure_callouts(callouts: &[(GUID, GUID)]) -> io::Result<()> {
+    // Shared management callouts cannot belong to another core's dynamic
+    // session. Non-persistent static objects live until BFE stops.
+    let engine = Engine::with_flags(0)?;
+    let mut title: Vec<u16> = "Astra application routing"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    transaction(&engine, || {
+        // A dedicated, low-weight sublayer leaves the built-in ALE and IPsec
+        // enforcement in the universal sublayer ahead of these callouts.
+        let mut layer = ptr::null_mut();
+        let status = unsafe { FwpmSubLayerGetByKey0(engine.0, &ROUTING_SUBLAYER, &mut layer) };
+        if status == windows_sys::Win32::Foundation::FWP_E_SUBLAYER_NOT_FOUND as u32 {
+            let layer = FWPM_SUBLAYER0 {
+                subLayerKey: ROUTING_SUBLAYER,
+                displayData: FWPM_DISPLAY_DATA0 {
+                    name: title.as_mut_ptr(),
+                    description: ptr::null_mut(),
+                },
+                weight: 0,
+                ..Default::default()
+            };
+            checked(unsafe { FwpmSubLayerAdd0(engine.0, &layer, ptr::null_mut()) })?;
+        } else {
+            checked(status)?;
+            unsafe { FwpmFreeMemory0((&mut layer as *mut *mut FWPM_SUBLAYER0).cast()) };
+        }
+        for &(layer, key) in callouts {
+            let object = FWPM_CALLOUT0 {
+                calloutKey: key,
+                applicableLayer: layer,
+                displayData: FWPM_DISPLAY_DATA0 {
+                    name: title.as_mut_ptr(),
+                    description: ptr::null_mut(),
+                },
+                ..Default::default()
+            };
+            let mut observed = ptr::null_mut();
+            let status = unsafe { FwpmCalloutGetByKey0(engine.0, &key, &mut observed) };
+            if status == windows_sys::Win32::Foundation::FWP_E_CALLOUT_NOT_FOUND as u32 {
+                checked(unsafe {
+                    FwpmCalloutAdd0(engine.0, &object, ptr::null_mut(), ptr::null_mut())
+                })?;
+                checked(unsafe { FwpmCalloutGetByKey0(engine.0, &key, &mut observed) })?;
+            } else {
+                checked(status)?;
+            }
+            let registered = unsafe { (*observed).flags & FWPM_CALLOUT_FLAG_REGISTERED != 0 };
+            unsafe { FwpmFreeMemory0((&mut observed as *mut *mut FWPM_CALLOUT0).cast()) };
+            if !registered {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "required AstraRoute callout is not registered",
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A core-owned dynamic WFP session. Dropping it releases all of its filters.
 pub struct TcpRedirector {
     engine: Engine,
     filters: HashMap<Vec<u8>, [u64; 2]>,
@@ -41,37 +106,9 @@ pub struct TcpRedirector {
 
 impl TcpRedirector {
     pub fn open() -> io::Result<Self> {
-        let engine = Engine::open()?;
-        let mut title: Vec<u16> = "Astra TCP redirect".encode_utf16().chain(Some(0)).collect();
-        transaction(&engine, || {
-            for (layer, key) in CALLOUTS {
-                let object = FWPM_CALLOUT0 {
-                    calloutKey: key,
-                    applicableLayer: layer,
-                    displayData: FWPM_DISPLAY_DATA0 {
-                        name: title.as_mut_ptr(),
-                        description: ptr::null_mut(),
-                    },
-                    ..Default::default()
-                };
-                checked(unsafe {
-                    FwpmCalloutAdd0(engine.0, &object, ptr::null_mut(), ptr::null_mut())
-                })?;
-                let mut observed = ptr::null_mut();
-                checked(unsafe { FwpmCalloutGetByKey0(engine.0, &key, &mut observed) })?;
-                let registered = unsafe { (*observed).flags & FWPM_CALLOUT_FLAG_REGISTERED != 0 };
-                unsafe { FwpmFreeMemory0((&mut observed as *mut *mut FWPM_CALLOUT0).cast()) };
-                if !registered {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "Astra TCP callout driver is not running",
-                    ));
-                }
-            }
-            Ok(())
-        })?;
+        ensure_callouts(&CALLOUTS)?;
         Ok(Self {
-            engine,
+            engine: Engine::open()?,
             filters: HashMap::new(),
         })
     }
@@ -120,7 +157,7 @@ impl TcpRedirector {
                         description: ptr::null_mut(),
                     },
                     layerKey: layer,
-                    subLayerKey: FWPM_SUBLAYER_UNIVERSAL,
+                    subLayerKey: ROUTING_SUBLAYER,
                     numFilterConditions: conditions.len() as u32,
                     filterCondition: conditions.as_mut_ptr(),
                     action: FWPM_ACTION0 {

@@ -29,6 +29,7 @@ impl Platform {
     }
     pub fn option(self, parent: Option<&str>, key: &str) -> bool {
         match (parent, key) {
+            (None, "process_bindings") => self == Self::Windows,
             (None, "tproxy" | "redirect") => self == Self::Linux,
             (None, "tun" | "system_proxy") => self != Self::Other,
             (Some("system_proxy"), "services") => self == Self::Macos,

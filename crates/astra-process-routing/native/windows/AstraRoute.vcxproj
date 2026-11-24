@@ -30,9 +30,9 @@
       <PreprocessorDefinitions>NDIS630=1;NTDDI_VERSION=NTDDI_WIN10_VB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <LanguageStandard_C>stdc17</LanguageStandard_C>
     </ClCompile>
-    <Link><AdditionalDependencies>fwpkclnt.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+    <Link><AdditionalDependencies>fwpkclnt.lib;ndis.lib;wdmsec.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
-  <ItemGroup><ClCompile Include="redirect.c"/><Inf Include="AstraRoute.inf"/></ItemGroup>
+  <ItemGroup><ClCompile Include="redirect.c"/><ClCompile Include="udp.c"/><Inf Include="AstraRoute.inf"/></ItemGroup>
   <ItemGroup><FilesToPackage Include="$(TargetPath)"/></ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets"/>
 </Project>

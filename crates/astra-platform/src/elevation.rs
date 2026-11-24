@@ -336,13 +336,13 @@ pub(crate) fn force_recovery_parent(file: &std::fs::File, path: &Path) -> io::Re
     Ok(directory)
 }
 
-/// Give a newly-created, exclusively held IPC marker the concrete user's
-/// ownership. UAC otherwise defaults to Administrators, making a fresh marker
+/// Give a newly created empty file the concrete user's ownership. UAC
+/// otherwise defaults to Administrators, making a fresh file
 /// inside an administrator-owned state directory fail later validation.
 /// Already user-owned markers need no change; ownership changes require the
 /// same trusted parent policy as explicit forced recovery.
 /// Callers must use create_new and retain that handle with WRITE_OWNER access.
-pub(crate) fn set_new_marker_owner(file: &std::fs::File, path: &Path) -> io::Result<()> {
+pub(crate) fn set_new_file_owner(file: &std::fs::File, path: &Path) -> io::Result<()> {
     let info = file_information(file.as_raw_handle())?;
     if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
         || info.nNumberOfLinks != 1
@@ -351,7 +351,7 @@ pub(crate) fn set_new_marker_owner(file: &std::fs::File, path: &Path) -> io::Res
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "new IPC marker changed",
+            "new private file changed",
         ));
     }
     if owner_sid(file.as_raw_handle())? == user_sid()? {

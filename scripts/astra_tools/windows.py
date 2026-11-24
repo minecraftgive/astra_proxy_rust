@@ -18,6 +18,18 @@ from astra_tools.workspace import ROOT
 
 WIN = C.WinDLL('wininet', use_last_error=True) if os.name == 'nt' else None
 
+def private_directory(path):
+    path.mkdir(exist_ok=False)
+    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                    "$ErrorActionPreference='Stop'; $p=$env:ASTRA_TEST_FIXTURE_DIR; "
+                    "$u=[System.Security.Principal.WindowsIdentity]::GetCurrent().User; "
+                    "$acl=Get-Acl -LiteralPath $p; $acl.SetOwner($u); "
+                    "$acl.SetAccessRuleProtection($true,$false); "
+                    "$acl.SetAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new("
+                    "$u,'FullControl','ContainerInherit,ObjectInherit','None','Allow')); "
+                    "Set-Acl -LiteralPath $p -AclObject $acl"],
+                   env=dict(os.environ, ASTRA_TEST_FIXTURE_DIR=str(path)), check=True, timeout=20)
+
 class Value(C.Union):
     _fields_ = [('number', W.DWORD), ('text', C.c_void_p), ('time', W.FILETIME)]
 
@@ -125,10 +137,20 @@ class SocksHandler(socketserver.BaseRequestHandler):
                     udp.bind(('127.0.0.1', 0))
                     udp.settimeout(.2)
                     stream.sendall(b'\x05\x00\x00\x01\x7f\x00\x00\x01' + udp.getsockname()[1].to_bytes(2, 'big'))
+                    return_peer = None
+                    header = b''
                     while not self.server.done.is_set():
                         try:
                             data, peer = udp.recvfrom(65535)
-                            udp.sendto(data, peer)
+                            redirect = getattr(self.server, "quic_redirect", None)
+                            if redirect and peer == redirect[1]:
+                                if return_peer:
+                                    udp.sendto(header + data, return_peer)
+                            elif redirect and data.startswith(redirect[0]):
+                                return_peer, header = peer, redirect[0]
+                                udp.sendto(data[len(header):], redirect[1])
+                            else:
+                                udp.sendto(data, peer)
                         except socket.timeout:
                             continue
             elif command == 1:

@@ -228,6 +228,16 @@ impl Document {
                         .is_some_and(|i| i.is_table() || i.is_array_of_tables()),
                     "cannot replace a group with a field"
                 );
+                if key == "kind"
+                    && matches!(path.as_slice(), [Part::Key(root), Part::Key(_)] if root=="process_bindings")
+                {
+                    if parsed.as_str() != Some("proxy") {
+                        table.remove("tag");
+                    }
+                    if parsed.as_str() != Some("interface") {
+                        table.remove("name");
+                    }
+                }
                 if key == "mode"
                     && parsed.as_str() == Some("relay")
                     && crate::edit::proxy_group_name(&path).is_some()

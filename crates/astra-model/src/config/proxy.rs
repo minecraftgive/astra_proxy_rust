@@ -116,9 +116,21 @@ impl Tun {
         }
     }
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProcessEgress {
+    Block,
+    Direct,
+    Interface { name: String },
+    Proxy { tag: String },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyConfig {
+    /// Absolute executable paths on the Windows host running this instance.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub process_bindings: BTreeMap<String, ProcessEgress>,
     #[serde(default)]
     pub auto_start: bool,
     #[serde(default)]
@@ -221,17 +233,24 @@ impl ProxyConfig {
             .max(std::time::Duration::from_secs(30))
     }
 
-    pub fn dns_only(&self) -> bool {
+    /// These inbounds choose their route without asking the rule service.
+    pub fn self_routed_inbounds(&self) -> bool {
+        let dns_listener = self
+            .dns
+            .as_ref()
+            .is_some_and(|dns| dns.enable && !dns.listen.is_empty());
+        let dns_rules = self
+            .dns
+            .as_ref()
+            .is_some_and(|dns| dns.enable && dns.respect_rules);
         self.socks5_listen.is_none()
             && self.http_listen.is_none()
             && self.mixed_listen.is_none()
             && self.tun.is_none()
             && self.tproxy.is_none()
             && self.redirect.is_none()
-            && self
-                .dns
-                .as_ref()
-                .is_some_and(|dns| dns.enable && !dns.respect_rules && !dns.listen.is_empty())
+            && !dns_rules
+            && (dns_listener || !self.process_bindings.is_empty())
     }
     /// Standalone never falls back to direct or chooses arbitrarily among nodes.
     pub fn standalone_tag(&self) -> Result<Option<String>> {
@@ -331,7 +350,7 @@ impl ProxyConfig {
         }
         self.validate_modes_structure()?;
         self.standalone_tag()?;
-        if !self.standalone && !self.dns_only() && self.rule_socket.is_empty() {
+        if !self.standalone && !self.self_routed_inbounds() && self.rule_socket.is_empty() {
             bail!("rule_socket is required unless standalone = true");
         }
         if self.http_listen.is_none()
@@ -340,6 +359,7 @@ impl ProxyConfig {
             && self.tun.is_none()
             && self.tproxy.is_none()
             && self.redirect.is_none()
+            && self.process_bindings.is_empty()
             && !self
                 .dns
                 .as_ref()
@@ -407,6 +427,42 @@ impl ProxyConfig {
         crate::chain::validate(&self.proxy_groups, &map)?;
         if !self.proxy_groups.is_empty() && map.keys().any(|tag| crate::groups::builtin(tag)) {
             bail!("outbound tags DIRECT and REJECT are reserved when using proxy groups");
+        }
+        anyhow::ensure!(
+            self.process_bindings.len() <= 256,
+            "too many process bindings"
+        );
+        let mut paths = std::collections::HashSet::new();
+        for (path, egress) in &self.process_bindings {
+            // Validate Windows paths even when the document editor runs on another OS.
+            let dos = path.strip_prefix(r"\\?\").unwrap_or(path);
+            let bytes = dos.as_bytes();
+            let absolute = bytes.len() > 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\';
+            anyhow::ensure!(
+                absolute
+                    && path.encode_utf16().count() < 32767
+                    && !path.chars().any(char::is_control)
+                    && !path.contains('/')
+                    && dos[3..].split('\\').all(|p| !p.is_empty()
+                        && !p.ends_with(['.', ' '])
+                        && !p.contains([':', '*', '?', '"', '<', '>', '|']))
+                    && paths.insert(dos.to_lowercase()),
+                "invalid or duplicate absolute executable path: {path}"
+            );
+            match egress {
+                ProcessEgress::Proxy { tag } => anyhow::ensure!(
+                    map.contains_key(tag) || self.proxy_groups.contains_key(tag),
+                    "unknown process binding outbound: {tag}"
+                ),
+                ProcessEgress::Interface { name } => anyhow::ensure!(
+                    !name.trim().is_empty() && !name.chars().any(char::is_control),
+                    "invalid process binding interface"
+                ),
+                _ => {}
+            }
         }
         Ok(map)
     }

@@ -40,6 +40,13 @@ pub fn runtime_root() -> io::Result<PathBuf> {
 
 pub fn prepare_parent(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
+        // With a UAC token, create_dir_all would give the category directory
+        // to Administrators. Subsequent private writes validate their parent
+        // against the user's SID, including when the core is restarted.
+        #[cfg(windows)]
+        if !parent.try_exists()? && crate::elevation::is_elevated()? {
+            return crate::elevation::create_private_directory(parent);
+        }
         std::fs::create_dir_all(parent)?;
         crate::platform::set_private(parent, 0o700)?;
     }
@@ -130,6 +137,31 @@ pub fn atomic_write(path: &Path, bytes: &[u8], policy: WritePolicy) -> io::Resul
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    #[cfg(windows)]
+    let mut temporary = if policy.private && crate::elevation::is_elevated()? {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::{
+            Foundation::{GENERIC_READ, GENERIC_WRITE},
+            Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, WRITE_OWNER},
+        };
+        // Older releases created Administrators-owned category directories
+        // under the user's runtime root. Assign only the new file, using the
+        // checked handle and parent, before writing any private content.
+        let file = tempfile::Builder::new().make_in(parent, |name| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .access_mode(GENERIC_READ | GENERIC_WRITE | WRITE_OWNER)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                .create_new(true)
+                .open(name)
+        })?;
+        crate::elevation::set_new_file_owner(file.as_file(), file.path())?;
+        file
+    } else {
+        tempfile::NamedTempFile::new_in(parent)?
+    };
+    #[cfg(not(windows))]
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     if policy.private {
         crate::platform::set_private(temporary.path(), 0o600)?;

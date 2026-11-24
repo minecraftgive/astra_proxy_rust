@@ -67,7 +67,7 @@ impl Rules {
     pub(crate) fn new(config: &ProxyConfig) -> Result<Self> {
         Ok(Self {
             standalone_action: config.standalone_tag()?.map(RouteAction::Proxy),
-            rule_client: if config.standalone || config.dns_only() {
+            rule_client: if config.standalone || config.self_routed_inbounds() {
                 None
             } else {
                 Some(client::RuleClient::new(

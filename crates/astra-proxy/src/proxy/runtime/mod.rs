@@ -138,6 +138,20 @@ impl State {
         }
         astra_ipc::progress::report("Prepare runtime", path.display().to_string());
         let old = self.current.load_full();
+        let old_bindings = &old.config.process_bindings;
+        let new_bindings = &candidate.config.process_bindings;
+        let blocked = |binding: &crate::proxy::session::Binding| {
+            matches!(binding, crate::proxy::session::Binding::Block)
+        };
+        anyhow::ensure!(
+            old_bindings.len() == new_bindings.len()
+                && old_bindings.iter().all(|(path, previous)| {
+                    new_bindings
+                        .get(path)
+                        .is_some_and(|next| blocked(previous) == blocked(next))
+                }),
+            "adding, removing or blocking an application requires a core restart"
+        );
         let chains = chains
             .or_else(|| (path == self.path).then(|| old.runtime_chains.clone()))
             .unwrap_or_default();
@@ -451,6 +465,21 @@ async fn run_inner(
     let current = Arc::new(ArcSwap::from_pointee(app));
     // Node hostnames resolved inside protocol adapters follow the current
     // generation's encrypted resolver instead of the system resolver.
+    #[cfg(windows)]
+    let mut wfp_sessions = tokio::task::JoinSet::new();
+    #[cfg(windows)]
+    let wfp_ingress = {
+        let bindings = current.load().config.process_bindings.clone();
+        anyhow::ensure!(
+            bindings.is_empty() || std::env::var_os("ASTRA_HOSTED_EXPERIMENTAL").is_none(),
+            "process_bindings require an in-process forwarding core"
+        );
+        inbound::windows_capture::Capture::open(&bindings)
+            .await?
+            .serve(current.clone(), &mut wfp_sessions)
+    };
+    #[cfg(not(windows))]
+    let wfp_ingress = std::future::pending::<std::io::Result<()>>();
     let process_listener = crate::inbound::process::listener()?;
     let mut process_sessions = tokio::task::JoinSet::new();
     let process_ingress =
@@ -871,6 +900,7 @@ async fn run_inner(
         reason = fatal.recv() => Err(std::io::Error::other(reason.unwrap_or_else(|| "runtime watchdog channel closed".into()))),
         result = service => result,
         result = process_ingress => result,
+        result = wfp_ingress => result,
         reason = watch.failure() => Err(std::io::Error::other(reason)),
         reason = subscription_worker.failure() => Err(std::io::Error::other(reason)),
         _ = lifeline_closed(&mut lifeline) => {
@@ -902,6 +932,8 @@ async fn run_inner(
         app.egress_signal.send_replace(true);
     }
     process_sessions.shutdown().await;
+    #[cfg(windows)]
+    wfp_sessions.shutdown().await;
     state.takeover = Default::default();
     state.dns.take();
     // Both entry points drop the runtime (joining any remaining cancelled

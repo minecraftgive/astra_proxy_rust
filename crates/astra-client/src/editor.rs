@@ -976,7 +976,10 @@ impl Editor {
                             }
                         }
                         self.flatten_table(doc, &child, output);
-                        if key == "headers" || (path.is_empty() && key == "subscriptions") {
+                        if key == "headers"
+                            || (path.is_empty()
+                                && (key == "subscriptions" || key == "process_bindings"))
+                        {
                             output.push(FlatRow::AddHeader { path: child });
                         }
                     }
@@ -1401,6 +1404,16 @@ impl Editor {
                 item.as_value_mut(),
             ) {
                 *new.decor_mut() = old.decor().clone();
+            }
+            if key == "kind"
+                && matches!(self.form.path.as_slice(), [Part::Key(root), Part::Key(_)] if root=="process_bindings")
+            {
+                if input != "proxy" {
+                    table.remove("tag");
+                }
+                if input != "interface" {
+                    table.remove("name");
+                }
             }
             let previous = table.get(&key).map(scalar).unwrap_or_default();
             if key == "kind"
@@ -2430,7 +2443,9 @@ impl Editor {
             Some(FlatRow::Section { path, .. }) if last_key(path) == Some("tls") => {
                 t("Enter 启用/关闭 TLS；字段始终平铺；d 删除本分组参数").into()
             }
-            Some(FlatRow::AddHeader { path }) => t(if last_key(path) == Some("subscriptions") {
+            Some(FlatRow::AddHeader { path }) => t(if last_key(path) == Some("process_bindings") {
+                "添加应用绑定"
+            } else if last_key(path) == Some("subscriptions") {
                 "Enter add subscription · n add · d remove · Ctrl-S save and update"
             } else {
                 "Enter 新增请求头；已有请求头直接在上方修改"

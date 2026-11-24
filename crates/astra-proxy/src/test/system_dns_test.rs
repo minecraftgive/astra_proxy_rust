@@ -113,6 +113,79 @@ fn windows_plan_restores_manual_or_dhcp_by_guid() {
     }
 }
 
+#[cfg(windows)]
+fn marker_child(directory: &std::path::Path, role: &str) -> std::process::Command {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args([
+            "--exact",
+            "platform::system_dns::tests::windows_marker_child",
+            "--ignored",
+        ])
+        .env("ASTRA_TEST_MARKER_DIR", directory)
+        .env("ASTRA_TEST_MARKER_ROLE", role);
+    child
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "subprocess entrypoint; no network changes"]
+fn windows_marker_child() {
+    let root = std::path::PathBuf::from(std::env::var_os("ASTRA_TEST_MARKER_DIR").unwrap());
+    if std::env::var("ASTRA_TEST_MARKER_ROLE").unwrap() == "setter" {
+        std::fs::write(root.join("ready"), []).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !root.join("finish").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    } else {
+        let marker =
+            astra_platform::elevation::open_dns_marker(&root.join("property"), true).unwrap();
+        marker.try_lock().unwrap();
+        astra_platform::command::output_holding_marker(&mut marker_child(&root, "setter"), &marker)
+            .unwrap();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_orphan_setter_holds_property_until_it_exits() {
+    let root = std::env::temp_dir().join(format!("astra-dns-setter-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let mut owner = marker_child(&root, "owner").spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while !root.join("ready").exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+    assert!(root.join("ready").exists());
+    let path = root.join("property");
+    assert_eq!(
+        astra_platform::elevation::open_dns_marker(&path, false)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(32)
+    );
+    std::fs::write(root.join("finish"), []).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        match astra_platform::elevation::open_dns_marker(&path, false) {
+            Ok(file) => {
+                file.try_lock().unwrap();
+                break;
+            }
+            Err(error)
+                if error.raw_os_error() == Some(32) && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn recovery_only_accepts_expected_resolver_commands() {
     for argv in [

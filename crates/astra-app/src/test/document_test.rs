@@ -422,3 +422,62 @@ fn editing_legacy_dns_migrates_both_pools_and_keeps_fallback_optional() {
     config.validate().unwrap();
     assert!(toml::from_str::<astra_model::config::dns::Config>("typo_upstream=[]").is_err());
 }
+
+#[test]
+fn process_binding_editor_preserves_path_and_tracks_node_renames() {
+    let exe = r"C:\Apps\Test App\client.exe";
+    let path = vec![Part::Key("process_bindings".into()), Part::Key(exe.into())];
+    let mut document = Document::parse(
+        CoreKind::Proxy,
+        "[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:1081'",
+    )
+    .unwrap();
+    for (key, input) in [("kind", "proxy"), ("tag", "node")] {
+        document
+            .apply(EditCommand::SetField {
+                path: path.clone(),
+                key: key.into(),
+                input: input.into(),
+            })
+            .unwrap();
+    }
+    document.validate_structure().unwrap();
+    document
+        .apply(EditCommand::RenameProxy {
+            previous: "node".into(),
+            next: "other".into(),
+        })
+        .unwrap();
+    let cfg: astra_model::config::proxy::ProxyConfig = toml::from_str(document.text()).unwrap();
+    assert_eq!(
+        cfg.process_bindings[exe],
+        astra_model::config::proxy::ProcessEgress::Proxy {
+            tag: "other".into()
+        }
+    );
+    document
+        .apply(EditCommand::SetField {
+            path,
+            key: "kind".into(),
+            input: "block".into(),
+        })
+        .unwrap();
+    document.validate_structure().unwrap();
+    let cfg: astra_model::config::proxy::ProxyConfig = toml::from_str(document.text()).unwrap();
+    assert_eq!(
+        cfg.process_bindings[exe],
+        astra_model::config::proxy::ProcessEgress::Block
+    );
+}
+
+#[test]
+fn local_drive_binding_aliases_cannot_choose_conflicting_exits() {
+    let binding = r"[process_bindings.'\\?\C:\Apps\Test.exe']
+kind='direct'
+";
+    let document = Document::parse(CoreKind::Proxy, binding).unwrap();
+    document.validate_structure().unwrap();
+    let conflict = format!("{binding}\n[process_bindings.'c:\\apps\\TEST.exe']\nkind='block'\n");
+    let document = Document::parse(CoreKind::Proxy, &conflict).unwrap();
+    assert!(document.validate_structure().is_err());
+}

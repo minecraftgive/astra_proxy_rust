@@ -1,5 +1,4 @@
-//! Application-scoped WFP blocking. The Agent owns this session so loss of
-//! the userspace proxy never releases the filters for a blocked application.
+//! Dynamic WFP leases for application blocking and transport capture.
 use std::{ffi::c_void, io, os::windows::ffi::OsStrExt, path::Path, ptr};
 use windows_sys::Win32::{
     Foundation::HANDLE, NetworkManagement::WindowsFilteringPlatform::*,
@@ -38,10 +37,17 @@ impl AppId {
 }
 
 struct Engine(HANDLE);
+// WFP engine handles have no thread affinity. The owning wrapper closes the
+// handle once and operations on its transaction state need exclusive access.
+unsafe impl Send for Engine {}
 impl Engine {
     fn open() -> io::Result<Self> {
+        Self::with_flags(FWPM_SESSION_FLAG_DYNAMIC)
+    }
+
+    fn with_flags(flags: u32) -> io::Result<Self> {
         let session = FWPM_SESSION0 {
-            flags: FWPM_SESSION_FLAG_DYNAMIC,
+            flags,
             txnWaitTimeoutInMSec: 3000,
             ..Default::default()
         };
@@ -138,6 +144,46 @@ impl BlockLease {
         }
         checked(unsafe { FwpmTransactionCommit0(handle) })?;
         Ok(Self { _engine: engine })
+    }
+}
+
+pub mod udp;
+
+/// A dynamic sublayer acts as a system-wide ownership claim on the WFP app ID.
+pub struct AppClaim(#[allow(dead_code)] Engine);
+impl AppClaim {
+    pub fn acquire(path: &Path) -> io::Result<Self> {
+        use sha2::{Digest, Sha256};
+        use windows_sys::core::GUID;
+        let app = AppId::from_path(path)?;
+        let key = unsafe { std::slice::from_raw_parts((*app.0).data, (*app.0).size as usize) };
+        let own = AppId::from_path(&std::env::current_exe()?)?;
+        let own_id = unsafe { std::slice::from_raw_parts((*own.0).data, (*own.0).size as usize) };
+        if key == own_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot capture the forwarding executable",
+            ));
+        }
+        let digest = Sha256::new()
+            .chain_update(b"AstraRoute/app/1")
+            .chain_update(key)
+            .finalize();
+        let mut name: Vec<u16> = "Astra bound executable"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let engine = Engine::open()?;
+        let layer = FWPM_SUBLAYER0 {
+            subLayerKey: GUID::from_u128(u128::from_le_bytes(digest[..16].try_into().unwrap())),
+            displayData: FWPM_DISPLAY_DATA0 {
+                name: name.as_mut_ptr(),
+                description: ptr::null_mut(),
+            },
+            ..Default::default()
+        };
+        checked(unsafe { FwpmSubLayerAdd0(engine.0, &layer, ptr::null_mut()) })?;
+        Ok(Self(engine))
     }
 }
 

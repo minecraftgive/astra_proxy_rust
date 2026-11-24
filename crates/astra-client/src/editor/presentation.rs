@@ -131,7 +131,9 @@ impl Editor {
                     FlatRow::Info { label, .. } => item.title = label.clone(),
                     FlatRow::UpdateSubscriptions => item.title = t("Update subscriptions").into(),
                     FlatRow::AddHeader { path } => {
-                        item.title = t(if last_key(path) == Some("subscriptions") {
+                        item.title = t(if last_key(path) == Some("process_bindings") {
+                            "添加应用绑定"
+                        } else if last_key(path) == Some("subscriptions") {
                             "Add subscription"
                         } else {
                             "Add header"

@@ -295,6 +295,22 @@ impl Editor {
             return Ok(());
         };
         let key = input.text.trim().to_owned();
+        if last_key(&self.form.path) == Some("process_bindings") {
+            let mut doc = self.document()?;
+            let bindings = table_at_mut(doc.as_table_mut(), &self.form.path)?;
+            anyhow::ensure!(
+                !key.is_empty() && !bindings.contains_key(&key),
+                "请输入新的可执行文件绝对路径"
+            );
+            let mut entry = Table::new();
+            entry["kind"] = value("block");
+            bindings.insert(&key, Item::Table(entry));
+            self.update(doc);
+            self.cancel_input();
+            self.form.path.push(Part::Key(key));
+            self.focus_field(&self.document()?, &self.form.path.clone(), "kind");
+            return Ok(());
+        }
         if last_key(&self.form.path) == Some("subscriptions") {
             anyhow::ensure!(
                 !key.is_empty() && key.len() <= 64 && key != "__legacy__",

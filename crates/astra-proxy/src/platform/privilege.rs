@@ -66,19 +66,19 @@ fn report_elevation_warning(log: &Path, warning: &str, mut terminal: impl std::i
     astra_platform::program_trust::append_warning(log, warning);
 }
 
-pub async fn delegate(path: &Path, tun_enabled: bool) -> Result<bool> {
+pub async fn delegate(path: &Path, needs_admin: bool) -> Result<bool> {
     #[cfg(unix)]
-    if tun_enabled && !has_tun_privilege() {
+    if needs_admin && !has_tun_privilege() {
         anyhow::bail!(
             "TUN requires root or CAP_NET_ADMIN; restart Astra with sudo in your terminal. Astra never reads the sudo password."
         );
     }
     #[cfg(not(windows))]
-    let _ = (path, tun_enabled);
+    let _ = (path, needs_admin);
     #[cfg(windows)]
     {
         use std::time::Duration;
-        if tun_enabled && !astra_platform::elevation::is_elevated()? {
+        if needs_admin && !astra_platform::elevation::is_elevated()? {
             let path = std::fs::canonicalize(path)?;
             // A separate elevated core keeps the calling shell/launcher unprivileged.
             let runtime_root = std::path::absolute(astra_platform::storage::runtime_root()?)?;
@@ -103,8 +103,8 @@ pub async fn delegate(path: &Path, tun_enabled: bool) -> Result<bool> {
                 use astra_platform::elevation::LaunchMethod;
                 let method = LaunchMethod::preferred(true)?;
                 match method {
-                    LaunchMethod::Service => tracing::info!(log=%launch_log.display(), "Windows TUN starts a separate proxy core through the registered privilege service"),
-                    LaunchMethod::Uac => tracing::info!(log=%launch_log.display(), "Windows TUN requests administrator permission for a separate proxy core"),
+                    LaunchMethod::Service => tracing::info!(log=%launch_log.display(), "Windows network routing starts a separate proxy core through the registered privilege service"),
+                    LaunchMethod::Uac => tracing::info!(log=%launch_log.display(), "Windows network routing requests administrator permission for a separate proxy core"),
                 }
                 method.spawn_with_warning(&std::env::current_exe()?, &arguments, |warning| {
                     report_elevation_warning(&launch_log, warning, std::io::stderr().lock());
@@ -129,7 +129,7 @@ pub async fn delegate(path: &Path, tun_enabled: bool) -> Result<bool> {
             };
             anyhow::ensure!(
                 status.success(),
-                "Elevated TUN proxy exited ({status}); see {}",
+                "Elevated proxy exited ({status}); see {}",
                 log.display()
             );
             return Ok(true);

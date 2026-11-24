@@ -14,7 +14,7 @@ fn disabled_recovery_records_nothing() {
 
     lease.complete().unwrap();
     assert!(owner().lock().unwrap().is_none());
-    cleanup_status().unwrap();
+    finish_cleanup().unwrap();
 }
 #[test]
 fn unknown_documents_are_retained() {
@@ -50,6 +50,33 @@ fn live_owner_is_never_recovered() {
     drop(lock);
     recover(&path).unwrap();
     assert!(!path.exists());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+#[test]
+fn owner_finalizes_before_exit_and_late_guardian_has_nothing_to_replay() {
+    let directory = std::env::temp_dir().join(format!("astra-clean-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("run.json");
+    let notice = directory.join("status");
+    let mut journal = Journal {
+        version: 1,
+        run: "run".into(),
+        notice: Some(notice.clone()),
+        owner: Some(astra_platform::lifecycle::capture(std::process::id()).unwrap()),
+        ..Default::default()
+    };
+    save(&path, &journal).unwrap();
+    let lock = open_lock(&path.with_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    finalize_record(&path, &mut journal).unwrap();
+    assert!(!path.exists());
+    let completed = std::fs::read(&notice).unwrap();
+    drop(lock);
+    let lock = open_lock(&path.with_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    recover_remaining_locked(&path).unwrap();
+    assert_eq!(std::fs::read(&notice).unwrap(), completed);
+    drop(lock);
     std::fs::remove_dir_all(directory).unwrap();
 }
 #[test]
