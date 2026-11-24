@@ -14,6 +14,7 @@ astra-model = { path = "../astra-model" }
 astra-rule = { path = "../astra-rule" }
 astra-platform = { path = "../astra-platform" }
 astra-dns = { path = "../astra-dns" }
+astra-nettool = { path = "../astra-nettool" }
 hickory-proto = { version = "0.26.3", default-features = false, features = ["std"] }
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -46,9 +47,7 @@ etherparse = "0.16"
 
 ipnet = { version = "2", features = ["serde"] }
 webpki-roots = "1"
-rustls-native-certs = "0.8"
 sha2 = "0.10"
-x509-parser = "0.18"
 serde_json = "1"
 url = "2"
 

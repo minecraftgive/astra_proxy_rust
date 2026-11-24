@@ -124,5 +124,5 @@ pub(super) async fn run(
 }
 
 #[cfg(test)]
-#[path = "../test/nettool_basic_test.rs"]
+#[path = "test/nettool_basic_test.rs"]
 mod tests;

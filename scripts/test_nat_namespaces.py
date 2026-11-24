@@ -2,7 +2,7 @@
 """Run the Rust NAT engine across nine isolated Linux kernel NAT combinations.
 
 Requires Linux root (network namespaces, veth, iptables + xt_recent), and the
-astra-proxy lib test executable built by cargo test --no-run. Nothing is added
+astra-nettool lib test executable built by cargo test -p astra-nettool --no-run. Nothing is added
 to host routing/firewall tables; all addresses and policy live in three unique
 namespaces, which are deleted even when a test fails. Not shipped as a service.
 """

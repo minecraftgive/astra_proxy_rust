@@ -12,9 +12,9 @@ fn request(egress: Egress, probe: Probe) -> Request {
         timeout_ms: 2000,
     }
 }
-async fn collect(app: Option<&App>, request: Request) -> Result<Vec<Event>> {
+async fn collect(outbound: Option<&dyn OutboundConnector>, request: Request) -> Result<Vec<Event>> {
     let events = Mutex::new(Vec::new());
-    run(app, &request, false, |event| {
+    run(outbound, &request, false, |event| {
         events.lock().unwrap().push(event);
         Ok(())
     })
@@ -172,11 +172,42 @@ async fn dns_queries_over_udp_tcp_and_through_a_proxy_outbound() {
         let mut upstream = tokio::net::TcpStream::connect(tcp).await.unwrap();
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     });
-    let app = App::from_text(
-            std::path::Path::new("nettool.toml"),
-            format!("standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='edge'\nserver='{socks_address}'\n"),
-        )
-        .unwrap();
+    struct MockOutbound {
+        tag: String,
+        socks_server: SocketAddr,
+    }
+    #[async_trait::async_trait]
+    impl OutboundConnector for MockOutbound {
+        fn has_target(&self, tag: &str) -> bool {
+            tag == "DIRECT" || tag == self.tag
+        }
+        fn direct_interface(&self) -> Option<String> {
+            None
+        }
+        async fn resolve_action(&self, action: &RouteAction) -> Result<RouteAction> {
+            Ok(action.clone())
+        }
+        async fn connect(
+            &self,
+            target: &Target,
+            action: &RouteAction,
+        ) -> Result<astra_protocols::outbound::Stream> {
+            match action {
+                RouteAction::Direct => Ok(Box::new(
+                    tokio::net::TcpStream::connect((target.host.as_str(), target.port)).await?,
+                )),
+                RouteAction::Proxy(tag) if tag == &self.tag => {
+                    let tcp = tokio::net::TcpStream::connect(self.socks_server).await?;
+                    astra_protocols::socks5::socks5_on(tcp, None, None, target).await
+                }
+                _ => bail!("unknown outbound"),
+            }
+        }
+    }
+    let app = MockOutbound {
+        tag: "edge".into(),
+        socks_server: socks_address,
+    };
     let mut dns = request(
         Egress::Outbound("edge".into()),
         Probe::Dns {

@@ -401,5 +401,5 @@ pub(super) async fn run_icmp(
 }
 
 #[cfg(test)]
-#[path = "../test/nettool_path_test.rs"]
+#[path = "test/nettool_path_test.rs"]
 mod tests;

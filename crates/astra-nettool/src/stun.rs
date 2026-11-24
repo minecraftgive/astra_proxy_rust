@@ -268,17 +268,17 @@ enum Session {
 fn udp_socket(family: bool, interface: Option<&str>) -> Result<UdpSocket> {
     let socket = std::net::UdpSocket::bind(if family { "0.0.0.0:0" } else { "[::]:0" })?;
     socket.set_nonblocking(true)?;
-    crate::egress::bind_interface(&socket, interface, family)?;
+    astra_platform::egress_os::bind_interface(&socket, interface, family)?;
     Ok(UdpSocket::from_std(socket)?)
 }
 async fn tcp_socket(address: SocketAddr, interface: Option<&str>) -> Result<TcpStream> {
-    let address = crate::egress::scoped_destination(address, interface)?;
+    let address = astra_platform::egress_os::scoped_destination(address, interface)?;
     let socket = if address.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
         TcpSocket::new_v6()?
     };
-    crate::egress::bind_interface(&socket, interface, address.is_ipv4())?;
+    astra_platform::egress_os::bind_interface(&socket, interface, address.is_ipv4())?;
     Ok(socket.connect(address).await?)
 }
 impl Session {
@@ -375,7 +375,8 @@ impl Session {
                 relay.is_ipv4() == endpoint.is_ipv4() && !relay.ip().is_multicast(),
                 "Unsupported SOCKS UDP relay address family"
             );
-            let relay = crate::egress::scoped_destination(relay, route.interface.as_deref())?;
+            let relay =
+                astra_platform::egress_os::scoped_destination(relay, route.interface.as_deref())?;
             let host = if request.family.is_some() && host.parse::<IpAddr>().is_err() {
                 route
                     .address(seq, "stun_service", host, port, None, true, emit)
@@ -427,7 +428,8 @@ impl Session {
                 request.family.is_none_or(|f| f.matches(target.ip())),
                 "STUN target address family mismatch"
             );
-            let target = crate::egress::scoped_destination(target, route.interface.as_deref())?;
+            let target =
+                astra_platform::egress_os::scoped_destination(target, route.interface.as_deref())?;
             Ok(Self::Direct {
                 socket: udp_socket(target.is_ipv4(), route.interface.as_deref())?,
                 target,
@@ -623,5 +625,5 @@ fn request_packet(id: Transaction) -> Vec<u8> {
 }
 
 #[cfg(test)]
-#[path = "../test/network_stun_test.rs"]
+#[path = "test/network_stun_test.rs"]
 mod tests;

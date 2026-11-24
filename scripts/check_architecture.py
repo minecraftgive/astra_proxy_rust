@@ -47,7 +47,7 @@ for name in graph:
     all_deps = reachable(name)
     if name not in ('astra-tui', 'astra-tui-kit') and all_deps & frontends:
         errors.append(f'Non-TUI package depends on terminal rendering: {name}: {sorted(all_deps & frontends)}')
-    if name in ('astra-model', 'astra-platform', 'astra-resource', 'astra-protocols', 'astra-management', 'astra-app', 'astra-client', 'astra-tui', 'astra-gui', 'astra-web', 'astra-tui-kit'):
+    if name in ('astra-model', 'astra-platform', 'astra-resource', 'astra-protocols', 'astra-nettool', 'astra-management', 'astra-app', 'astra-client', 'astra-tui', 'astra-gui', 'astra-web', 'astra-tui-kit'):
         forbidden = all_deps & application_cores
         if forbidden:
             errors.append(f'Library/frontend depends on application core: {name}: {sorted(forbidden)}')
@@ -85,7 +85,7 @@ for name in ("socks5", "http", "trojan", "vless", "vmess", "shadowsocks", "tuic"
     if not any(p.exists() for p in (protocols / "src" / f"{name}.rs", protocols / "src" / name / "mod.rs")):
         errors.append(f"missing protocol module: {name}")
 os_pattern = re.compile(r"std::os::|windows_sys::|#\[cfg\([^\n]*(?:windows|unix|target_os)|cfg!\([^)]*(?:windows|unix|target_os)")
-for package in ("astra-protocols", "astra-proxy", "astra-server-core"):
+for package in ("astra-protocols", "astra-proxy", "astra-server-core", "astra-nettool"):
     source = ROOT / "crates" / package / "src"
     for path in source.rglob("*.rs"):
         if any(part in ('platform', 'test') for part in path.relative_to(source).parts):
@@ -96,7 +96,7 @@ for package in ("astra-protocols", "astra-proxy", "astra-server-core"):
         text = re.split(r'#\[cfg\((?:test\b|all\(test\b)', text, maxsplit=1)[0]
         if os_pattern.search(text):
             errors.append(f"OS dependency outside adaptation layer: {path.relative_to(ROOT)}")
-    if package != "astra-protocols":
+    if package in ("astra-proxy", "astra-server-core"):
         entry = (source / "main.rs").read_text(encoding="utf-8")
         if len(entry.splitlines()) > 8 or "mod " in entry:
             errors.append(f"entrypoint must only start the application library: {package}")

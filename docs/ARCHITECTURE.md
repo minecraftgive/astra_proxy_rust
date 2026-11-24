@@ -28,6 +28,7 @@ astra-tui / astra-gui ---> Agent 私有 IPC (astra-manager)
 | `astra-ipc` | bincode/控制帧、会话、Core 控制服务器、宿主/worker 数据通道及任务进度传输；不再作为平台/业务类型的转发集合 |
 | `astra-protocols` | SOCKS/HTTP/Trojan/VLESS/VMess/SS/TUIC/Hysteria2 协议适配、wire/datagram；不依赖 proxy/server/manager |
 | `astra-dns` | DNS 编解码、Fake IP 映射等 DNS 能力；配置类型归 model |
+| `astra-nettool` | 网络诊断探针、路径追踪、HTTP/TLS/STUN/NAT 探测引擎与 CLI 运行器，通过 `OutboundConnector` trait 解耦出站连接（由 `astra-proxy::nettool_bridge` 实现）；不依赖 proxy/server/rule/manager/UI |
 | `astra-rule` | 规则引擎、`data`（规则集/GeoIP/GeoSite DAT 解码）与 `resource`（受限缓存/下载）；既可独立运行 Rule Core IPC 服务，也可通过 `rule_file` 嵌入 `astra-proxy` |
 | `astra-convert` | 离线 YAML/分享链接转换；下载由可选 download feature 提供；不依赖 IPC/DNS运行时 |
 | `astra-app` | TOML 文档、schema、引用更新、模板、导入、撤销/重做；以禁用下载的 converter 为依赖，无终端或 HTTP 客户端 |
@@ -66,7 +67,7 @@ Server 的 `--check-stdin PATH` 保留原配置路径作为相对资源基目录
 
 `astra-protocols::accept` 接收流与凭据，返回请求信息；路由、配额、超时、重载与统计由 Core 负责。客户端本地入口与服务器强制认证是不同策略，共用格式解析不改变认证要求。密码学继续使用已有 meow-proxy/shadowsocks/TLS 库。
 
-`astra-proxy/src/platform/` 保留与代理网络资源紧密相关的 TUN、系统代理、透明代理、接口/进程绑定及 ICMP 适配。通用权限、本地流、日志、提权和存储归 astra-platform。服务器 protocols/transports 模块是服务端会话协调，不复制到客户端。协议库不得引入 Windows API、std::os 或操作系统条件分支。
+`astra-proxy/src/platform/` 保留与代理网络资源紧密相关的 TUN、系统代理、透明代理及进程/接口路由适配。通用权限、本地流、日志、提权、存储及底层接口绑定归 `astra-platform`，ICMP 与网络诊断探针归 `astra-nettool`（由 `astra-proxy::nettool_bridge` 桥接出站）。服务器 protocols/transports 模块是服务端会话协调，不复制到客户端。协议库不得引入 Windows API、std::os 或操作系统条件分支。
 
 ## 修改与验证
 

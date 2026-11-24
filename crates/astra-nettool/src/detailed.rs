@@ -193,24 +193,24 @@ pub(super) async fn resolve_physical_bound(
     Ok(address)
 }
 async fn dial(address: SocketAddr, interface: Option<&str>) -> Result<TcpStream> {
-    let address = egress::scoped_destination(address, interface)?;
+    let address = astra_platform::egress_os::scoped_destination(address, interface)?;
     let socket = if address.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
         TcpSocket::new_v6()?
     };
-    egress::bind_interface(&socket, interface, address.is_ipv4())?;
+    astra_platform::egress_os::bind_interface(&socket, interface, address.is_ipv4())?;
     Ok(socket.connect(address).await?)
 }
 async fn udp(address: SocketAddr, interface: Option<&str>, query: &[u8]) -> Result<Vec<u8>> {
-    let address = egress::scoped_destination(address, interface)?;
+    let address = astra_platform::egress_os::scoped_destination(address, interface)?;
     let socket = tokio::net::UdpSocket::bind(if address.is_ipv4() {
         "0.0.0.0:0"
     } else {
         "[::]:0"
     })
     .await?;
-    egress::bind_interface(&socket, interface, address.is_ipv4())?;
+    astra_platform::egress_os::bind_interface(&socket, interface, address.is_ipv4())?;
     socket.connect(address).await?;
     socket.send(query).await?;
     let mut bytes = vec![0; 65535];
@@ -256,7 +256,7 @@ async fn exchange_recorded(
         }),
     })?;
     if protocol == Protocol::Tcp {
-        return crate::dns::framed(stream, query).await;
+        return astra_dns::wire::framed(stream, query).await;
     }
     let stream = if protocol == Protocol::Doh {
         tls.connect_http(seq, &endpoint.host, stream, compare, emit)
@@ -274,7 +274,7 @@ async fn encrypted_dns(
     query: &[u8],
 ) -> Result<Vec<u8>> {
     if stream_protocol == Protocol::Dot {
-        crate::dns::framed(stream, query).await
+        astra_dns::wire::framed(stream, query).await
     } else {
         doh_http(stream, endpoint, query).await
     }
@@ -295,7 +295,7 @@ async fn encrypted_exchange(
         .await
         .context("DNS TLS validation/handshake (bundled webpki roots)")?;
     if protocol == Protocol::Dot {
-        return crate::dns::framed(tls, query).await;
+        return astra_dns::wire::framed(tls, query).await;
     }
     doh_http(tls, endpoint, query).await
 }
@@ -808,9 +808,9 @@ pub async fn run_context(
 }
 
 #[cfg(test)]
-#[path = "../test/nettool_detailed_test.rs"]
+#[path = "test/nettool_detailed_test.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "../test/nettool_routes_test.rs"]
+#[path = "test/nettool_routes_test.rs"]
 mod route_tests;

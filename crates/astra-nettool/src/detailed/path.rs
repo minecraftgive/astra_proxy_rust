@@ -5,12 +5,12 @@ use astra_model::{config::protocol::OutboundConfig, nettool::DetailedRequest};
 use astra_protocols::outbound::Stream;
 
 #[derive(Default)]
-pub(in crate::nettool) struct ConnectTimings {
+pub(crate) struct ConnectTimings {
     pub dns_ms: f64,
     pub transport_connect_ms: f64,
     pub proxy_handshake_ms: Option<f64>,
 }
-pub(in crate::nettool) struct Route<'a> {
+pub(crate) struct Route<'a> {
     request: &'a DetailedRequest,
     pub interface: Option<String>,
     resolver_interface: Option<String>,
@@ -605,7 +605,7 @@ impl<'a> Route<'a> {
                 )
                 .await?;
             let raw = if protocol == Protocol::Tcp {
-                crate::dns::framed(stream, query).await?
+                astra_dns::wire::framed(stream, query).await?
             } else {
                 let stream = if protocol == Protocol::Doh {
                     self.tls

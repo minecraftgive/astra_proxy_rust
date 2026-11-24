@@ -495,5 +495,5 @@ fn certificate(index: u32, der: &[u8]) -> TlsDetail {
 }
 
 #[cfg(test)]
-#[path = "../test/nettool_tls_test.rs"]
+#[path = "test/nettool_tls_test.rs"]
 pub(super) mod tests;

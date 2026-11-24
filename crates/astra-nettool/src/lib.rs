@@ -1,7 +1,8 @@
 //! Connectivity probes pinned to one egress: the OS route, a local adapter, or
 //! any outbound / proxy group of the profile. ICMP and UDP cannot travel
 //! through a proxy, so those paths are refused instead of silently leaking DIRECT.
-use crate::platform::icmp;
+mod platform;
+use platform::icmp;
 mod basic;
 mod detailed;
 #[path = "http.rs"]
@@ -12,7 +13,6 @@ mod stun;
 mod tls;
 pub use detailed::run_context as run_detailed_context;
 
-use crate::{egress, App};
 use anyhow::{bail, ensure, Context, Result};
 use astra_model::nettool::Attempt;
 use astra_model::nettool::Egress;
@@ -26,15 +26,28 @@ use astra_model::Target;
 use hickory_proto::{op::Message, rr::RecordType};
 use std::{
     net::{IpAddr, SocketAddr},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
+
+#[async_trait::async_trait]
+pub trait OutboundConnector: Sync {
+    fn has_target(&self, tag: &str) -> bool;
+    fn direct_interface(&self) -> Option<String>;
+    async fn resolve_action(&self, action: &RouteAction) -> Result<RouteAction>;
+    async fn connect(
+        &self,
+        target: &Target,
+        action: &RouteAction,
+    ) -> Result<astra_protocols::outbound::Stream>;
+}
 
 /// Resolved form of [`Egress`]; `Outbound(DIRECT)` collapses to the profile's
 /// pinned TUN egress (or the OS route) for traffic a proxy cannot carry.
 enum Path<'a> {
     System,
     Interface(String),
-    Outbound(&'a App, RouteAction),
+    Outbound(&'a dyn OutboundConnector, RouteAction),
 }
 impl Path<'_> {
     fn interface(&self) -> Option<&str> {
@@ -48,15 +61,72 @@ impl Path<'_> {
         match self {
             Path::System => Some(Path::System),
             Path::Interface(name) => Some(Path::Interface(name.clone())),
-            Path::Outbound(app, RouteAction::Direct) => Some(
-                match app.config.tun.as_ref().and_then(|t| t.interface.clone()) {
-                    Some(name) => Path::Interface(name),
-                    None => Path::System,
-                },
-            ),
+            Path::Outbound(outbound, RouteAction::Direct) => Some(match outbound.direct_interface() {
+                Some(name) => Path::Interface(name),
+                None => Path::System,
+            }),
             Path::Outbound(..) => None,
         }
     }
+}
+
+pub(crate) async fn dial_tcp(
+    target: &Target,
+    interface: Option<&str>,
+) -> Result<tokio::net::TcpStream> {
+    let addresses: Vec<SocketAddr> = if let Ok(ip) = target.host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, target.port)]
+    } else {
+        tokio::net::lookup_host((target.host.as_str(), target.port))
+            .await
+            .with_context(|| format!("resolve {}", target.host))?
+            .collect()
+    };
+    let mut last: Option<anyhow::Error> = None;
+    for address in addresses {
+        let attempt: Result<tokio::net::TcpStream> = async {
+            let address = astra_platform::egress_os::scoped_destination(address, interface)?;
+            let socket = if address.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()?
+            } else {
+                tokio::net::TcpSocket::new_v6()?
+            };
+            astra_platform::egress_os::bind_interface(
+                &socket,
+                interface.filter(|_| !address.ip().is_loopback()),
+                address.is_ipv4(),
+            )?;
+            let stream = socket.connect(address).await?;
+            stream.set_nodelay(true)?;
+            Ok(stream)
+        }
+        .await;
+        match attempt {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("no egress addresses")))
+}
+
+fn dot_tls_connector() -> Result<tokio_rustls::TlsConnector> {
+    use tokio_rustls::rustls::{self, RootCertStore};
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(config) = CONFIG.get() {
+        return Ok(config.clone().into());
+    }
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    );
+    let _ = CONFIG.set(config.clone());
+    Ok(config.into())
 }
 
 pub fn validate(request: &Request) -> Result<()> {
@@ -94,7 +164,7 @@ pub fn validate(request: &Request) -> Result<()> {
 }
 
 pub async fn run(
-    app: Option<&App>,
+    outbound: Option<&dyn OutboundConnector>,
     request: &Request,
     running_config: bool,
     emit: impl Fn(Event) -> Result<()>,
@@ -111,13 +181,10 @@ pub async fn run(
         Egress::System => Path::System,
         Egress::Interface(name) => Path::Interface(icmp::interface_name(name)?),
         Egress::Outbound(tag) => {
-            let app = app.context("outbound egress requires a profile configuration")?;
-            ensure!(
-                crate::diagnostics::targets(app).contains(tag),
-                "unknown outbound {tag}"
-            );
+            let outbound = outbound.context("outbound egress requires a profile configuration")?;
+            ensure!(outbound.has_target(tag), "unknown outbound {tag}");
             Path::Outbound(
-                app,
+                outbound,
                 if tag == "DIRECT" {
                     RouteAction::Direct
                 } else {
@@ -309,7 +376,7 @@ fn clone_path<'a>(path: &Path<'a>) -> Path<'a> {
     match path {
         Path::System => Path::System,
         Path::Interface(name) => Path::Interface(name.clone()),
-        Path::Outbound(app, action) => Path::Outbound(app, action.clone()),
+        Path::Outbound(outbound, action) => Path::Outbound(*outbound, action.clone()),
     }
 }
 async fn describe(path: &Path<'_>) -> Result<String> {
@@ -317,8 +384,8 @@ async fn describe(path: &Path<'_>) -> Result<String> {
         Path::System => "OS routing table".into(),
         Path::Interface(name) => icmp::describe_interface(name)?,
         Path::Outbound(_, RouteAction::Direct) => "profile DIRECT".into(),
-        Path::Outbound(app, action) => {
-            let resolved = app.resolve_action(action).await?;
+        Path::Outbound(outbound, action) => {
+            let resolved = outbound.resolve_action(action).await?;
             match (action, &resolved) {
                 (RouteAction::Proxy(group), RouteAction::Proxy(member)) if group != member => {
                     format!("group {group} → {member}")
@@ -396,12 +463,12 @@ impl Prepared<'_> {
             Kind::Tcp { path, target } => {
                 let start = Instant::now();
                 let detail = match path {
-                    Path::Outbound(app, action) => {
-                        drop(app.connect(target, action).await?);
+                    Path::Outbound(outbound, action) => {
+                        drop(outbound.connect(target, action).await?);
                         "connected".to_owned()
                     }
                     _ => {
-                        let stream = egress::connect(target, path.interface()).await?;
+                        let stream = dial_tcp(target, path.interface()).await?;
                         let peer = stream.peer_addr()?;
                         drop(stream);
                         format!("connected to {peer}")
@@ -437,22 +504,22 @@ impl Prepared<'_> {
                 let reply = match transport {
                     Transport::Udp => udp_exchange(path.interface(), server, &bytes).await?,
                     Transport::Tcp | Transport::Tls => {
-                        let stream: crate::outbound::Stream = match path {
-                            Path::Outbound(app, action) => app.connect(server, action).await?,
-                            _ => Box::new(egress::connect(server, path.interface()).await?),
+                        let stream: astra_protocols::outbound::Stream = match path {
+                            Path::Outbound(outbound, action) => outbound.connect(server, action).await?,
+                            _ => Box::new(dial_tcp(server, path.interface()).await?),
                         };
                         if *transport == Transport::Tls {
                             let name = tokio_rustls::rustls::pki_types::ServerName::try_from(
                                 tls_name.clone(),
                             )
                             .context("invalid TLS server name")?;
-                            let tls = crate::dns::tls_connector(false)?
+                            let tls = dot_tls_connector()?
                                 .connect(name, stream)
                                 .await
                                 .context("DNS-over-TLS handshake")?;
-                            crate::dns::framed(tls, &bytes).await?
+                            astra_dns::wire::framed(tls, &bytes).await?
                         } else {
-                            crate::dns::framed(stream, &bytes).await?
+                            astra_dns::wire::framed(stream, &bytes).await?
                         }
                     }
                 };
@@ -467,14 +534,14 @@ impl Prepared<'_> {
 
 async fn udp_exchange(interface: Option<&str>, server: &Target, query: &[u8]) -> Result<Vec<u8>> {
     let address = SocketAddr::new(server.host.parse()?, server.port);
-    let address = egress::scoped_destination(address, interface)?;
+    let address = astra_platform::egress_os::scoped_destination(address, interface)?;
     let socket = tokio::net::UdpSocket::bind(if address.is_ipv4() {
         "0.0.0.0:0"
     } else {
         "[::]:0"
     })
     .await?;
-    egress::bind_interface(
+    astra_platform::egress_os::bind_interface(
         &socket,
         interface.filter(|_| !address.ip().is_loopback()),
         address.is_ipv4(),
@@ -511,7 +578,10 @@ fn answers(reply: &Message) -> String {
 }
 
 /// `astra-proxy --nettool [--config PATH] [--via EGRESS] [-c N] [-i MS] [-W MS] dns|tcp|icmp ...`
-pub async fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
+pub async fn cli<C: OutboundConnector>(
+    mut args: impl Iterator<Item = String>,
+    load_profile: impl FnOnce(&std::path::Path) -> Result<C>,
+) -> Result<()> {
     const USAGE: &str = "usage: astra-proxy --nettool [--config PATH] [--via system|iface:NAME|outbound:TAG] [-c COUNT] [-i INTERVAL_MS] [-W TIMEOUT_MS]\n  dns NAME [TYPE] [@udp|tcp|tls://SERVER[:PORT]]\n  tcp HOST:PORT | tcp HOST PORT\n  icmp HOST";
     let (mut config, mut egress, mut count, mut interval, mut wait) =
         (None, Egress::System, None, 1000, 3000);
@@ -582,60 +652,65 @@ pub async fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
         interval_ms: interval,
         timeout_ms: wait,
     };
-    let app = match (&request.egress, config) {
+    let outbound = match (&request.egress, config) {
         (Egress::Outbound(_), Some(path)) => {
             let path = std::path::absolute(path)?;
-            Some(crate::subscription::cached_app(&path, App::load(&path)?))
+            Some(load_profile(&path)?)
         }
         _ => None,
     };
-    let summary = run(app.as_ref(), &request, false, |event| {
-        match event {
-            Event::Started {
-                egress,
-                probe,
-                note,
-                ..
-            } => println!("{probe} via {egress} ({note})"),
-            Event::Attempt(a) => match (&a.error, a.rtt_ms) {
-                (None, Some(ms)) => println!("  #{:<3} {ms:>8.2} ms  {}", a.seq, a.detail),
-                (error, _) => println!(
-                    "  #{:<3} {:>11}  {}",
-                    a.seq,
-                    "failed",
-                    error.as_deref().unwrap_or("")
+    let summary = run(
+        outbound.as_ref().map(|c| c as &dyn OutboundConnector),
+        &request,
+        false,
+        |event| {
+            match event {
+                Event::Started {
+                    egress,
+                    probe,
+                    note,
+                    ..
+                } => println!("{probe} via {egress} ({note})"),
+                Event::Attempt(a) => match (&a.error, a.rtt_ms) {
+                    (None, Some(ms)) => println!("  #{:<3} {ms:>8.2} ms  {}", a.seq, a.detail),
+                    (error, _) => println!(
+                        "  #{:<3} {:>11}  {}",
+                        a.seq,
+                        "failed",
+                        error.as_deref().unwrap_or("")
+                    ),
+                },
+                Event::Summary(s) => println!(
+                    "{} sent, {} received, {}% loss{}",
+                    s.sent,
+                    s.received,
+                    s.loss_percent(),
+                    match (s.min_ms, s.avg_ms, s.max_ms) {
+                        (Some(min), Some(avg), Some(max)) =>
+                            format!(" · min/avg/max {min:.2}/{avg:.2}/{max:.2} ms"),
+                        _ => String::new(),
+                    }
                 ),
-            },
-            Event::Summary(s) => println!(
-                "{} sent, {} received, {}% loss{}",
-                s.sent,
-                s.received,
-                s.loss_percent(),
-                match (s.min_ms, s.avg_ms, s.max_ms) {
-                    (Some(min), Some(avg), Some(max)) =>
-                        format!(" · min/avg/max {min:.2}/{avg:.2}/{max:.2} ms"),
-                    _ => String::new(),
+                Event::Dns { .. } => unreachable!("legacy network tools do not emit DNS detail"),
+                Event::Context(_) => unreachable!("context is emitted only by manager jobs"),
+                Event::Resolution { .. } => {
+                    unreachable!("legacy tools do not emit resolution evidence")
                 }
-            ),
-            Event::Dns { .. } => unreachable!("legacy network tools do not emit DNS detail"),
-            Event::Context(_) => unreachable!("context is emitted only by manager jobs"),
-            Event::Resolution { .. } => {
-                unreachable!("legacy tools do not emit resolution evidence")
+                Event::Done => {}
+                _ => unreachable!("legacy tools do not emit versioned tool evidence"),
             }
-            Event::Done => {}
-            _ => unreachable!("legacy tools do not emit versioned tool evidence"),
-        }
-        Ok(())
-    })
+            Ok(())
+        },
+    )
     .await?;
     ensure!(summary.received > 0, "no successful replies");
     Ok(())
 }
 
 #[cfg(test)]
-#[path = "../test/nettool_test.rs"]
+#[path = "test/nettool_test.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "../test/network_nat_fixture.rs"]
+#[path = "test/network_nat_fixture.rs"]
 mod nat_fixture;

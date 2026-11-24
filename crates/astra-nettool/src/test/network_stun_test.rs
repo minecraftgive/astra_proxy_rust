@@ -1,5 +1,5 @@
 use super::*;
-use crate::nettool::nat_fixture as fixture;
+use crate::nat_fixture as fixture;
 use astra_model::nettool::{AddressFamily, PinnedEgress, Probe, Request};
 use std::{
     cell::RefCell,

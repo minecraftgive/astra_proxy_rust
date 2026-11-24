@@ -553,5 +553,5 @@ pub async fn run(
 }
 
 #[cfg(test)]
-#[path = "../test/network_nat_test.rs"]
+#[path = "test/network_nat_test.rs"]
 mod tests;

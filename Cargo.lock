@@ -579,6 +579,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "astra-nettool"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "astra-dns",
+ "astra-model",
+ "astra-platform",
+ "astra-protocols",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "hickory-proto",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustls-native-certs",
+ "serde_json",
+ "sha2 0.10.9",
+ "socket2 0.6.5",
+ "tokio",
+ "tokio-rustls",
+ "url",
+ "uuid",
+ "webpki-roots 1.0.11",
+ "windows-sys 0.61.2",
+ "x509-parser",
+]
+
+[[package]]
 name = "astra-platform"
 version = "0.1.0"
 dependencies = [
@@ -657,6 +688,7 @@ dependencies = [
  "astra-dns",
  "astra-ipc",
  "astra-model",
+ "astra-nettool",
  "astra-platform",
  "astra-process-routing",
  "astra-protocols",
@@ -679,7 +711,6 @@ dependencies = [
  "netstack-smoltcp",
  "quinn",
  "rcgen",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -696,7 +727,6 @@ dependencies = [
  "uuid",
  "webpki-roots 1.0.11",
  "windows-sys 0.61.2",
- "x509-parser",
 ]
 
 [[package]]

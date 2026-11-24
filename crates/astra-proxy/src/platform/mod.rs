@@ -91,7 +91,6 @@ pub(crate) fn system_listener_changed(
     }
 }
 
-pub(crate) mod icmp;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix_elevated;
 /// Perform privileged hand-offs before starting worker threads.

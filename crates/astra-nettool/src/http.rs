@@ -589,5 +589,5 @@ pub(super) async fn run(
     bail!("HTTP redirect limit reached")
 }
 #[cfg(test)]
-#[path = "../test/nettool_http_test.rs"]
+#[path = "test/nettool_http_test.rs"]
 mod tests;

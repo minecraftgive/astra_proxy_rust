@@ -1,6 +1,4 @@
 //! Explicit physical-interface binding prevents direct TUN routes recapturing themselves.
-#[cfg(unix)]
-use anyhow::ensure;
 use anyhow::{Context, Result};
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(super) struct PhysicalEgress {
@@ -96,98 +94,7 @@ pub(crate) fn cache_interface(path: &std::path::Path, tun: &crate::mode_config::
     }
     result
 }
-#[cfg(unix)]
-use std::{ffi::CString, os::fd::AsRawFd};
-#[cfg(unix)]
-pub fn bind_interface(socket: &impl AsRawFd, interface: Option<&str>, ipv4: bool) -> Result<()> {
-    let Some(interface) = interface else {
-        return Ok(());
-    };
-    let name = CString::new(interface)?;
-    #[cfg(target_os = "macos")]
-    {
-        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-        ensure!(index != 0, "unknown egress interface {interface}");
-        let result = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                if ipv4 {
-                    libc::IPPROTO_IP
-                } else {
-                    libc::IPPROTO_IPV6
-                },
-                if ipv4 {
-                    libc::IP_BOUND_IF
-                } else {
-                    libc::IPV6_BOUND_IF
-                },
-                &index as *const _ as *const _,
-                std::mem::size_of_val(&index) as _,
-            )
-        };
-        ensure!(
-            result == 0,
-            "bind egress interface: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = ipv4;
-        let result = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_BINDTODEVICE,
-                name.as_ptr() as *const _,
-                name.as_bytes_with_nul().len() as _,
-            )
-        };
-        ensure!(
-            result == 0,
-            "bind egress interface: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    Ok(())
-}
-#[cfg(windows)]
-pub fn bind_interface(
-    socket: &impl std::os::windows::io::AsRawSocket,
-    interface: Option<&str>,
-    ipv4: bool,
-) -> Result<()> {
-    if let Some(interface) = interface {
-        super::windows_network::bind_socket(socket, interface, ipv4)?;
-    }
-    Ok(())
-}
-
-/// TUN loses the original IPv6 zone. Reconstruct it from the pinned egress,
-/// never from the OS's default link-local route (which can be the TUN itself).
-pub fn scoped_destination(
-    mut address: std::net::SocketAddr,
-    interface: Option<&str>,
-) -> Result<std::net::SocketAddr> {
-    if let std::net::SocketAddr::V6(ref mut address) = address {
-        if address.ip().is_unicast_link_local() {
-            let interface = interface.context(
-                "TUN IPv6 link-local destination requires tun.interface with a physical egress",
-            )?;
-            #[cfg(windows)]
-            let index = super::windows_network::interface_index(interface)?;
-            #[cfg(unix)]
-            let index = {
-                let name = CString::new(interface)?;
-                let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-                ensure!(index != 0, "unknown egress interface {interface}");
-                index
-            };
-            address.set_scope_id(index);
-        }
-    }
-    Ok(address)
-}
+pub use astra_platform::egress_os::{bind_interface, scoped_destination};
 
 pub async fn connect(
     target: &astra_model::Target,

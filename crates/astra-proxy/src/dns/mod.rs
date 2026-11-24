@@ -12,7 +12,6 @@ use astra_model::{Inbound, RouteAction, Target};
 pub(crate) use server::tcp;
 pub(crate) use server::{Guard, Prepared};
 use std::{future::Future, net::IpAddr, pin::Pin};
-pub(crate) use upstream::{framed, tls_connector};
 
 type DnsRoute = (RouteAction, crate::proxy::group_sessions::Lease);
 struct Transport<'a>(&'a App, Option<DnsRoute>);

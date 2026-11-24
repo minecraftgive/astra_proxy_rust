@@ -208,7 +208,7 @@ async fn simple_dns_query_through_current_listener_uses_fake_ip_and_enters_histo
         timeout_ms: 2000,
     };
     let events = std::sync::Mutex::new(Vec::new());
-    let summary = crate::nettool::run(None, &request, false, |event| {
+    let summary = astra_nettool::run(None, &request, false, |event| {
         events.lock().unwrap().push(event);
         Ok(())
     })

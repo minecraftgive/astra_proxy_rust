@@ -24,7 +24,7 @@ mod diagnostics;
 mod dns;
 #[cfg(feature = "abandoned-hosted")]
 pub mod hosted;
-mod nettool;
+mod nettool_bridge;
 mod subscription;
 pub use astra_protocols::xhttp;
 use proxy::udp;
@@ -260,7 +260,7 @@ pub async fn run() -> Result<()> {
     let first = args.next();
     let first = elevated_config.or(first);
     if first.as_deref() == Some("--nettool") {
-        return nettool::cli(args).await;
+        return nettool_bridge::cli(args).await;
     }
     if first.as_deref() == Some("--network-diagnostics-stream") {
         use std::io::{Read, Write};
@@ -279,7 +279,7 @@ pub async fn run() -> Result<()> {
             request.config.is_empty(),
             "Detailed diagnostics do not initialize a profile"
         );
-        nettool::run_detailed_context(&request, |event| {
+        astra_nettool::run_detailed_context(&request, |event| {
             let mut output = std::io::stdout().lock();
             serde_json::to_writer(&mut output, &event)?;
             writeln!(output)?;
@@ -317,13 +317,18 @@ pub async fn run() -> Result<()> {
                 App::from_text(&path, request.config.clone())?,
             ))
         };
-        nettool::run(app.as_ref(), &request, false, |event| {
-            let mut stdout = std::io::stdout().lock();
-            serde_json::to_writer(&mut stdout, &event)?;
-            writeln!(stdout)?;
-            stdout.flush()?;
-            Ok(())
-        })
+        astra_nettool::run(
+            app.as_ref().map(|app| app as &dyn astra_nettool::OutboundConnector),
+            &request,
+            false,
+            |event| {
+                let mut stdout = std::io::stdout().lock();
+                serde_json::to_writer(&mut stdout, &event)?;
+                writeln!(stdout)?;
+                stdout.flush()?;
+                Ok(())
+            },
+        )
         .await?;
         return Ok(());
     }

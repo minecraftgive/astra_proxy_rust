@@ -28,7 +28,7 @@ mod windows {
 
     /// Preferred unicast address of an adapter; the ICMP API binds by source, not by index.
     pub fn source_address(interface: &str, ipv4: bool) -> Result<IpAddr> {
-        let index = crate::platform::windows_network::interface_index(interface)?;
+        let index = astra_platform::egress_os::interface_index(interface)?;
         let mut pointer = std::ptr::null_mut();
         let status = unsafe {
             GetUnicastIpAddressTable(if ipv4 { AF_INET } else { AF_INET6 }, &mut pointer)
@@ -244,9 +244,11 @@ mod unix {
             Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::ICMPV6))
         }
         .context("open ICMP socket (Linux: allow the group in net.ipv4.ping_group_range)")?;
-        crate::egress::bind_interface(&socket, interface, v4)?;
-        let destination =
-            crate::egress::scoped_destination(std::net::SocketAddr::new(address, 0), interface)?;
+        astra_platform::egress_os::bind_interface(&socket, interface, v4)?;
+        let destination = astra_platform::egress_os::scoped_destination(
+            std::net::SocketAddr::new(address, 0),
+            interface,
+        )?;
         let mut packet = vec![if v4 { 8 } else { 128 }, 0, 0, 0];
         packet.extend_from_slice(&(std::process::id() as u16).to_be_bytes());
         packet.extend_from_slice(&seq.to_be_bytes());
@@ -298,14 +300,14 @@ mod unix {
 
 pub(crate) fn interface_name(name: &str) -> Result<String> {
     #[cfg(windows)]
-    return crate::platform::windows_network::interface_alias(name);
+    return astra_platform::egress_os::interface_alias(name);
     #[cfg(not(windows))]
     Ok(name.to_owned())
 }
 pub(crate) fn describe_interface(name: &str) -> Result<String> {
     #[cfg(windows)]
     {
-        let index = crate::platform::windows_network::interface_index(name)?;
+        let index = astra_platform::egress_os::interface_index(name)?;
         Ok(match source_address(name, true) {
             Ok(ip) => format!("adapter {name} (index {index}, {ip})"),
             Err(_) => format!("adapter {name} (index {index})"),

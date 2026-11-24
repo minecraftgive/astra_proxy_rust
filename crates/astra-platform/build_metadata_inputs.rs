@@ -46,6 +46,7 @@ const LOCAL_METADATA_INPUTS: &[(&str, &[&str])] = &[
         "crates/astra-gui/assets/icon.svg",
         "crates/astra-ipc",
         "crates/astra-model",
+        "crates/astra-nettool",
         "crates/astra-platform",
         "crates/astra-process-routing",
         "crates/astra-protocols",

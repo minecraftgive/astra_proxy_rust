@@ -1,5 +1,5 @@
 use super::*;
-use crate::nettool::nat_fixture as fixture;
+use crate::nat_fixture as fixture;
 use std::{cell::Cell, net::Ipv4Addr};
 struct LocalGuard {
     checks: Cell<usize>,

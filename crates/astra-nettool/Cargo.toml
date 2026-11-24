@@ -1,0 +1,38 @@
+[package]
+name = "astra-nettool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+astra-model = { path = "../astra-model" }
+astra-platform = { path = "../astra-platform" }
+astra-dns = { path = "../astra-dns" }
+astra-protocols = { path = "../astra-protocols" }
+anyhow.workspace = true
+tokio.workspace = true
+async-trait = "0.1"
+hickory-proto = { version = "0.26.3", default-features = false, features = ["std"] }
+hyper = { version = "1", features = ["http1", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+http = "1"
+bytes = "1"
+serde_json = "1"
+url = "2"
+tokio-rustls = "0.26"
+webpki-roots = "1"
+rustls-native-certs = "0.8"
+sha2 = "0.10"
+base64 = "0.22"
+x509-parser = "0.18"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+socket2 = "0.6.5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }

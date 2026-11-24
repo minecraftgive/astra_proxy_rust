@@ -1,27 +1,12 @@
 //! Windows interface lookup, socket pinning and owned, non-persistent routes.
 use anyhow::{ensure, Context, Result};
-use std::{net::IpAddr, os::windows::io::AsRawSocket};
+use std::net::IpAddr;
 use windows_sys::Win32::{
-    NetworkManagement::{IpHelper::*, Ndis::NET_LUID_LH},
+    NetworkManagement::IpHelper::*,
     Networking::WinSock::*,
 };
 
-pub fn interface_index(interface: &str) -> Result<u32> {
-    let mut luid = NET_LUID_LH::default();
-    let mut index = 0;
-    if let Ok(value) = interface.parse::<u32>() {
-        ensure!(value != 0, "interface index must be nonzero");
-        check(unsafe { ConvertInterfaceIndexToLuid(value, &mut luid) })
-            .context("unknown Windows interface index")?;
-        return Ok(value);
-    }
-    ensure!(!interface.contains('\0'), "invalid interface alias");
-    let alias: Vec<u16> = interface.encode_utf16().chain(Some(0)).collect();
-    check(unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid) })
-        .with_context(|| format!("unknown Windows interface {interface}"))?;
-    check(unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) })?;
-    Ok(index)
-}
+pub use astra_platform::egress_os::{bind_socket, interface_alias, interface_index};
 
 fn check(code: u32) -> Result<()> {
     if code == 0 {
@@ -89,21 +74,6 @@ pub fn physical_default_interface(exclude: Option<&str>) -> Result<String> {
         .context("no active physical default route; configure tun.interface explicitly")
 }
 
-pub fn interface_alias(interface: &str) -> Result<String> {
-    let mut row = MIB_IF_ROW2 {
-        InterfaceIndex: interface_index(interface)?,
-        ..Default::default()
-    };
-    check(unsafe { GetIfEntry2(&mut row) })?;
-    Ok(String::from_utf16_lossy(
-        &row.Alias[..row
-            .Alias
-            .iter()
-            .position(|c| *c == 0)
-            .unwrap_or(row.Alias.len())],
-    ))
-}
-
 pub(super) fn physical_egress(
     selected: Option<&str>,
     exclude: Option<&str>,
@@ -165,29 +135,6 @@ pub(super) fn physical_egress(
 #[cfg(test)]
 #[path = "../test/platform_windows_network_egress_test.rs"]
 mod egress_tests;
-
-pub fn bind_socket(socket: &impl AsRawSocket, interface: &str, ipv4: bool) -> Result<()> {
-    let index = interface_index(interface)?;
-    // Windows IP_UNICAST_IF takes network byte order; IPV6_UNICAST_IF takes host order.
-    let value = if ipv4 { index.to_be() } else { index };
-    let result = unsafe {
-        setsockopt(
-            socket.as_raw_socket() as SOCKET,
-            if ipv4 { IPPROTO_IP } else { IPPROTO_IPV6 },
-            if ipv4 { IP_UNICAST_IF } else { IPV6_UNICAST_IF },
-            (&value as *const u32).cast(),
-            std::mem::size_of_val(&value) as i32,
-        )
-    };
-    if result == SOCKET_ERROR {
-        let error = std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
-        let family = if ipv4 { "IPv4" } else { "IPv6" };
-        return Err(error).with_context(|| {
-            format!("bind Windows egress interface {interface:?} (index {index}, {family})")
-        });
-    }
-    Ok(())
-}
 
 fn sockaddr(address: IpAddr, scope: u32) -> SOCKADDR_INET {
     match address {

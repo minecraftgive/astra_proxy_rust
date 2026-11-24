@@ -1,6 +1,6 @@
 //! Local-only dual-IP/dual-port RFC 5780 service and stateful NAT emulator.
 //! Compiled exclusively into tests; never installed with the product.
-use crate::nettool::stun;
+use crate::stun;
 use astra_model::network_nat::Behavior;
 use std::{
     collections::{HashMap, HashSet},
