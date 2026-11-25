@@ -38,7 +38,7 @@ impl Ui {
         if let Some(prompt) = &self.prompt {
             return !prompt.confirmation() && !prompt.picker();
         }
-        if self.overlays.binding_picker.is_some() || self.menu.is_some() {
+        if self.menu.is_some() {
             return false;
         }
         self.live_state.connection_filtering
@@ -130,7 +130,6 @@ impl Ui {
             && self.tui_viewer.is_none()
             && self.overlays.monitor.is_none()
             && self.prompt.is_none()
-            && self.overlays.binding_picker.is_none()
             && self.menu.is_none()
             && self.recovery.is_none()
             && self
@@ -160,7 +159,6 @@ impl Ui {
             .prompt
             .as_ref()
             .is_some_and(|prompt| prompt.confirmation() || prompt.picker())
-            || self.overlays.binding_picker.is_some()
             || self.menu.is_some()
             || self.recovery.is_some()
         {

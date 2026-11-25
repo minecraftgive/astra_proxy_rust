@@ -239,30 +239,19 @@ async fn remote_instance_metadata_refreshes_per_config_auto_start_for_every_core
         ..Default::default()
     };
     let agent = AgentService::new(config.clone()).unwrap();
-    let instances: Vec<_> = [
-        ("proxy", astra_model::CoreKind::Proxy),
-        ("rule", astra_model::CoreKind::Rule),
-    ]
-    .into_iter()
-    .map(|(name, kind)| (name, kind, config.config_dir.join(format!("{name}.toml"))))
-    .collect();
+    let core_path = config.config_dir.join("core.toml");
     std::fs::create_dir_all(&config.config_dir).unwrap();
-    for (_, _, path) in &instances {
-        std::fs::write(path, "auto_start = true\n").unwrap();
-    }
-    let mut paths: Vec<_> = instances.iter().map(|(_, _, p)| p.clone()).collect();
-    for (name, kind, path) in instances {
-        agent
-            .store
-            .add_instance(crate::store::StoredInstance {
-                name: name.into(),
-                kind,
-                config: path,
-                log_level: Default::default(),
-            })
-            .await
-            .unwrap();
-    }
+    std::fs::write(&core_path, "auto_start = true\n").unwrap();
+    agent
+        .store
+        .add_instance(crate::store::StoredInstance {
+            name: "core".into(),
+            kind: astra_model::CoreKind::Core,
+            config: core_path.clone(),
+            log_level: Default::default(),
+        })
+        .await
+        .unwrap();
     let native = agent.start_native().await.unwrap();
     let server_path = config.config_dir.join("server.toml");
     std::fs::write(&server_path, "auto_start = true\n").unwrap();
@@ -271,7 +260,7 @@ async fn remote_instance_metadata_refreshes_per_config_auto_start_for_every_core
         .add_server("server", &server_path)
         .await
         .unwrap();
-    paths.push(server_path);
+    let paths = vec![core_path, server_path];
 
     for (text, expected, unavailable) in [
         (Some("auto_start = true\n"), true, false),
@@ -301,7 +290,7 @@ async fn remote_instance_metadata_refreshes_per_config_auto_start_for_every_core
         let ResponseBody::Instances(rows) = response.result.unwrap() else {
             panic!("Expected instance list");
         };
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 2);
         for row in rows {
             let details = row.details.unwrap();
             assert_eq!(details.auto_start, expected, "{}: {text:?}", row.name);
@@ -318,7 +307,7 @@ async fn remote_instance_metadata_refreshes_per_config_auto_start_for_every_core
 }
 
 #[tokio::test]
-async fn monitor_queries_resolve_instance_ids_and_are_readonly_for_rule_and_server() {
+async fn monitor_queries_resolve_instance_ids_and_are_readonly_for_core_and_server() {
     let root = tempfile::tempdir().unwrap();
     let config = ManagerConfig {
         state_dir: root.path().join("state"),
@@ -328,25 +317,25 @@ async fn monitor_queries_resolve_instance_ids_and_are_readonly_for_rule_and_serv
         ..Default::default()
     };
     let agent = AgentService::new(config.clone()).unwrap();
-    let rule_path = config.config_dir.join("rule-monitor.toml");
+    let core_path = config.config_dir.join("core-monitor.toml");
+    std::fs::create_dir_all(&config.config_dir).unwrap();
     std::fs::write(
-        &rule_path,
-        astra_app::Document::template(astra_model::CoreKind::Rule),
+        &core_path,
+        astra_app::Document::template(astra_model::CoreKind::Core),
     )
     .unwrap();
     agent
         .store
         .add_instance(crate::store::StoredInstance {
-            name: "rule-monitor".into(),
-            kind: astra_model::CoreKind::Rule,
-            config: rule_path,
+            name: "core-monitor".into(),
+            kind: astra_model::CoreKind::Core,
+            config: core_path,
             log_level: Default::default(),
         })
         .await
         .unwrap();
     let native = agent.start_native().await.unwrap();
     let server_path = config.config_dir.join("server-monitor.toml");
-    std::fs::create_dir_all(&config.config_dir).unwrap();
     std::fs::write(&server_path, "# monitor fixture").unwrap();
     agent
         .store
@@ -361,6 +350,10 @@ async fn monitor_queries_resolve_instance_ids_and_are_readonly_for_rule_and_serv
             "Fixture must exercise durable UUID addressing"
         );
         assert!(instance.capabilities.iter().any(|c| c == "monitor"));
+        if instance.kind == InstanceKind::Core {
+            assert!(instance.capabilities.iter().any(|c| c == "explain_route"));
+            assert!(!instance.capabilities.iter().any(|c| c == "bind_start"));
+        }
         let response = agent
             .handle_remote(Request::new(
                 "monitor",
@@ -387,6 +380,39 @@ async fn monitor_queries_resolve_instance_ids_and_are_readonly_for_rule_and_serv
         })
         .await
         .is_err());
+    let core_id = agent
+        .instances()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|i| i.kind == InstanceKind::Core)
+        .unwrap()
+        .id;
+    let stopped_explain = agent
+        .handle(Request::new(
+            "explain-stopped",
+            RequestBody::Execute {
+                operation_id: "explain-stopped".into(),
+                command: Command::ExplainRoute {
+                    instance: core_id,
+                    request: astra_management::v2::RouteQuery {
+                        host: "example.com".into(),
+                        port: 443,
+                        network: astra_model::Network::Tcp,
+                        inbound: astra_model::Inbound::Socks5,
+                        destination_ip: None,
+                        process: None,
+                    },
+                },
+            },
+        ))
+        .await;
+    assert!(
+        stopped_explain.result.as_ref().is_err_and(|e| e
+            .message
+            .contains("Start the core instance before querying a route")),
+        "unexpected explain_route response for stopped core: {stopped_explain:?}"
+    );
     agent.supervisor().unwrap().shutdown().await.unwrap();
     native.await.unwrap().unwrap();
 }

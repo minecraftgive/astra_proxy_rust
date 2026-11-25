@@ -116,7 +116,7 @@ mod live {
             ..Default::default()
         };
         std::fs::create_dir_all(&config.bin_dir).unwrap();
-        let binary = config.bin_dir.join("astra-proxy");
+        let binary = config.bin_dir.join("astra-core");
         let pids = root.join("pids");
         let pids = pids.to_string_lossy().replace('\'', "'\\''");
         let script = format!(
@@ -145,7 +145,7 @@ printf '%s\n' '{{"event":"done"}}'
                 "add",
                 Command::Add {
                     name: "proxy".into(),
-                    kind: InstanceKind::Proxy,
+                    kind: InstanceKind::Core,
                     config: source,
                 },
             ))

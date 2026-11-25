@@ -111,7 +111,7 @@ impl Fixture {
             profile: None,
             cargo_profile: None,
         };
-        for component in ["astra-proxy", "astra-rule", "astra-tui", "astra-manager"] {
+        for component in ["astra-core", "astra-tui", "astra-manager"] {
             let bytes = format!("test-only-{id}-{component}").into_bytes();
             let name = format!("{component}{suffix}");
             fs::write(source.join(&name), &bytes).unwrap();
@@ -206,7 +206,7 @@ fn rejects_corrupt_and_unlisted_files_and_missing_components() {
     assert!(f.import().unwrap_err().to_string().contains("unlisted"));
     fs::remove_file(f.source.join("unlisted.dll")).unwrap();
     f.edit(|m| {
-        m.components.remove("astra-rule");
+        m.components.remove("astra-core");
     });
     assert!(f
         .import()
@@ -242,7 +242,7 @@ fn rejects_id_collision_without_overwriting_installed_executables() {
     let file = &installed.manifest.files[0];
     let original = fs::read(installed.directory.join(&file.path)).unwrap();
     f.edit(|m| {
-        m.components.insert("astra-proxy".into(), "0.2.0".into());
+        m.components.insert("astra-core".into(), "0.2.0".into());
     });
     assert!(f
         .import()

@@ -244,13 +244,13 @@ impl Hub {
     fn plan(&self, name: &str) -> Result<DiagnosticPlan> {
         let route = self.route(name)?;
         anyhow::ensure!(
-            route.instance.kind == CoreKind::Proxy,
-            "Select a proxy instance for diagnostics"
+            route.instance.kind == CoreKind::Core,
+            "Select a core instance for diagnostics"
         );
         Ok(DiagnosticPlan {
             runtime_dir: self.runtime_dir.clone(),
             log_path: astra_platform::log_sessions::latest_or_new(&self.home, name)?,
-            executable: self.bin.join(CoreKind::Proxy.binary()),
+            executable: self.bin.join(CoreKind::Core.binary()),
             config_path: route.instance.config.clone(),
             text: if route.pid.is_some() {
                 String::new()
@@ -394,8 +394,8 @@ impl InstanceSupervisor {
     pub(crate) async fn runtime_sample(&self, name: &str) -> Result<serde_json::Value> {
         let route = self.hub.route(name)?;
         anyhow::ensure!(
-            route.instance.kind == CoreKind::Proxy && route.pid.is_some(),
-            "Select a running proxy"
+            route.instance.kind == CoreKind::Core && route.pid.is_some(),
+            "Select a running core"
         );
         let value = control::runtime_telemetry(&route.socket).await?;
         anyhow::ensure!(
@@ -473,7 +473,7 @@ impl InstanceSupervisor {
         let name = name.to_owned();
         tokio::task::spawn_blocking(move || {
             let instance = reader.instance(&name)?;
-            anyhow::ensure!(instance.kind == CoreKind::Proxy, "Select a proxy instance");
+            anyhow::ensure!(instance.kind == CoreKind::Core, "Select a core instance");
             crate::subscription_view::read_in(&reader.runtime_dir, &instance.config)
         })
         .await
@@ -612,8 +612,8 @@ impl InstanceSupervisor {
                 if !defer_to_actor {
                     let route = self.hub.route(name)?;
                     anyhow::ensure!(
-                        route.instance.kind == CoreKind::Proxy && route.pid.is_some(),
-                        "Select a running proxy"
+                        route.instance.kind == CoreKind::Core && route.pid.is_some(),
+                        "Select a running core"
                     );
                     anyhow::ensure!(
                         expected_pid.is_none() || *expected_pid == route.pid,

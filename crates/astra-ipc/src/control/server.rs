@@ -110,7 +110,7 @@ where
     Fut: Future<Output = Result<(), String>> + Send,
     G: FnMut() -> SF,
     SF: Future<Output = Result<ConfigSnapshot, String>> + Send,
-    H: FnMut(crate::RouteRequest) -> EF,
+    H: FnMut(astra_model::RouteRequest) -> EF,
     EF: Future<Output = Result<RouteExplanation, String>> + Send,
     U: FnMut() -> UF,
     UF: Future<Output = Result<(), String>> + Send,

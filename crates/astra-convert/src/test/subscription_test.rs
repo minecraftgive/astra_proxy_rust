@@ -43,11 +43,11 @@ fn named_refresh_preserves_group_controls_and_other_subscription_members() {
     let mut first = Subscription::default();
     let one = convert_nodes(&source("a"), &Options::default(), "test", false).unwrap();
     let two = convert_nodes(&source("b"), &Options::default(), "test", false).unwrap();
-    let updated = merge_named(current, &one.proxy, &mut first, "first").unwrap();
+    let updated = merge_named(current, &one.core, &mut first, "first").unwrap();
     let mut second = Subscription::default();
-    let updated = merge_named(&updated, &two.proxy, &mut second, "second").unwrap();
+    let updated = merge_named(&updated, &two.core, &mut second, "second").unwrap();
     let next = convert_nodes(&source("new-a"), &Options::default(), "test", false).unwrap();
-    let updated = merge_named(&updated, &next.proxy, &mut first, "first").unwrap();
+    let updated = merge_named(&updated, &next.core, &mut first, "first").unwrap();
     let doc: toml::Value = toml::from_str(&updated).unwrap();
     assert_eq!(
         doc["proxy_groups"]["first"]["members"][0].as_str(),
@@ -76,14 +76,14 @@ fn nested_selection_survives_refresh_and_clears_when_node_disappears() {
     let current = "[subscriptions.remote]\nurl='https://example.com/sub'\n[proxy_groups.parent]\nmembers=['remote']\nselected='chosen'\n";
     let mut owned = Subscription::default();
     let nodes = convert_nodes(&source("chosen"), &Options::default(), "test", false).unwrap();
-    let merged = merge_named(current, &nodes.proxy, &mut owned, "remote").unwrap();
+    let merged = merge_named(current, &nodes.core, &mut owned, "remote").unwrap();
     let doc: toml::Value = toml::from_str(&merged).unwrap();
     assert_eq!(
         doc["proxy_groups"]["parent"]["selected"].as_str(),
         Some("chosen")
     );
     let nodes = convert_nodes(&source("replacement"), &Options::default(), "test", false).unwrap();
-    let merged = merge_named(&merged, &nodes.proxy, &mut owned, "remote").unwrap();
+    let merged = merge_named(&merged, &nodes.core, &mut owned, "remote").unwrap();
     let doc: toml::Value = toml::from_str(&merged).unwrap();
     assert!(doc["proxy_groups"]["parent"].get("selected").is_none());
 }
@@ -91,14 +91,14 @@ fn nested_selection_survives_refresh_and_clears_when_node_disappears() {
 fn providers_membership_filters_and_yaml_anchors() {
     let text = "proxy-providers:\n  remote:\n    type: inline\n    payload:\n      - &node {name: JP, type: socks5, server: localhost, port: 1000}\n      - {<<: *node, name: US}\nproxy-groups:\n  - {name: Asia, type: select, use: [remote], filter: '^JP$'}\n  - {name: All, type: select, include-all-providers: true}\nrules: ['MATCH,Asia']";
     let result = convert_clash(text, &Options::default(), "test").unwrap();
-    let proxy: toml::Value = toml::from_str(&result.proxy).unwrap();
+    let core: toml::Value = toml::from_str(&result.core).unwrap();
     assert_eq!(result.nodes, 2);
     assert_eq!(
-        proxy["proxy_groups"]["Asia"]["members"].as_array().unwrap(),
+        core["proxy_groups"]["Asia"]["members"].as_array().unwrap(),
         &[toml::Value::String("JP".into())]
     );
     assert_eq!(
-        proxy["proxy_groups"]["All"]["members"]
+        core["proxy_groups"]["All"]["members"]
             .as_array()
             .unwrap()
             .len(),
@@ -120,14 +120,14 @@ fn refresh_replaces_owned_nodes_preserves_local_settings_and_manual_selection() 
         import_groups: true,
         ..Default::default()
     };
-    let current = format!("{}\n[tun]\nname='keep'\n", initial.proxy);
+    let current = format!("{}\n[tun]\nname='keep'\n", initial.core);
     let remote = convert_clash(&source("new"), &Options::default(), "test").unwrap();
-    let merged = merge(&current, &remote.proxy, &mut ownership).unwrap();
+    let merged = merge(&current, &remote.core, &mut ownership).unwrap();
     let table: toml::Value = toml::from_str(&merged).unwrap();
     assert_eq!(table["outbounds"][0]["tag"].as_str(), Some("new"));
     assert_eq!(table["tun"]["name"].as_str(), Some("keep"));
     assert_eq!(ownership.managed_nodes, ["new"]);
-    let merged = merge(&merged, &initial.proxy, &mut ownership).unwrap();
+    let merged = merge(&merged, &initial.core, &mut ownership).unwrap();
     assert!(!merged.contains("tag = \"new\""));
     let mut local: toml::Table = toml::from_str(&merged).unwrap();
     local["proxy_groups"]["PROXY"]
@@ -140,7 +140,7 @@ fn refresh_replaces_owned_nodes_preserves_local_settings_and_manual_selection() 
         .insert("disconnect_on_auto".into(), true.into());
     let updated = merge(
         &toml::to_string(&local).unwrap(),
-        &initial.proxy,
+        &initial.core,
         &mut ownership,
     )
     .unwrap();
@@ -157,8 +157,8 @@ fn refresh_replaces_owned_nodes_preserves_local_settings_and_manual_selection() 
 #[test]
 fn rejects_empty_conflicting_or_invalid_updates() {
     let config = convert_clash(&source("local"), &Options::default(), "test").unwrap();
-    assert!(merge(&config.proxy, &config.proxy, &mut Subscription::default()).is_err());
-    assert!(merge(&config.proxy, "outbounds=[]", &mut Subscription::default()).is_err());
+    assert!(merge(&config.core, &config.core, &mut Subscription::default()).is_err());
+    assert!(merge(&config.core, "outbounds=[]", &mut Subscription::default()).is_err());
     for url in [
         "file:///etc/passwd",
         "https://user:pass@example.com/a",
@@ -182,7 +182,7 @@ fn local_groups_override_remote_groups() {
         managed_nodes: vec!["old".into()],
         ..Default::default()
     };
-    let result = merge(&initial.proxy, &remote.proxy, &mut ownership).unwrap();
+    let result = merge(&initial.core, &remote.core, &mut ownership).unwrap();
     let table: toml::Value = toml::from_str(&result).unwrap();
     assert_eq!(
         table["proxy_groups"]["PROXY"]["include_all"].as_bool(),
@@ -195,20 +195,20 @@ fn local_groups_override_remote_groups() {
 fn node_import_ignores_remote_dns_rules_groups_and_listeners_by_default() {
     let input = "proxies: [{name: only, type: socks5, server: localhost, port: 1234}]\nproxy-groups: invalid\nrules: invalid\nrule-providers: invalid\nsocks-port: invalid\ntun: {enable: true}\ndns: invalid";
     let converted = convert_nodes(input, &Options::default(), "test", false).unwrap();
-    let proxy: toml::Value = toml::from_str(&converted.proxy).unwrap();
+    let core: toml::Value = toml::from_str(&converted.core).unwrap();
     assert_eq!(converted.nodes, 1);
-    assert_eq!(proxy["socks5_listen"].as_str(), Some("127.0.0.1:1080"));
+    assert_eq!(core["socks5_listen"].as_str(), Some("127.0.0.1:1080"));
     // PROXY plus the built-in DIRECT and REJECT groups.
-    assert_eq!(proxy["proxy_groups"].as_table().unwrap().len(), 3);
+    assert_eq!(core["proxy_groups"].as_table().unwrap().len(), 3);
     assert_eq!(
-        proxy["proxy_groups"]["DIRECT"]["members"]
+        core["proxy_groups"]["DIRECT"]["members"]
             .as_array()
             .unwrap()[0]
             .as_str(),
         Some("DIRECT")
     );
-    assert!(proxy.get("tun").is_none());
-    assert!(proxy.get("dns").is_none());
+    assert!(core.get("tun").is_none());
+    assert!(core.get("dns").is_none());
     assert_eq!(converted.rule_count, 0);
     assert!(convert_nodes(input, &Options::default(), "test", true).is_err());
     let mut owned = Subscription {
@@ -216,7 +216,7 @@ fn node_import_ignores_remote_dns_rules_groups_and_listeners_by_default() {
         managed_groups: vec!["PROXY".into()],
         ..Default::default()
     };
-    let mut current: toml::Table = toml::from_str(&converted.proxy).unwrap();
+    let mut current: toml::Table = toml::from_str(&converted.core).unwrap();
     current["proxy_groups"]["PROXY"]
         .as_table_mut()
         .unwrap()
@@ -224,7 +224,7 @@ fn node_import_ignores_remote_dns_rules_groups_and_listeners_by_default() {
     let incoming = convert_clash(&source("new"), &Options::default(), "test").unwrap();
     let merged = merge(
         &toml::to_string(&current).unwrap(),
-        &incoming.proxy,
+        &incoming.core,
         &mut owned,
     )
     .unwrap();

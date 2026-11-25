@@ -30,7 +30,7 @@ impl Ui {
     }
     fn mode(&self) -> PaletteMode {
         if self.palette.as_ref().is_some_and(|p| p.profiles) {
-            PaletteMode::Profiles(Kind::Proxy)
+            PaletteMode::Profiles(Kind::Core)
         } else {
             PaletteMode::Commands
         }
@@ -52,10 +52,10 @@ impl Ui {
 fn profile_ui() -> Ui {
     let mut ui = Ui::new(Session::default());
     for (name, kind) in [
-        ("proxy-a", Kind::Proxy),
-        ("proxy-b", Kind::Proxy),
-        ("rules-a", Kind::Rule),
-        ("rules-b", Kind::Rule),
+        ("proxy-a", Kind::Core),
+        ("proxy-b", Kind::Core),
+        ("server-a", Kind::Server),
+        ("server-b", Kind::Server),
     ] {
         ui.rows.push(Row {
             instance: Instance {
@@ -168,9 +168,8 @@ fn palette_searches_dynamic_labels_in_both_languages() {
 fn force_start_palette_targets_the_selected_core_or_active_profile() {
     let mut ui = profile_ui();
     for (page, kind, expected) in [
-        (PROFILES, Kind::Rule, "rules-a"),
-        (PROFILES, Kind::Proxy, "proxy-a"),
-        (OVERVIEW, Kind::Proxy, "proxy-b"),
+        (PROFILES, Kind::Core, "proxy-a"),
+        (OVERVIEW, Kind::Core, "proxy-b"),
     ] {
         ui.page = page;
         ui.kind = kind;
@@ -186,6 +185,13 @@ fn force_start_palette_targets_the_selected_core_or_active_profile() {
         assert!(!ui.overlays.confirmation_accept);
         ui.cancel_prompt();
     }
+    ui.page = PROFILES;
+    ui.kind = Kind::Server;
+    assert!(!ui
+        .palette_entries()
+        .iter()
+        .any(|entry| matches!(entry.run, Intent::ForceStart)));
+    ui.kind = Kind::Core;
     ui.rows.iter_mut().for_each(|row| row.pid = Some(42));
     assert!(!ui
         .palette_entries()

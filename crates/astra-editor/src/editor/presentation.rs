@@ -96,11 +96,9 @@ impl Editor {
                     }
                     FlatRow::Collection { path, label } => {
                         item.title = label.clone();
-                        if path.len() == 1
-                            && matches!(
-                                last_key(path),
-                                Some("rules" | "proxy_groups" | "rule_sets")
-                            )
+                        if path == &[Part::Key("proxy_groups".into())]
+                            || path == &[Part::Key("routing".into()), Part::Key("rules".into())]
+                            || path == &[Part::Key("routing".into()), Part::Key("rule_sets".into())]
                         {
                             item.expanded = Some(
                                 self.form
@@ -247,8 +245,11 @@ mod tests {
     use super::*;
     #[test]
     fn invalid_source_survives_serialization_and_prevents_save_until_corrected() {
-        let mut editor = Editor::new("rule".into(), "default_action = 'direct'\n".into());
-        editor.set_source_buffer("default_action = [".into());
+        let mut editor = Editor::new(
+            "core".into(),
+            "[routing]\ndefault_action = 'direct'\n".into(),
+        );
+        editor.set_source_buffer("[routing]\ndefault_action = [".into());
         assert!(editor.commit_source().is_err());
         assert!(!editor.can_close());
         assert!(editor.prepare_save().is_err());
@@ -256,9 +257,9 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&editor).unwrap()).unwrap();
         assert_eq!(
             restored.source_buffer.as_deref(),
-            Some("default_action = [")
+            Some("[routing]\ndefault_action = [")
         );
-        restored.set_source_buffer("default_action = 'block'\n".into());
+        restored.set_source_buffer("[routing]\ndefault_action = 'block'\n".into());
         restored.commit_source().unwrap();
         assert!(restored.source_buffer.is_none());
         assert!(restored.text().contains("block"));
@@ -276,8 +277,8 @@ mod tests {
     }
     #[test]
     fn native_field_edit_validates_the_supplied_path_and_retains_invalid_input() {
-        let mut editor = Editor::new("proxy".into(), "standalone=true\n[tun]\nmtu=1500\n".into())
-            .with_kind(CoreKind::Proxy);
+        let mut editor = Editor::new("core".into(), "standalone=true\n[tun]\nmtu=1500\n".into())
+            .with_kind(CoreKind::Core);
         let path = vec![Part::Key("tun".into())];
         assert!(editor
             .set_field(path.clone(), "mtu".into(), "invalid".into())
@@ -301,7 +302,7 @@ mod tests {
     #[test]
     fn semantic_drag_preserves_fold_identity_and_is_undoable() {
         let source = "standalone=true\n[[outbounds]]\ntag='first'\nkind='socks5'\nserver='127.0.0.1:1080'\n[[outbounds]]\ntag='second'\nkind='http'\nserver='127.0.0.1:8080'\n[[outbounds]]\ntag='third'\nkind='http'\nserver='127.0.0.1:8081'\n";
-        let mut editor = Editor::new("proxy".into(), source.into()).with_kind(CoreKind::Proxy);
+        let mut editor = Editor::new("core".into(), source.into()).with_kind(CoreKind::Core);
         editor.form.expanded_nodes.push(2);
         let rows = editor.visible_rows(&editor.document().unwrap());
         let from = rows

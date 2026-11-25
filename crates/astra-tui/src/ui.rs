@@ -129,19 +129,6 @@ impl std::ops::DerefMut for Ui {
 }
 
 impl Ui {
-    fn key_binding_picker(&mut self, key: event::KeyEvent) -> Input {
-        use astra_client::intents::BindingAction;
-        let action = match key.code {
-            KeyCode::Esc => BindingAction::Cancel,
-            KeyCode::Up | KeyCode::Char('k') => BindingAction::Previous,
-            KeyCode::Down | KeyCode::Char('j') => BindingAction::Next,
-            KeyCode::Char(' ') => BindingAction::Toggle,
-            KeyCode::Enter => BindingAction::Confirm,
-            _ => return Input::Idle,
-        };
-        self.client.binding_action(action)
-    }
-
     fn sync_overlays(&mut self) {
         if self.client.overlays.scroll_reset_epoch != self.synced_scroll_reset_epoch {
             self.scroll = 0;
@@ -256,7 +243,6 @@ impl Ui {
         }
         if self.recovery.is_some()
             || self.menu.is_some()
-            || self.overlays.binding_picker.is_some()
             || self.overlays.diagnostics.is_some()
             || self.overlays.explanation.is_some()
             || self.prompt.as_ref().is_some_and(Prompt::confirmation)
@@ -342,7 +328,6 @@ impl Ui {
             && self.recovery.is_none()
             && self.prompt.is_none()
             && self.menu.is_none()
-            && self.overlays.binding_picker.is_none()
         {
             if let Some(tools) = self
                 .overlays
@@ -551,9 +536,6 @@ impl Ui {
             }
             return Input::Idle;
         }
-        if self.overlays.binding_picker.is_some() {
-            return self.key_binding_picker(key);
-        }
         if self.menu.is_some() {
             return self.key_operations_menu(key);
         }
@@ -567,7 +549,7 @@ impl Ui {
             return self.key_text_prompt(key);
         } else if key.code == KeyCode::Char('t')
             && key.modifiers.contains(KeyModifiers::CONTROL)
-            && self.kind == Kind::Rule
+            && self.kind == Kind::Core
             && self.editor.as_ref().is_some_and(Editor::browsing)
         {
             let name = self.editor.as_ref().unwrap().name.clone();
@@ -744,9 +726,8 @@ impl Ui {
                 let kind = next_kind(self.kind);
                 self.client.switch_core(kind);
             }
-            KeyCode::Left | KeyCode::Char('h') => self.switch_core(Kind::Proxy),
-            KeyCode::Right | KeyCode::Char('l') => self.switch_core(Kind::Rule),
-            KeyCode::Char('3') => self.switch_core(Kind::Server),
+            KeyCode::Left | KeyCode::Char('h') => self.switch_core(Kind::Core),
+            KeyCode::Right | KeyCode::Char('l') => self.switch_core(Kind::Server),
             KeyCode::Up | KeyCode::Char('k') => {
                 self.selections[index] = self.selections[index].saturating_sub(1)
             }
@@ -805,7 +786,6 @@ impl Ui {
                             .client
                             .profile_action(astra_client::intents::ProfileAction::Inspect)
                     }
-                    'b' => Operation::Bind,
                     'd' => Operation::Remove,
                     'y' => Operation::Copy,
                     'E' => Operation::ExportConfig,
@@ -900,27 +880,19 @@ impl Ui {
                 );
             }
             lines.extend(details.listeners.iter().cloned());
-            if !details.bindings.is_empty() {
-                lines.push(format!(
-                    "{}: {}",
-                    t("Startup bindings"),
-                    details.bindings.join(", ")
-                ));
-            }
             lines.push(format!(
                 "{}: {}",
                 t("Log level"),
                 details.log_level.as_str().to_uppercase()
             ));
-            lines.push(if row.instance.kind == Kind::Rule {
-                tr!("{} rules", details.rules)
-            } else {
-                tr!(
-                    "{} outbounds: {}",
-                    details.outbound_count,
-                    details.outbounds.join(", ")
-                )
-            });
+            lines.push(tr!(
+                "{} outbounds: {}",
+                details.outbound_count,
+                details.outbounds.join(", ")
+            ));
+            if row.instance.kind == Kind::Core && !details.modes.iter().any(|m| m == "Standalone") {
+                lines.push(tr!("{} rules", details.rules));
+            }
         }
         text.extend(lines.into_iter().map(Line::from));
         text
@@ -1113,12 +1085,8 @@ impl Ui {
     }
 
     fn render_selection_menu(&self, f: &mut Frame<'_>) {
-        if self.menu.is_some() || self.overlays.binding_picker.is_some() {
-            let height = if let Some(picker) = &self.overlays.binding_picker {
-                picker.choices.len() + 2
-            } else {
-                self.operations().len() + 2
-            };
+        if self.menu.is_some() {
+            let height = self.operations().len() + 2;
             let area = f.area();
             let width = area.width.saturating_sub(4).min(64);
             let height = (height as u16).min(18).min(area.height.saturating_sub(2));
@@ -1130,49 +1098,20 @@ impl Ui {
             );
             f.render_widget(Clear, popup);
             self.hits.borrow_mut().clear();
-            let (items, selected, title, help): (Vec<ListItem>, usize, String, &str) =
-                if let Some(picker) = &self.overlays.binding_picker {
-                    (
-                        picker
-                            .choices
-                            .iter()
-                            .map(|(name, kind)| {
-                                ListItem::new(format!(
-                                    "[{}] {}  ·  {}",
-                                    if picker.targets.contains(name) {
-                                        "✓"
-                                    } else {
-                                        " "
-                                    },
-                                    name,
-                                    t(if *kind == Kind::Proxy {
-                                        "Proxy"
-                                    } else {
-                                        "Rules"
-                                    })
-                                ))
-                            })
-                            .collect(),
-                        picker.selected,
-                        tr!("Startup bindings · {}", picker.name),
-                        t("Space select · Enter save · Esc cancel"),
-                    )
-                } else {
-                    (
-                        self.operations()
-                            .iter()
-                            .map(|operation| ListItem::new(operation.label()))
-                            .collect(),
-                        self.menu.unwrap_or(0),
-                        tr!(
-                            "Actions · {}",
-                            self.selected()
-                                .map(|row| row.instance.name.as_str())
-                                .unwrap_or_default()
-                        ),
-                        t("↑↓ select · Enter apply · Esc back"),
-                    )
-                };
+            let (items, selected, title, help): (Vec<ListItem>, usize, String, &str) = (
+                self.operations()
+                    .iter()
+                    .map(|operation| ListItem::new(operation.label()))
+                    .collect(),
+                self.menu.unwrap_or(0),
+                tr!(
+                    "Actions · {}",
+                    self.selected()
+                        .map(|row| row.instance.name.as_str())
+                        .unwrap_or_default()
+                ),
+                t("↑↓ select · Enter apply · Esc back"),
+            );
             let mut state = ListState::default().with_selected(Some(selected));
             f.render_stateful_widget(
                 List::new(items)

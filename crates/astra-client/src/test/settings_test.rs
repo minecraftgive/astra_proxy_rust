@@ -14,7 +14,7 @@ fn every_field_round_trips_each_choice() {
 #[test]
 fn information_tokens_preserve_frontend_identity_and_strip_control_characters() {
     crate::i18n::with_language(crate::i18n::Language::English, || {
-        let mut client = Client::new(crate::protocol::Kind::Proxy);
+        let mut client = Client::new(crate::protocol::Kind::Core);
         client.program_info.local_error = Some("unavailable\u{1b}\npath".into());
         let mut build = astra_platform::build_info!();
         build.name = "test-desktop".into();
@@ -50,7 +50,7 @@ fn compiled_time_shows_utc_and_bracketed_local_time() {
 
 fn settings_ui() -> (Client, crate::import::tests::Fixture) {
     let dir = crate::import::tests::Fixture::new();
-    let mut client = Client::new(crate::protocol::Kind::Proxy);
+    let mut client = Client::new(crate::protocol::Kind::Core);
     client.load_preferences(dir.0.join(FILE));
     client.navigate(crate::navigation::SETTINGS);
     (client, dir)

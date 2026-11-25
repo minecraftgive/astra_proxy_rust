@@ -86,7 +86,7 @@ impl AgentService {
                         "Save or reload the changed configuration for {} before maintenance",
                         instance.name
                     );
-                    let runtime = if instance.kind == InstanceKind::Proxy {
+                    let runtime = if instance.kind == InstanceKind::Core {
                         let snapshot = self
                             .supervisor()?
                             .runtime_command(
@@ -299,10 +299,7 @@ impl AgentService {
                 let native = record
                     .instances
                     .iter()
-                    .filter(|i| {
-                        i.kind != InstanceKind::Server
-                            && (!dependencies_only || i.kind == InstanceKind::Rule)
-                    })
+                    .filter(|i| !dependencies_only && i.kind != InstanceKind::Server)
                     .map(|i| i.name.clone())
                     .collect();
                 let result = self

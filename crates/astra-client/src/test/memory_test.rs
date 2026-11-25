@@ -28,17 +28,17 @@ fn part(module: Module, name: &str, bytes: Option<u64>) -> Part {
 #[test]
 fn targets_cover_running_cores_by_module() {
     let rows = [
-        row("rules", Kind::Rule, Some(30)),
-        row("b-proxy", Kind::Proxy, Some(20)),
-        row("stopped", Kind::Proxy, None),
-        row("a-proxy", Kind::Proxy, Some(10)),
+        row("server", Kind::Server, Some(30)),
+        row("b-core", Kind::Core, Some(20)),
+        row("stopped", Kind::Core, None),
+        row("a-core", Kind::Core, Some(10)),
     ];
     assert_eq!(
         targets(&rows),
         vec![
-            (Module::Proxy, "a-proxy".into(), 10),
-            (Module::Proxy, "b-proxy".into(), 20),
-            (Module::Rule, "rules".into(), 30),
+            (Module::Core, "a-core".into(), 10),
+            (Module::Core, "b-core".into(), 20),
+            (Module::Server, "server".into(), 30),
         ]
     );
 }
@@ -48,20 +48,19 @@ fn composition_sums_modules_and_shares_of_readable_total() {
     let composition = Composition {
         parts: vec![
             part(Module::Interface, "astra-tui", Some(100)),
-            part(Module::Proxy, "a", Some(200)),
-            part(Module::Proxy, "b", Some(100)),
-            part(Module::Proxy, "c", None),
-            part(Module::Rule, "rules", Some(600)),
+            part(Module::Core, "a", Some(200)),
+            part(Module::Core, "b", Some(100)),
+            part(Module::Core, "c", None),
+            part(Module::Server, "server", Some(600)),
         ],
     };
     assert_eq!(composition.total(), 1000);
-    assert_eq!(composition.module_bytes(Module::Proxy), Some(300));
-    assert_eq!(composition.module_bytes(Module::Server), None);
+    assert_eq!(composition.module_bytes(Module::Core), Some(300));
+    assert_eq!(composition.module_bytes(Module::Server), Some(600));
     let summaries = composition.summaries();
-    // Server only appears when such a core runs.
     assert_eq!(
         summaries.iter().map(|s| s.module).collect::<Vec<_>>(),
-        vec![Module::Interface, Module::Proxy, Module::Rule]
+        vec![Module::Interface, Module::Core, Module::Server]
     );
     assert_eq!(summaries[1].parts.len(), 3);
     assert!((summaries[1].share - 0.3).abs() < 1e-9);
@@ -74,10 +73,11 @@ fn absent_cores_stay_listed_without_a_share() {
         parts: vec![part(Module::Interface, "astra-tui", Some(64))],
     };
     let summaries = composition.summaries();
-    assert_eq!(summaries.len(), 3);
-    assert_eq!(summaries[2].module, Module::Rule);
-    assert_eq!(summaries[2].bytes, None);
-    assert_eq!(summaries[2].share, 0.0);
+    // Server only appears when such a core runs.
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[1].module, Module::Core);
+    assert_eq!(summaries[1].bytes, None);
+    assert_eq!(summaries[1].share, 0.0);
     assert_eq!(Composition::default().share(10), 0.0);
 }
 
@@ -102,7 +102,7 @@ fn sampling_runs_only_while_a_watcher_is_visible() {
 async fn hidden_view_never_starts_a_round() {
     let mut view = View::new(Default::default());
     view.watch(1, false);
-    let rows = [row("p", Kind::Proxy, Some(1))];
+    let rows = [row("p", Kind::Core, Some(1))];
     assert!(!view.poll_ready(Path::new(""), &rows));
     assert!(view.pending.is_none());
     view.watch(1, true);
@@ -131,7 +131,7 @@ async fn a_round_records_this_process_and_history() {
     assert!(latest.parts[0].bytes.unwrap_or(0) > 0);
     assert_eq!(view.history.len(), 1);
     assert!(view.series(Module::Interface)[0].is_some());
-    assert_eq!(view.series(Module::Proxy), vec![None]);
+    assert_eq!(view.series(Module::Core), vec![None]);
     view.clear();
     assert!(view.latest.is_none() && view.history.is_empty());
 }
@@ -140,7 +140,7 @@ async fn a_round_records_this_process_and_history() {
 fn history_is_bounded() {
     let mut view = View::new(Default::default());
     for _ in 0..LIMIT + 5 {
-        view.accept(vec![part(Module::Rule, "rules", Some(1))]);
+        view.accept(vec![part(Module::Core, "core", Some(1))]);
     }
     assert_eq!(view.history.len(), LIMIT);
 }

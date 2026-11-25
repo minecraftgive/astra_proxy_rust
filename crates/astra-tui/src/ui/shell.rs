@@ -51,7 +51,7 @@ impl Default for Palette {
             cursor: 0,
             selected: 0,
             profiles: false,
-            profile_kind: Kind::Proxy,
+            profile_kind: Kind::Core,
             focus: PaletteFocus::Search,
             viewport_height: std::cell::Cell::new(1),
         }
@@ -172,7 +172,6 @@ impl Ui {
             && self.prompt.is_none()
             && self.recovery.is_none()
             && self.menu.is_none()
-            && self.overlays.binding_picker.is_none()
             && self.overlays.diagnostics.is_none()
             && self.overlays.explanation.is_none()
             && self.help_scroll.is_none()
@@ -237,23 +236,21 @@ impl Ui {
             }
             (OVERVIEW | PROXIES, KeyCode::Char('N')) => self.active_operation(Operation::NetTools),
             (OVERVIEW, KeyCode::Char('L')) => {
-                match self.active_proxy().map(|r| r.instance.name.clone()) {
+                match self.active_core().map(|r| r.instance.name.clone()) {
                     Some(name) => self.open_logs(name),
                     None => Input::Idle,
                 }
             }
-            (RULES, KeyCode::Char('t') | KeyCode::Enter) => self.rule_operation(Operation::Explain),
-            (RULES, KeyCode::Char('e')) => self.rule_operation(Operation::Edit),
-            (LOGS, KeyCode::Enter | KeyCode::Char('[' | ']')) => {
-                match self.log_source(key.code != KeyCode::Char(']')) {
-                    Some(name) => self.open_logs(name),
-                    None => Input::Idle,
-                }
-            }
+            (RULES, KeyCode::Char('t') | KeyCode::Enter) => self.explain_active_route(),
+            (RULES, KeyCode::Char('e')) => self.edit_rules(),
+            (LOGS, KeyCode::Enter | KeyCode::Char('[')) => match self.log_source() {
+                Some(name) => self.open_logs(name),
+                None => Input::Idle,
+            },
             _ => return None,
         })
     }
-    /// `[` / `]` and page numbers while a log is open on the Logs page.
+    /// `[` and page numbers while a log is open on the Logs page.
     pub(super) fn viewer_page_key(&mut self, key: event::KeyEvent) -> Option<Input> {
         if self.page == LOGS
             && key.code == KeyCode::Char('f')
@@ -272,8 +269,8 @@ impl Ui {
             return None;
         }
         match key.code {
-            KeyCode::Char('[' | ']') => {
-                let name = self.log_source(key.code == KeyCode::Char('['))?;
+            KeyCode::Char('[') => {
+                let name = self.log_source()?;
                 Some(self.open_logs(name))
             }
             KeyCode::Char(c @ '1'..='8') => Some(self.navigate(page_at(c as usize - '1' as usize))),
@@ -309,11 +306,11 @@ impl Ui {
         if palette.profiles && palette.focus == PaletteFocus::Type {
             match key.code {
                 KeyCode::Left | KeyCode::Up => {
-                    palette.profile_kind = Kind::Proxy;
+                    palette.profile_kind = Kind::Core;
                     palette.selected = 0;
                 }
                 KeyCode::Right | KeyCode::Down => {
-                    palette.profile_kind = next_kind(palette.profile_kind);
+                    palette.profile_kind = Kind::Server;
                     palette.selected = 0;
                 }
                 KeyCode::Enter => palette.focus = PaletteFocus::List,
@@ -426,7 +423,7 @@ impl Ui {
         let dark = Style::default().fg(Color::DarkGray);
         let sep = || Span::styled(" │ ", dark);
         let brand = vec![Span::styled(" Astra", bold.fg(BLUE)), sep()];
-        let Some(row) = self.active_proxy() else {
+        let Some(row) = self.active_core() else {
             let mut spans = brand;
             spans.push(Span::styled(
                 t("No profile yet · 7 then n to create one"),
@@ -685,7 +682,7 @@ impl Ui {
         } else if self.editor.is_some() {
             "Enter edit · Space toggle · Ctrl-S save · Ctrl-Z/Y undo/redo · Esc retain draft"
         } else if self.viewer.is_some() {
-            "m memory limit · End bottom · [ ] source · / search · f filter · v level · Space pause · Esc close · ? all keys"
+            "m memory limit · End bottom · / search · f filter · v level · Space pause · Esc close · ? all keys"
         } else if self.runtime_picker.is_some() {
             "↑↓ member · Enter select · / find · t test · Esc groups"
         } else {
@@ -695,7 +692,7 @@ impl Ui {
                 CONNECTIONS => "↑↓ select · / filter · x close · X close all · Esc clear filter",
                 DNS => "↑↓ select · Enter details · / filter · Space pause · Esc back",
                 RULES => "t test a route · / search rules · e edit rules",
-                LOGS => "Enter open · [ proxy log · ] rule core log · F7 TUI log",
+                LOGS => "Enter open · [ core log · F7 TUI log",
                 SETTINGS => "↑↓ select · ←→ change · PgUp/PgDn scroll · Home top · r refresh",
                 _ => "↑↓ browse · Ctrl-P activate profile · Enter actions · e edit · Insert new · Delete remove",
             }
@@ -824,37 +821,37 @@ impl Ui {
                     Span::styled(
                         format!(
                             "{}{}{}",
-                            if palette.profile_kind == Kind::Proxy {
+                            if palette.profile_kind == Kind::Core {
                                 "["
                             } else {
                                 " "
                             },
-                            t("Proxy"),
-                            if palette.profile_kind == Kind::Proxy {
+                            t("Core"),
+                            if palette.profile_kind == Kind::Core {
                                 "]"
                             } else {
                                 " "
                             }
                         ),
-                        type_style(Kind::Proxy),
+                        type_style(Kind::Core),
                     ),
                     Span::raw("  "),
                     Span::styled(
                         format!(
                             "{}{}{}",
-                            if palette.profile_kind == Kind::Rule {
+                            if palette.profile_kind == Kind::Server {
                                 "["
                             } else {
                                 " "
                             },
-                            t("Rules"),
-                            if palette.profile_kind == Kind::Rule {
+                            t("Server"),
+                            if palette.profile_kind == Kind::Server {
                                 "]"
                             } else {
                                 " "
                             }
                         ),
-                        type_style(Kind::Rule),
+                        type_style(Kind::Server),
                     ),
                 ])),
                 rows[1],
@@ -895,12 +892,7 @@ impl Ui {
     }
     /// Tab-like title: the shown list is highlighted, the other one muted.
     pub(super) fn profiles_title(&self) -> Line<'static> {
-        let proxies = self.proxies_count();
-        let rules = self
-            .rows
-            .iter()
-            .filter(|r| r.instance.kind == Kind::Rule)
-            .count();
+        let cores = self.cores_count();
         let servers = self
             .rows
             .iter()
@@ -918,9 +910,7 @@ impl Ui {
         };
         Line::from(vec![
             Span::raw(" "),
-            tab(tr!("Profiles {}", proxies), self.kind == Kind::Proxy),
-            Span::raw(" "),
-            tab(tr!("Rule cores {}", rules), self.kind == Kind::Rule),
+            tab(tr!("Profiles {}", cores), self.kind == Kind::Core),
             Span::raw(" "),
             tab(format!("Servers {servers}"), self.kind == Kind::Server),
             Span::styled(

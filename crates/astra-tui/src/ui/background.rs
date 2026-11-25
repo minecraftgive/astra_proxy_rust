@@ -72,7 +72,7 @@ impl Jobs {
             view_context: (
                 ui.page,
                 ui.kind,
-                ui.active_proxy().map(|row| row.instance.name.clone()),
+                ui.active_core().map(|row| row.instance.name.clone()),
             ),
             overlay_epoch: ui.overlays.overlay_epoch,
         };
@@ -148,7 +148,7 @@ impl Jobs {
                     let context = (
                         ui.page,
                         ui.kind,
-                        ui.active_proxy().map(|row| row.instance.name.clone()),
+                        ui.active_core().map(|row| row.instance.name.clone()),
                     );
                     let origin = astra_client::jobs::Origin {
                         selected: job.selected,
@@ -364,10 +364,7 @@ impl Ui {
         } else if area.height > 0 {
             let status =
                 ratatui::layout::Rect::new(area.x, area.y + area.height - 1, area.width, 1);
-            if self.menu.is_none()
-                && self.overlays.binding_picker.is_none()
-                && self.prompt.is_none()
-            {
+            if self.menu.is_none() && self.prompt.is_none() {
                 self.hit(status, dashboard::Target::TaskDetails);
             }
             f.render_widget(Paragraph::new(self.status_line(status.width)), status);

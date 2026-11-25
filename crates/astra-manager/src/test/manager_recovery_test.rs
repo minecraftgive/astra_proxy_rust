@@ -21,7 +21,7 @@ async fn force_session_replacement_retains_records_until_endpoint_is_available()
     manager
         .insert_test_instance(SupervisedInstance {
             name: "proxy".into(),
-            kind: CoreKind::Proxy,
+            kind: CoreKind::Core,
             config: root.path().join("proxy.toml"),
         })
         .await
@@ -66,54 +66,21 @@ async fn force_start_keeps_blocked_session_when_configuration_cannot_be_read() {
     let mut manager = replacement_manager(root.path()).await;
     manager
         .insert_test_instance(SupervisedInstance {
-            name: "rules".into(),
-            kind: CoreKind::Rule,
+            name: "core".into(),
+            kind: CoreKind::Core,
             config: root.path().join("missing.toml"),
         })
         .await
         .unwrap();
-    let record = manager.process_record("rules");
+    let record = manager.process_record("core");
     fs::write(&record, b"invalid previous session").unwrap();
     manager.recover_processes().await.unwrap();
     assert!(manager
-        .execute(SupervisorCommand::ForceStart("rules".into()))
+        .execute(SupervisorCommand::ForceStart("core".into()))
         .await
         .is_err());
-    assert!(manager.blocked.contains_key("rules"));
+    assert!(manager.blocked.contains_key("core"));
     assert_eq!(fs::read(record).unwrap(), b"invalid previous session");
-}
-
-#[tokio::test]
-async fn force_start_plan_includes_blocked_dependencies_without_forgetting_them() {
-    let root = tempfile::tempdir().unwrap();
-    let mut manager = replacement_manager(root.path()).await;
-    for (name, kind) in [("proxy", CoreKind::Proxy), ("rules", CoreKind::Rule)] {
-        manager
-            .insert_test_instance(SupervisedInstance {
-                name: name.into(),
-                kind,
-                config: root.path().join(format!("{name}.toml")),
-            })
-            .await
-            .unwrap();
-        manager.blocked.insert(name.into(), "unverified".into());
-    }
-    manager
-        .registry
-        .start_bindings
-        .insert("proxy".into(), vec!["rules".into()]);
-    assert!(manager.start_plan("proxy").is_err());
-    assert_eq!(
-        manager.start_plan_with("proxy", true).unwrap(),
-        ["rules", "proxy"]
-    );
-    assert_eq!(manager.blocked.len(), 2);
-    manager
-        .registry
-        .start_bindings
-        .insert("rules".into(), vec!["proxy".into()]);
-    assert!(manager.start_plan_with("proxy", true).is_err());
-    assert!(manager.start_plan_with("missing", true).is_err());
 }
 
 #[tokio::test]
@@ -155,7 +122,7 @@ async fn restart_adopts_verified_boot_and_rejects_changed_boot_without_killing_i
     manager
         .insert_test_instance(SupervisedInstance {
             name: "proxy".into(),
-            kind: CoreKind::Proxy,
+            kind: CoreKind::Core,
             config: config.clone(),
         })
         .await
@@ -208,7 +175,7 @@ async fn restart_adopts_verified_boot_and_rejects_changed_boot_without_killing_i
     restored
         .insert_test_instance(SupervisedInstance {
             name: "stalled".into(),
-            kind: CoreKind::Proxy,
+            kind: CoreKind::Core,
             config: record.config.clone(),
         })
         .await

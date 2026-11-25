@@ -87,7 +87,7 @@ impl Render for Editor {
         let mut saved = Editor::new(String::new(), self.original.clone());
         saved.kind = self.kind;
         let saved = saved.document().ok();
-        let expanded_groups = if self.is_proxy(doc) {
+        let expanded_groups = if self.is_core(doc) {
             expanded_proxy_groups(doc, &self.subscription_nodes).ok()
         } else {
             None

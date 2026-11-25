@@ -5,9 +5,9 @@ fn setup() -> Client {
     ui.rows = vec![
         Row {
             instance: Instance {
-                name: "rule".into(),
-                kind: Kind::Rule,
-                config: "rule.toml".into(),
+                name: "server".into(),
+                kind: Kind::Server,
+                config: "server.toml".into(),
             },
             pid: Some(1),
             state: "Running".into(),
@@ -17,7 +17,7 @@ fn setup() -> Client {
         Row {
             instance: Instance {
                 name: "edge".into(),
-                kind: Kind::Proxy,
+                kind: Kind::Core,
                 config: "edge.toml".into(),
             },
             pid: Some(2),
@@ -31,11 +31,11 @@ fn setup() -> Client {
 #[test]
 fn startup_selects_instance_after_state_arrives_and_does_not_act_on_a_replacement() {
     let mut ui = setup();
-    let launch = Launch::detached(View::Logs, Some("rule".into()), Kind::Proxy);
-    assert!(matches!(ui.apply_launch(&launch),Some(Action::Logs(name))if name=="rule"));
-    assert_eq!(ui.kind, Kind::Rule);
-    assert_eq!(ui.selected().unwrap().instance.name, "rule");
-    let missing = Launch::detached(View::Diagnostics, Some("removed".into()), Kind::Proxy);
+    let launch = Launch::detached(View::Logs, Some("server".into()), Kind::Core);
+    assert!(matches!(ui.apply_launch(&launch),Some(Action::Logs(name))if name=="server"));
+    assert_eq!(ui.kind, Kind::Server);
+    assert_eq!(ui.selected().unwrap().instance.name, "server");
+    let missing = Launch::detached(View::Diagnostics, Some("removed".into()), Kind::Core);
     assert!(ui.apply_launch(&missing).is_none());
     assert!(ui.message.contains("removed"));
 }
@@ -44,8 +44,7 @@ fn startup_selects_instance_after_state_arrives_and_does_not_act_on_a_replacemen
 fn navigation_retains_draft_and_does_not_push_history_when_returning() {
     let mut client = setup();
     client.editor = Some(
-        crate::editor::Editor::new("edge".into(), "standalone=true\n".into())
-            .with_kind(Kind::Proxy),
+        crate::editor::Editor::new("edge".into(), "standalone=true\n".into()).with_kind(Kind::Core),
     );
     client
         .editor

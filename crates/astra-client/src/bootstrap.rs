@@ -108,7 +108,7 @@ pub fn finish_launch(
         return;
     }
     if let (Some(view), None) = (launch.view, &launch.window_id) {
-        launch.window_id = windows::Launch::detached(view, None, protocol::Kind::Proxy).window_id;
+        launch.window_id = windows::Launch::detached(view, None, protocol::Kind::Core).window_id;
     }
     // The server's default page is still a primary launch. Only an explicitly
     // requested --view creates an independent window session above.
@@ -262,13 +262,12 @@ impl Options {
                     launch.kind = Some(
                         match args
                             .next()
-                            .context("--core requires proxy or rule")?
+                            .context("--core requires core or server")?
                             .as_str()
                         {
-                            "proxy" => protocol::Kind::Proxy,
-                            "rule" => protocol::Kind::Rule,
+                            "core" => protocol::Kind::Core,
                             "server" => protocol::Kind::Server,
-                            _ => anyhow::bail!("--core requires proxy, rule or server"),
+                            _ => anyhow::bail!("--core requires core or server"),
                         },
                     )
                 }

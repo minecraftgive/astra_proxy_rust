@@ -185,7 +185,7 @@ fn shortcut_captures_input_and_preserves_the_underlying_draft() {
     ui.rows.push(Row {
         instance: Instance {
             name: "proxy".into(),
-            kind: Kind::Proxy,
+            kind: Kind::Core,
             config: "proxy.toml".into(),
         },
         pid: Some(42),

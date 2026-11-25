@@ -140,15 +140,13 @@ pub enum Query {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum InstanceKind {
-    Proxy,
-    Rule,
+    Core,
     Server,
 }
 impl From<CoreKind> for InstanceKind {
     fn from(kind: CoreKind) -> Self {
         match kind {
-            CoreKind::Proxy => Self::Proxy,
-            CoreKind::Rule => Self::Rule,
+            CoreKind::Core => Self::Core,
             CoreKind::Server => Self::Server,
         }
     }
@@ -156,8 +154,7 @@ impl From<CoreKind> for InstanceKind {
 impl From<InstanceKind> for CoreKind {
     fn from(kind: InstanceKind) -> Self {
         match kind {
-            InstanceKind::Proxy => Self::Proxy,
-            InstanceKind::Rule => Self::Rule,
+            InstanceKind::Core => Self::Core,
             InstanceKind::Server => Self::Server,
         }
     }
@@ -230,10 +227,6 @@ pub enum Command {
     SetLogLevel {
         instance: String,
         level: LogLevel,
-    },
-    BindStart {
-        instance: String,
-        targets: Vec<String>,
     },
     CloneConfig {
         instance: String,
@@ -623,7 +616,6 @@ pub struct InstanceDetails {
     pub server_status: Option<ServerSnapshot>,
     pub modes: Vec<String>,
     pub listeners: Vec<String>,
-    pub bindings: Vec<String>,
     pub outbounds: Vec<String>,
     pub outbound_count: usize,
     pub rules: usize,

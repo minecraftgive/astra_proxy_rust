@@ -31,13 +31,13 @@ fn field(editor: &mut Editor, key: &str, text: &str) {
 fn rules() -> Editor {
     Editor::new(
         "rules".into(),
-        include_str!("../../../../configs/rule.toml").into(),
+        "socks5_listen = \"127.0.0.1:1080\"\n\n[[outbounds]]\nkind = \"socks5\"\ntag = \"edge\"\nserver = \"127.0.0.1:1081\"\n\n[routing]\ndefault_action = \"proxy:edge\"\ndirect_local = true\n\n[[routing.rules]]\nkind = \"domain_suffix\"\nvalue = \"example.com\"\naction = \"proxy:edge\"\n\n[[routing.rules]]\nkind = \"geoip\"\nvalue = \"CN\"\naction = \"direct\"\n".into(),
     )
 }
 fn native() -> Editor {
     Editor::new(
         "proxy".into(),
-        include_str!("../../../../configs/native.toml").into(),
+        "auto_start = false\nsocks5_listen = \"127.0.0.1:1080\"\nhttp_listen = \"127.0.0.1:8080\"\nconnect_timeout_secs = 15\nshutdown_timeout_secs = 2\n\n[routing]\ndefault_action = \"proxy:edge\"\nrules = []\n\n[[outbounds]]\nkind = \"native\"\ntag = \"edge\"\n[outbounds.config]\nprotocol = \"vless\"\nserver = \"your.server.example\"\nport = 443\nuuid = \"00000000-0000-0000-0000-000000000001\"\n[outbounds.config.tls]\nserver_name = \"your.server.example\"\nfingerprint = \"chrome\"\n[outbounds.config.transport]\nkind = \"xhttp\"\npath = \"/your-path\"\nmode = \"stream-one\"\n".into(),
     )
 }
 fn node_path() -> Path {
@@ -55,7 +55,7 @@ fn path(keys: &[&str]) -> Path {
 
 #[test]
 fn instance_auto_start_can_be_toggled_saved_and_reset_in_every_config_editor() {
-    for kind in [CoreKind::Proxy, CoreKind::Rule, CoreKind::Server] {
+    for kind in [CoreKind::Core, CoreKind::Server] {
         let legacy = astra_app::Document::template(kind).replace("auto_start = false\n", "");
         let source = format!("# Keep the instance comment\n{legacy}");
         let mut editor = Editor::new("instance".into(), source.clone()).with_kind(kind);
@@ -135,18 +135,21 @@ fn selected_node_export_uses_the_visible_node_row() {
 fn selected_rule_export_uses_the_visible_rule_row() {
     let mut editor = Editor::new(
         "rules".into(),
-        "socket='r'\ndefault_action='direct'\n[[rules]]\nkind='rule_set'\nvalue='ads'\naction='block'\n[[rules]]\nkind='domain_suffix'\nvalue='example.com'\naction='direct'\n[rule_sets.ads]\nbehavior='domain'\npayload=['+.ads.test']\n".into(),
+        "[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='rule_set'\nvalue='ads'\naction='block'\n[[routing.rules]]\nkind='domain_suffix'\nvalue='example.com'\naction='direct'\n[routing.rule_sets.ads]\nbehavior='domain'\npayload=['+.ads.test']\n".into(),
     );
     let doc = editor.document().unwrap();
     editor.form.expanded_collections.push("rules".into());
-    editor.form.expanded_rule_groups = collection(&doc, &[Part::Key("rules".into())])
-        .map(|rules| {
-            rule_groups(rules)
-                .into_iter()
-                .map(|group| group.0)
-                .collect()
-        })
-        .unwrap();
+    editor.form.expanded_rule_groups = collection(
+        &doc,
+        &[Part::Key("routing".into()), Part::Key("rules".into())],
+    )
+    .map(|rules| {
+        rule_groups(rules)
+            .into_iter()
+            .map(|group| group.0)
+            .collect()
+    })
+    .unwrap();
     let doc = editor.document().unwrap();
     editor.form.selected = editor
         .visible_rows(&doc)
@@ -191,7 +194,7 @@ fn selected_export_rejects_child_rows() {
 
     let mut rule_editor = Editor::new(
         "rules".into(),
-        "socket='r'\ndefault_action='direct'\n[[rules]]\nkind='domain_suffix'\nvalue='example.com'\naction='direct'\n".into(),
+        "[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='domain_suffix'\nvalue='example.com'\naction='direct'\n".into(),
     );
     rule_editor.form.expanded_collections.push("rules".into());
     let doc = rule_editor.document().unwrap();
@@ -299,7 +302,7 @@ fn subscription_nodes_are_read_only_source_scoped_and_hide_after_draft_url_chang
 #[test]
 fn subscription_list_creates_multiple_named_sources_and_keeps_ownership_internal() {
     let mut editor = Editor::new("proxy".into(), "socks5_listen='127.0.0.1:1080'\n".into())
-        .with_kind(CoreKind::Proxy);
+        .with_kind(CoreKind::Core);
     for name in ["primary", "backup"] {
         let doc = editor.document().unwrap();
         editor.form.selected = editor.visible_rows(&doc).iter().position(|row| matches!(row, FlatRow::AddHeader { path } if last_key(path) == Some("subscriptions"))).unwrap();
@@ -345,7 +348,7 @@ fn subscription_list_creates_multiple_named_sources_and_keeps_ownership_internal
 }
 #[test]
 fn node_references_filter_complete_select_cancel_and_follow_draft_tags() {
-    let mut e = Editor::new("proxy".into(), "standalone=true\nstandalone_outbound='edge-a'\n[[outbounds]]\nkind='socks5'\ntag='edge-a'\nserver='127.0.0.1:1'\n[[outbounds]]\nkind='socks5'\ntag='中文节点'\nserver='127.0.0.1:2'\n".into()).with_kind(CoreKind::Proxy);
+    let mut e = Editor::new("proxy".into(), "standalone=true\nstandalone_outbound='edge-a'\n[[outbounds]]\nkind='socks5'\ntag='edge-a'\nserver='127.0.0.1:1'\n[[outbounds]]\nkind='socks5'\ntag='中文节点'\nserver='127.0.0.1:2'\n".into()).with_kind(CoreKind::Core);
     open_field(&mut e, "standalone_outbound");
     e.paste("中文");
     press(&mut e, KeyCode::Tab);
@@ -375,30 +378,35 @@ fn node_references_filter_complete_select_cancel_and_follow_draft_tags() {
 }
 #[test]
 fn route_actions_accept_picked_or_short_tags_and_keep_explicit_manual_values() {
-    let mut e = Editor::new("rules".into(), "socket='r'\ndefault_action='direct'\n[[rules]]\nkind='domain_exact'\nvalue='a.test'\naction='direct'\n".into()).with_kind(CoreKind::Rule);
+    let mut e = Editor::new("rules".into(), "[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='domain_exact'\nvalue='a.test'\naction='direct'\n".into()).with_kind(CoreKind::Core);
     e.set_node_tags(vec!["edge".into(), "proxy:edge".into(), "other".into()]);
+    e.form.path = vec![Part::Key("routing".into())];
     open_field(&mut e, "default_action");
     e.paste("ed");
     press(&mut e, KeyCode::Down);
     press(&mut e, KeyCode::Enter);
     assert_eq!(
-        e.document().unwrap()["default_action"].as_str(),
+        e.document().unwrap()["routing"]["default_action"].as_str(),
         Some("proxy:edge")
     );
-    e.form.path = vec![Part::Key("rules".into()), Part::Index(0)];
+    e.form.path = vec![
+        Part::Key("routing".into()),
+        Part::Key("rules".into()),
+        Part::Index(0),
+    ];
     field(&mut e, "action", "other");
     assert_eq!(
-        e.document().unwrap()["rules"][0]["action"].as_str(),
+        e.document().unwrap()["routing"]["rules"][0]["action"].as_str(),
         Some("proxy:other")
     );
     field(&mut e, "action", "proxy:edge");
     assert_eq!(
-        e.document().unwrap()["rules"][0]["action"].as_str(),
+        e.document().unwrap()["routing"]["rules"][0]["action"].as_str(),
         Some("proxy:edge")
     );
     field(&mut e, "action", "proxy:external-unregistered");
     assert_eq!(
-        e.document().unwrap()["rules"][0]["action"].as_str(),
+        e.document().unwrap()["routing"]["rules"][0]["action"].as_str(),
         Some("proxy:external-unregistered")
     );
     let text = e.text();
@@ -519,7 +527,7 @@ fn new_proxy_group_opens_member_picker_and_is_available_as_default() {
 #[test]
 fn direct_and_reject_groups_are_built_in_editable_and_protected() {
     let mut e = Editor::new("p".into(), "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='a'\nserver='127.0.0.1:1081'".into())
-        .with_kind(CoreKind::Proxy);
+        .with_kind(CoreKind::Core);
     let doc = e.document().unwrap();
     assert_eq!(
         doc["proxy_groups"]["DIRECT"]["members"][0].as_str(),
@@ -570,7 +578,11 @@ fn direct_and_reject_groups_are_built_in_editable_and_protected() {
     // Rule actions keep direct / block rather than repeating proxy:DIRECT.
     let mut r = rules();
     r.set_node_tags(vec!["DIRECT".into(), "edge".into()]);
-    r.form.path = vec![Part::Key("rules".into()), Part::Index(0)];
+    r.form.path = vec![
+        Part::Key("routing".into()),
+        Part::Key("rules".into()),
+        Part::Index(0),
+    ];
     let values = r
         .reference_values(&r.document().unwrap(), "action")
         .unwrap();
@@ -578,29 +590,37 @@ fn direct_and_reject_groups_are_built_in_editable_and_protected() {
 }
 #[test]
 fn changing_rule_kind_uses_real_references_and_resets_incompatible_values() {
-    let mut e = Editor::new("rules".into(), "socket='r'\ndefault_action='direct'\n[[rules]]\nkind='domain_regex'\nvalue='^rx[0-9]+$'\naction='block'\n[rule_sets.ads]\npayload=[]\n".into());
-    e.form.path = vec![Part::Key("rules".into()), Part::Index(0)];
+    let mut e = Editor::new("rules".into(), "[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='domain_regex'\nvalue='^rx[0-9]+$'\naction='block'\n[routing.rule_sets.ads]\npayload=[]\n".into());
+    e.form.path = vec![
+        Part::Key("routing".into()),
+        Part::Key("rules".into()),
+        Part::Index(0),
+    ];
     field(&mut e, "kind", "domain_exact");
     assert_eq!(
-        e.document().unwrap()["rules"][0]["value"].as_str(),
+        e.document().unwrap()["routing"]["rules"][0]["value"].as_str(),
         Some("example.com")
     );
     field(&mut e, "kind", "domain_pattern");
     assert_eq!(
-        e.document().unwrap()["rules"][0]["value"].as_str(),
+        e.document().unwrap()["routing"]["rules"][0]["value"].as_str(),
         Some("*.example.com")
     );
     field(&mut e, "kind", "rule_set");
     assert_eq!(
-        e.document().unwrap()["rules"][0]["value"].as_str(),
+        e.document().unwrap()["routing"]["rules"][0]["value"].as_str(),
         Some("ads")
     );
     assert_eq!(
-        e.document().unwrap()["rules"][0]["action"].as_str(),
+        e.document().unwrap()["routing"]["rules"][0]["action"].as_str(),
         Some("block")
     );
-    let mut e = Editor::new("rules".into(), "socket='r'\ndefault_action='direct'\n[[rules]]\nkind='domain_exact'\nvalue='example.com'\naction='block'".into());
-    e.form.path = vec![Part::Key("rules".into()), Part::Index(0)];
+    let mut e = Editor::new("rules".into(), "[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='domain_exact'\nvalue='example.com'\naction='block'".into());
+    e.form.path = vec![
+        Part::Key("routing".into()),
+        Part::Key("rules".into()),
+        Part::Index(0),
+    ];
     let before = e.text();
     open_field(&mut e, "kind");
     e.paste("rule_set");
@@ -609,14 +629,18 @@ fn changing_rule_kind_uses_real_references_and_resets_incompatible_values() {
 }
 #[test]
 fn rule_set_network_and_enum_fields_share_filter_and_completion() {
-    let mut e = Editor::new("rules".into(), "socket='r'\ndefault_action='direct'\n[[rules]]\nkind='rule_set'\nvalue='old'\naction='direct'\n[rule_sets.local]\npayload=[]\n[rule_sets.remote]\npayload=[]\n".into());
-    e.form.path = vec![Part::Key("rules".into()), Part::Index(0)];
+    let mut e = Editor::new("rules".into(), "[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='rule_set'\nvalue='old'\naction='direct'\n[routing.rule_sets.local]\npayload=[]\n[routing.rule_sets.remote]\npayload=[]\n".into());
+    e.form.path = vec![
+        Part::Key("routing".into()),
+        Part::Key("rules".into()),
+        Part::Index(0),
+    ];
     open_field(&mut e, "value");
     e.paste("loc");
     press(&mut e, KeyCode::Tab);
     press(&mut e, KeyCode::Enter);
     assert_eq!(
-        e.document().unwrap()["rules"][0]["value"].as_str(),
+        e.document().unwrap()["routing"]["rules"][0]["value"].as_str(),
         Some("local")
     );
     open_field(&mut e, "kind");
@@ -624,7 +648,7 @@ fn rule_set_network_and_enum_fields_share_filter_and_completion() {
     press(&mut e, KeyCode::Tab);
     press(&mut e, KeyCode::Enter);
     assert_eq!(
-        e.document().unwrap()["rules"][0]["kind"].as_str(),
+        e.document().unwrap()["routing"]["rules"][0]["kind"].as_str(),
         Some("network")
     );
     open_field(&mut e, "value");
@@ -632,7 +656,7 @@ fn rule_set_network_and_enum_fields_share_filter_and_completion() {
     press(&mut e, KeyCode::Down);
     press(&mut e, KeyCode::Enter);
     assert_eq!(
-        e.document().unwrap()["rules"][0]["value"].as_str(),
+        e.document().unwrap()["routing"]["rules"][0]["value"].as_str(),
         Some("udp")
     );
     open_field(&mut e, "value");
@@ -732,17 +756,20 @@ fn hidden_platform_fields_are_preserved_and_not_reintroduced() {
     assert!(saved.starts_with("# preserve platform settings"));
 }
 #[test]
-fn standalone_without_rule_socket_is_editable_as_proxy() {
+fn standalone_without_routing_is_editable_as_core() {
     let mut e = Editor::new(
         "custom".into(),
         "standalone = true\nsocks5_listen = '127.0.0.1:1080'\n".into(),
     );
     let doc = e.document().unwrap();
-    assert!(e.is_proxy(&doc));
-    assert!(e
-        .schema_rows(&doc, &[])
+    assert!(e.is_core(&doc));
+    let rows = e.schema_rows(&doc, &[]);
+    assert!(!rows
         .iter()
-        .any(|r| matches!(r, Row::Field(s) if s.key == "rule_socket" && !s.required)));
+        .any(|r| matches!(r, Row::Field(s) if s.key == "rule_socket")));
+    assert!(rows
+        .iter()
+        .any(|r| matches!(r, Row::Group { key, .. } if key == "routing")));
     field(&mut e, "standalone", "false");
     assert_eq!(e.document().unwrap()["standalone"].as_bool(), Some(false));
     field(&mut e, "standalone", "true");
@@ -789,36 +816,37 @@ fn vless_encryption_and_distinct_tls_pins_are_editable_and_round_trip() {
 fn strings_are_escaped_and_comments_are_preserved() {
     let mut e = Editor::new(
         "rules".into(),
-        "# keep header\nsocket = \"/tmp/a.sock\" # keep inline\ndefault_action = \"direct\"\n"
+        "[routing]\n# keep header\ngeoip_database = \"/tmp/a.mmdb\" # keep inline\ndefault_action = \"direct\"\n"
             .into(),
     );
+    e.form.path = path(&["routing"]);
     let original = e.text();
     assert_eq!(e.prepare_save().unwrap(), original);
-    field(&mut e, "socket", "/tmp/中文 \"quoted\".sock");
-    assert!(e.text().starts_with("# keep header\n"), "{}", e.text());
+    field(&mut e, "geoip_database", "/tmp/中文 \"quoted\".mmdb");
+    assert!(e.text().contains("# keep header\n"), "{}", e.text());
     assert!(e.text().contains("# keep inline"));
     assert_eq!(
-        e.document().unwrap()["socket"].as_str(),
-        Some("/tmp/中文 \"quoted\".sock")
+        e.document().unwrap()["routing"]["geoip_database"].as_str(),
+        Some("/tmp/中文 \"quoted\".mmdb")
     );
 }
 #[test]
 fn typed_numbers_reject_invalid_values_and_keep_pending_input_for_retry() {
     let mut e = Editor::new(
         "proxy".into(),
-        include_str!("../../../../configs/proxy.toml").into(),
+        "socks5_listen = '127.0.0.1:1080'\nmax_connections = 8\nstandalone = true\n".into(),
     );
     let doc = e.document().unwrap();
     e.form.selected = e
         .rows(&doc)
         .iter()
-        .position(|r| matches!(r,Row::Field(s) if s.key == "ipc_connections"))
+        .position(|r| matches!(r,Row::Field(s) if s.key == "max_connections"))
         .unwrap();
     press(&mut e, KeyCode::Enter);
     e.paste("0");
     assert!(e.key(key(KeyCode::Enter)).is_err());
     assert_eq!(
-        e.document().unwrap()["ipc_connections"].as_integer(),
+        e.document().unwrap()["max_connections"].as_integer(),
         Some(8)
     );
     let snapshot = serde_json::to_vec(&e).unwrap();
@@ -829,7 +857,7 @@ fn typed_numbers_reject_invalid_values_and_keep_pending_input_for_retry() {
     e.paste("16");
     press(&mut e, KeyCode::Enter);
     assert_eq!(
-        e.document().unwrap()["ipc_connections"].as_integer(),
+        e.document().unwrap()["max_connections"].as_integer(),
         Some(16)
     );
 }
@@ -837,15 +865,20 @@ fn typed_numbers_reject_invalid_values_and_keep_pending_input_for_retry() {
 fn multi_rule_moves_preserve_order_and_undo() {
     let mut e = Editor::new(
         "rules".into(),
-        (0..5)
-            .map(|i| format!("[[rules]]\nkind='domain'\nvalue='{i}.example'\naction='direct'\n"))
-            .collect(),
+        format!(
+            "[routing]\ndefault_action='direct'\n{}",
+            (0..5)
+                .map(|i| format!(
+                    "[[routing.rules]]\nkind='domain'\nvalue='{i}.example'\naction='direct'\n"
+                ))
+                .collect::<String>()
+        ),
     );
     let original = e.text();
     e.form.marked_rules = vec![1, 3];
     e.move_marked_rules(None, false).unwrap();
     let values = |e: &Editor| {
-        e.document().unwrap()["rules"]
+        e.document().unwrap()["routing"]["rules"]
             .as_array_of_tables()
             .unwrap()
             .iter()
@@ -894,7 +927,14 @@ fn multi_rule_moves_preserve_order_and_undo() {
 #[test]
 fn rule_add_edit_reorder_and_confirm_delete_keep_matching_order() {
     let mut e = rules();
-    e.form.path = path(&["rules"]);
+    let doc = e.document().unwrap();
+    e.form.selected = e
+        .visible_rows(&doc)
+        .iter()
+        .position(
+            |r| matches!(r, FlatRow::Collection { path, .. } if last_key(path) == Some("rules")),
+        )
+        .unwrap();
     press(&mut e, KeyCode::Char('n'));
     // A new rule opens its fields one after another; stop and edit them directly.
     assert!(matches!(&e.form.mode, Mode::Field { key, .. } if key == "kind"));
@@ -908,7 +948,7 @@ fn rule_add_edit_reorder_and_confirm_delete_keep_matching_order() {
     ));
     press(&mut e, KeyCode::Char('K'));
     let doc = e.document().unwrap();
-    let a = doc["rules"].as_array_of_tables().unwrap();
+    let a = doc["routing"]["rules"].as_array_of_tables().unwrap();
     assert_eq!(a.get(1).unwrap()["value"].as_str(), Some("new.example"));
     let before = e.text();
     press(&mut e, KeyCode::Char('d'));
@@ -918,7 +958,7 @@ fn rule_add_edit_reorder_and_confirm_delete_keep_matching_order() {
     e.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL))
         .unwrap();
     assert_eq!(
-        e.document().unwrap()["rules"]
+        e.document().unwrap()["routing"]["rules"]
             .as_array_of_tables()
             .unwrap()
             .len(),
@@ -929,7 +969,7 @@ fn rule_add_edit_reorder_and_confirm_delete_keep_matching_order() {
 fn new_outbound_wizard_and_protocol_switch_use_valid_field_shapes() {
     let mut e = Editor::new(
         "proxy".into(),
-        include_str!("../../../../configs/proxy.toml").into(),
+        "standalone = true\nsocks5_listen = '127.0.0.1:1080'\n".into(),
     );
     e.form.path = path(&["outbounds"]);
     press(&mut e, KeyCode::Char('n'));
@@ -992,39 +1032,52 @@ fn nested_tls_transport_headers_and_inline_tables_are_editable() {
         Some("中文 header")
     );
     assert!(e.text().contains("private CA.pem"));
-    let mut inline = Editor::new("rules".into(), "socket = '/tmp/a'\ndefault_action = 'direct'\nrules = [{ kind = 'domain_exact', value = 'a.example', action = 'block' }]\n".into());
-    inline.form.path = vec![Part::Key("rules".into()), Part::Index(0)];
+    let mut inline = Editor::new("rules".into(), "[routing]\ndefault_action = 'direct'\nrules = [{ kind = 'domain_exact', value = 'a.example', action = 'block' }]\n".into());
+    inline.form.path = vec![
+        Part::Key("routing".into()),
+        Part::Key("rules".into()),
+        Part::Index(0),
+    ];
     field(&mut inline, "value", "b.example");
     assert_eq!(
-        inline.document().unwrap()["rules"][0]["value"].as_str(),
+        inline.document().unwrap()["routing"]["rules"][0]["value"].as_str(),
         Some("b.example")
     );
 }
 #[test]
 fn process_rules_and_local_default_are_editable_without_losing_rule_order() {
-    let mut e = Editor::new("rules".into(), "socket='/tmp/a'\ndefault_action='proxy:edge'\n[[rules]]\nkind='domain_suffix'\nvalue='example.com'\naction='block'\n".into());
+    let mut e = Editor::new("rules".into(), "[routing]\ndefault_action='proxy:edge'\n[[routing.rules]]\nkind='domain_suffix'\nvalue='example.com'\naction='block'\n".into());
+    e.form.path = path(&["routing"]);
     field(&mut e, "direct_local", "false");
-    e.form.path = vec![Part::Key("rules".into()), Part::Index(0)];
+    e.form.path = vec![
+        Part::Key("routing".into()),
+        Part::Key("rules".into()),
+        Part::Index(0),
+    ];
     field(&mut e, "kind", "process_name");
     field(&mut e, "value", "browser.exe");
     assert_eq!(
-        e.document().unwrap()["rules"][0]["kind"].as_str(),
+        e.document().unwrap()["routing"]["rules"][0]["kind"].as_str(),
         Some("process_name")
     );
     field(&mut e, "kind", "process_path");
     field(&mut e, "value", "C:/Apps/browser.exe");
     assert_eq!(
-        e.document().unwrap()["rules"][0]["value"].as_str(),
+        e.document().unwrap()["routing"]["rules"][0]["value"].as_str(),
         Some("C:/Apps/browser.exe")
     );
-    assert_eq!(e.document().unwrap()["direct_local"].as_bool(), Some(false));
+    assert_eq!(
+        e.document().unwrap()["routing"]["direct_local"].as_bool(),
+        Some(false)
+    );
 }
 #[test]
 fn geoip_and_named_rule_sets_can_be_created_and_edited() {
     let mut e = Editor::new(
         "rules".into(),
-        "socket='/tmp/a'\ndefault_action='direct'\n".into(),
+        "[routing]\ndefault_action='direct'\n".into(),
     );
+    e.form.path = path(&["routing"]);
     field(&mut e, "geoip_database", "Country.mmdb");
     field(&mut e, "geosite_database", "geosite.dat");
     let doc = e.document().unwrap();
@@ -1040,9 +1093,12 @@ fn geoip_and_named_rule_sets_can_be_created_and_edited() {
     press(&mut e, KeyCode::Enter);
     field(&mut e, "payload", "['+.ads.test']");
     let doc = e.document().unwrap();
-    assert_eq!(doc["rule_sets"]["ads"]["behavior"].as_str(), Some("domain"));
     assert_eq!(
-        doc["rule_sets"]["ads"]["payload"]
+        doc["routing"]["rule_sets"]["ads"]["behavior"].as_str(),
+        Some("domain")
+    );
+    assert_eq!(
+        doc["routing"]["rule_sets"]["ads"]["payload"]
             .as_array()
             .unwrap()
             .get(0)
@@ -1050,13 +1106,16 @@ fn geoip_and_named_rule_sets_can_be_created_and_edited() {
             .as_str(),
         Some("+.ads.test")
     );
-    assert_eq!(doc["geoip_database"].as_str(), Some("Country.mmdb"));
+    assert_eq!(
+        doc["routing"]["geoip_database"].as_str(),
+        Some("Country.mmdb")
+    );
 }
 #[test]
 fn moving_native_nodes_keeps_each_nested_configuration_with_its_node() {
     let mut e = Editor::new(
         "proxy".into(),
-        include_str!("../../../../configs/proxy.toml").into(),
+        "standalone = true\nsocks5_listen = '127.0.0.1:1080'\n".into(),
     );
     let mut doc = e.document().unwrap();
     let mut array = ArrayOfTables::new();
@@ -1136,7 +1195,7 @@ fn rule_categories_fold_with_vim_keys_without_changing_configuration() {
     let rows = e.visible_rows(&doc);
     for index in 0..2 {
         for key in ["kind", "value", "action"] {
-            assert!(rows.iter().any(|r|matches!(r,FlatRow::Field{path,spec,..} if path == &vec![Part::Key("rules".into()),Part::Index(index)] && spec.key == key)));
+            assert!(rows.iter().any(|r|matches!(r,FlatRow::Field{path,spec,..} if path == &vec![Part::Key("routing".into()), Part::Key("rules".into()), Part::Index(index)] && spec.key == key)));
         }
     }
     let indexes: Vec<_> = rows
@@ -1151,7 +1210,7 @@ fn rule_categories_fold_with_vim_keys_without_changing_configuration() {
         .collect();
     assert_eq!(
         indexes,
-        (0..doc["rules"].as_array_of_tables().unwrap().len()).collect::<Vec<_>>()
+        (0..doc["routing"]["rules"].as_array_of_tables().unwrap().len()).collect::<Vec<_>>()
     );
     press(&mut e, KeyCode::Char('G'));
     assert_eq!(e.form.selected, rows.len() - 1);
@@ -1169,15 +1228,15 @@ fn rule_categories_fold_with_vim_keys_without_changing_configuration() {
 }
 #[test]
 fn vim_navigation_does_not_capture_field_text_or_reorder_rule_groups() {
-    let mut e = Editor::new("rules".into(), "socket='r'\ndefault_action='direct'\nrules=[{kind='domain_exact',value='first.test',action='block'},{kind='ip_cidr',value='10.0.0.0/8',action='direct'},{kind='domain_exact',value='last.test',action='block'}]".into());
+    let mut e = Editor::new("rules".into(), "[routing]\ndefault_action='direct'\nrules=[{kind='domain_exact',value='first.test',action='block'},{kind='ip_cidr',value='10.0.0.0/8',action='direct'},{kind='domain_exact',value='last.test',action='block'}]".into());
     let original = e.text();
     let doc = e.document().unwrap();
-    let groups = rule_groups(doc["rules"].as_array_of_tables().unwrap());
+    let groups = rule_groups(doc["routing"]["rules"].as_array_of_tables().unwrap());
     assert_eq!(
         groups.iter().map(|v| v.0).collect::<Vec<_>>(),
         vec![0, 1, 2]
     );
-    e.focus_field(&doc, &[], "default_action");
+    e.focus_field(&doc, &[Part::Key("routing".into())], "default_action");
     press(&mut e, KeyCode::Char('l'));
     for ch in "hjklgg".chars() {
         press(&mut e, KeyCode::Char(ch));
@@ -1185,7 +1244,15 @@ fn vim_navigation_does_not_capture_field_text_or_reorder_rule_groups() {
     assert!(matches!(&e.form.mode,Mode::Field{input,..} if input.text == "hjklgg"));
     press(&mut e, KeyCode::Esc);
     assert_eq!(e.text(), original);
-    e.focus_field(&doc, &[Part::Key("rules".into()), Part::Index(1)], "value");
+    e.focus_field(
+        &doc,
+        &[
+            Part::Key("routing".into()),
+            Part::Key("rules".into()),
+            Part::Index(1),
+        ],
+        "value",
+    );
     press(&mut e, KeyCode::Char('h'));
     assert!(matches!(
         e.visible_rows(&doc).get(e.form.selected),
@@ -1200,10 +1267,18 @@ fn vim_navigation_does_not_capture_field_text_or_reorder_rule_groups() {
 }
 #[test]
 fn escape_leaves_rule_fields_then_group_without_changing_rule_order() {
-    let mut editor = Editor::new("rules".into(), "socket='r'\ndefault_action='direct'\nrules=[{kind='domain_exact',value='first.test',action='block'},{kind='ip_cidr',value='10.0.0.0/8',action='direct'}]".into());
+    let mut editor = Editor::new("rules".into(), "[routing]\ndefault_action='direct'\nrules=[{kind='domain_exact',value='first.test',action='block'},{kind='ip_cidr',value='10.0.0.0/8',action='direct'}]".into());
     let original = editor.text();
     let doc = editor.document().unwrap();
-    editor.focus_field(&doc, &[Part::Key("rules".into()), Part::Index(1)], "value");
+    editor.focus_field(
+        &doc,
+        &[
+            Part::Key("routing".into()),
+            Part::Key("rules".into()),
+            Part::Index(1),
+        ],
+        "value",
+    );
     press(&mut editor, KeyCode::Esc);
     assert!(matches!(
         editor.visible_rows(&doc).get(editor.form.selected),

@@ -25,7 +25,7 @@ async fn monitor_combines_live_process_internal_and_network_observations() {
             .await
             .unwrap();
     });
-    let sample = core("live", CoreKind::Proxy, Some(std::process::id()), &socket)
+    let sample = core("live", CoreKind::Core, Some(std::process::id()), &socket)
         .await
         .unwrap();
     assert!(sample.error.is_none(), "{:?}", sample.error);
@@ -56,7 +56,7 @@ async fn monitor_combines_live_process_internal_and_network_observations() {
 async fn monitor_stopped_core_has_unknown_metrics_without_opening_endpoint() {
     let sample = core(
         "stopped",
-        CoreKind::Rule,
+        CoreKind::Core,
         None,
         Path::new("nonexistent-monitor.sock"),
     )

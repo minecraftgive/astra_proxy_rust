@@ -377,11 +377,10 @@ class ConsumerCommandTests(unittest.TestCase):
             index, bins = artifact_fixture(Path(temporary))
             argv = ['astra.py', '--check', '--artifact-dir', str(index.directory)]
             with patch.object(sys, 'argv', argv), \
-                 patch.object(astra.subprocess, 'check_output', return_value='standalone') as routing, \
                  patch.object(astra.subprocess, 'run') as validate:
                 astra.main()
-            self.assertEqual(routing.call_args.args[0][0], str(bins / executable('astra-proxy')))
-            self.assertEqual(validate.call_args.args[0][0], str(bins / executable('astra-proxy')))
+            self.assertEqual(validate.call_args.args[0][0], str(bins / executable('astra-core')))
+            self.assertEqual(validate.call_args.args[0][1], '--check')
 
 
 if __name__ == '__main__':

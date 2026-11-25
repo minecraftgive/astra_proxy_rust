@@ -135,7 +135,7 @@ async fn slow_save_keeps_navigation_live_and_preserves_newer_draft() {
             test_rpc::reply(stream,request,astra_management::v2::ResponseBody::Draft(test_rpc::draft("standalone=true\n","standalone=true\n","2"))).await;
         });
         let mut ui=Ui::new(Session::default());
-        ui.editor=Some(Editor::new("proxy".into(),"standalone=true\n".into()).with_kind(Kind::Proxy));
+        ui.editor=Some(Editor::new("proxy".into(),"standalone=true\n".into()).with_kind(Kind::Core));
         let mut jobs=Jobs::new(&path);
         jobs.start(&mut ui,Action::Save{name:"proxy".into(),original:"standalone=false\n".into(),text:"standalone=true\n".into()},None);
         tokio::time::timeout(Duration::from_secs(2),started.notified()).await.unwrap();
@@ -177,7 +177,7 @@ async fn state_feed_reconnects_after_server_disconnects() {
                 ResponseBody::Instances(vec![Instance {
                     id: name.into(),
                     name: name.into(),
-                    kind: InstanceKind::Proxy,
+                    kind: InstanceKind::Core,
                     config: "proxy.toml".into(),
                     pid: None,
                     state: "Stopped".into(),

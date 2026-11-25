@@ -131,7 +131,7 @@ impl Client {
     }
     /// The connected profile's final exit node, while the manager can test it.
     pub fn exit_probe_target(&self) -> Option<crate::exit_probe::Exit> {
-        let row = self.active_proxy()?;
+        let row = self.active_core()?;
         let pid = row.pid.filter(|_| row.state == "Running")?;
         if !self
             .details
@@ -223,7 +223,7 @@ impl Client {
     }
 
     pub fn live(&self) -> Option<&Snapshot> {
-        let row = self.active_proxy()?;
+        let row = self.active_core()?;
         self.runtime
             .snapshot
             .as_ref()
@@ -508,7 +508,7 @@ impl Client {
 
     pub fn runtime_action(&mut self, command: Command) -> Input {
         if matches!(command, Command::Tun(true)) {
-            let elevation = self.active_proxy().and_then(|row| {
+            let elevation = self.active_core().and_then(|row| {
                 let name = row.instance.name.clone();
                 let pid = row.pid;
                 let supported = self
@@ -522,7 +522,7 @@ impl Client {
                 return Input::Idle;
             }
         }
-        match self.active_proxy() {
+        match self.active_core() {
             Some(row) if row.pid.is_some() => Input::Run(
                 Action::Runtime {
                     name: row.instance.name.clone(),
@@ -693,7 +693,7 @@ impl Client {
             .pending_proxy_selection
             .as_ref()
             .is_some_and(|pending| {
-                self.active_proxy().is_some_and(|row| {
+                self.active_core().is_some_and(|row| {
                     row.instance.name == pending.instance && row.pid == Some(pending.pid)
                 }) && pending.group == group
                     && pending.member == member
@@ -909,7 +909,7 @@ impl Client {
     }
     pub fn close_connection_target(&mut self, target: ConnectionActionTarget) -> Input {
         if !self
-            .active_proxy()
+            .active_core()
             .is_some_and(|row| row.instance.name == target.instance && row.pid == Some(target.pid))
         {
             self.message = t("Connection cannot be verified in the latest sample").into();

@@ -6,7 +6,7 @@ fn diagnostics_result_applies_without_entering_a_tokio_runtime() {
         .enable_all()
         .build()
         .unwrap();
-    let mut client = Client::new(Kind::Proxy);
+    let mut client = Client::new(Kind::Core);
     let action = Action::Diagnostics("proxy".into());
     let input = OperationInput::capture(&client);
     let result = runtime.block_on(perform(
@@ -36,7 +36,7 @@ fn stale_diagnostics_result_does_not_open_a_view() {
         .enable_all()
         .build()
         .unwrap();
-    let mut client = Client::new(Kind::Proxy);
+    let mut client = Client::new(Kind::Core);
     let action = Action::Diagnostics("proxy".into());
     let result = runtime.block_on(perform(
         std::path::Path::new("/astra-test-missing-manager"),

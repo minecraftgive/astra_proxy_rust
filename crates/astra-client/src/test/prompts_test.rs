@@ -1,7 +1,7 @@
 use super::*;
 #[test]
 fn invalid_prompt_stays_open_with_exact_input_for_inline_correction() {
-    let mut client = Client::new(Kind::Rule);
+    let mut client = Client::new(Kind::Core);
     client.prompt(Prompt::AddName);
     let error = client
         .submit_prompt("name with spaces".into())
@@ -11,15 +11,15 @@ fn invalid_prompt_stays_open_with_exact_input_for_inline_correction() {
     assert_eq!(error.input, "name with spaces");
     assert!(matches!(client.prompt, Some(Prompt::AddName)));
     assert_eq!(client.input, "name with spaces");
-    let input = client.submit_prompt("rules".into()).ok().unwrap();
+    let input = client.submit_prompt("core".into()).ok().unwrap();
     assert!(
-        matches!(input,Input::Run(Action::Create {name,kind:Kind::Rule},Some(origin)) if name=="rules" && matches!(origin.0,Prompt::AddName) && origin.1=="rules")
+        matches!(input,Input::Run(Action::Create {name,kind:Kind::Core},Some(origin)) if name=="core" && matches!(origin.0,Prompt::AddName) && origin.1=="core")
     );
     assert!(client.prompt.is_none());
 }
 #[test]
 fn close_all_submission_keeps_the_confirmed_instance_and_pid() {
-    let mut client = Client::new(Kind::Proxy);
+    let mut client = Client::new(Kind::Core);
     client.prompt(Prompt::CloseAll {
         name: "original".into(),
         pid: Some(41),
@@ -32,7 +32,7 @@ fn close_all_submission_keeps_the_confirmed_instance_and_pid() {
 }
 #[test]
 fn recovery_preserves_current_draft_instead_of_replaying_a_stale_save() {
-    let mut client = Client::new(Kind::Proxy);
+    let mut client = Client::new(Kind::Core);
     client.editor = Some(crate::editor::Editor::new(
         "proxy".into(),
         "standalone=true\n".into(),
@@ -54,7 +54,7 @@ fn recovery_preserves_current_draft_instead_of_replaying_a_stale_save() {
 }
 #[test]
 fn recovery_back_preserves_draft_and_stops_session_retries() {
-    let mut client = Client::new(Kind::Proxy);
+    let mut client = Client::new(Kind::Core);
     client.editor = Some(crate::editor::Editor::new(
         "proxy".into(),
         "standalone=true\n".into(),
@@ -68,10 +68,10 @@ fn recovery_back_preserves_draft_and_stops_session_retries() {
 
 #[test]
 fn picker_submit_validates_before_dismissing_and_retains_the_draft_on_error() {
-    let mut client = Client::new(Kind::Proxy);
+    let mut client = Client::new(Kind::Core);
     client.editor = Some(
         crate::editor::Editor::new("proxy".into(), "standalone=true\n".into())
-            .with_kind(Kind::Proxy),
+            .with_kind(Kind::Core),
     );
     client
         .prepare_node_import(

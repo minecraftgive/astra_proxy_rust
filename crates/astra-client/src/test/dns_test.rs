@@ -4,11 +4,11 @@ use astra_model::runtime::{Coverage, DnsResolverStatus, RuntimeTelemetry, Runtim
 use std::{path::Path, time::Duration};
 
 fn client() -> Client {
-    let mut client = Client::new(Kind::Proxy);
+    let mut client = Client::new(Kind::Core);
     client.rows = vec![Row {
         instance: Instance {
             name: "dns-profile".into(),
-            kind: Kind::Proxy,
+            kind: Kind::Core,
             config: "dns.toml".into(),
         },
         pid: Some(123),

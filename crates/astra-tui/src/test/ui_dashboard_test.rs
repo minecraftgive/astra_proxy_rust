@@ -29,7 +29,7 @@ fn sample() -> Ui {
         .map(|index| Row {
             instance: Instance {
                 name: format!("proxy-{index:02}"),
-                kind: Kind::Proxy,
+                kind: Kind::Core,
                 config: format!("/profiles/proxy-{index:02}.toml").into(),
             },
             pid: Some(100 + index),
@@ -295,7 +295,7 @@ fn overview_layout_prioritizes_connections_and_adapts_to_width() {
         assert!(text.contains(" 1 Overview "));
         assert!(text.contains("LIVE CONNECTIONS · 3/3"));
         assert!(text.contains("SNAPSHOT"));
-        assert!(text.contains("●G proxy-00 · P"));
+        assert!(text.contains("●G proxy-00 · Rules + System proxy"));
         assert!(text.contains("CONTROLS"));
         assert!(text.contains("S System proxy ●"));
         assert!(text.contains("N Network tools"));
@@ -740,7 +740,7 @@ fn overview_resizes_follows_active_profile_and_palette_runs_commands() {
         ui.key(event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         ui.key(event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(ui.active_proxy().unwrap().instance.name, "proxy-02");
+        assert_eq!(ui.active_core().unwrap().instance.name, "proxy-02");
         assert_eq!(ui.page, OVERVIEW);
         if std::env::var_os("ASTRA_TUI_PREVIEW").is_some() {
             ui.page = OVERVIEW;

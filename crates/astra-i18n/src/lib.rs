@@ -1550,6 +1550,18 @@ const CATALOG: &[(&str, &str, &str, &str)] = &[
     ("Save subscription changes (Ctrl-S) before updating", "Save subscription changes (Ctrl-S) before updating", "请先按 Ctrl-S 保存订阅配置，再手动更新", "請先按 Ctrl-S 儲存訂閱設定後再手動更新"),
     ("Apply proxy changes", "Apply proxy changes", "应用代理配置改动", "套用代理設定變更"),
     ("Reload rule core", "Reload rule core", "重载规则核心", "重載規則核心"),
+    ("Core", "Core", "核心", "核心"),
+    ("Servers", "Servers", "服务端", "伺服器"),
+    ("No active core instance", "No active core instance", "没有活动的核心实例", "沒有使用中的核心執行個體"),
+    ("Standalone mode has no routing rules", "Standalone mode has no routing rules", "独立模式无路由规则", "獨立模式無路由規則"),
+    ("Logs · set capture level ROUTE for each decision", "Logs · set capture level ROUTE for each decision", "日志 · 将记录级别设为 ROUTE 可查看每次决策", "日誌 · 將記錄級別設為 ROUTE 可檢視每次決策"),
+    ("Log closed · Enter or [ opens the core log", "Log closed · Enter or [ opens the core log", "日志已关闭 · Enter 或 [ 打开核心日志", "日誌已關閉 · Enter 或 [ 開啟核心日誌"),
+    ("   Route tests need the core running · c connects the profile", "   Route tests need the core running · c connects the profile", "   测试路由需要核心运行 · c 连接配置档", "   測試路由需要核心執行 · c 連線設定檔"),
+    ("{} runs in standalone mode: every connection uses one outbound without routing rules.", "{} runs in standalone mode: every connection uses one outbound without routing rules.", "{} 为独立模式：所有连接使用同一个出站，不使用路由规则。", "{} 為獨立模式：所有連線使用同一個出站，不使用路由規則。"),
+    ("{} has no routing rules configured.", "{} has no routing rules configured.", "{} 尚未配置路由规则。", "{} 尚未設定路由規則。"),
+    ("Enter open · [ core log · F7 TUI log", "Enter open · [ core log · F7 TUI log", "Enter 打开 · [ 核心日志 · F7 TUI 日志", "Enter 開啟 · [ 核心日誌 · F7 TUI 日誌"),
+    ("m memory limit · End bottom · / search · f filter · v level · Space pause · Esc close · ? all keys", "m memory limit · End bottom · / search · f filter · v level · Space pause · Esc close · ? all keys", "m 内存上限 · End 到底部 · / 搜索 · f 过滤 · v 级别 · 空格 暂停 · Esc 关闭 · ? 全部按键", "m 記憶體上限 · End 到底部 · / 搜尋 · f 篩選 · v 級別 · 空白鍵 暫停 · Esc 關閉 · ? 全部按鍵"),
+    ("Replace previous session records for this instance. An unreachable previous process may still be running.", "Replace previous session records for this instance. An unreachable previous process may still be running.", "将覆盖此实例的旧会话记录。无法连接的旧进程可能仍在运行。", "將覆蓋此執行個體的舊工作階段記錄。無法連線的舊處理程序可能仍在執行。"),
 ];
 
 #[cfg(test)]

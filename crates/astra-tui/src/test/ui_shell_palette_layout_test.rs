@@ -2,10 +2,10 @@ use super::*;
 fn profile_ui() -> Ui {
     let mut ui = Ui::new(Session::default());
     for (name, kind) in [
-        ("proxy-a", Kind::Proxy),
-        ("proxy-b", Kind::Proxy),
-        ("rules-a", Kind::Rule),
-        ("rules-b", Kind::Rule),
+        ("core-a", Kind::Core),
+        ("core-b", Kind::Core),
+        ("server-a", Kind::Server),
+        ("server-b", Kind::Server),
     ] {
         ui.rows.push(Row {
             instance: Instance {
@@ -19,17 +19,17 @@ fn profile_ui() -> Ui {
             changed: false,
         });
     }
-    ui.active_profile = Some("proxy-b".into());
+    ui.active_profile = Some("core-b".into());
     ui
 }
 fn press(ui: &mut Ui, code: KeyCode) -> Input {
     ui.key(event::KeyEvent::new(code, KeyModifiers::NONE))
 }
 #[test]
-fn configuration_type_control_selects_rules_without_changing_active_proxy() {
+fn configuration_type_control_selects_servers_without_changing_active_core() {
     let mut ui = profile_ui();
     ui.editor =
-        Some(Editor::new("proxy-a".into(), "standalone=true\n".into()).with_kind(Kind::Proxy));
+        Some(Editor::new("core-a".into(), "standalone=true\n".into()).with_kind(Kind::Core));
     ui.key(event::KeyEvent::new(
         KeyCode::Char('p'),
         KeyModifiers::CONTROL,
@@ -38,28 +38,28 @@ fn configuration_type_control_selects_rules_without_changing_active_proxy() {
     press(&mut ui, KeyCode::Tab);
     assert_eq!(ui.palette.as_ref().unwrap().focus, PaletteFocus::Type);
     press(&mut ui, KeyCode::Right);
-    assert_eq!(ui.palette.as_ref().unwrap().profile_kind, Kind::Rule);
+    assert_eq!(ui.palette.as_ref().unwrap().profile_kind, Kind::Server);
     assert!(ui
         .palette_matches()
         .iter()
-        .all(|entry| entry.label.starts_with("rules-")));
+        .all(|entry| entry.label.starts_with("server-")));
     press(&mut ui, KeyCode::Enter);
     assert_eq!(ui.palette.as_ref().unwrap().focus, PaletteFocus::List);
     press(&mut ui, KeyCode::Down);
     press(&mut ui, KeyCode::Enter);
     assert!(ui.palette.is_none());
     assert_eq!(ui.page, PROFILES);
-    assert_eq!(ui.kind, Kind::Rule);
-    assert_eq!(ui.selected().unwrap().instance.name, "rules-b");
-    assert_eq!(ui.active_proxy().unwrap().instance.name, "proxy-b");
+    assert_eq!(ui.kind, Kind::Server);
+    assert_eq!(ui.selected().unwrap().instance.name, "server-b");
+    assert_eq!(ui.active_profile.as_deref(), Some("core-b"));
     assert_eq!(ui.drafts.len(), 1);
     ui.run_command(commands::Id::Profiles);
     press(&mut ui, KeyCode::Tab);
     press(&mut ui, KeyCode::Left);
     press(&mut ui, KeyCode::Enter);
     press(&mut ui, KeyCode::Enter);
-    assert_eq!(ui.active_proxy().unwrap().instance.name, "proxy-a");
-    assert_eq!(ui.kind, Kind::Proxy);
+    assert_eq!(ui.active_core().unwrap().instance.name, "core-a");
+    assert_eq!(ui.kind, Kind::Core);
 }
 #[test]
 fn palette_page_keys_follow_visible_rows_after_resize() {
@@ -72,7 +72,7 @@ fn palette_page_keys_follow_visible_rows_after_resize() {
     }
     for profiles in [false, true] {
         ui.palette = Some(if profiles {
-            Palette::profiles(Kind::Proxy)
+            Palette::profiles(Kind::Core)
         } else {
             Palette::default()
         });

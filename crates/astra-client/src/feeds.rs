@@ -290,7 +290,7 @@ impl Feeds {
                     }
                     self.list_online = true;
                     ui.update_rows(snapshot);
-                    if was_offline && ui.active_proxy().and_then(|r| r.pid).is_none() {
+                    if was_offline && ui.active_core().and_then(|r| r.pid).is_none() {
                         ui.runtime.error.clear();
                     }
                 }
@@ -308,7 +308,7 @@ impl Feeds {
         changed |= self.poll_program_info(ui).await;
         // Runtime data always follows the active profile, whatever Profiles shows.
         let key = ui
-            .active_proxy()
+            .active_core()
             .and_then(|r| r.pid.map(|pid| (r.instance.name.clone(), pid)));
         if key.as_ref() != self.runtime.as_ref().map(|(key, _)| key) {
             if self.runtime.as_ref().zip(key.as_ref()).is_some_and(

@@ -2,13 +2,7 @@ use super::*;
 
 pub(crate) fn package(directory: &Path, content: &[u8]) -> Package {
     std::fs::create_dir_all(directory).unwrap();
-    let mut names = vec![
-        "astra-manager",
-        "astra-tui",
-        "astra-rule",
-        "astra-proxy",
-        "astra-convert",
-    ];
+    let mut names = vec!["astra-manager", "astra-tui", "astra-core", "astra-convert"];
     if cfg!(windows) {
         names.push("astra-service");
     }

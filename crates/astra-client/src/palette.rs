@@ -169,8 +169,7 @@ impl Client {
         for row in profiles {
             entries.push(Entry {
                 scope: match kind {
-                    Kind::Proxy => "Profile",
-                    Kind::Rule => "Rules",
+                    Kind::Core => "Profile",
                     Kind::Server => "Server",
                 },
                 label: format!(
@@ -205,7 +204,7 @@ impl Client {
                 unavailable: None,
             });
         }
-        let profile = self.active_proxy();
+        let profile = self.active_core();
         let running = profile.is_some_and(|r| r.pid.is_some());
         let no_profile = profile.is_none().then_some("No profile yet");
         let not_running = if profile.is_none() {
@@ -218,10 +217,13 @@ impl Client {
         } else {
             not_running.or(Some("Runtime unavailable"))
         };
-        let no_rule = self
-            .active_rule()
-            .is_none()
-            .then_some("No rule core for this profile");
+        let standalone = profile.is_some_and(|row| {
+            self.details
+                .get(&row.instance.name)
+                .is_some_and(|d| d.modes.iter().any(|m| m == "Standalone"))
+        });
+        let no_explain =
+            not_running.or_else(|| standalone.then_some("Standalone mode has no routing rules"));
         let mut add = |scope, label: &str, key, run, unavailable| {
             entries.push(Entry {
                 scope,
@@ -362,8 +364,14 @@ impl Client {
             Intent::CloseAllConnections,
             live,
         );
-        add("Rules", "Test a route", "t", Intent::ExplainRoute, no_rule);
-        add("Rules", "Edit rules", "e", Intent::EditRules, no_rule);
+        add(
+            "Rules",
+            "Test a route",
+            "t",
+            Intent::ExplainRoute,
+            no_explain,
+        );
+        add("Rules", "Edit rules", "e", Intent::EditRules, no_profile);
         add(
             "Profile",
             "Edit profile",
@@ -377,13 +385,6 @@ impl Client {
             "Validate configuration",
             "v",
             Intent::Validate,
-            no_profile,
-        );
-        add(
-            "Profile",
-            "Startup bindings",
-            "b",
-            Intent::Op(Operation::Bind),
             no_profile,
         );
         add(
@@ -407,7 +408,7 @@ impl Client {
             Intent::Op(Operation::ExportConfig),
             no_profile,
         );
-        if self.kind == Kind::Proxy && self.editor.as_ref().is_some_and(Editor::browsing) {
+        if self.kind == Kind::Core && self.editor.as_ref().is_some_and(Editor::browsing) {
             add("Nodes", "Import nodes", "Ctrl-I", Intent::NodeImport, None);
             let unavailable = self
                 .editor
@@ -518,11 +519,11 @@ impl Client {
             }
             Intent::ExplainRoute => {
                 self.navigate(RULES);
-                self.rule_operation(Operation::Explain)
+                self.explain_active_route()
             }
             Intent::EditRules => {
                 self.navigate(RULES);
-                self.rule_operation(Operation::Edit)
+                self.edit_rules()
             }
             Intent::NewInstance => {
                 self.navigate(PROFILES);
@@ -538,10 +539,10 @@ impl Client {
                     .filter(|r| r.instance.kind == kind)
                     .position(|r| r.instance.name == name)
                 {
-                    if kind == Kind::Proxy {
+                    if kind == Kind::Core {
                         self.activate_profile(name);
                         if self.page == PROFILES {
-                            self.kind = Kind::Proxy;
+                            self.kind = Kind::Core;
                             self.selections[0] = index;
                         }
                     } else {
@@ -565,7 +566,7 @@ impl Client {
                 self.prompt(Prompt::ImportNode(crate::import::MergeMode::Append));
                 Input::Idle
             }
-            Intent::Validate => match self.active_proxy() {
+            Intent::Validate => match self.active_core() {
                 Some(row) => Input::Run(Action::Validate(row.instance.name.clone()), None),
                 None => Input::Idle,
             },

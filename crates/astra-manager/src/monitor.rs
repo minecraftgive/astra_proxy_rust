@@ -71,7 +71,7 @@ pub(crate) async fn core(
             astra_ipc::control::request(socket, astra_model::control::Command::Status)
         ),
         async {
-            if kind != CoreKind::Proxy {
+            if kind != CoreKind::Core {
                 return Ok(None);
             }
             let result =

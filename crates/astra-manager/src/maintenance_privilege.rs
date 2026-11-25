@@ -406,7 +406,7 @@ async fn execute(record: &Record, request: Request) -> Result<()> {
         Request::Tun(offer) => {
             ensure!(
                 offer.version == astra_platform::unix_handoff::PROTOCOL_VERSION
-                    && std::fs::canonicalize(&offer.binary)? == record.target.join("astra-proxy")
+                    && std::fs::canonicalize(&offer.binary)? == record.target.join("astra-core")
                     && offer.socket.parent()
                         == Some(record.config.state_dir.join("elevation").as_path())
                     && offer.ticket.len() <= 256,
@@ -473,7 +473,7 @@ async fn start_windows_tun(record: &Record) -> Result<()> {
         ensure!(driver.is_file(), "Target TUN driver is missing");
         args[5] = driver.into_os_string();
         args.push(serde_json::to_string(&owner)?.into());
-        let mut child = Command::new(record.target.join("astra-proxy.exe"))
+        let mut child = Command::new(record.target.join("astra-core.exe"))
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

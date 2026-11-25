@@ -56,7 +56,7 @@ async fn installation_completion_requires_the_target_backend_to_be_running() {
             .join(astra_platform::platform::executable("astra-tui")),
         ..restart_context()
     };
-    let mut client = Client::new(crate::protocol::Kind::Proxy);
+    let mut client = Client::new(crate::protocol::Kind::Core);
     client.installation.result = Some(astra_management::v2::InstallationResult {
         role: "client".into(),
         directory: target.directory.clone(),
@@ -170,7 +170,7 @@ fn launch_countdown_has_exact_boundary_and_refresh_does_not_extend_it() {
 
 #[test]
 fn manual_launch_and_cancellation_are_bound_to_the_pending_release() {
-    let mut client = Client::new(crate::protocol::Kind::Proxy);
+    let mut client = Client::new(crate::protocol::Kind::Core);
     Command::ToggleAutoLaunch.run(&mut client);
     let now = Instant::now();
     client
@@ -192,7 +192,7 @@ fn manual_launch_and_cancellation_are_bound_to_the_pending_release() {
 
 #[test]
 fn cancel_countdown_keeps_target_manual_and_does_not_rearm_on_refresh() {
-    let mut client = Client::new(crate::protocol::Kind::Proxy);
+    let mut client = Client::new(crate::protocol::Kind::Core);
     let at = Instant::now();
     let key = ("install".into(), "version".into());
     client.updates.launch.schedule(key.clone(), at);

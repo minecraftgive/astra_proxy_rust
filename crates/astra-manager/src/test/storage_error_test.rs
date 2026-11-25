@@ -10,7 +10,7 @@ fn document() -> Document {
         path: "config.toml".into(),
         text: "value = 1".into(),
         revision: "source".into(),
-        kind: InstanceKind::Proxy,
+        kind: InstanceKind::Core,
     }
 }
 
@@ -88,7 +88,6 @@ fn missing_records_are_not_found_but_sql_failures_remain_internal() {
         store
             .set_server_config("absent", Path::new("/tmp/s.toml"))
             .unwrap_err(),
-        store.set_start_bindings("absent", vec![]).unwrap_err(),
     ] {
         assert!(matches!(crate::error::code(&error), ErrorCode::NotFound));
     }
@@ -228,7 +227,7 @@ fn instance_constraints_and_limits_preserve_typed_error_codes() {
         let error = store
             .add_instance(StoredInstance {
                 name: bad_name.into(),
-                kind: CoreKind::Proxy,
+                kind: CoreKind::Core,
                 config: PathBuf::from("/tmp/p.toml"),
                 log_level: LogLevel::Info,
             })
@@ -242,7 +241,7 @@ fn instance_constraints_and_limits_preserve_typed_error_codes() {
     store
         .add_instance(StoredInstance {
             name: "EdgeProxy".into(),
-            kind: CoreKind::Proxy,
+            kind: CoreKind::Core,
             config: PathBuf::from("/tmp/edge.toml"),
             log_level: LogLevel::Info,
         })
@@ -251,8 +250,8 @@ fn instance_constraints_and_limits_preserve_typed_error_codes() {
         store
             .add_instance(StoredInstance {
                 name: "edgeproxy".into(),
-                kind: CoreKind::Rule,
-                config: PathBuf::from("/tmp/rule.toml"),
+                kind: CoreKind::Core,
+                config: PathBuf::from("/tmp/core2.toml"),
                 log_level: LogLevel::Info,
             })
             .unwrap_err(),
@@ -268,7 +267,7 @@ fn instance_constraints_and_limits_preserve_typed_error_codes() {
         store
             .add_instance(StoredInstance {
                 name: format!("p-{idx}"),
-                kind: CoreKind::Proxy,
+                kind: CoreKind::Core,
                 config: PathBuf::from(format!("/tmp/p-{idx}.toml")),
                 log_level: LogLevel::Info,
             })
@@ -277,7 +276,7 @@ fn instance_constraints_and_limits_preserve_typed_error_codes() {
     let over_limit = store
         .add_instance(StoredInstance {
             name: "p-64".into(),
-            kind: CoreKind::Proxy,
+            kind: CoreKind::Core,
             config: PathBuf::from("/tmp/p-64.toml"),
             log_level: LogLevel::Info,
         })

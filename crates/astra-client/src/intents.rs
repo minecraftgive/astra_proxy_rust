@@ -6,8 +6,8 @@ use anyhow::{Context, Result};
 impl Client {
     pub fn operations_for(&self, row: &Row) -> Vec<Operation> {
         let mut ops = row_operations(row);
-        if row.instance.kind == Kind::Proxy
-            && self.active_proxy().map(|r| &r.instance.name) != Some(&row.instance.name)
+        if row.instance.kind == Kind::Core
+            && self.active_core().map(|r| &r.instance.name) != Some(&row.instance.name)
         {
             ops.insert(1.min(ops.len()), Operation::Activate);
         }
@@ -21,47 +21,6 @@ impl Client {
     pub fn switch_core(&mut self, kind: Kind) {
         self.kind = kind;
     }
-    pub fn open_bindings(&mut self, name: String, targets: Option<Vec<String>>) {
-        let Some(kind) = self
-            .rows
-            .iter()
-            .find(|row| row.instance.name == name)
-            .map(|row| row.instance.kind)
-        else {
-            return;
-        };
-        if !self.overlays.details_supported {
-            self.message = "Restart manager to enable startup bindings".into();
-            return;
-        }
-        let choices: Vec<_> = self
-            .rows
-            .iter()
-            .filter(|row| row.instance.kind != kind)
-            .map(|row| (row.instance.name.clone(), row.instance.kind))
-            .collect();
-        if choices.is_empty() {
-            self.message = if kind == Kind::Rule {
-                "Create a proxy instance first"
-            } else {
-                "Create a rule instance first"
-            }
-            .into();
-            return;
-        }
-        let targets = targets.unwrap_or_else(|| {
-            self.details
-                .get(&name)
-                .map(|details| details.bindings.clone())
-                .unwrap_or_default()
-        });
-        self.overlays.binding_picker = Some(BindingPicker {
-            name,
-            choices,
-            selected: 0,
-            targets,
-        });
-    }
     pub fn operation(&mut self, operation: Operation) -> Input {
         let Some(row) = self.selected() else {
             return Input::Idle;
@@ -70,12 +29,7 @@ impl Client {
         let running = row.pid.is_some();
         let action = match operation {
             Operation::Start => {
-                if running
-                    && self
-                        .details
-                        .get(&name)
-                        .is_none_or(|details| details.bindings.is_empty())
-                {
+                if running {
                     self.message = "Already running".into();
                     None
                 } else {
@@ -111,7 +65,7 @@ impl Client {
                 }
             }
             Operation::Activate => {
-                if row.instance.kind == Kind::Proxy {
+                if row.instance.kind == Kind::Core {
                     self.activate_profile(name.clone());
                     self.message = tr!("Active profile switched to {}", name);
                 }
@@ -126,7 +80,7 @@ impl Client {
             }
             Operation::Logs => return self.open_logs(name),
             Operation::Diagnostics | Operation::NetTools => {
-                if row.instance.kind != Kind::Proxy {
+                if row.instance.kind != Kind::Core {
                     return Input::Idle;
                 }
                 if !self
@@ -141,12 +95,8 @@ impl Client {
                     Some(Action::Diagnostics(name))
                 }
             }
-            Operation::Bind => {
-                self.open_bindings(name, None);
-                None
-            }
             Operation::Explain => {
-                if row.instance.kind != Kind::Rule || !running {
+                if row.instance.kind != Kind::Core || !running {
                     return Input::Idle;
                 }
                 if !self
@@ -194,26 +144,10 @@ impl Client {
             .map(|action| Input::Run(action, None))
             .unwrap_or(Input::Idle)
     }
-    pub fn active_rule(&self) -> Option<&Row> {
-        let proxy = self.active_proxy()?;
-        let rules: Vec<_> = self
-            .rows
-            .iter()
-            .filter(|r| r.instance.kind == Kind::Rule)
-            .collect();
-        self.details
-            .get(&proxy.instance.name)
-            .and_then(|d| {
-                d.bindings
-                    .iter()
-                    .find_map(|b| rules.iter().find(|r| &r.instance.name == b).copied())
-            })
-            .or_else(|| (rules.len() == 1).then(|| rules[0]))
-    }
-    pub fn proxies_count(&self) -> usize {
+    pub fn cores_count(&self) -> usize {
         self.rows
             .iter()
-            .filter(|r| r.instance.kind == Kind::Proxy)
+            .filter(|r| r.instance.kind == Kind::Core)
             .count()
     }
     pub fn close_viewer(&mut self) {
@@ -234,7 +168,7 @@ impl Client {
         Input::Run(Action::Logs(name), None)
     }
     pub fn toggle_active(&mut self) -> Input {
-        let Some(row) = self.active_proxy() else {
+        let Some(row) = self.active_core() else {
             self.message = t("No profile yet · 6 then n to create one").into();
             return Input::Idle;
         };
@@ -252,13 +186,13 @@ impl Client {
         if self.kind == Kind::Server {
             return self.operation(operation);
         }
-        if self.active_proxy().is_none() {
+        if self.active_core().is_none() {
             self.message = t("No profile yet · 6 then n to create one").into();
             return Input::Idle;
         }
         let previous = self.selections;
-        self.kind = Kind::Proxy;
-        if let Some(name) = self.active_proxy().map(|r| r.instance.name.clone()) {
+        self.kind = Kind::Core;
+        if let Some(name) = self.active_core().map(|r| r.instance.name.clone()) {
             if let Some(index) = self.rows().iter().position(|r| r.instance.name == name) {
                 self.selections[0] = index;
             }
@@ -267,16 +201,16 @@ impl Client {
         self.selections = previous;
         input
     }
-    pub fn rule_operation(&mut self, operation: Operation) -> Input {
-        let Some(name) = self.active_rule().map(|r| r.instance.name.clone()) else {
-            self.message = t("No rule core for this profile · bind one with b in Profiles").into();
+    pub fn core_operation(&mut self, operation: Operation) -> Input {
+        let Some(name) = self.active_core().map(|r| r.instance.name.clone()) else {
+            self.message = t("No profile yet · 6 then n to create one").into();
             return Input::Idle;
         };
         let previous = self.selections;
         let previous_kind = self.kind;
-        self.kind = Kind::Rule;
+        self.kind = Kind::Core;
         if let Some(index) = self.rows().iter().position(|r| r.instance.name == name) {
-            self.selections[1] = index;
+            self.selections[0] = index;
         }
         let input = self.operation(operation);
         self.selections = previous;
@@ -285,13 +219,44 @@ impl Client {
         }
         input
     }
-    pub fn rule_search(&mut self) -> Input {
-        if self.active_rule().is_none() {
-            self.message = t("No rule core for this profile · bind one with b in Profiles").into();
+    pub fn explain_active_route(&mut self) -> Input {
+        let Some(row) = self.active_core() else {
+            self.message = t("No profile yet · 6 then n to create one").into();
+            return Input::Idle;
+        };
+        if row.pid.is_none() {
+            self.message = t("Not running").into();
             return Input::Idle;
         }
+        if self
+            .details
+            .get(&row.instance.name)
+            .is_some_and(|d| d.modes.iter().any(|m| m == "Standalone"))
+        {
+            self.message = t("Standalone mode has no routing rules").into();
+            return Input::Idle;
+        }
+        self.core_operation(Operation::Explain)
+    }
+    pub fn edit_rules(&mut self) -> Input {
+        if self.active_core().is_none() {
+            self.message = t("No profile yet · 6 then n to create one").into();
+            return Input::Idle;
+        }
+        self.overlays.focus_routing_on_open = true;
+        let input = self.core_operation(Operation::Edit);
+        self.apply_pending_routing();
+        input
+    }
+    pub fn rule_search(&mut self) -> Input {
+        if self.active_core().is_none() {
+            self.message = t("No profile yet · 6 then n to create one").into();
+            return Input::Idle;
+        }
+        self.overlays.focus_routing_on_open = true;
         self.overlays.search_on_open = true;
-        let input = self.rule_operation(Operation::Edit);
+        let input = self.core_operation(Operation::Edit);
+        self.apply_pending_routing();
         self.apply_pending_search();
         input
     }
@@ -351,10 +316,10 @@ impl Client {
             }
             text
         };
-        let other = if self.kind == Kind::Proxy {
-            Kind::Rule
+        let other = if self.kind == Kind::Core {
+            Kind::Server
         } else {
-            Kind::Proxy
+            Kind::Core
         };
         let list = |kind: Kind| -> Vec<&Row> {
             self.rows
@@ -396,17 +361,11 @@ impl Client {
         self.selections[slot] = index;
         true
     }
-    pub fn log_source(&self, proxy: bool) -> Option<String> {
+    pub fn log_source(&self) -> Option<String> {
         if self.kind == Kind::Server {
             return self.selected().map(|row| row.instance.name.clone());
         }
-        let rule = self.active_rule().map(|r| r.instance.name.clone());
-        let proxy_name = self.active_proxy().map(|r| r.instance.name.clone());
-        if proxy {
-            proxy_name.or(rule)
-        } else {
-            rule.or(proxy_name)
-        }
+        self.active_core().map(|row| row.instance.name.clone())
     }
 }
 
@@ -451,71 +410,7 @@ impl Client {
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum BindingAction {
-    ToggleAt(usize),
-    Previous,
-    Next,
-    Toggle,
-    Confirm,
-    Cancel,
-}
 impl Client {
-    pub fn binding_action(&mut self, action: BindingAction) -> Input {
-        if let BindingAction::ToggleAt(index) = action {
-            if let Some(picker) = &mut self.overlays.binding_picker {
-                picker.selected = index;
-            }
-            return self.binding_action(BindingAction::Toggle);
-        }
-        let binding_is_proxy = self
-            .overlays
-            .binding_picker
-            .as_ref()
-            .and_then(|picker| {
-                self.rows
-                    .iter()
-                    .find(|row| row.instance.name == picker.name)
-            })
-            .map_or(self.kind == Kind::Proxy, |row| {
-                row.instance.kind == Kind::Proxy
-            });
-        if let Some(picker) = &mut self.overlays.binding_picker {
-            match action {
-                BindingAction::ToggleAt(_) => unreachable!("handled above"),
-                BindingAction::Cancel => self.overlays.binding_picker = None,
-                BindingAction::Previous => picker.selected = picker.selected.saturating_sub(1),
-                BindingAction::Next => {
-                    picker.selected =
-                        (picker.selected + 1).min(picker.choices.len().saturating_sub(1))
-                }
-                BindingAction::Toggle => {
-                    if let Some((name, _)) = picker.choices.get(picker.selected) {
-                        if picker.targets.contains(name) {
-                            picker.targets.retain(|target| target != name);
-                        } else {
-                            if binding_is_proxy {
-                                picker.targets.clear();
-                            }
-                            picker.targets.push(name.clone());
-                        }
-                    }
-                }
-                BindingAction::Confirm => {
-                    let picker = self.overlays.binding_picker.take().unwrap();
-                    return Input::Run(
-                        Action::BindStart {
-                            name: picker.name,
-                            targets: picker.targets,
-                        },
-                        None,
-                    );
-                }
-            }
-            return Input::Idle;
-        }
-        Input::Idle
-    }
     pub fn test_selected_group(&mut self) -> Input {
         let Some(name) = self
             .live()
@@ -528,7 +423,7 @@ impl Client {
     }
     pub fn close_all_connections(&mut self) -> Input {
         if !self.connection_rows().is_empty() {
-            if let Some(row) = self.active_proxy() {
+            if let Some(row) = self.active_core() {
                 self.prompt(Prompt::CloseAll {
                     name: row.instance.name.clone(),
                     pid: row.pid,
@@ -684,7 +579,7 @@ impl Client {
         if self.page == PROFILES || self.kind == Kind::Server {
             self.selected()
         } else {
-            self.active_proxy().or_else(|| self.selected())
+            self.active_core().or_else(|| self.selected())
         }
         .map(|row| row.instance.name.clone())
     }
@@ -773,11 +668,7 @@ impl Client {
                     Operation::Start
                 })
             }
-            ProfileAction::Inspect => self.operation(if self.kind == Kind::Rule {
-                Operation::Explain
-            } else {
-                Operation::Diagnostics
-            }),
+            ProfileAction::Inspect => self.operation(Operation::Diagnostics),
             ProfileAction::Validate => self.selected().map_or(Input::Idle, |row| {
                 Input::Run(Action::Validate(row.instance.name.clone()), None)
             }),
@@ -812,12 +703,15 @@ impl Client {
                 });
             }
             EditorAction::ExportItems { share } if editor.browsing() => {
-                if kind == Kind::Proxy {
-                    return self.start_node_export(share);
-                }
-                match editor.export_selected_rule() {
-                    Ok(text) => self.prompt(Prompt::ExportRule { text }),
-                    Err(error) => self.fail(format!("{error:#}"), Resume::Editor),
+                if kind == Kind::Core {
+                    if !share && editor.selected_rule_index().is_ok() {
+                        match editor.export_selected_rule() {
+                            Ok(text) => self.prompt(Prompt::ExportRule { text }),
+                            Err(error) => self.fail(format!("{error:#}"), Resume::Editor),
+                        }
+                    } else {
+                        return self.start_node_export(share);
+                    }
                 }
             }
             EditorAction::Save => return self.run_command(crate::commands::Id::Save),
@@ -855,7 +749,7 @@ mod command_tests {
     use super::*;
     #[test]
     fn document_undo_does_not_replace_an_open_search_input() {
-        let mut client = Client::new(Kind::Proxy);
+        let mut client = Client::new(Kind::Core);
         let mut editor = Editor::new("proxy".into(), "standalone=true\n".into());
         editor.import("standalone=false\n".into()).unwrap();
         editor.begin_search();
@@ -883,26 +777,6 @@ impl Client {
         if row.changed {
             warnings.push(t("Configuration changed but not applied · r apply").into());
         }
-        if row.instance.kind == Kind::Rule {
-            let users: Vec<_> = self
-                .rows
-                .iter()
-                .filter(|r| {
-                    r.instance.kind == Kind::Proxy
-                        && self
-                            .details
-                            .get(&r.instance.name)
-                            .is_some_and(|d| d.bindings.contains(&row.instance.name))
-                })
-                .map(|r| r.instance.name.as_str())
-                .collect();
-            if users.len() > 1 {
-                warnings.push(tr!(
-                    "   Shared by {}; edits apply to all of them",
-                    users.join(", ")
-                ));
-            }
-        }
         InstanceSummary {
             row: row.clone(),
             state: crate::overview::indicator_state(row),
@@ -911,26 +785,26 @@ impl Client {
         }
     }
     pub fn rule_summary(&self) -> Option<InstanceSummary> {
-        self.active_rule().map(|row| self.instance_summary(row))
+        self.active_core().map(|row| self.instance_summary(row))
     }
     pub fn selected_summary(&self) -> Option<InstanceSummary> {
         self.selected().map(|row| self.instance_summary(row))
     }
     pub fn rule_empty_message(&self) -> String {
-        let Some(proxy) = self.active_proxy() else {
+        let Some(core) = self.active_core() else {
             return t("No profile yet").into();
         };
         if self
             .details
-            .get(&proxy.instance.name)
+            .get(&core.instance.name)
             .is_some_and(|d| d.modes.iter().any(|m| m == "Standalone"))
         {
             tr!(
-                "{} runs in standalone mode: every connection uses one outbound and no rule core.",
-                proxy.instance.name
+                "{} runs in standalone mode: every connection uses one outbound without routing rules.",
+                core.instance.name
             )
         } else {
-            tr!("{} has no rule core bound.", proxy.instance.name)
+            tr!("{} has no routing rules configured.", core.instance.name)
         }
     }
     pub fn select_instance(&mut self, kind: Kind, name: &str) -> bool {
@@ -989,19 +863,18 @@ pub fn row_operations(row: &Row) -> Vec<Operation> {
     operations.extend([Operation::Edit, Operation::Logs, Operation::ExportConfig]);
     if row.instance.kind != Kind::Server {
         operations.extend([
-            Operation::Bind,
             Operation::Config,
             Operation::Copy,
             Operation::ExportTerminal,
         ]);
     }
-    if row.instance.kind == Kind::Proxy {
+    if row.instance.kind == Kind::Core {
         operations.push(Operation::Diagnostics);
         operations.push(Operation::NetTools);
         operations.push(Operation::UpdateSubscriptions);
-    }
-    if row.instance.kind == Kind::Rule && row.pid.is_some() {
-        operations.push(Operation::Explain);
+        if row.pid.is_some() {
+            operations.push(Operation::Explain);
+        }
     }
     if row.pid.is_none() {
         operations.push(Operation::Remove);

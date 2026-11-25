@@ -51,8 +51,7 @@ impl Fixture {
                     "astra-manager",
                     "astra-manager",
                     "astra-tui",
-                    "astra-proxy",
-                    "astra-rule",
+                    "astra-core",
                     "astra-convert",
                 ];
                 if cfg!(windows) {
@@ -204,22 +203,15 @@ async fn switches_real_backend_and_restores_exact_instances_on_both_roles() -> R
                 let text=if server {"allow_private_targets=true\nshutdown_timeout_secs=0\n[[listeners]]\ntag=\"test\"\nprotocol=\"socks5\"\nlisten=\"127.0.0.1:0\"\n[[listeners.users]]\nname=\"test\"\npassword=\"test-pass\"\n"} else {"standalone=true\nsocks5_listen=\"127.0.0.1:0\"\nshutdown_timeout_secs=0\n[[outbounds]]\nkind=\"socks5\"\ntag=\"node\"\nserver=\"127.0.0.1:9\"\n"};
                 let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
                 std::fs::write(&config,format!("auto_start = {}\n{}", name == "running", text.replace("127.0.0.1:0", &format!("127.0.0.1:{port}"))))?;
-                f.execute(astra_management::v2::Command::Add{name:name.into(),kind:if server{InstanceKind::Server}else{InstanceKind::Proxy},config}).await?;
+                f.execute(astra_management::v2::Command::Add{name:name.into(),kind:if server{InstanceKind::Server}else{InstanceKind::Core},config}).await?;
             }
             f.execute(astra_management::v2::Command::StartSilent{instance:"running".into()}).await?;
             if !server {
-                let config=f.config.config_dir.join("rules.toml");
-                std::fs::write(&config, format!("socket={}\ndefault_action='direct'\n", toml::Value::String(f.root.path().join("routes.sock").to_string_lossy().into_owned())))?;
-                f.execute(astra_management::v2::Command::Add { name:"rules".into(), kind:InstanceKind::Rule, config }).await?;
-                for name in ["running", "stopped"] {
-                    f.execute(astra_management::v2::Command::BindStart { instance:name.into(), targets:vec!["rules".into()] }).await?;
-                }
-                f.execute(astra_management::v2::Command::Start { instance:"rules".into() }).await?;
                 f.execute(astra_management::v2::Command::Stop { instance:"stopped".into() }).await?;
                 f.execute(astra_management::v2::Command::Runtime { instance:"running".into(), command:RuntimeCommand::SetMode(astra_model::runtime::Mode::Direct), expected_pid:None }).await?;
             }
             let record=f.prepare().await?;
-            assert_eq!(record.instances.len(),if server {1} else {2});
+            assert_eq!(record.instances.len(), 1);
             assert!(f.prepare().await.is_err(), "A second window cannot replace the frozen target");
             assert!(f.execute(astra_management::v2::Command::Start{instance:"stopped".into()}).await.is_err());
             let result=f.helper(&record,"run").await?;
@@ -234,7 +226,6 @@ async fn switches_real_backend_and_restores_exact_instances_on_both_roles() -> R
             if !server {
                 let ResponseBody::Runtime(RuntimeSnapshot::Client(runtime)) = f.query(Query::Runtime { instance:"running".into() }).await? else {anyhow::bail!("runtime")};
                 assert_eq!(runtime["mode"], "direct");
-                assert!(instances.iter().find(|i|i.name=="rules").unwrap().pid.is_some());
             }
             let selection: serde_json::Value = serde_json::from_slice(&std::fs::read(
                 f.config.state_dir.join("maintenance/launch.json"),
@@ -288,7 +279,7 @@ async fn invalid_package_keeps_old_host_and_requires_explicit_retry() -> Result<
     let record = f.prepare().await?;
     std::fs::write(
         f.new
-            .join(astra_platform::platform::executable("astra-rule")),
+            .join(astra_platform::platform::executable("astra-core")),
         b"corrupt",
     )?;
     let failed = f.helper(&record, "run").await?;
@@ -297,9 +288,9 @@ async fn invalid_package_keeps_old_host_and_requires_explicit_retry() -> Result<
     assert!(failed.new_process.is_none());
     std::fs::copy(
         f.old
-            .join(astra_platform::platform::executable("astra-rule")),
+            .join(astra_platform::platform::executable("astra-core")),
         f.new
-            .join(astra_platform::platform::executable("astra-rule")),
+            .join(astra_platform::platform::executable("astra-core")),
     )?;
     let retried = f.helper(&failed, "retry").await?;
     f.cleanup().await;

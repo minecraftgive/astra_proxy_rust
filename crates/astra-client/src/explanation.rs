@@ -1,6 +1,5 @@
 use crate::{i18n::t, tr};
 use anyhow::{ensure, Context, Result};
-use astra_ipc::API_VERSION;
 use astra_model::control::RouteExplanation;
 use astra_model::Inbound;
 use astra_model::Network;
@@ -79,8 +78,6 @@ pub fn request(input: &str) -> Result<RouteRequest> {
     };
     Ok(RouteRequest {
         destination_ip: None,
-        api_version: API_VERSION,
-        id: 0,
         target: Target { host, port },
         network,
         inbound: Inbound::Socks5,

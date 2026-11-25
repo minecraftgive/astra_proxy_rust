@@ -55,7 +55,7 @@ impl Client {
         let row = if self.kind == Kind::Server {
             self.selected()
         } else {
-            self.active_proxy()
+            self.active_core()
         };
         let snapshot = self.live();
         let (chain, delay_ms, alive) = snapshot.map(crate::live::exit_chain).unwrap_or_default();
@@ -142,7 +142,7 @@ impl Client {
     pub fn notices(&self) -> Vec<(Severity, String)> {
         self.overlays.notice_expiry.set(None);
         let mut notices = Vec::new();
-        let Some(row) = self.active_proxy() else {
+        let Some(row) = self.active_core() else {
             return notices;
         };
         if let Some(notice) = self
@@ -186,26 +186,6 @@ impl Client {
                 Severity::Warning,
                 t("Configuration changed but not applied · r apply").into(),
             ));
-        }
-        if let Some(rule) = self.active_rule() {
-            if rule.changed {
-                notices.push((
-                    Severity::Warning,
-                    tr!(
-                        "Rule core {} has unapplied changes · reload it in Profiles",
-                        rule.instance.name
-                    ),
-                ));
-            }
-            if row.pid.is_some() && rule.pid.is_none() {
-                notices.push((
-                    Severity::Warning,
-                    tr!(
-                        "Rule core {} is not running; routed connections will fail",
-                        rule.instance.name
-                    ),
-                ));
-            }
         }
         if row.pid.is_some() && !self.runtime.error.is_empty() {
             notices.push((Severity::Error, self.runtime.error.clone()));

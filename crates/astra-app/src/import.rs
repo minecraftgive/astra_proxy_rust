@@ -41,12 +41,12 @@ pub struct Imported {
 
 pub fn links(input: &str, kind: Kind, current: &str) -> Result<Imported> {
     ensure!(
-        kind == Kind::Proxy,
+        kind == Kind::Core,
         t("Configuration does not match this core")
     );
     ensure!(input.len() <= LIMIT, t("Configuration exceeds 480 KiB"));
     let converted = astra_convert::share::convert_links(input, &Default::default())?;
-    let imported: toml_edit::DocumentMut = converted.proxy.parse()?;
+    let imported: toml_edit::DocumentMut = converted.core.parse()?;
     let mut imported = append_nodes(imported, current)?;
     imported.warnings = converted.warnings;
     Ok(imported)
@@ -181,7 +181,7 @@ pub fn merge_selected_nodes(
             .collect(),
     );
     crate::edit::position_tables(incoming.as_table_mut(), &mut 0);
-    let mut imported = merge_document(incoming, current, Kind::Proxy, mode)?;
+    let mut imported = merge_document(incoming, current, MergeTarget::Outbounds, mode)?;
     imported.warnings = candidates.warnings.clone();
     Ok(imported)
 }
@@ -205,10 +205,10 @@ fn node_source(source: &str, base: &Path) -> Result<(toml_edit::DocumentMut, Vec
         .context(t("Invalid configuration"))?
     };
     ensure!(
-        converted.proxy.len() <= LIMIT,
+        converted.core.len() <= LIMIT,
         t("Configuration exceeds 480 KiB")
     );
-    Ok((converted.proxy.parse()?, converted.warnings))
+    Ok((converted.core.parse()?, converted.warnings))
 }
 
 /// Prefer a single existing path so an unquoted filename containing spaces is
@@ -357,7 +357,7 @@ fn load_node_source(source: &str, current: &str) -> Result<Imported> {
     let source = source.trim_start_matches('\u{feff}');
     ensure!(!source.trim().is_empty(), t("No imported nodes"));
     if astra_convert::share::is_share(source) {
-        return links(source, Kind::Proxy, current);
+        return links(source, Kind::Core, current);
     }
     ensure!(source.len() <= LIMIT, t("Configuration exceeds 480 KiB"));
     let imported: toml_edit::DocumentMut = source.parse().context(t("Invalid configuration"))?;
@@ -412,10 +412,17 @@ fn load_rules_source(source: &str, current: &str) -> Result<Imported> {
 
 fn append_rules(imported: toml_edit::DocumentMut, current: &str) -> Result<Imported> {
     let mut doc: toml_edit::DocumentMut = current.parse().context(t("Invalid configuration"))?;
-    let incoming = imported
+    let mut imported = imported;
+    normalize_rules_in(&mut imported)?;
+    normalize_rules_in(&mut doc)?;
+    let source_table = imported
+        .get("routing")
+        .and_then(toml_edit::Item::as_table_like)
+        .unwrap_or(imported.as_table());
+    let incoming = source_table
         .get("rules")
         .and_then(toml_edit::Item::as_array_of_tables);
-    let incoming_sets = imported
+    let incoming_sets = source_table
         .get("rule_sets")
         .and_then(toml_edit::Item::as_table_like);
     ensure!(
@@ -423,8 +430,17 @@ fn append_rules(imported: toml_edit::DocumentMut, current: &str) -> Result<Impor
             || incoming_sets.is_some_and(|sets| sets.iter().next().is_some()),
         "No imported rules"
     );
+    if !doc.contains_key("routing") {
+        let mut routing = toml_edit::Table::new();
+        routing.insert("default_action", toml_edit::value("direct"));
+        doc.insert("routing", toml_edit::Item::Table(routing));
+    }
+    let routing = doc
+        .get_mut("routing")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .context("Invalid routing section")?;
     if let Some(incoming) = incoming {
-        let existing = doc
+        let existing = routing
             .entry("rules")
             .or_insert(toml_edit::Item::ArrayOfTables(Default::default()))
             .as_array_of_tables_mut()
@@ -448,7 +464,7 @@ fn append_rules(imported: toml_edit::DocumentMut, current: &str) -> Result<Impor
     }
 
     if let Some(incoming_sets) = incoming_sets {
-        let sets = doc
+        let sets = routing
             .entry("rule_sets")
             .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
             .as_table_like_mut()
@@ -479,31 +495,42 @@ fn finish_document(doc: toml_edit::DocumentMut) -> Result<Imported> {
     })
 }
 
+#[derive(Clone, Copy)]
+pub enum MergeTarget {
+    Outbounds,
+    Rules,
+}
+
+pub fn merge_rules_at(
+    input: &str,
+    directory: &Path,
+    current: &str,
+    mode: MergeMode,
+) -> Result<Imported> {
+    merge_at(input, directory, current, MergeTarget::Rules, mode)
+}
+
 pub fn merge_at(
     input: &str,
     directory: &Path,
     current: &str,
-    kind: Kind,
+    target: MergeTarget,
     mode: MergeMode,
 ) -> Result<Imported> {
-    ensure!(
-        kind != Kind::Server,
-        "Use full native TOML import for server configurations"
-    );
     let (source, base) = read_input(input, directory)?;
     let source = source.trim_start_matches('\u{feff}');
     let mut incoming: toml_edit::DocumentMut = if astra_convert::share::is_share(source) {
         ensure!(
-            kind == Kind::Proxy,
+            matches!(target, MergeTarget::Outbounds),
             t("Configuration does not match this core")
         );
         astra_convert::share::convert_links(source, &Default::default())?
-            .proxy
+            .core
             .parse()?
     } else if let Ok(doc) = source.parse() {
         doc
     } else {
-        let converted = astra_convert::convert(
+        astra_convert::convert(
             source,
             &astra_convert::Options {
                 base_dir: base.clone(),
@@ -511,135 +538,202 @@ pub fn merge_at(
                 ..Default::default()
             },
         )
-        .map_err(|_| anyhow::anyhow!(t("Invalid configuration")))?;
-        if kind == Kind::Proxy {
-            converted.proxy
-        } else {
-            converted.rules
-        }
+        .map_err(|_| anyhow::anyhow!(t("Invalid configuration")))?
+        .core
         .parse()?
     };
-    let key = if kind == Kind::Proxy {
-        "outbounds"
-    } else {
-        "rules"
-    };
-    normalize_collection(&mut incoming, key)?;
-    if let Some(sets) = incoming
-        .get_mut("rule_sets")
-        .and_then(toml_edit::Item::as_table_like_mut)
-    {
-        for (_, set) in sets.iter_mut() {
-            if let Some(path) = set.as_table_like_mut().and_then(|s| s.get_mut("path")) {
-                rebase(path, &base);
+    match target {
+        MergeTarget::Outbounds => normalize_collection(&mut incoming, "outbounds")?,
+        MergeTarget::Rules => {
+            normalize_rules_in(&mut incoming)?;
+            let sets = if incoming.contains_key("routing") {
+                incoming
+                    .get_mut("routing")
+                    .and_then(toml_edit::Item::as_table_like_mut)
+                    .and_then(|r| r.get_mut("rule_sets"))
+                    .and_then(toml_edit::Item::as_table_like_mut)
+            } else {
+                incoming
+                    .get_mut("rule_sets")
+                    .and_then(toml_edit::Item::as_table_like_mut)
+            };
+            if let Some(sets) = sets {
+                for (_, set) in sets.iter_mut() {
+                    if let Some(path) = set.as_table_like_mut().and_then(|s| s.get_mut("path")) {
+                        rebase(path, &base);
+                    }
+                }
             }
         }
     }
-    merge_document(incoming, current, kind, mode)
+    merge_document(incoming, current, target, mode)
 }
 
 fn merge_document(
     incoming: toml_edit::DocumentMut,
     current: &str,
-    kind: Kind,
+    target: MergeTarget,
     mode: MergeMode,
 ) -> Result<Imported> {
-    let key = if kind == Kind::Proxy {
-        "outbounds"
-    } else {
-        "rules"
-    };
     let mut doc: toml_edit::DocumentMut = current.parse()?;
-    normalize_collection(&mut doc, key)?;
     let mut position = None;
-    match mode {
-        MergeMode::Append => {}
-        MergeMode::Replace => {
-            doc.remove(key);
-        }
-        MergeMode::Overwrite(index) => {
-            ensure!(
-                incoming
-                    .get(key)
-                    .and_then(toml_edit::Item::as_array_of_tables)
-                    .is_some_and(|a| a.len() == 1),
-                t("Choose exactly one imported item")
-            );
-            let array = doc
-                .get_mut(key)
-                .and_then(toml_edit::Item::as_array_of_tables_mut)
-                .context(t("Select an item first"))?;
-            ensure!(index < array.len(), t("Select an item first"));
-            if kind == Kind::Proxy {
-                let tag = array
-                    .get(index)
-                    .and_then(|n| n.get("tag"))
-                    .and_then(toml_edit::Item::as_str);
-                let new_tag = incoming[key]
-                    .as_array_of_tables()
-                    .and_then(|a| a.get(0))
-                    .and_then(|n| n.get("tag"))
-                    .and_then(toml_edit::Item::as_str);
-                ensure!(
-                    tag == new_tag,
-                    t("Keep the selected node tag when overwriting")
-                );
+    match target {
+        MergeTarget::Outbounds => {
+            normalize_collection(&mut doc, "outbounds")?;
+            match mode {
+                MergeMode::Append => {}
+                MergeMode::Replace => {
+                    doc.remove("outbounds");
+                }
+                MergeMode::Overwrite(index) => {
+                    ensure!(
+                        incoming
+                            .get("outbounds")
+                            .and_then(toml_edit::Item::as_array_of_tables)
+                            .is_some_and(|a| a.len() == 1),
+                        t("Choose exactly one imported item")
+                    );
+                    let array = doc
+                        .get_mut("outbounds")
+                        .and_then(toml_edit::Item::as_array_of_tables_mut)
+                        .context(t("Select an item first"))?;
+                    ensure!(index < array.len(), t("Select an item first"));
+                    let tag = array
+                        .get(index)
+                        .and_then(|n| n.get("tag"))
+                        .and_then(toml_edit::Item::as_str);
+                    let new_tag = incoming["outbounds"]
+                        .as_array_of_tables()
+                        .and_then(|a| a.get(0))
+                        .and_then(|n| n.get("tag"))
+                        .and_then(toml_edit::Item::as_str);
+                    ensure!(
+                        tag == new_tag,
+                        t("Keep the selected node tag when overwriting")
+                    );
+                    array.remove(index);
+                    position = Some(index);
+                }
             }
-            array.remove(index);
-            position = Some(index);
+        }
+        MergeTarget::Rules => {
+            normalize_rules_in(&mut doc)?;
+            let incoming_rules = incoming
+                .get("routing")
+                .and_then(toml_edit::Item::as_table_like)
+                .unwrap_or(incoming.as_table())
+                .get("rules")
+                .and_then(toml_edit::Item::as_array_of_tables);
+            match mode {
+                MergeMode::Append => {}
+                MergeMode::Replace => {
+                    if let Some(routing) = doc
+                        .get_mut("routing")
+                        .and_then(toml_edit::Item::as_table_like_mut)
+                    {
+                        routing.remove("rules");
+                    }
+                }
+                MergeMode::Overwrite(index) => {
+                    ensure!(
+                        incoming_rules.is_some_and(|a| a.len() == 1),
+                        t("Choose exactly one imported item")
+                    );
+                    let array = doc
+                        .get_mut("routing")
+                        .and_then(toml_edit::Item::as_table_like_mut)
+                        .and_then(|r| r.get_mut("rules"))
+                        .and_then(toml_edit::Item::as_array_of_tables_mut)
+                        .context(t("Select an item first"))?;
+                    ensure!(index < array.len(), t("Select an item first"));
+                    array.remove(index);
+                    position = Some(index);
+                }
+            }
         }
     }
-    let result = if kind == Kind::Proxy {
-        append_nodes(incoming, &doc.to_string())?
-    } else {
-        append_rules(incoming, &doc.to_string())?
+    let result = match target {
+        MergeTarget::Outbounds => append_nodes(incoming, &doc.to_string())?,
+        MergeTarget::Rules => append_rules(incoming, &doc.to_string())?,
     };
     let mut doc: toml_edit::DocumentMut = result.text.parse()?;
     if let Some(index) = position {
-        let array = doc[key].as_array_of_tables_mut().unwrap();
+        let array = match target {
+            MergeTarget::Outbounds => doc["outbounds"].as_array_of_tables_mut().unwrap(),
+            MergeTarget::Rules => doc["routing"]["rules"].as_array_of_tables_mut().unwrap(),
+        };
         let mut tables: Vec<_> = array.iter().cloned().collect();
         let table = tables.pop().unwrap();
         tables.insert(index, table);
         *array = tables.into_iter().collect();
     }
-    if kind == Kind::Proxy {
-        let value: toml::Table = toml::from_str(&doc.to_string())?;
-        let tags: std::collections::HashSet<String> = value
-            .get("outbounds")
-            .and_then(toml::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|n| n.get("tag").and_then(toml::Value::as_str))
-            .map(str::to_owned)
-            .collect();
-        let groups: std::collections::BTreeMap<String, astra_model::groups::Group> = value
-            .get("proxy_groups")
-            .cloned()
-            .map(toml::Value::try_into)
-            .transpose()?
-            .unwrap_or_default();
-        astra_model::groups::validate(&groups, &tags).map_err(anyhow::Error::msg)?;
-    } else if let Some(rules) = doc
-        .get("rules")
-        .and_then(toml_edit::Item::as_array_of_tables)
-    {
-        for rule in rules {
-            if rule.get("kind").and_then(toml_edit::Item::as_str) == Some("rule_set") {
-                let name = rule
-                    .get("value")
-                    .and_then(toml_edit::Item::as_str)
-                    .context(t("Missing rule set"))?;
-                ensure!(
-                    doc.get("rule_sets")
-                        .and_then(toml_edit::Item::as_table_like)
-                        .is_some_and(|sets| sets.get(name).is_some()),
-                    t("Missing rule set")
-                );
+    match target {
+        MergeTarget::Outbounds => {
+            let value: toml::Table = toml::from_str(&doc.to_string())?;
+            let tags: std::collections::HashSet<String> = value
+                .get("outbounds")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n.get("tag").and_then(toml::Value::as_str))
+                .map(str::to_owned)
+                .collect();
+            let groups: std::collections::BTreeMap<String, astra_model::groups::Group> = value
+                .get("proxy_groups")
+                .cloned()
+                .map(toml::Value::try_into)
+                .transpose()?
+                .unwrap_or_default();
+            astra_model::groups::validate(&groups, &tags).map_err(anyhow::Error::msg)?;
+        }
+        MergeTarget::Rules => {
+            let routing = doc.get("routing").and_then(toml_edit::Item::as_table_like);
+            if let Some(rules) = routing
+                .and_then(|r| r.get("rules"))
+                .and_then(toml_edit::Item::as_array_of_tables)
+            {
+                for rule in rules {
+                    if rule.get("kind").and_then(toml_edit::Item::as_str) == Some("rule_set") {
+                        let name = rule
+                            .get("value")
+                            .and_then(toml_edit::Item::as_str)
+                            .context(t("Missing rule set"))?;
+                        ensure!(
+                            routing
+                                .and_then(|r| r.get("rule_sets"))
+                                .and_then(toml_edit::Item::as_table_like)
+                                .is_some_and(|sets| sets.get(name).is_some()),
+                            t("Missing rule set")
+                        );
+                    }
+                }
             }
         }
     }
     crate::edit::position_tables(doc.as_table_mut(), &mut 0);
     finish_document(doc)
+}
+
+fn normalize_rules_in(doc: &mut toml_edit::DocumentMut) -> Result<()> {
+    normalize_collection(doc, "rules")?;
+    if let Some(routing) = doc
+        .get_mut("routing")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        if let Some(array) = routing.get("rules").and_then(toml_edit::Item::as_array) {
+            let mut tables = toml_edit::ArrayOfTables::new();
+            for item in array {
+                tables.push(
+                    item.as_inline_table()
+                        .context(t("Invalid configuration"))?
+                        .clone()
+                        .into_table(),
+                );
+            }
+            routing.insert("rules", toml_edit::Item::ArrayOfTables(tables));
+        }
+    }
+    Ok(())
 }
 
 fn normalize_collection(doc: &mut toml_edit::DocumentMut, key: &str) -> Result<()> {
@@ -716,32 +810,15 @@ pub fn load(path: &Path, kind: Kind, current: &str) -> Result<Imported> {
         "Server configurations require native TOML"
     );
     let (text, warnings) = if yaml {
-        let current: toml::Table = toml::from_str(current)?;
-        let socket_key = if kind == Kind::Proxy {
-            "rule_socket"
-        } else {
-            "socket"
-        };
         let converted = astra_convert::convert(
             source,
             &astra_convert::Options {
                 base_dir: base.to_path_buf(),
-                rule_socket: current
-                    .get(socket_key)
-                    .and_then(toml::Value::as_str)
-                    .map(str::to_owned),
                 strict_rules: true,
                 ..Default::default()
             },
         )?;
-        (
-            if kind == Kind::Proxy {
-                converted.proxy
-            } else {
-                converted.rules
-            },
-            converted.warnings,
-        )
+        (converted.core, converted.warnings)
     } else {
         ensure!(
             path.extension()
@@ -752,18 +829,25 @@ pub fn load(path: &Path, kind: Kind, current: &str) -> Result<Imported> {
         (source.to_owned(), Vec::new())
     };
     let mut doc: toml_edit::DocumentMut = text.parse().context(t("Invalid configuration"))?;
-    // Reject the opposite core's document before replacing the draft.
-    let proxy = [
-        "rule_socket",
+    // Reject the opposite core's or legacy unmerged rule document before replacing the draft.
+    let core = [
         "standalone",
+        "standalone_outbound",
         "outbounds",
+        "proxy_groups",
         "socks5_listen",
         "http_listen",
+        "mixed_listen",
         "tun",
+        "tproxy",
+        "redirect",
+        "dns",
+        "routing",
+        "process_bindings",
     ]
     .iter()
     .any(|key| doc.contains_key(key));
-    let rule = [
+    let legacy_rule = [
         "socket",
         "rules",
         "default_action",
@@ -775,25 +859,29 @@ pub fn load(path: &Path, kind: Kind, current: &str) -> Result<Imported> {
     .any(|key| doc.contains_key(key));
     ensure!(
         match kind {
-            Kind::Proxy => proxy && !rule && !doc.contains_key("listeners"),
-            Kind::Rule => rule && !proxy && !doc.contains_key("listeners"),
-            Kind::Server => doc.contains_key("listeners") && !proxy && !rule,
+            Kind::Core => core && !legacy_rule && !doc.contains_key("listeners"),
+            Kind::Server => doc.contains_key("listeners") && !core && !legacy_rule,
         },
         t("Configuration does not match this core")
     );
-    if kind == Kind::Rule {
-        for key in ["geoip_database", "geosite_database"] {
-            if let Some(item) = doc.get_mut(key) {
-                rebase(item, base);
-            }
-        }
-        if let Some(sets) = doc
-            .get_mut("rule_sets")
+    if kind == Kind::Core {
+        if let Some(routing) = doc
+            .get_mut("routing")
             .and_then(toml_edit::Item::as_table_like_mut)
         {
-            for (_, set) in sets.iter_mut() {
-                if let Some(item) = set.as_table_like_mut().and_then(|s| s.get_mut("path")) {
+            for key in ["geoip_database", "geosite_database"] {
+                if let Some(item) = routing.get_mut(key) {
                     rebase(item, base);
+                }
+            }
+            if let Some(sets) = routing
+                .get_mut("rule_sets")
+                .and_then(toml_edit::Item::as_table_like_mut)
+            {
+                for (_, set) in sets.iter_mut() {
+                    if let Some(item) = set.as_table_like_mut().and_then(|s| s.get_mut("path")) {
+                        rebase(item, base);
+                    }
                 }
             }
         }

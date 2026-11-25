@@ -17,7 +17,7 @@ class BuildInputTests(unittest.TestCase):
         self.assertIn('crates/astra-model', table['astra-manager'])
         self.assertNotIn('crates/astra-client', table['astra-manager'])
         self.assertNotIn('crates/astra-tui', table['astra-manager'])
-        self.assertNotIn('crates/astra-proxy', table['astra-client'])
+        self.assertNotIn('crates/astra-core', table['astra-client'])
         self.assertNotIn('crates/astra-manager', table['astra-client'])
 
     def test_target_dependencies_aliases_and_patches_but_not_dev_dependencies(self):

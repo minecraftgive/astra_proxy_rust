@@ -1,5 +1,5 @@
 //! Rendering-free memory composition: the interface process itself plus the
-//! running proxy, rule and server cores, each read as resident memory.
+//! running core and server instances, each read as resident memory.
 //!
 //! Nothing here samples by itself. A frontend registers a watcher for every
 //! debug view it shows and reports whether that view is on screen; rounds run
@@ -29,24 +29,21 @@ const ROUND_LIMIT: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Module {
     Interface,
-    Proxy,
-    Rule,
+    Core,
     Server,
 }
 impl Module {
-    pub const ALL: [Module; 4] = [Self::Interface, Self::Proxy, Self::Rule, Self::Server];
+    pub const ALL: [Module; 3] = [Self::Interface, Self::Core, Self::Server];
     pub fn label(self) -> &'static str {
         t(match self {
             Self::Interface => "Interface",
-            Self::Proxy => "Proxy core",
-            Self::Rule => "Rule core",
+            Self::Core => "Core",
             Self::Server => "Server core",
         })
     }
     fn of(kind: Kind) -> Self {
         match kind {
-            Kind::Proxy => Self::Proxy,
-            Kind::Rule => Self::Rule,
+            Kind::Core => Self::Core,
             Kind::Server => Self::Server,
         }
     }
@@ -99,7 +96,7 @@ impl Composition {
         }
     }
     /// Modules with at least one process this round, interface first. The
-    /// interface, proxy and rule rows always appear so an absent core reads as
+    /// interface and core rows always appear so an absent core reads as
     /// "not running" rather than vanishing.
     pub fn summaries(&self) -> Vec<Summary<'_>> {
         Module::ALL
@@ -150,7 +147,7 @@ pub struct View {
     name: String,
     pub latest: Option<Composition>,
     /// Per-module bytes for each round, indexed like `Module::ALL`.
-    pub history: VecDeque<[Option<f64>; 4]>,
+    pub history: VecDeque<[Option<f64>; 3]>,
     pending: Option<JoinHandle<Vec<Part>>>,
     next: Instant,
     pub paused: bool,
@@ -282,7 +279,7 @@ impl View {
         parts.extend(cores);
         parts.sort_by(|a, b| (a.module, &a.name).cmp(&(b.module, &b.name)));
         let composition = Composition { parts };
-        let mut row = [None; 4];
+        let mut row = [None; 3];
         for module in Module::ALL {
             row[module.index()] = composition.module_bytes(module).map(|n| n as f64);
         }

@@ -581,12 +581,12 @@ fn answers(reply: &Message) -> String {
     text
 }
 
-/// `astra-proxy --nettool [--config PATH] [--via EGRESS] [-c N] [-i MS] [-W MS] dns|tcp|icmp ...`
+/// `astra-core --nettool [--config PATH] [--via EGRESS] [-c N] [-i MS] [-W MS] dns|tcp|icmp ...`
 pub async fn cli<C: OutboundConnector>(
     mut args: impl Iterator<Item = String>,
     load_profile: impl FnOnce(&std::path::Path) -> Result<C>,
 ) -> Result<()> {
-    const USAGE: &str = "usage: astra-proxy --nettool [--config PATH] [--via system|iface:NAME|outbound:TAG] [-c COUNT] [-i INTERVAL_MS] [-W TIMEOUT_MS]\n  dns NAME [TYPE] [@udp|tcp|tls://SERVER[:PORT]]\n  tcp HOST:PORT | tcp HOST PORT\n  icmp HOST";
+    const USAGE: &str = "usage: astra-core --nettool [--config PATH] [--via system|iface:NAME|outbound:TAG] [-c COUNT] [-i INTERVAL_MS] [-W TIMEOUT_MS]\n  dns NAME [TYPE] [@udp|tcp|tls://SERVER[:PORT]]\n  tcp HOST:PORT | tcp HOST PORT\n  icmp HOST";
     let (mut config, mut egress, mut count, mut interval, mut wait) =
         (None, Egress::System, None, 1000, 3000);
     let mut positional = Vec::new();

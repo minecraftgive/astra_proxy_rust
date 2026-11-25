@@ -16,7 +16,7 @@ async fn fixture(root: &std::path::Path) -> (Arc<Hub>, Arc<crate::network::Sched
     fs::write(&config, "standalone=true").unwrap();
     manager.registry.instances.push(SupervisedInstance {
         name: "proxy".into(),
-        kind: CoreKind::Proxy,
+        kind: CoreKind::Core,
         config,
     });
     let marker = root.join("probe-pids");
@@ -35,7 +35,7 @@ cat >/dev/null
 printf '%s\n' '{{"event":"done"}}'
 "##
     );
-    let binary = manager.bin.join(CoreKind::Proxy.binary());
+    let binary = manager.bin.join(CoreKind::Core.binary());
     fs::write(&binary, script).unwrap();
     fs::set_permissions(binary, fs::Permissions::from_mode(0o700)).unwrap();
     let hub = Hub::new(&manager).unwrap();
@@ -117,7 +117,7 @@ async fn manager_socket_and_header_probes_share_agent_nat_exclusion_and_reap_bef
 async fn dropped_reader_keeps_legacy_permit_until_owned_child_is_reaped() {
     let root = tempfile::tempdir().unwrap();
     let (hub, scheduler, marker) = fixture(root.path()).await;
-    let binary = hub.bin.join(CoreKind::Proxy.binary());
+    let binary = hub.bin.join(CoreKind::Core.binary());
     let marker_text = marker.to_string_lossy().replace('\'', "'\\''");
     fs::write(binary,format!("#!/bin/sh\ncat >/dev/null\necho $$ > '{marker_text}'\nprintf '%s\\n' 'bad JSON'\nexec sleep 30\n")).unwrap();
     let (tx, _rx) = mpsc::channel(1);

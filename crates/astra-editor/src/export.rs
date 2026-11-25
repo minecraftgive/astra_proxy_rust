@@ -115,14 +115,22 @@ fn matching_nodes(text: &str, tags: &[String]) -> Result<Vec<toml::Value>> {
     Ok(selected)
 }
 
-/// Extract one rule by its zero-based position in `[[rules]]`.
+fn routing_table(value: &toml::Value) -> &toml::Value {
+    value
+        .get("routing")
+        .filter(|routing| routing.is_table())
+        .unwrap_or(value)
+}
+
+/// Extract one rule by its zero-based position in `[[routing.rules]]` (or root `[[rules]]`).
 ///
 /// Direct `rule_set` references bring along their matching definitions under
 /// `[rule_sets.<name>]`. Native rule sets cannot nest, so direct dependencies
 /// are the complete dependency closure for the supported configuration model.
 pub fn selected_rule(text: &str, index: usize) -> Result<String> {
     let value = parse(text)?;
-    let rules = value
+    let routing = routing_table(&value);
+    let rules = routing
         .get("rules")
         .and_then(toml::Value::as_array)
         .context("Configuration has no rules")?;
@@ -134,7 +142,7 @@ pub fn selected_rule(text: &str, index: usize) -> Result<String> {
     table.insert("rules".into(), toml::Value::Array(vec![rule.clone()]));
     let dependencies = rule_set_dependencies_from_rule(rule);
     if !dependencies.is_empty() {
-        if let Some(definitions) = value.get("rule_sets").and_then(toml::Value::as_table) {
+        if let Some(definitions) = routing.get("rule_sets").and_then(toml::Value::as_table) {
             let mut selected = toml::Table::new();
             for name in dependencies {
                 if let Some(definition) = definitions.get(&name) {
@@ -154,7 +162,8 @@ pub fn selected_rule(text: &str, index: usize) -> Result<String> {
 pub fn selected_rule_by_value(text: &str, value: &str) -> Result<String> {
     ensure_name(value, "rule value")?;
     let document = parse(text)?;
-    let rules = document
+    let routing = routing_table(&document);
+    let rules = routing
         .get("rules")
         .and_then(toml::Value::as_array)
         .context("Configuration has no rules")?;
@@ -168,7 +177,7 @@ pub fn selected_rule_by_value(text: &str, value: &str) -> Result<String> {
             table.insert("rules".into(), toml::Value::Array(vec![(*rule).clone()]));
             let dependencies = rule_set_dependencies_from_rule(rule);
             if !dependencies.is_empty() {
-                if let Some(definitions) = document.get("rule_sets").and_then(toml::Value::as_table)
+                if let Some(definitions) = routing.get("rule_sets").and_then(toml::Value::as_table)
                 {
                     let mut selected = toml::Table::new();
                     for name in dependencies {
@@ -192,7 +201,7 @@ pub fn selected_rule_by_value(text: &str, value: &str) -> Result<String> {
 #[cfg(test)]
 pub fn rule_set_dependencies(text: &str, index: usize) -> Result<Vec<String>> {
     let value = parse(text)?;
-    let rules = value
+    let rules = routing_table(&value)
         .get("rules")
         .and_then(toml::Value::as_array)
         .context("Configuration has no rules")?;

@@ -164,12 +164,25 @@ impl FlatRow {
             | Self::Section { path, .. }
             | Self::AddHeader { path } => path.clone(),
             Self::Node { index, .. } => vec![Part::Key("outbounds".into()), Part::Index(*index)],
-            Self::Rule { index, .. } => vec![Part::Key("rules".into()), Part::Index(*index)],
-            Self::RuleGroup { .. } => vec![Part::Key("rules".into())],
+            Self::Rule { index, .. } => vec![
+                Part::Key("routing".into()),
+                Part::Key("rules".into()),
+                Part::Index(*index),
+            ],
+            Self::RuleGroup { .. } => {
+                vec![Part::Key("routing".into()), Part::Key("rules".into())]
+            }
         }
     }
     pub fn node(&self) -> Option<usize> {
         node_index(&self.path())
+    }
+}
+pub(super) fn collection_path(kind: &str) -> Vec<Part> {
+    if kind == "rules" {
+        vec![Part::Key("routing".into()), Part::Key("rules".into())]
+    } else {
+        vec![Part::Key(kind.into())]
     }
 }
 pub fn expanded_proxy_groups(
@@ -252,7 +265,11 @@ impl Editor {
             t("请输入规则集名称")
         );
         let mut doc = self.document()?;
-        let sets = doc
+        let routing = doc
+            .get_mut("routing")
+            .and_then(Item::as_table_like_mut)
+            .context(t("规则集"))?;
+        let sets = routing
             .get_mut("rule_sets")
             .and_then(Item::as_table_like_mut)
             .context(t("规则集"))?;
@@ -262,7 +279,10 @@ impl Editor {
         );
         let item = sets.remove(previous).context(t("规则集"))?;
         sets.insert(name, item);
-        if let Some(rules) = doc.get_mut("rules").and_then(Item::as_array_of_tables_mut) {
+        if let Some(rules) = routing
+            .get_mut("rules")
+            .and_then(Item::as_array_of_tables_mut)
+        {
             for rule in rules.iter_mut() {
                 if rule.get("kind").and_then(Item::as_str) == Some("rule_set")
                     && rule.get("value").and_then(Item::as_str) == Some(previous)
@@ -273,7 +293,11 @@ impl Editor {
         }
         self.update(doc);
         self.form.expanded_rule_sets.retain(|key| key != previous);
-        self.form.path = vec![Part::Key("rule_sets".into()), Part::Key(name.into())];
+        self.form.path = vec![
+            Part::Key("routing".into()),
+            Part::Key("rule_sets".into()),
+            Part::Key(name.into()),
+        ];
         let doc = self.document()?;
         self.focus_field(&doc, &self.form.path.clone(), "enabled");
         Ok(())
@@ -285,7 +309,7 @@ impl Editor {
         self.subscription_nodes = nodes;
     }
     pub fn requests_subscription_update(&self, key: KeyEvent) -> bool {
-        self.document().is_ok_and(|doc| self.is_proxy(&doc))
+        self.document().is_ok_and(|doc| self.is_core(&doc))
             && self.browsing()
             && ((key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL))
                 || (key.code == KeyCode::Enter
@@ -395,11 +419,11 @@ impl Editor {
                     .unwrap_or_default(),
             );
         }
-        let action = (key == "default_action" && path.is_empty() && !self.is_proxy(doc))
+        let action = (key == "default_action" && path == [Part::Key("routing".into())])
             || (key == "action" && last_key(path) == Some("rules"));
-        if action || (key == "standalone_outbound" && path.is_empty() && self.is_proxy(doc)) {
+        if action || (key == "standalone_outbound" && path.is_empty() && self.is_core(doc)) {
             let mut tags = std::collections::BTreeSet::new();
-            if self.is_proxy(doc) {
+            if self.is_core(doc) {
                 tags.extend(proxy_targets(doc));
                 if let Some(nodes) = doc.get("outbounds").and_then(Item::as_array_of_tables) {
                     tags.extend(
@@ -410,7 +434,8 @@ impl Editor {
                             .map(str::to_owned),
                     );
                 }
-            } else {
+            }
+            if action {
                 tags.extend(self.node_tags.iter().cloned());
             }
             let mut values = if action {
@@ -433,7 +458,9 @@ impl Editor {
             {
                 Some("network") => Some(vec!["tcp".into(), "udp".into()]),
                 Some("rule_set") => Some(
-                    doc.get("rule_sets")
+                    doc.get("routing")
+                        .and_then(Item::as_table_like)
+                        .and_then(|r| r.get("rule_sets"))
                         .and_then(Item::as_table_like)
                         .map(|sets| sets.iter().map(|(name, _)| name.to_owned()).collect())
                         .unwrap_or_default(),
@@ -493,19 +520,17 @@ impl Editor {
         self.kind = Some(kind);
         self
     }
-    pub fn is_proxy(&self, doc: &DocumentMut) -> bool {
-        self.kind.map(|k| k == CoreKind::Proxy).unwrap_or_else(|| {
-            doc.get("rule_socket").is_some()
-                || doc.get("standalone").is_some()
-                || doc.get("outbounds").is_some()
-        })
+    pub fn is_core(&self, doc: &DocumentMut) -> bool {
+        self.kind
+            .map(|k| k == CoreKind::Core)
+            .unwrap_or_else(|| doc.get("listeners").is_none())
     }
     pub fn document(&self) -> Result<DocumentMut> {
         let text = self.text();
         let parsed: DocumentMut = text
             .parse()
             .context(t("配置格式无法解析。原草稿已保留，请修复配置后重新打开"))?;
-        astra_app::edit::parse_editor_document(&text, self.is_proxy(&parsed), t)
+        astra_app::edit::parse_editor_document(&text, self.is_core(&parsed), t)
     }
     pub fn update(&mut self, mut doc: DocumentMut) {
         self.form.marked_rules.clear();
@@ -702,7 +727,7 @@ impl Editor {
         !row.node().is_some_and(|i| self.form.expanded_nodes.contains(&i))
             && !proxy_group_name(&path).is_some_and(|name| self.form.expanded_proxy_groups.iter().any(|v| v==name))
             && !rule_set_name(&path).is_some_and(|name| self.form.expanded_rule_sets.iter().any(|v|v==name))
-            && !path.first().is_some_and(|part| matches!(part,Part::Key(key) if self.form.expanded_collections.contains(key)))
+            && !path.iter().any(|part| matches!(part, Part::Key(key) if self.form.expanded_collections.contains(key)))
     }
     pub fn find_again(&mut self, backwards: bool) -> Result<()> {
         let query = self.form.last_search.clone();
@@ -789,8 +814,11 @@ impl Editor {
             bail!(t("Select a rule to export"));
         };
         anyhow::ensure!(
-            collection(&doc, &[Part::Key("rules".into())])
-                .is_some_and(|rules| *index < rules.len()),
+            collection(
+                &doc,
+                &[Part::Key("routing".into()), Part::Key("rules".into())]
+            )
+            .is_some_and(|rules| *index < rules.len()),
             t("Select a rule to export")
         );
         Ok(*index)
@@ -806,10 +834,10 @@ impl Editor {
         astra_app::schema::rows_for(
             doc,
             path,
-            self.kind.unwrap_or(if self.is_proxy(doc) {
-                CoreKind::Proxy
+            self.kind.unwrap_or(if self.is_core(doc) {
+                CoreKind::Core
             } else {
-                CoreKind::Rule
+                CoreKind::Server
             }),
             astra_model::document::Platform::current(),
             t,
@@ -845,7 +873,9 @@ impl Editor {
                 Row::Group { key, label } => {
                     let mut child = path.to_vec();
                     child.push(Part::Key(key.clone()));
-                    if path.is_empty() && matches!(key.as_str(), "rules" | "outbounds") {
+                    if (path.is_empty() && key == "outbounds")
+                        || (path == [Part::Key("routing".into())] && key == "rules")
+                    {
                         output.push(FlatRow::Collection {
                             path: child.clone(),
                             label,
@@ -945,14 +975,14 @@ impl Editor {
                             path: child.clone(),
                             label: label.clone(),
                         });
-                        if child.len() == 1
-                            && matches!(key.as_str(), "rule_sets" | "proxy_groups")
+                        if ((child.len() == 1 && key == "proxy_groups")
+                            || (path == [Part::Key("routing".into())] && key == "rule_sets"))
                             && !self.form.expanded_collections.contains(&key)
                         {
                             continue;
                         }
                         if let Some(name) = rule_set_name(&child) {
-                            if child.len() == 2
+                            if child.len() == 3
                                 && !self.form.expanded_rule_sets.iter().any(|key| key == name)
                             {
                                 continue;
@@ -1058,7 +1088,9 @@ impl Editor {
         }
     }
     pub fn focus_item(&mut self, doc: &DocumentMut, kind: &str, index: usize) {
-        self.expand_rule_path(doc, &[Part::Key(kind.into()), Part::Index(index)]);
+        let mut path = collection_path(kind);
+        path.push(Part::Index(index));
+        self.expand_rule_path(doc, &path);
         if let Some(selected) = self.visible_rows(doc).iter().position(|r| match r {
             FlatRow::Node { index: i, .. } => kind == "outbounds" && *i == index,
             FlatRow::Rule { index: i, .. } => kind == "rules" && *i == index,
@@ -1069,20 +1101,29 @@ impl Editor {
     }
     pub fn expand_rule_path(&mut self, doc: &DocumentMut, path: &[Part]) {
         if let Some(Part::Key(root)) = path.first() {
-            if matches!(root.as_str(), "rules" | "rule_sets" | "proxy_groups")
-                && !self.form.expanded_collections.contains(root)
-            {
+            if root == "proxy_groups" && !self.form.expanded_collections.contains(root) {
                 self.form.expanded_collections.push(root.clone());
-            }
-            if root == "rules" {
-                if let Some(Part::Index(index)) = path.get(1) {
-                    if let Some(array) = collection(doc, &[Part::Key("rules".into())]) {
-                        if let Some((start, _, _)) = rule_groups(array)
-                            .into_iter()
-                            .find(|(start, end, _)| (*start..=*end).contains(index))
-                        {
-                            if !self.form.expanded_rule_groups.contains(&start) {
-                                self.form.expanded_rule_groups.push(start);
+            } else if root == "routing" {
+                if let Some(Part::Key(sub)) = path.get(1) {
+                    if matches!(sub.as_str(), "rules" | "rule_sets")
+                        && !self.form.expanded_collections.contains(sub)
+                    {
+                        self.form.expanded_collections.push(sub.clone());
+                    }
+                    if sub == "rules" {
+                        if let Some(Part::Index(index)) = path.get(2) {
+                            if let Some(array) = collection(
+                                doc,
+                                &[Part::Key("routing".into()), Part::Key("rules".into())],
+                            ) {
+                                if let Some((start, _, _)) = rule_groups(array)
+                                    .into_iter()
+                                    .find(|(start, end, _)| (*start..=*end).contains(index))
+                                {
+                                    if !self.form.expanded_rule_groups.contains(&start) {
+                                        self.form.expanded_rule_groups.push(start);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1128,15 +1169,16 @@ impl Editor {
                     .expanded_collections
                     .retain(|key| key != "rule_sets");
             }
-            self.form.selected = self.visible_rows(doc).iter().position(|row| matches!(row,FlatRow::Section {path,..} if if open {rule_set_name(path) == Some(name)} else {path == &vec![Part::Key("rule_sets".into())]})).unwrap_or(0);
+            self.form.selected = self.visible_rows(doc).iter().position(|row| matches!(row,FlatRow::Section {path,..} if if open {rule_set_name(path) == Some(name)} else {path == &vec![Part::Key("routing".into()), Part::Key("rule_sets".into())]})).unwrap_or(0);
             return;
         }
-        if path.first() == Some(&Part::Key("rules".into())) {
+        let rules_path = vec![Part::Key("routing".into()), Part::Key("rules".into())];
+        if path.starts_with(&rules_path) {
             let group_start = match row {
                 FlatRow::RuleGroup { start, .. } => Some(*start),
                 _ => {
-                    if let Some(Part::Index(index)) = path.get(1) {
-                        collection(doc, &[Part::Key("rules".into())]).and_then(|array| {
+                    if let Some(Part::Index(index)) = path.get(2) {
+                        collection(doc, &rules_path).and_then(|array| {
                             rule_groups(array)
                                 .into_iter()
                                 .find(|(s, e, _)| (*s..=*e).contains(index))
@@ -1159,7 +1201,7 @@ impl Editor {
                 return;
             }
             self.form.expanded_collections.retain(|key| key != "rules");
-        } else if path == vec![Part::Key("rule_sets".into())]
+        } else if path == vec![Part::Key("routing".into()), Part::Key("rule_sets".into())]
             || path == vec![Part::Key("proxy_groups".into())]
         {
             self.form
@@ -1168,7 +1210,12 @@ impl Editor {
         } else {
             return;
         }
-        self.form.selected = self.visible_rows(doc).iter().position(|row| matches!(row,FlatRow::Collection {path:p,..} | FlatRow::Section {path:p,..} if *p == path[..1])).unwrap_or(0);
+        let target_len = if path.first() == Some(&Part::Key("routing".into())) && path.len() >= 2 {
+            2
+        } else {
+            1
+        };
+        self.form.selected = self.visible_rows(doc).iter().position(|row| matches!(row,FlatRow::Collection {path:p,..} | FlatRow::Section {path:p,..} if *p == path[..target_len])).unwrap_or(0);
     }
     pub fn collapse_node(&mut self, doc: &DocumentMut, index: usize) {
         self.form.expanded_nodes.retain(|i| *i != index);
@@ -1375,8 +1422,10 @@ impl Editor {
         let rule_set_default =
             if key == "kind" && input == "rule_set" && last_key(&self.form.path) == Some("rules") {
                 Some(
-                    doc.get("rule_sets")
-                        .and_then(Item::as_table)
+                    doc.get("routing")
+                        .and_then(Item::as_table_like)
+                        .and_then(|r| r.get("rule_sets"))
+                        .and_then(Item::as_table_like)
                         .and_then(|sets| sets.iter().next().map(|(name, _)| name.to_owned()))
                         .context(t("Create a rule set before adding a reference"))?,
                 )
@@ -1497,11 +1546,9 @@ impl Editor {
                 }
             }
             FlatRow::Collection { path, .. } | FlatRow::Section { path, .. }
-                if path.len() == 1
-                    && matches!(
-                        last_key(&path),
-                        Some("rules" | "rule_sets" | "proxy_groups")
-                    ) =>
+                if path == vec![Part::Key("proxy_groups".into())]
+                    || path == vec![Part::Key("routing".into()), Part::Key("rules".into())]
+                    || path == vec![Part::Key("routing".into()), Part::Key("rule_sets".into())] =>
             {
                 let key = last_key(&path).unwrap().to_owned();
                 if self.form.expanded_collections.contains(&key) && !expand_only {
@@ -1636,11 +1683,16 @@ impl Editor {
     pub fn expand_all(&mut self, doc: &DocumentMut) {
         self.form.expanded_collections =
             vec!["rules".into(), "rule_sets".into(), "proxy_groups".into()];
-        self.form.expanded_rule_groups = collection(doc, &[Part::Key("rules".into())])
-            .map(|a| rule_groups(a).into_iter().map(|v| v.0).collect())
-            .unwrap_or_default();
+        self.form.expanded_rule_groups = collection(
+            doc,
+            &[Part::Key("routing".into()), Part::Key("rules".into())],
+        )
+        .map(|a| rule_groups(a).into_iter().map(|v| v.0).collect())
+        .unwrap_or_default();
         self.form.expanded_rule_sets = doc
-            .get("rule_sets")
+            .get("routing")
+            .and_then(Item::as_table_like)
+            .and_then(|r| r.get("rule_sets"))
             .and_then(Item::as_table_like)
             .map(|t| t.iter().map(|(name, _)| name.to_owned()).collect())
             .unwrap_or_default();
@@ -1751,18 +1803,17 @@ impl Editor {
         if open.len() < 2 {
             return;
         }
-        let entry = &open[..2];
-        if let Some(name) = proxy_group_name(entry) {
+        if let Some(name) = proxy_group_name(open) {
             if !self.form.expanded_proxy_groups.iter().any(|k| k == name) {
                 self.form.expanded_proxy_groups.push(name.into());
             }
         }
-        if let Some(name) = rule_set_name(entry) {
+        if let Some(name) = rule_set_name(open) {
             if !self.form.expanded_rule_sets.iter().any(|k| k == name) {
                 self.form.expanded_rule_sets.push(name.into());
             }
         }
-        if let Some(index) = node_index(entry) {
+        if let Some(index) = node_index(open) {
             self.expand_node(index);
         }
     }
@@ -1776,7 +1827,8 @@ impl Editor {
             .unwrap_or_default();
         let (kind, index) = item_index(&path).context(t("Select a node or rule to duplicate"))?;
         let kind = kind.to_owned();
-        let array = collection_mut(&mut doc, &[Part::Key(kind.clone())])?;
+        let array_path = collection_path(&kind);
+        let array = collection_mut(&mut doc, &array_path)?;
         let mut tables: Vec<Table> = array.iter().cloned().collect();
         let mut copy = tables[index].clone();
         if kind == "outbounds" {
@@ -1790,7 +1842,7 @@ impl Editor {
             copy["tag"] = value(tag);
         }
         tables.insert(index + 1, copy);
-        *collection_mut(&mut doc, &[Part::Key(kind.clone())])? = tables.into_iter().collect();
+        *collection_mut(&mut doc, &array_path)? = tables.into_iter().collect();
         if kind == "outbounds" {
             for expanded in &mut self.form.expanded_nodes {
                 if *expanded > index {
@@ -1882,12 +1934,12 @@ impl Editor {
                     t("Proxy target is referenced; change its groups or default before deleting")
                 );
             }
-            if self.form.path == vec![Part::Key("rule_sets".into())] {
+            if self.form.path == vec![Part::Key("routing".into()), Part::Key("rule_sets".into())] {
                 anyhow::ensure!(
                     rule_set_references(&doc, Some(field)) == 0,
                     t("Rule set is referenced; change its rules before deleting")
                 );
-            } else if self.form.path.is_empty() && field == "rule_sets" {
+            } else if self.form.path == vec![Part::Key("routing".into())] && field == "rule_sets" {
                 anyhow::ensure!(
                     rule_set_references(&doc, None) == 0,
                     t("Rule set is referenced; change its rules before deleting")
@@ -2324,7 +2376,10 @@ impl Editor {
     /// Reorder by original indices so non-adjacent selections keep their relative order.
     pub fn move_marked_rules(&mut self, target: Option<usize>, down: bool) -> Result<()> {
         let mut doc = self.document()?;
-        let array = collection_mut(&mut doc, &[Part::Key("rules".into())])?;
+        let array = collection_mut(
+            &mut doc,
+            &[Part::Key("routing".into()), Part::Key("rules".into())],
+        )?;
         let marked = self.form.marked_rules.clone();
         let mut order: Vec<usize> = (0..array.len()).collect();
         if let Some(target) = target {
@@ -2375,13 +2430,17 @@ impl Editor {
     pub fn depth(row: &FlatRow) -> usize {
         let depth = match row {
             FlatRow::Field { path, .. } => {
-                path.len() + usize::from(path.first() == Some(&Part::Key("rules".into())))
+                path.len()
+                    + usize::from(
+                        path.starts_with(&[Part::Key("routing".into()), Part::Key("rules".into())]),
+                    )
             }
             FlatRow::Section { path, .. } => path.len().saturating_sub(1),
             FlatRow::Info { path, .. } | FlatRow::AddHeader { path } => path.len(),
             FlatRow::Collection { path, .. } => path.len().saturating_sub(1),
-            FlatRow::Node { .. } | FlatRow::RuleGroup { .. } | FlatRow::UpdateSubscriptions => 1,
-            FlatRow::Rule { .. } => 2,
+            FlatRow::Node { .. } | FlatRow::UpdateSubscriptions => 1,
+            FlatRow::RuleGroup { .. } => 2,
+            FlatRow::Rule { .. } => 3,
         };
         depth.min(6)
     }

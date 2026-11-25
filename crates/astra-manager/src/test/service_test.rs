@@ -51,9 +51,9 @@ async fn live_accepted_execute_survives_frontend_disconnect_and_is_not_replayed(
         });
     assert!(
         binaries
-            .join(astra_platform::platform::executable("astra-proxy"))
+            .join(astra_platform::platform::executable("astra-core"))
             .is_file(),
-        "build astra-proxy and set ASTRA_UPDATE_TEST_BIN to its binary directory"
+        "build astra-core and set ASTRA_UPDATE_TEST_BIN to its binary directory"
     );
     // macOS's default /var/folders temporary path can exceed sun_path after
     // adding service directories; never use a shared or predictable endpoint.
@@ -126,7 +126,7 @@ async fn live_accepted_execute_survives_frontend_disconnect_and_is_not_replayed(
             operation_id: "register-proxy".into(),
             command: Command::Add {
                 name: "proxy".into(),
-                kind: InstanceKind::Proxy,
+                kind: InstanceKind::Core,
                 config: source.clone(),
             },
         },
@@ -246,7 +246,7 @@ async fn network_job_survives_ipc_disconnect_and_reconnect_does_not_spawn_twice(
         .write(true)
         .open(&gate_path)
         .unwrap();
-    let binary = config.bin_dir.join("astra-proxy");
+    let binary = config.bin_dir.join("astra-core");
     std::fs::write(&binary, r#"#!/bin/sh
 set -eu
 if [ "$1" = --check-stdin ]; then cat >/dev/null; exit 0; fi
@@ -289,7 +289,7 @@ printf '%s\n' '{"event":"done"}'
             operation_id: "add-proxy".into(),
             command: Command::Add {
                 name: "proxy".into(),
-                kind: astra_management::v2::InstanceKind::Proxy,
+                kind: astra_management::v2::InstanceKind::Core,
                 config: source.clone(),
             },
         },

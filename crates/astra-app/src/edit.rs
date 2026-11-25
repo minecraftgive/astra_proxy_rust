@@ -12,7 +12,10 @@ pub fn node_index(path: &[Part]) -> Option<usize> {
 }
 pub fn item_index(path: &[Part]) -> Option<(&str, usize)> {
     match path {
-        [Part::Key(key), Part::Index(index), ..] if key == "outbounds" || key == "rules" => {
+        [Part::Key(key), Part::Index(index), ..] if key == "outbounds" => Some((key, *index)),
+        [Part::Key(routing), Part::Key(key), Part::Index(index), ..]
+            if routing == "routing" && key == "rules" =>
+        {
             Some((key, *index))
         }
         _ => None,
@@ -103,7 +106,11 @@ pub fn last_key(path: &[Part]) -> Option<&str> {
 }
 pub fn rule_set_name(path: &[Part]) -> Option<&str> {
     match path {
-        [Part::Key(root), Part::Key(name), ..] if root == "rule_sets" => Some(name),
+        [Part::Key(routing), Part::Key(root), Part::Key(name), ..]
+            if routing == "routing" && root == "rule_sets" =>
+        {
+            Some(name)
+        }
         _ => None,
     }
 }
@@ -134,6 +141,7 @@ pub fn proxy_targets(doc: &DocumentMut) -> Vec<String> {
     tags
 }
 pub fn proxy_references(doc: &DocumentMut, target: &str) -> bool {
+    let action_target = format!("proxy:{target}");
     doc.get("process_bindings")
         .and_then(Item::as_table_like)
         .is_some_and(|bindings| {
@@ -169,6 +177,27 @@ pub fn proxy_references(doc: &DocumentMut, target: &str) -> bool {
                             .and_then(Item::as_array)
                             .is_some_and(|a| a.iter().any(|m| m.as_str() == Some(target)))
                 })
+            })
+        || doc
+            .get("routing")
+            .and_then(Item::as_table_like)
+            .is_some_and(|routing| {
+                routing.get("default_action").and_then(Item::as_str) == Some(action_target.as_str())
+                    || routing.get("rules").is_some_and(|rules| match rules {
+                        Item::ArrayOfTables(items) => items.iter().any(|rule| {
+                            rule.get("action").and_then(Item::as_str)
+                                == Some(action_target.as_str())
+                        }),
+                        Item::Value(v) => v.as_array().is_some_and(|items| {
+                            items.iter().any(|item| {
+                                item.as_inline_table().is_some_and(|rule| {
+                                    rule.get("action").and_then(|v| v.as_str())
+                                        == Some(action_target.as_str())
+                                })
+                            })
+                        }),
+                        _ => false,
+                    })
             })
 }
 pub fn rename_proxy_references(doc: &mut DocumentMut, previous: &str, next: &str) {
@@ -223,6 +252,41 @@ pub fn rename_proxy_references(doc: &mut DocumentMut, previous: &str, next: &str
             }
         }
     }
+    let previous_action = format!("proxy:{previous}");
+    let next_action = format!("proxy:{next}");
+    if let Some(routing) = doc.get_mut("routing").and_then(Item::as_table_like_mut) {
+        if routing.get("default_action").and_then(Item::as_str) == Some(previous_action.as_str()) {
+            replace_field(routing, "default_action", value(&next_action));
+        }
+        match routing.get_mut("rules") {
+            Some(Item::ArrayOfTables(rules)) => {
+                for rule in rules.iter_mut() {
+                    if rule.get("action").and_then(Item::as_str) == Some(previous_action.as_str()) {
+                        replace_field(rule, "action", value(&next_action));
+                    }
+                }
+            }
+            Some(Item::Value(v)) => {
+                if let Some(array) = v.as_array_mut() {
+                    for item in array.iter_mut() {
+                        if let Some(rule) = item.as_inline_table_mut() {
+                            if rule.get("action").and_then(|a| a.as_str())
+                                == Some(previous_action.as_str())
+                            {
+                                if let Some(existing) = rule.get_mut("action") {
+                                    let mut replacement =
+                                        toml_edit::Value::from(next_action.as_str());
+                                    *replacement.decor_mut() = existing.decor().clone();
+                                    *existing = replacement;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 pub fn rule_category(table: &Table) -> &'static str {
     match table.get("kind").and_then(Item::as_str).unwrap_or("") {
@@ -249,20 +313,40 @@ pub fn rule_groups(array: &ArrayOfTables) -> Vec<(usize, usize, &'static str)> {
     groups
 }
 pub fn rule_set_references(doc: &DocumentMut, name: Option<&str>) -> usize {
-    doc.get("rules")
-        .and_then(Item::as_array_of_tables)
-        .map(|rules| {
-            rules
-                .iter()
-                .filter(|rule| {
-                    rule.get("kind").and_then(Item::as_str) == Some("rule_set")
-                        && name.is_none_or(|name| {
-                            rule.get("value").and_then(Item::as_str) == Some(name)
+    let Some(rules) = doc
+        .get("routing")
+        .and_then(Item::as_table_like)
+        .and_then(|r| r.get("rules"))
+    else {
+        return 0;
+    };
+    match rules {
+        Item::ArrayOfTables(items) => items
+            .iter()
+            .filter(|rule| {
+                rule.get("kind").and_then(Item::as_str) == Some("rule_set")
+                    && name
+                        .is_none_or(|name| rule.get("value").and_then(Item::as_str) == Some(name))
+            })
+            .count(),
+        Item::Value(v) => v
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|item| {
+                        item.as_inline_table().is_some_and(|rule| {
+                            rule.get("kind").and_then(|v| v.as_str()) == Some("rule_set")
+                                && name.is_none_or(|name| {
+                                    rule.get("value").and_then(|v| v.as_str()) == Some(name)
+                                })
                         })
-                })
-                .count()
-        })
-        .unwrap_or(0)
+                    })
+                    .count()
+            })
+            .unwrap_or(0),
+        _ => 0,
+    }
 }
 pub fn collection<'a>(doc: &'a DocumentMut, path: &[Part]) -> Option<&'a ArrayOfTables> {
     let (Part::Key(key), parent) = path.split_last()? else {
@@ -326,14 +410,14 @@ pub fn outbound_template(kind: &str, tag: &str) -> Table {
 
 pub fn parse_editor_document(
     text: &str,
-    is_proxy: bool,
+    is_core: bool,
     t: fn(&str) -> &str,
 ) -> Result<DocumentMut> {
     let mut doc: DocumentMut = text
         .parse()
         .context(t("配置格式无法解析。原草稿已保留，请修复配置后重新打开"))?;
     // Both [[rules]] and rules = [{...}] are valid core configurations.
-    for key in ["rules", "outbounds", "listeners"] {
+    for key in ["outbounds", "listeners"] {
         if let Some(array) = doc.get(key).and_then(Item::as_array) {
             let mut tables = ArrayOfTables::new();
             for item in array.iter() {
@@ -345,6 +429,20 @@ pub fn parse_editor_document(
                 );
             }
             doc[key] = Item::ArrayOfTables(tables);
+        }
+    }
+    if let Some(routing) = doc.get_mut("routing").and_then(Item::as_table_like_mut) {
+        if let Some(array) = routing.get("rules").and_then(Item::as_array) {
+            let mut tables = ArrayOfTables::new();
+            for item in array.iter() {
+                tables.push(
+                    item.as_inline_table()
+                        .context(t("列表中需要参数条目"))?
+                        .clone()
+                        .into_table(),
+                );
+            }
+            routing.insert("rules", Item::ArrayOfTables(tables));
         }
     }
     if let Some(listeners) = doc
@@ -366,7 +464,7 @@ pub fn parse_editor_document(
             }
         }
     }
-    if is_proxy {
+    if is_core {
         let groups = table_at_mut(doc.as_table_mut(), &[Part::Key("proxy_groups".into())])?;
         if groups.get("PROXY").is_none() {
             let mut group = Table::new();
@@ -384,7 +482,7 @@ pub fn parse_editor_document(
             }
         }
     }
-    if is_proxy {
+    if is_core {
         let mut data: toml::Table = toml::from_str(&doc.to_string())?;
         astra_convert::subscription::prepare_groups(&mut data)?;
         if let Some(groups) = data.get("proxy_groups").and_then(|v| v.as_table()) {

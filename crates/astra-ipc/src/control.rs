@@ -147,7 +147,7 @@ impl Control {
         Fut: std::future::Future<Output = Result<(), String>> + Send,
         G: FnMut() -> SnapshotFuture,
         SnapshotFuture: std::future::Future<Output = Result<ConfigSnapshot, String>> + Send,
-        H: FnMut(crate::RouteRequest) -> ExplainFuture,
+        H: FnMut(astra_model::RouteRequest) -> ExplainFuture,
         ExplainFuture: std::future::Future<Output = Result<RouteExplanation, String>> + Send,
     {
         self.run_with_updates(reload, snapshot, explain, || async {
@@ -167,7 +167,7 @@ impl Control {
         Fut: std::future::Future<Output = Result<(), String>> + Send,
         G: FnMut() -> SnapshotFuture,
         SnapshotFuture: std::future::Future<Output = Result<ConfigSnapshot, String>> + Send,
-        H: FnMut(crate::RouteRequest) -> ExplainFuture,
+        H: FnMut(astra_model::RouteRequest) -> ExplainFuture,
         ExplainFuture: std::future::Future<Output = Result<RouteExplanation, String>> + Send,
         U: FnMut() -> UpdateFuture,
         UpdateFuture: std::future::Future<Output = Result<(), String>> + Send,
@@ -201,7 +201,7 @@ impl Control {
         Fut: std::future::Future<Output = Result<(), String>> + Send,
         G: FnMut() -> SnapshotFuture,
         SnapshotFuture: std::future::Future<Output = Result<ConfigSnapshot, String>> + Send,
-        H: FnMut(crate::RouteRequest) -> ExplainFuture,
+        H: FnMut(astra_model::RouteRequest) -> ExplainFuture,
         ExplainFuture: std::future::Future<Output = Result<RouteExplanation, String>> + Send,
         U: FnMut() -> UpdateFuture,
         UpdateFuture: std::future::Future<Output = Result<(), String>> + Send,
@@ -387,7 +387,7 @@ pub async fn config_snapshot(path: &std::path::Path) -> io::Result<ConfigSnapsho
 }
 pub async fn explain_route(
     path: &std::path::Path,
-    request: crate::RouteRequest,
+    request: astra_model::RouteRequest,
 ) -> io::Result<RouteExplanation> {
     match rpc(path, Command::ExplainRoute(request), 4).await? {
         Response::Explanation(reply) => reply.map_err(io::Error::other),

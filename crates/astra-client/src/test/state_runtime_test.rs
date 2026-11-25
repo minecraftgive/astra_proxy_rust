@@ -21,7 +21,7 @@ fn sample(boot: &str, sequence: u64, upload: u64) -> RuntimeView {
 
 #[test]
 fn command_replies_do_not_replace_the_host_rate_baseline() {
-    let mut client = Client::new(Kind::Proxy);
+    let mut client = Client::new(Kind::Core);
     client.accept_runtime_view("proxy".into(), sample("boot", 1, 100));
     client.accept_runtime_view("proxy".into(), sample("boot", 2, 200));
     assert_eq!(client.runtime.rates[0], 100);
@@ -45,7 +45,7 @@ fn command_replies_do_not_replace_the_host_rate_baseline() {
 
 #[test]
 fn telemetry_heartbeats_and_old_samples_do_not_rewrite_rates() {
-    let mut client = Client::new(Kind::Proxy);
+    let mut client = Client::new(Kind::Core);
     client.accept_runtime_view("proxy".into(), sample("boot", 1, 100));
     client.accept_runtime_view("proxy".into(), sample("boot", 2, 200));
     client.accept_runtime_view("proxy".into(), sample("boot", 2, 200));
@@ -61,7 +61,7 @@ fn telemetry_heartbeats_and_old_samples_do_not_rewrite_rates() {
 
 #[test]
 fn reused_pid_on_new_host_boot_resets_rates_and_history() {
-    let mut client = Client::new(Kind::Proxy);
+    let mut client = Client::new(Kind::Core);
     client.accept_runtime_view("proxy".into(), sample("first", 1, 100));
     client.accept_runtime_view("proxy".into(), sample("first", 2, 200));
     client.accept_runtime_view("proxy".into(), sample("second", 1, 10));

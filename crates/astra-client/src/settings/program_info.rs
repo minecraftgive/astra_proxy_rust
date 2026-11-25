@@ -171,7 +171,7 @@ impl Client {
             lines.push(value("Management node", t("Information unavailable")));
         }
         lines.push(heading("Current instance"));
-        if let Some(row) = self.active_proxy() {
+        if let Some(row) = self.active_core() {
             lines.push(value(
                 "Profile",
                 format!("{} · {}", row.instance.name, self.runtime_health()),
@@ -183,7 +183,7 @@ impl Client {
                 indicator("Allow LAN", live.map(|s| s.allow_lan), false),
             ]);
         } else {
-            lines.push(value("Status", t("No active proxy instance")));
+            lines.push(value("Status", t("No active core instance")));
         }
         lines
     }

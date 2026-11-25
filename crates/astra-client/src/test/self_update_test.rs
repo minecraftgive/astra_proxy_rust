@@ -37,13 +37,7 @@ impl Fixture {
             profile: None,
             cargo_profile: None,
         };
-        let mut components = vec![
-            "astra-proxy",
-            "astra-rule",
-            "astra-tui",
-            "astra-manager",
-            "astra-convert",
-        ];
+        let mut components = vec!["astra-core", "astra-tui", "astra-manager", "astra-convert"];
         if cfg!(windows) {
             components.push("astra-service");
         }
@@ -125,7 +119,7 @@ fn resolution_rejects_stale_selection_and_corruption_in_any_component() {
             .store
             .release_dir("new-release")
             .unwrap()
-            .join(astra_platform::platform::executable("astra-rule")),
+            .join(astra_platform::platform::executable("astra-core")),
         b"corrupt",
     )
     .unwrap();
@@ -157,7 +151,7 @@ fn restart_preserves_arguments_as_values_and_marks_a_session_resume() {
     let launch = windows::Launch {
         view: Some(windows::View::Connections),
         instance: Some("proxy with spaces & punctuation".into()),
-        kind: Some(crate::protocol::Kind::Rule),
+        kind: Some(crate::protocol::Kind::Core),
         window_id: Some("existing-window".into()),
     };
     let command = restart_command(&next, &launch);
@@ -173,7 +167,7 @@ fn restart_preserves_arguments_as_values_and_marks_a_session_resume() {
             "--instance",
             std::ffi::OsStr::new("proxy with spaces & punctuation"),
         ),
-        ("--core", std::ffi::OsStr::new("rule")),
+        ("--core", std::ffi::OsStr::new("core")),
         ("--window-id", std::ffi::OsStr::new("existing-window")),
     ] {
         assert!(args
@@ -306,7 +300,7 @@ fn readiness_signal_does_not_overwrite_an_existing_file() {
 #[test]
 fn maintenance_staged_verifies_release_and_rejects_corruption() {
     let fixture = Fixture::new(false);
-    let mut client = crate::state::Client::new(crate::protocol::Kind::Proxy);
+    let mut client = crate::state::Client::new(crate::protocol::Kind::Core);
     client.updates.status = Some(updates::UpdateStatus {
         staged_release_id: Some("new-release".into()),
         ..Default::default()
@@ -337,7 +331,7 @@ fn maintenance_staged_verifies_release_and_rejects_corruption() {
     crate::update::Command::MaintenanceStaged.run(&mut client);
     let release = fixture.store.release_dir("new-release").unwrap();
     corrupt_payload(
-        release.join(astra_platform::platform::executable("astra-rule")),
+        release.join(astra_platform::platform::executable("astra-core")),
         b"corrupt",
     )
     .unwrap();

@@ -57,7 +57,7 @@ fn sample_ui(running: bool) -> Ui {
         Row {
             instance: Instance {
                 name: "proxy".into(),
-                kind: Kind::Proxy,
+                kind: Kind::Core,
                 config: "/configs/proxy.toml".into(),
             },
             pid: running.then_some(42),
@@ -67,9 +67,9 @@ fn sample_ui(running: bool) -> Ui {
         },
         Row {
             instance: Instance {
-                name: "rules".into(),
-                kind: Kind::Rule,
-                config: "/configs/rules.toml".into(),
+                name: "server".into(),
+                kind: Kind::Server,
+                config: "/configs/server.toml".into(),
             },
             pid: None,
             state: "Stopped".into(),
@@ -83,8 +83,8 @@ fn sample_ui(running: bool) -> Ui {
         InstanceDetails {
             modes: vec!["Rules".into(), "TUN".into()],
             listeners: vec!["SOCKS5 127.0.0.1:1080".into()],
-            bindings: vec!["rules".into()],
             outbounds: vec!["edge".into()],
+            rules: 12,
             log_level: LogLevel::Route,
             ..InstanceDetails::default()
         },
@@ -96,8 +96,7 @@ fn press(ui: &mut Ui, code: KeyCode) -> Input {
 }
 fn import_ui() -> Ui {
     let mut ui = sample_ui(false);
-    ui.editor =
-        Some(Editor::new("proxy".into(), "standalone=true\n".into()).with_kind(Kind::Proxy));
+    ui.editor = Some(Editor::new("proxy".into(), "standalone=true\n".into()).with_kind(Kind::Core));
     ui
 }
 #[test]
@@ -190,8 +189,8 @@ fn vim_list_navigation_and_log_shortcut_leave_prompt_text_intact() {
     ui.key(key('h'));
     assert!(ui.menu.is_none());
     ui.key(key('l'));
-    assert_eq!(ui.kind, Kind::Rule);
-    assert!(matches!(ui.key(key('L')),Input::Run(Action::Logs(name),_) if name=="rules"));
+    assert_eq!(ui.kind, Kind::Server);
+    assert!(matches!(ui.key(key('L')), Input::Run(Action::Logs(name), _) if name == "server"));
     ui.prompt(Prompt::AddName);
     for ch in "hjklgg".chars() {
         ui.key(key(ch));
@@ -199,7 +198,7 @@ fn vim_list_navigation_and_log_shortcut_leave_prompt_text_intact() {
     assert_eq!(ui.input, "hjklgg");
 }
 #[test]
-fn diagnostics_are_only_offered_for_proxy_instances_and_supported_managers() {
+fn diagnostics_are_only_offered_for_core_instances_and_supported_managers() {
     let mut ui = sample_ui(false);
     ui.details.get_mut("proxy").unwrap().diagnostics_supported = true;
     assert!(ui
@@ -212,7 +211,7 @@ fn diagnostics_are_only_offered_for_proxy_instances_and_supported_managers() {
     ui.details.get_mut("proxy").unwrap().diagnostics_supported = false;
     assert!(matches!(ui.key(key('t')), Input::Idle));
     assert_eq!(ui.message, "Restart manager to enable diagnostics");
-    ui.kind = Kind::Rule;
+    ui.kind = Kind::Server;
     assert!(!ui
         .operations()
         .iter()
@@ -233,13 +232,13 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let text = format!("socket={:?}\ndefault_action='direct'\n[[rules]]\nkind='rule_set'\nvalue='sites'\naction='block'\n[rule_sets.sites]\nbehavior='domain'\npayload=['+.example.test']\n", fixture.0.join("query-route.sock").to_string_lossy());
-    let path = fixture.write("query-rules.toml", &text);
+    let text = "standalone=false\nsocks5_listen='127.0.0.1:0'\n[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='rule_set'\nvalue='sites'\naction='block'\n[routing.rule_sets.sites]\nbehavior='domain'\npayload=['+.example.test']\n".to_string();
+    let path = fixture.write("query-core.toml", &text);
     astra_client::protocol::execute(
         &socket,
         astra_client::protocol::v2::Command::Add {
-            name: "rules".into(),
-            kind: astra_client::protocol::v2::InstanceKind::Rule,
+            name: "core".into(),
+            kind: astra_client::protocol::v2::InstanceKind::Core,
             config: path,
         },
     )
@@ -248,14 +247,14 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
     astra_client::protocol::execute(
         &socket,
         astra_client::protocol::v2::Command::Start {
-            instance: "rules".into(),
+            instance: "core".into(),
         },
     )
     .await
     .unwrap();
     let mut ui = Ui::new(Session::default());
-    ui.kind = Kind::Rule;
-    ui.page = PROFILES;
+    ui.kind = Kind::Core;
+    ui.page = shell::RULES;
     ui.execute(&socket, Action::List, None).await;
     ui.key(key('t'));
     assert!(matches!(ui.prompt, Some(Prompt::Explain(_))));
@@ -275,7 +274,7 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
     let previous_revision = report.revision;
     press(&mut ui, KeyCode::Esc);
     let draft = text.replace("default_action='direct'", "default_action='proxy:unsaved'");
-    ui.editor = Some(Editor::new("rules".into(), draft.clone()).with_kind(Kind::Rule));
+    ui.editor = Some(Editor::new("core".into(), draft.clone()).with_kind(Kind::Core));
     ui.key(event::KeyEvent::new(
         KeyCode::Char('t'),
         KeyModifiers::CONTROL,
@@ -299,7 +298,7 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
     press(&mut ui, KeyCode::Esc);
     astra_client::protocol::save_document(
         &socket,
-        "rules".into(),
+        "core".into(),
         text.clone(),
         text.replace("behavior='domain'", "enabled=false\nbehavior='domain'"),
     )
@@ -307,7 +306,7 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
     .unwrap();
     let report = astra_client::protocol::explain_route(
         &socket,
-        "rules".into(),
+        "core".into(),
         crate::explanation::request("a.example.test").unwrap(),
     )
     .await
@@ -322,7 +321,7 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
 }
 #[tokio::test]
 #[ignore = "requires freshly built core binaries"]
-async fn live_rule_editor_completes_a_bound_proxy_node_and_saves_valid_action() {
+async fn live_rule_editor_completes_a_core_node_and_saves_valid_action() {
     let fixture = crate::import::tests::Fixture::new();
     let home = fixture.0.join("manager");
     let socket = home.join("management.sock");
@@ -334,48 +333,29 @@ async fn live_rule_editor_completes_a_bound_proxy_node_and_saves_valid_action() 
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    astra_client::protocol::execute(
-        &socket,
-        astra_client::protocol::v2::Command::Create {
-            name: "rules".into(),
-            kind: astra_client::protocol::v2::InstanceKind::Rule,
-        },
-    )
-    .await
-    .unwrap();
-    let path = fixture.write("proxy.toml", "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='east-node'\nserver='127.0.0.1:1081'\nusername='test-user'\npassword='do-not-show'\n");
+    let path = fixture.write("core.toml", "standalone=false\nsocks5_listen='127.0.0.1:1080'\n[routing]\ndefault_action='direct'\n[[outbounds]]\nkind='socks5'\ntag='east-node'\nserver='127.0.0.1:1081'\nusername='test-user'\npassword='do-not-show'\n");
     astra_client::protocol::execute(
         &socket,
         astra_client::protocol::v2::Command::Add {
-            name: "proxy".into(),
-            kind: astra_client::protocol::v2::InstanceKind::Proxy,
+            name: "core".into(),
+            kind: astra_client::protocol::v2::InstanceKind::Core,
             config: path,
         },
     )
     .await
     .unwrap();
-    astra_client::protocol::execute(
-        &socket,
-        astra_client::protocol::v2::Command::BindStart {
-            instance: "proxy".into(),
-            targets: vec!["rules".into()],
-        },
-    )
-    .await
-    .unwrap();
     let mut ui = Ui::new(Session::default());
-    ui.kind = Kind::Rule;
+    ui.kind = Kind::Core;
     ui.execute(&socket, Action::List, None).await;
-    ui.execute(&socket, Action::Read("rules".into()), None)
-        .await;
+    ui.execute(&socket, Action::Read("core".into()), None).await;
     assert!(ui.recovery.is_none());
     let editor = ui.editor.as_mut().unwrap();
-    editor
-        .key(crate::input::key(event::KeyEvent::new(
-            KeyCode::Down,
-            KeyModifiers::NONE,
-        )))
-        .unwrap();
+    let doc = editor.document().unwrap();
+    editor.focus_field(
+        &doc,
+        &[astra_model::document::PathPart::Key("routing".into())],
+        "default_action",
+    );
     editor
         .key(crate::input::key(event::KeyEvent::new(
             KeyCode::Enter,
@@ -398,7 +378,7 @@ async fn live_rule_editor_completes_a_bound_proxy_node_and_saves_valid_action() 
     let text = editor.text();
     assert!(!text.contains("do-not-show"));
     assert_eq!(
-        toml::from_str::<toml::Value>(&text).unwrap()["default_action"].as_str(),
+        toml::from_str::<toml::Value>(&text).unwrap()["routing"]["default_action"].as_str(),
         Some("proxy:east-node")
     );
     let Input::Run(save, _) = ui.key(event::KeyEvent::new(
@@ -409,11 +389,11 @@ async fn live_rule_editor_completes_a_bound_proxy_node_and_saves_valid_action() 
     };
     ui.execute(&socket, save, None).await;
     assert!(ui.recovery.is_none());
-    let saved = astra_client::protocol::document(&socket, "rules".into())
+    let saved = astra_client::protocol::document(&socket, "core".into())
         .await
         .unwrap();
     assert_eq!(
-        toml::from_str::<toml::Value>(&saved).unwrap()["default_action"].as_str(),
+        toml::from_str::<toml::Value>(&saved).unwrap()["routing"]["default_action"].as_str(),
         Some("proxy:east-node")
     );
     astra_client::protocol::execute(&socket, astra_client::protocol::v2::Command::Shutdown)
@@ -425,34 +405,35 @@ async fn live_rule_editor_completes_a_bound_proxy_node_and_saves_valid_action() 
 fn profiles_and_rules_pages_search() {
     let mut ui = sample_ui(true);
     ui.key(key('/'));
-    for c in "rules".chars() {
+    for c in "server".chars() {
         ui.key(key(c));
     }
     press(&mut ui, KeyCode::Enter);
-    assert_eq!(ui.kind, Kind::Rule);
-    assert_eq!(ui.selected().unwrap().instance.name, "rules");
+    assert_eq!(ui.kind, Kind::Server);
+    assert_eq!(ui.selected().unwrap().instance.name, "server");
     // The previous query is prefilled; Enter wraps back through both lists.
     ui.key(event::KeyEvent::new(
         KeyCode::Char('f'),
         KeyModifiers::CONTROL,
     ));
-    assert_eq!(ui.input, "rules");
+    assert_eq!(ui.input, "server");
     ui.key(key('p'));
     ui.key(key('r'));
     ui.key(key('o'));
     press(&mut ui, KeyCode::Enter);
     assert_eq!(ui.selected().unwrap().instance.name, "proxy");
-    // On Rules, / opens the profile's rule core in the editor with its search running.
-    ui.kind = Kind::Proxy;
+    // On Rules, / opens the active core profile focused on [routing] with its search running.
+    ui.kind = Kind::Core;
     ui.navigate(shell::RULES);
-    assert!(matches!(ui.key(key('/')), Input::Run(Action::Read(name), _) if name == "rules"));
+    assert!(matches!(ui.key(key('/')), Input::Run(Action::Read(name), _) if name == "proxy"));
     ui.editor = Some(
         Editor::new(
-            "rules".into(),
-            include_str!("../../../../configs/rule.toml").into(),
+            "proxy".into(),
+            "standalone=false\n[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='domain_suffix'\nvalue='blocked.test'\naction='block'\n".into(),
         )
-        .with_kind(Kind::Rule),
+        .with_kind(Kind::Core),
     );
+    ui.apply_pending_routing();
     ui.apply_pending_search();
     assert!(!ui.editor.as_ref().unwrap().browsing());
     assert!(!ui.overlays.search_on_open);
@@ -460,8 +441,8 @@ fn profiles_and_rules_pages_search() {
 #[test]
 fn editor_search_takes_every_key_until_closed() {
     let mut ui = sample_ui(false);
-    let draft = include_str!("../../../../configs/rule.toml");
-    ui.editor = Some(Editor::new("rules".into(), draft.into()).with_kind(Kind::Rule));
+    let draft = "standalone=false\n[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='domain_suffix'\nvalue='allowed.test'\naction='direct'\n[[routing.rules]]\nkind='domain_exact'\nvalue='blocked.test'\naction='block'\n";
+    ui.editor = Some(Editor::new("proxy".into(), draft.into()).with_kind(Kind::Core));
     for open in [
         key('/'),
         event::KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
@@ -618,7 +599,7 @@ async fn live_import_saves_each_core_without_changing_source_or_binding() {
     let source = "socks-port: 11088\nrules: ['MATCH,DIRECT']\n";
     let path = fixture.write("导入 file.yaml", source);
     let mut ui = Ui::new(Session::default());
-    for (name, kind) in [("rules", Kind::Rule), ("proxy", Kind::Proxy)] {
+    for (name, kind) in [("proxy", Kind::Core)] {
         ui.kind = kind;
         ui.execute(
             &socket,
@@ -711,31 +692,6 @@ fn context_menu_only_offers_applicable_actions_and_keeps_shortcuts() {
     assert!(matches!(ui.key(key('c')), Input::Run(Action::Start(name), None) if name == "proxy"));
 }
 #[test]
-fn bindings_are_selected_without_typing_and_cancel_does_not_save() {
-    let mut ui = sample_ui(false);
-    ui.key(key('b'));
-    assert_eq!(
-        ui.overlays.binding_picker.as_ref().unwrap().targets,
-        ["rules"]
-    );
-    press(&mut ui, KeyCode::Char(' '));
-    assert!(ui
-        .overlays
-        .binding_picker
-        .as_ref()
-        .unwrap()
-        .targets
-        .is_empty());
-    assert!(
-        matches!(press(&mut ui, KeyCode::Enter), Input::Run(Action::BindStart { name, targets }, None) if name == "proxy" && targets.is_empty())
-    );
-    ui.key(key('b'));
-    press(&mut ui, KeyCode::Char(' '));
-    press(&mut ui, KeyCode::Esc);
-    assert!(ui.overlays.binding_picker.is_none());
-    assert_eq!(ui.details["proxy"].bindings, ["rules"]);
-}
-#[test]
 fn force_start_requires_confirmation_and_is_only_offered_for_stopped_cores() {
     let mut ui = sample_ui(false);
     ui.rows[0].state = "Unresponsive or unverified core".into();
@@ -764,11 +720,6 @@ fn force_start_requires_confirmation_and_is_only_offered_for_stopped_cores() {
     press(&mut ui, KeyCode::Esc);
     assert!(ui.prompt.is_none());
 
-    ui.kind = Kind::Rule;
-    assert!(ui
-        .operations()
-        .iter()
-        .any(|op| matches!(op, Operation::ForceStart)));
     let mut ui = sample_ui(true);
     assert!(!ui
         .operations()
@@ -807,62 +758,6 @@ fn force_start_confirmation_explains_replacement_and_retained_processes() {
         assert!(screen.contains("旧会话记录"));
         assert!(screen.contains("旧进程可能仍在运行"));
     });
-}
-#[test]
-fn binding_picker_selects_one_rule_or_multiple_proxies() {
-    let mut ui = sample_ui(false);
-    let mut other_proxy = ui.rows[0].clone();
-    other_proxy.instance.name = "other-proxy".into();
-    ui.rows.push(other_proxy);
-    let mut other_rule = ui
-        .rows
-        .iter()
-        .find(|row| row.instance.kind == Kind::Rule)
-        .unwrap()
-        .clone();
-    other_rule.instance.name = "other-rule".into();
-    ui.rows.push(other_rule);
-    ui.key(key('b'));
-    assert_eq!(
-        ui.overlays.binding_picker.as_ref().unwrap().choices.len(),
-        2
-    );
-    assert!(ui
-        .overlays
-        .binding_picker
-        .as_ref()
-        .unwrap()
-        .choices
-        .iter()
-        .all(|(_, kind)| *kind == Kind::Rule));
-    press(&mut ui, KeyCode::Down);
-    press(&mut ui, KeyCode::Char(' '));
-    assert_eq!(
-        ui.overlays.binding_picker.as_ref().unwrap().targets,
-        ["other-rule"]
-    );
-    press(&mut ui, KeyCode::Esc);
-    ui.kind = Kind::Rule;
-    assert!(ui
-        .operations()
-        .iter()
-        .any(|operation| matches!(operation, Operation::Bind)));
-    ui.key(key('b'));
-    assert!(ui
-        .overlays
-        .binding_picker
-        .as_ref()
-        .unwrap()
-        .choices
-        .iter()
-        .all(|(_, kind)| *kind == Kind::Proxy));
-    press(&mut ui, KeyCode::Char(' '));
-    press(&mut ui, KeyCode::Down);
-    press(&mut ui, KeyCode::Char(' '));
-    assert_eq!(
-        ui.overlays.binding_picker.as_ref().unwrap().targets,
-        ["proxy", "other-proxy"]
-    );
 }
 #[test]
 fn confirmations_default_to_cancel_and_require_fresh_explicit_selection() {
@@ -933,7 +828,7 @@ fn instance_overview_and_overlays_render_in_all_languages_and_small_windows() {
                 "proxy",
                 "TUN",
                 "127.0.0.1:1080",
-                "rules",
+                "12",
                 "PID 42",
                 "00:10:10",
                 "ROUTE",
@@ -941,36 +836,25 @@ fn instance_overview_and_overlays_render_in_all_languages_and_small_windows() {
             ] {
                 assert!(text.contains(value), "Missing {value}: {text}");
             }
-            ui.key(key('b'));
+            ui.navigate(shell::RULES);
+            ui.key(key('t'));
             for (width, height) in [(100, 24), (20, 8), (8, 4)] {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal.draw(|frame| ui.render(frame)).unwrap();
             }
             press(&mut ui, KeyCode::Esc);
+            ui.navigate(PROFILES);
             press(&mut ui, KeyCode::Enter);
             terminal.draw(|frame| ui.render(frame)).unwrap();
         });
     }
 }
 #[test]
-fn older_manager_rows_work_without_sending_an_unsupported_binding_action() {
-    let mut ui = sample_ui(false);
-    let rows = ui.rows.clone();
-    ui.update_rows(RowsSnapshot {
-        rows,
-        details: None,
-    });
-    assert!(!ui.overlays.details_supported);
-    assert!(matches!(ui.key(key('b')), Input::Idle));
-    assert!(ui.overlays.binding_picker.is_none());
-    assert!(!ui.message.is_empty());
-}
-#[test]
 fn new_instance_name_creates_bound_config_without_a_second_path_prompt() {
     let mut ui = Ui::new(Session::default());
-    ui.kind = Kind::Rule;
+    ui.kind = Kind::Core;
     ui.prompt(Prompt::AddName);
-    ui.input = "rules".into();
+    ui.input = "core".into();
     let Input::Run(Action::Create { name, kind }, Some(origin)) =
         ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
     else {
@@ -979,26 +863,23 @@ fn new_instance_name_creates_bound_config_without_a_second_path_prompt() {
     let (Prompt::AddName, input) = *origin else {
         panic!("create origin")
     };
-    assert_eq!(name, "rules");
-    assert_eq!(input, "rules");
-    assert_eq!(kind, Kind::Rule);
+    assert_eq!(name, "core");
+    assert_eq!(input, "core");
+    assert_eq!(kind, Kind::Core);
     assert!(ui.prompt.is_none());
 }
 #[test]
 fn retry_restores_path_step_name_input_and_core() {
     let mut ui = Ui::new(Session::default());
-    ui.kind = Kind::Rule;
+    ui.kind = Kind::Core;
     ui.fail(
         "permission denied",
-        Resume::Prompt(
-            Prompt::AddPath("rules".into()),
-            "/private/rules.toml".into(),
-        ),
+        Resume::Prompt(Prompt::AddPath("core".into()), "/private/core.toml".into()),
     );
     assert!(matches!(ui.key(key('c')), Input::Idle));
-    assert!(matches!(&ui.prompt, Some(Prompt::AddPath(name)) if name == "rules"));
-    assert_eq!(ui.input, "/private/rules.toml");
-    assert_eq!(ui.kind, Kind::Rule);
+    assert!(matches!(&ui.prompt, Some(Prompt::AddPath(name)) if name == "core"));
+    assert_eq!(ui.input, "/private/core.toml");
+    assert_eq!(ui.kind, Kind::Core);
     assert!(ui.recovery.is_none());
 }
 #[tokio::test]
@@ -1031,7 +912,7 @@ async fn save_conflicts_read_disk_once_and_keep_original_and_draft() {
                     path: "proxy.toml".into(),
                     text: disk.into(),
                     revision: "disk-revision".into(),
-                    kind: InstanceKind::Proxy,
+                    kind: InstanceKind::Core,
                 }),
             )
             .await;
@@ -1039,7 +920,7 @@ async fn save_conflicts_read_disk_once_and_keep_original_and_draft() {
         let original = "standalone=true\n";
         let changed = "standalone=false\n";
         let mut ui = Ui::new(Session::default());
-        ui.editor = Some(Editor::new("proxy".into(), original.into()).with_kind(Kind::Proxy));
+        ui.editor = Some(Editor::new("proxy".into(), original.into()).with_kind(Kind::Core));
         ui.editor.as_mut().unwrap().import(changed.into()).unwrap();
         tokio::time::timeout(
             Duration::from_secs(3),
@@ -1120,17 +1001,10 @@ fn invalid_entry_uses_c_to_resume_and_b_to_cancel_the_field_only() {
     let mut ui = Ui::new(Session::default());
     let mut editor = Editor::new(
         "proxy".into(),
-        include_str!("../../../../configs/proxy.toml").into(),
+        include_str!("../../../../configs/native.toml").into(),
     );
-    // Select IPC connections after standalone settings, socket, rule_file, listeners and authentication.
-    for _ in 0..8 {
-        editor
-            .key(crate::input::key(event::KeyEvent::new(
-                KeyCode::Down,
-                KeyModifiers::NONE,
-            )))
-            .unwrap();
-    }
+    let doc = editor.document().unwrap();
+    editor.focus_field(&doc, &[], "connect_timeout_secs");
     editor
         .key(crate::input::key(event::KeyEvent::new(
             KeyCode::Enter,
@@ -1168,7 +1042,7 @@ fn invalid_entry_uses_c_to_resume_and_b_to_cancel_the_field_only() {
         .as_ref()
         .unwrap()
         .text()
-        .contains("ipc_connections = 16"));
+        .contains("connect_timeout_secs = 16"));
 }
 #[test]
 fn external_editor_roundtrip_keeps_original_and_recovers_invalid_or_conflicting_edits() {
@@ -1237,20 +1111,18 @@ fn bad_local_input_is_recoverable() {
 }
 #[test]
 fn session_roundtrip_retains_draft_recovery_and_selection() {
+    let mut ed = Editor::new("core".into(), "socks5_listen = \"127.0.0.1:1080\"\n".into());
+    let doc = ed.document().unwrap();
+    ed.focus_field(&doc, &[], "socks5_listen");
     let mut session = Session {
-        kind: Kind::Rule,
-        selections: [2, 3, 0],
-        editor: Some(Editor::new(
-            "rules".into(),
-            r#"socket = "/tmp/a.sock"
-"#
-            .into(),
-        )),
+        kind: Kind::Core,
+        selections: [2, 3],
+        editor: Some(ed),
         prompt: Some(Prompt::AddPath("other".into())),
         input: "/tmp/a b.toml".into(),
         recovery: Some(Recovery {
             message: "permission denied".into(),
-            resume: Resume::Request(Action::Read("rules".into())),
+            resume: Resume::Request(Action::Read("core".into())),
         }),
         working_dir: launch_directory(),
         log_settings: HashMap::new(),
@@ -1267,11 +1139,11 @@ fn session_roundtrip_retains_draft_recovery_and_selection() {
             KeyModifiers::NONE,
         )))
         .unwrap();
-    session.editor.as_mut().unwrap().paste("/tmp/pending.sock");
+    session.editor.as_mut().unwrap().paste("127.0.0.1:2080");
     let form = serde_json::to_value(session.editor.as_ref().unwrap()).unwrap();
     let restored: Session = serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
-    assert_eq!(restored.kind, Kind::Rule);
-    assert_eq!(restored.selections, [2, 3, 0]);
+    assert_eq!(restored.kind, Kind::Core);
+    assert_eq!(restored.selections, [2, 3]);
     assert_eq!(restored.input, "/tmp/a b.toml");
     assert_eq!(
         serde_json::to_value(restored.editor.unwrap()).unwrap(),
@@ -1297,17 +1169,17 @@ async fn live_recovery_and_defaults() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let mut ui = Ui::new(Session::default());
-    ui.kind = Kind::Rule;
-    let path = directory.join("new/rule.toml");
+    ui.kind = Kind::Core;
+    let path = directory.join("new/core.toml");
     let instance = Instance {
-        name: "rules".into(),
-        kind: Kind::Rule,
+        name: "core".into(),
+        kind: Kind::Core,
         config: path.clone(),
     };
     ui.execute(
         &socket,
         Action::Add(instance),
-        Some((Prompt::AddPath("rules".into()), path.display().to_string())),
+        Some((Prompt::AddPath("core".into()), path.display().to_string())),
     )
     .await;
     assert!(path.is_file());
@@ -1318,12 +1190,12 @@ async fn live_recovery_and_defaults() {
     );
     // An invalid route action is rejected by the core; all form state survives c.
     let editor = ui.editor.as_mut().unwrap();
-    editor
-        .key(crate::input::key(event::KeyEvent::new(
-            KeyCode::Down,
-            KeyModifiers::NONE,
-        )))
-        .unwrap();
+    let doc = editor.document().unwrap();
+    editor.focus_field(
+        &doc,
+        &[astra_model::document::PathPart::Key("routing".into())],
+        "default_action",
+    );
     editor
         .key(crate::input::key(event::KeyEvent::new(
             KeyCode::Enter,
@@ -1357,7 +1229,7 @@ async fn live_recovery_and_defaults() {
     ui.editor = None;
     // A removed config during start is recreated and opened, never started silently.
     std::fs::remove_file(&path).unwrap();
-    ui.execute(&socket, Action::Start("rules".into()), None)
+    ui.execute(&socket, Action::Start("core".into()), None)
         .await;
     assert!(ui.editor.is_some());
     assert!(ui.recovery.is_none());
@@ -1373,17 +1245,14 @@ async fn live_recovery_and_defaults() {
     ui.editor = None;
     ui.execute(
         &socket,
-        Action::SetConfig("rules".into(), blocked.clone()),
-        Some((
-            Prompt::Config("rules".into()),
-            blocked.display().to_string(),
-        )),
+        Action::SetConfig("core".into(), blocked.clone()),
+        Some((Prompt::Config("core".into()), blocked.display().to_string())),
     )
     .await;
     assert!(ui.recovery.is_some());
     ui.key(key('c'));
     assert_eq!(ui.input, blocked.display().to_string());
-    assert!(matches!(&ui.prompt, Some(Prompt::Config(name)) if name == "rules"));
+    assert!(matches!(&ui.prompt, Some(Prompt::Config(name)) if name == "core"));
     ui.prompt = None;
     // Repair a real filesystem error and retry without restarting the UI.
     let locked = directory.join("locked");
@@ -1394,12 +1263,12 @@ async fn live_recovery_and_defaults() {
     }
     #[cfg(windows)]
     std::fs::write(&locked, "parent occupied by file").unwrap();
-    let locked_path = locked.join("rule.toml");
+    let locked_path = locked.join("core.toml");
     ui.execute(
         &socket,
-        Action::SetConfig("rules".into(), locked_path.clone()),
+        Action::SetConfig("core".into(), locked_path.clone()),
         Some((
-            Prompt::Config("rules".into()),
+            Prompt::Config("core".into()),
             locked_path.display().to_string(),
         )),
     )
@@ -1424,21 +1293,21 @@ async fn live_recovery_and_defaults() {
     assert!(ui.editor.is_some());
     assert!(locked_path.is_file());
     // Draft + cursor + recovery survive a real file roundtrip with private permissions.
-    ui.editor
-        .as_mut()
-        .unwrap()
-        .key(crate::input::key(event::KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )))
-        .unwrap();
-    ui.editor
-        .as_mut()
-        .unwrap()
-        .paste("/tmp/remembered-field.sock");
+    {
+        let editor = ui.editor.as_mut().unwrap();
+        let doc = editor.document().unwrap();
+        editor.focus_field(&doc, &[], "socks5_listen");
+        editor
+            .key(crate::input::key(event::KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))
+            .unwrap();
+        editor.paste("127.0.0.1:2080");
+    }
     ui.fail(
         "recoverable error",
-        Resume::Request(Action::Validate("rules".into())),
+        Resume::Request(Action::Validate("core".into())),
     );
     let session_path = home.join("ui-session.json");
     assert!(ui.checkpoint(&session_path));

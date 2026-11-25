@@ -65,13 +65,12 @@ impl Instances {
         rows: &[Row],
         details: &HashMap<String, InstanceDetails>,
     ) -> Option<Action> {
-        prioritize(&mut self.pending, rows, details);
         while let Some(name) = self.pending.pop_front() {
             if let Some(row) = rows
                 .iter()
                 .find(|row| row.instance.name == name && selected(row, details))
             {
-                discard_covered_proxies(&mut self.pending, row, details);
+                let _ = row;
                 return Some(Action::Start(name));
             }
         }

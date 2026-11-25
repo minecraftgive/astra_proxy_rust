@@ -38,8 +38,8 @@ fn restart_waits_for_recovery_and_never_treats_paused_persistence_as_saved() {
 fn restart_checkpoint_retains_draft_input_page_and_window_identity() {
     let mut ui = Ui::new(Session::default());
     ui.page = shell::PROFILES;
-    ui.kind = Kind::Rule;
-    ui.editor = Some(Editor::new("rules".into(), "# unsaved\n".into()).with_kind(Kind::Rule));
+    ui.kind = Kind::Core;
+    ui.editor = Some(Editor::new("rules".into(), "# unsaved\n".into()).with_kind(Kind::Core));
     ui.prompt = Some(Prompt::Import);
     ui.input = "unfinished package path".into();
     ui.input_cursor = 8;
@@ -60,7 +60,7 @@ fn restart_checkpoint_retains_draft_input_page_and_window_identity() {
     for window in [None, Some("existing-window".into())] {
         let launch = ui.restart_launch(window.clone());
         assert_eq!(launch.view, Some(crate::windows::View::Profiles));
-        assert_eq!(launch.kind, Some(Kind::Rule));
+        assert_eq!(launch.kind, Some(Kind::Core));
         assert_eq!(launch.window_id, window);
     }
 }

@@ -25,7 +25,7 @@ fn writable_installation_warns_and_resolves_the_program() {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     let directory = tempfile::tempdir().unwrap();
-    let program = directory.path().join("astra-proxy");
+    let program = directory.path().join("astra-core");
     std::fs::write(&program, b"program").unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o777)).unwrap();
     let alias = directory.path().join("proxy-link");
@@ -53,7 +53,7 @@ fn writable_ancestor_is_advisory_for_root_owned_programs() {
     }
     let directory = tempfile::tempdir().unwrap();
     std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-    let program = directory.path().join("astra-proxy");
+    let program = directory.path().join("astra-core");
     std::fs::write(&program, b"program").unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -157,7 +157,7 @@ async fn async_frames_round_trip() {
         version: PROTOCOL_VERSION,
         socket: "/tmp/example.sock".into(),
         ticket: "t".into(),
-        binary: "/bin/astra-proxy".into(),
+        binary: "/bin/astra-core".into(),
         sudo: "/usr/bin/sudo".into(),
     };
     send_async(&mut a, &offer).await.unwrap();

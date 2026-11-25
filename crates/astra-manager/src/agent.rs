@@ -27,7 +27,7 @@ fn program_info() -> ProgramInfo {
                 "instances",
                 "Instance management",
                 true,
-                "Manage proxy, rule and server instances; core binaries are installed separately.",
+                "Manage core and server instances; core binaries are installed separately.",
             ),
             Feature::new(
                 "documents",
@@ -551,10 +551,10 @@ impl AgentService {
                             crate::error::message(ErrorCode::NotFound, "instance not found")
                         })?;
                     anyhow::ensure!(
-                        row.instance.kind == astra_model::CoreKind::Proxy,
+                        row.instance.kind == astra_model::CoreKind::Core,
                         crate::error::message(
                             astra_management::v2::ErrorCode::Unsupported,
-                            "Unsupported: rule instances do not expose a proxy runtime snapshot"
+                            "Unsupported: core runtime snapshot unavailable"
                         )
                     );
                     ResponseBody::Runtime(RuntimeSnapshot::Client(
@@ -682,18 +682,17 @@ impl AgentService {
                     "log_level".into(),
                     "update".into(),
                 ];
-                if r.details.runtime_supported && r.instance.kind == astra_model::CoreKind::Proxy {
+                if r.details.runtime_supported && r.instance.kind == astra_model::CoreKind::Core {
                     capabilities.push("runtime".into());
                 }
-                if r.details.diagnostics_supported
-                    && r.instance.kind == astra_model::CoreKind::Proxy
+                if r.details.diagnostics_supported && r.instance.kind == astra_model::CoreKind::Core
                 {
                     capabilities.push("diagnostics".into());
                 }
-                if r.instance.kind == astra_model::CoreKind::Proxy {
-                    capabilities.extend(["subscriptions".into(), "bind_start".into()]);
+                if r.instance.kind == astra_model::CoreKind::Core {
+                    capabilities.push("subscriptions".into());
                 }
-                if r.instance.kind == astra_model::CoreKind::Rule && r.details.explanation_supported
+                if r.instance.kind == astra_model::CoreKind::Core && r.details.explanation_supported
                 {
                     capabilities.push("explain_route".into());
                 }
@@ -976,7 +975,6 @@ impl AgentService {
             | Command::Diagnostics { instance, .. }
             | Command::ExplainRoute { instance, .. }
             | Command::SetLogLevel { instance, .. }
-            | Command::BindStart { instance, .. }
             | Command::CloneConfig { instance, .. }
             | Command::SetConfig { instance, .. } => {
                 *instance = self.store.resolve(instance).await?;
@@ -1179,8 +1177,6 @@ impl AgentService {
             }
             Command::ExplainRoute { instance, request } => {
                 let request = astra_model::RouteRequest {
-                    api_version: astra_ipc::API_VERSION,
-                    id: 1,
                     target: astra_model::Target {
                         host: request.host,
                         port: request.port,
@@ -1199,18 +1195,6 @@ impl AgentService {
                 name: instance,
                 level,
             },
-            Command::BindStart {
-                instance,
-                mut targets,
-            } => {
-                for target in &mut targets {
-                    *target = self.store.resolve(target).await?;
-                }
-                SupervisorCommand::BindStart {
-                    name: instance,
-                    targets,
-                }
-            }
             Command::CloneConfig {
                 instance,
                 destination,
@@ -1872,8 +1856,7 @@ impl AgentService {
 }
 fn model_kind(kind: InstanceKind) -> astra_model::CoreKind {
     match kind {
-        InstanceKind::Proxy => astra_model::CoreKind::Proxy,
-        InstanceKind::Rule => astra_model::CoreKind::Rule,
+        InstanceKind::Core => astra_model::CoreKind::Core,
         InstanceKind::Server => astra_model::CoreKind::Server,
     }
 }

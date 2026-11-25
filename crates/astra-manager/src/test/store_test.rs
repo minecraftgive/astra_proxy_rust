@@ -219,7 +219,7 @@ fn stale_frontend_cannot_replace_or_discard_newer_draft() {
                 path: "a.toml".into(),
                 text: "a=1".into(),
                 revision: "base".into(),
-                kind: InstanceKind::Proxy,
+                kind: InstanceKind::Core,
             },
         )
         .unwrap();
@@ -238,7 +238,7 @@ fn malformed_or_future_drafts_are_rejected_without_replacement() {
         path: "a.toml".into(),
         text: "a=1".into(),
         revision: "base".into(),
-        kind: InstanceKind::Proxy,
+        kind: InstanceKind::Core,
     };
     let draft = store.open_draft("d".into(), document.clone()).unwrap();
     let mut future = serde_json::to_value(draft).unwrap();
@@ -272,7 +272,7 @@ fn future_database_version_is_rejected_before_schema_changes() {
 }
 
 #[test]
-fn schema_v3_migrates_legacy_servers_table_and_removes_it() {
+fn schema_v4_migrates_legacy_servers_table_and_removes_it() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("management.sqlite");
     let db = Connection::open(&path).unwrap();
@@ -295,7 +295,7 @@ fn schema_v3_migrates_legacy_servers_table_and_removes_it() {
         .db
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     let legacy_exists: bool = store
         .db
         .query_row(
@@ -305,6 +305,29 @@ fn schema_v3_migrates_legacy_servers_table_and_removes_it() {
         )
         .unwrap();
     assert!(!legacy_exists);
+    let bindings_exists: bool = store
+        .db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='instance_start_bindings')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!bindings_exists);
+    assert!(store
+        .db
+        .execute(
+            "INSERT INTO instances(name, kind, config, log_level, created_at_ms) VALUES('bad-proxy', 'proxy', '/tmp/p.toml', 'info', '1')",
+            [],
+        )
+        .is_err());
+    assert!(store
+        .db
+        .execute(
+            "INSERT INTO instances(name, kind, config, log_level, created_at_ms) VALUES('bad-rule', 'rule', '/tmp/r.toml', 'info', '1')",
+            [],
+        )
+        .is_err());
     assert_eq!(
         store.servers().unwrap(),
         vec![
@@ -333,28 +356,31 @@ fn schema_v3_migrates_legacy_servers_table_and_removes_it() {
 }
 
 #[test]
-fn unified_instance_crud_bindings_and_cascade_cleanup() {
+fn unified_instance_crud_and_cascade_cleanup() {
     let store = memory();
     let version: u32 = store
         .db
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
 
-    let proxy = StoredInstance {
-        name: "hk-proxy".into(),
-        kind: CoreKind::Proxy,
+    let bindings_exists: bool = store
+        .db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='instance_start_bindings')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!bindings_exists);
+
+    let core = StoredInstance {
+        name: "hk-core".into(),
+        kind: CoreKind::Core,
         config: PathBuf::from("/etc/astra/hk.toml"),
         log_level: LogLevel::Debug,
     };
-    let rule = StoredInstance {
-        name: "main-rule".into(),
-        kind: CoreKind::Rule,
-        config: PathBuf::from("/etc/astra/rule.toml"),
-        log_level: LogLevel::Route,
-    };
-    store.add_instance(proxy.clone()).unwrap();
-    store.add_instance(rule.clone()).unwrap();
+    store.add_instance(core.clone()).unwrap();
     store
         .add_server("srv-1", Path::new("/etc/astra/srv.toml"))
         .unwrap();
@@ -362,8 +388,7 @@ fn unified_instance_crud_bindings_and_cascade_cleanup() {
     assert_eq!(
         store.instances().unwrap(),
         vec![
-            proxy.clone(),
-            rule.clone(),
+            core.clone(),
             StoredInstance {
                 name: "srv-1".into(),
                 kind: CoreKind::Server,
@@ -373,37 +398,25 @@ fn unified_instance_crud_bindings_and_cascade_cleanup() {
         ]
     );
     assert_eq!(
-        store.instances_by_kind(CoreKind::Proxy).unwrap(),
-        vec![proxy.clone()]
+        store.instances_by_kind(CoreKind::Core).unwrap(),
+        vec![core.clone()]
     );
-    assert_eq!(
-        store.instances_by_kind(CoreKind::Rule).unwrap(),
-        vec![rule.clone()]
-    );
-    assert_eq!(store.instance("hk-proxy").unwrap(), proxy);
+    assert_eq!(store.instance("hk-core").unwrap(), core);
 
     store
-        .set_instance_config("hk-proxy", PathBuf::from("/etc/astra/hk-new.toml"))
+        .set_instance_config("hk-core", PathBuf::from("/etc/astra/hk-new.toml"))
         .unwrap();
     store
-        .set_instance_log_level("hk-proxy", LogLevel::Trace)
+        .set_instance_log_level("hk-core", LogLevel::Trace)
         .unwrap();
-    let updated = store.instance("hk-proxy").unwrap();
+    let updated = store.instance("hk-core").unwrap();
     assert_eq!(updated.config, PathBuf::from("/etc/astra/hk-new.toml"));
     assert_eq!(updated.log_level, LogLevel::Trace);
 
-    store
-        .set_start_bindings("hk-proxy", vec!["main-rule".into(), "main-rule".into()])
-        .unwrap();
-    let mut expected_bindings = BTreeMap::new();
-    expected_bindings.insert("hk-proxy".into(), vec!["main-rule".into()]);
-    assert_eq!(store.start_bindings().unwrap(), expected_bindings);
-
-    let rule_id = store.identity("main-rule").unwrap();
-    assert_eq!(store.resolve(&rule_id).unwrap(), "main-rule");
-    store.remove_instance("main-rule").unwrap();
-    assert_eq!(store.resolve(&rule_id).unwrap(), rule_id);
-    assert!(store.start_bindings().unwrap().is_empty());
+    let core_id = store.identity("hk-core").unwrap();
+    assert_eq!(store.resolve(&core_id).unwrap(), "hk-core");
+    store.remove_instance("hk-core").unwrap();
+    assert_eq!(store.resolve(&core_id).unwrap(), core_id);
 
     let srv_id = store.identity("srv-1").unwrap();
     store
@@ -416,4 +429,128 @@ fn unified_instance_crud_bindings_and_cascade_cleanup() {
     store.remove_server("srv-1").unwrap();
     assert!(store.servers().unwrap().is_empty());
     assert_eq!(store.resolve(&srv_id).unwrap(), srv_id);
+}
+
+fn create_v3_database(path: &Path, sql: &str) {
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE operations(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, task TEXT NOT NULL, response TEXT);
+         CREATE TABLE drafts(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, body TEXT NOT NULL);
+         CREATE TABLE events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT, kind TEXT NOT NULL, message TEXT NOT NULL, timestamp_ms TEXT NOT NULL);
+         CREATE TABLE identities(name TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE);
+         CREATE TABLE migrations(name TEXT PRIMARY KEY, applied_at_ms TEXT NOT NULL);
+         CREATE TABLE instances (
+             name TEXT PRIMARY KEY,
+             kind TEXT NOT NULL CHECK (kind IN ('proxy', 'rule', 'server')),
+             config TEXT NOT NULL,
+             log_level TEXT NOT NULL DEFAULT 'info'
+                 CHECK (log_level IN ('error', 'warn', 'info', 'debug', 'trace', 'route')),
+             position INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE instance_start_bindings (
+             instance_name TEXT NOT NULL REFERENCES instances(name) ON DELETE CASCADE,
+             target_name TEXT NOT NULL REFERENCES instances(name) ON DELETE CASCADE,
+             position INTEGER NOT NULL,
+             PRIMARY KEY (instance_name, target_name)
+         );",
+    )
+    .unwrap();
+    db.execute_batch(sql).unwrap();
+    db.execute_batch("PRAGMA user_version=3;").unwrap();
+}
+
+#[test]
+fn legacy_v3_database_with_proxy_rule_or_bindings_is_rejected_without_modification() {
+    for (label, seed_sql) in [
+        (
+            "proxy-instance",
+            "INSERT INTO instances VALUES('p1', 'proxy', '/tmp/p.toml', 'info', 0);",
+        ),
+        (
+            "rule-instance",
+            "INSERT INTO instances VALUES('r1', 'rule', '/tmp/r.toml', 'info', 0);",
+        ),
+        (
+            "start-bindings",
+            "INSERT INTO instances VALUES('s1', 'server', '/tmp/s1.toml', 'info', 0);
+             INSERT INTO instances VALUES('s2', 'server', '/tmp/s2.toml', 'info', 1);
+             INSERT INTO instance_start_bindings VALUES('s1', 's2', 0);",
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(format!("{label}.sqlite"));
+        create_v3_database(&path, seed_sql);
+        let original = std::fs::read(&path).unwrap();
+        let error = Store::open(&path)
+            .err()
+            .unwrap_or_else(|| panic!("{label}: expected Store::open failure"));
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("astra-convert merge-legacy"),
+            "{label}: unexpected message: {message}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            original,
+            "{label}: database file must remain untouched on rejection"
+        );
+    }
+}
+
+#[test]
+fn schema_v3_server_only_migrates_to_v4_and_drops_bindings_table() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("server-only-v3.sqlite");
+    create_v3_database(
+        &path,
+        "INSERT INTO instances VALUES('srv-1', 'server', '/tmp/srv-1.toml', 'warn', 42);
+         INSERT INTO identities VALUES('srv-1', 'id-srv-1');",
+    );
+
+    let store = Store::open(&path).unwrap();
+    let version: u32 = store
+        .db
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 4);
+    let bindings_exists: bool = store
+        .db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='instance_start_bindings')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!bindings_exists);
+    assert_eq!(
+        store.instances().unwrap(),
+        vec![StoredInstance {
+            name: "srv-1".into(),
+            kind: CoreKind::Server,
+            config: PathBuf::from("/tmp/srv-1.toml"),
+            log_level: LogLevel::Warn,
+        }]
+    );
+    assert!(store
+        .db
+        .execute(
+            "INSERT INTO instances VALUES('p1', 'proxy', '/tmp/p.toml', 'info', 0)",
+            [],
+        )
+        .is_err());
+    assert!(store
+        .db
+        .execute(
+            "INSERT INTO instances VALUES('r1', 'rule', '/tmp/r.toml', 'info', 0)",
+            [],
+        )
+        .is_err());
+    store
+        .add_instance(StoredInstance {
+            name: "core-1".into(),
+            kind: CoreKind::Core,
+            config: PathBuf::from("/tmp/core-1.toml"),
+            log_level: LogLevel::Info,
+        })
+        .unwrap();
 }

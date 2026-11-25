@@ -5,7 +5,6 @@ use astra_management::v2::*;
 use astra_model::{logging::LogLevel, CoreKind};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
-    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -47,16 +46,14 @@ impl Drop for ImmediateTx<'_> {
 
 fn kind_str(kind: CoreKind) -> &'static str {
     match kind {
-        CoreKind::Proxy => "proxy",
-        CoreKind::Rule => "rule",
+        CoreKind::Core => "core",
         CoreKind::Server => "server",
     }
 }
 
 fn parse_kind(value: &str) -> Result<CoreKind> {
     match value {
-        "proxy" => Ok(CoreKind::Proxy),
-        "rule" => Ok(CoreKind::Rule),
+        "core" => Ok(CoreKind::Core),
         "server" => Ok(CoreKind::Server),
         other => anyhow::bail!("unsupported instance kind in database: {other}"),
     }
@@ -206,9 +203,41 @@ impl Store {
         )?;
         let version: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         anyhow::ensure!(
-            matches!(version, 0 | 2 | 3),
+            matches!(version, 0 | 2 | 3 | 4),
             "Unsupported management database version {version}; database is retained unchanged"
         );
+        if matches!(version, 2 | 3) {
+            let has_instances: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='instances')",
+                [],
+                |row| row.get(0),
+            )?;
+            let legacy_instances: i64 = if has_instances {
+                db.query_row(
+                    "SELECT COUNT(*) FROM instances WHERE kind IN ('rule', 'proxy')",
+                    [],
+                    |row| row.get(0),
+                )?
+            } else {
+                0
+            };
+            let has_bindings: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='instance_start_bindings')",
+                [],
+                |row| row.get(0),
+            )?;
+            let legacy_bindings: i64 = if has_bindings {
+                db.query_row("SELECT COUNT(*) FROM instance_start_bindings", [], |row| {
+                    row.get(0)
+                })?
+            } else {
+                0
+            };
+            anyhow::ensure!(
+                legacy_instances == 0 && legacy_bindings == 0,
+                "Management database contains legacy proxy/rule instances or startup bindings ({legacy_instances} legacy instances, {legacy_bindings} bindings) that cannot be opened automatically. Merge old configs with `astra-convert merge-legacy <proxy.toml> <rule.toml> -o <core.toml>`, then reset or re-register instances"
+            );
+        }
         db.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
         )?;
@@ -218,26 +247,51 @@ impl Store {
              CREATE TABLE IF NOT EXISTS drafts(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, body TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT, kind TEXT NOT NULL, message TEXT NOT NULL, timestamp_ms TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS identities(name TEXT PRIMARY KEY,id TEXT NOT NULL UNIQUE);
-             CREATE TABLE IF NOT EXISTS instances (
-                 name       TEXT PRIMARY KEY,
-                 kind       TEXT NOT NULL CHECK (kind IN ('proxy', 'rule', 'server')),
-                 config     TEXT NOT NULL,
-                 log_level  TEXT NOT NULL DEFAULT 'info'
-                            CHECK (log_level IN ('error', 'warn', 'info', 'debug', 'trace', 'route')),
-                 position   INTEGER NOT NULL DEFAULT 0
-             );
-             CREATE UNIQUE INDEX IF NOT EXISTS idx_instances_name_nocase ON instances(name COLLATE NOCASE);
-             CREATE TABLE IF NOT EXISTS instance_start_bindings (
-                 instance_name TEXT NOT NULL REFERENCES instances(name) ON DELETE CASCADE,
-                 target_name   TEXT NOT NULL REFERENCES instances(name) ON DELETE CASCADE,
-                 position      INTEGER NOT NULL DEFAULT 0,
-                 PRIMARY KEY (instance_name, target_name)
-             );
              CREATE TABLE IF NOT EXISTS migrations (
                  name          TEXT PRIMARY KEY,
                  applied_at_ms TEXT NOT NULL
              );",
         )?;
+        tx.execute("DROP TABLE IF EXISTS instance_start_bindings", [])?;
+        let has_instances: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='instances')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_instances {
+            tx.execute_batch(
+                "CREATE TABLE instances (
+                     name       TEXT PRIMARY KEY,
+                     kind       TEXT NOT NULL CHECK (kind IN ('core', 'server')),
+                     config     TEXT NOT NULL,
+                     log_level  TEXT NOT NULL DEFAULT 'info'
+                                CHECK (log_level IN ('error', 'warn', 'info', 'debug', 'trace', 'route')),
+                     position   INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_instances_name_nocase ON instances(name COLLATE NOCASE);",
+            )?;
+        } else if matches!(version, 2 | 3) {
+            tx.execute_batch(
+                "DROP INDEX IF EXISTS idx_instances_name_nocase;
+                 ALTER TABLE instances RENAME TO instances_v3;
+                 CREATE TABLE instances (
+                     name       TEXT PRIMARY KEY,
+                     kind       TEXT NOT NULL CHECK (kind IN ('core', 'server')),
+                     config     TEXT NOT NULL,
+                     log_level  TEXT NOT NULL DEFAULT 'info'
+                                CHECK (log_level IN ('error', 'warn', 'info', 'debug', 'trace', 'route')),
+                     position   INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO instances(name, kind, config, log_level, position)
+                     SELECT name, kind, config, log_level, position FROM instances_v3;
+                 DROP TABLE instances_v3;
+                 CREATE UNIQUE INDEX idx_instances_name_nocase ON instances(name COLLATE NOCASE);",
+            )?;
+        } else {
+            tx.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_instances_name_nocase ON instances(name COLLATE NOCASE);",
+            )?;
+        }
         let has_servers: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='servers')",
             [],
@@ -262,7 +316,7 @@ impl Store {
             }
             tx.execute("DROP TABLE servers", [])?;
         }
-        tx.execute_batch("PRAGMA user_version = 3;")?;
+        tx.execute_batch("PRAGMA user_version = 4;")?;
         tx.commit()?;
         let store = Self {
             db,
@@ -770,65 +824,6 @@ impl Store {
             changed == 1,
             crate::error::message(ErrorCode::NotFound, "instance not found")
         );
-        Ok(())
-    }
-    pub fn start_bindings(&self) -> Result<BTreeMap<String, Vec<String>>> {
-        let mut query = self.db.prepare(
-            "SELECT instance_name, target_name FROM instance_start_bindings ORDER BY instance_name ASC, position ASC, target_name ASC",
-        )?;
-        let rows = query
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let mut bindings: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (instance_name, target_name) in rows {
-            bindings.entry(instance_name).or_default().push(target_name);
-        }
-        Ok(bindings)
-    }
-    pub fn set_start_bindings(&self, instance_name: &str, targets: Vec<String>) -> Result<()> {
-        let tx = ImmediateTx::begin(&self.db)?;
-        let exists: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM instances WHERE name = ?1)",
-            [instance_name],
-            |row| row.get(0),
-        )?;
-        anyhow::ensure!(
-            exists,
-            crate::error::message(ErrorCode::NotFound, "instance not found")
-        );
-        let mut unique = HashSet::new();
-        let targets: Vec<String> = targets
-            .into_iter()
-            .filter(|target| unique.insert(target.clone()))
-            .collect();
-        for target in &targets {
-            anyhow::ensure!(
-                target != instance_name,
-                crate::error::message(ErrorCode::InvalidRequest, "instance cannot bind to itself")
-            );
-            let target_exists: bool = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM instances WHERE name = ?1)",
-                [target],
-                |row| row.get(0),
-            )?;
-            anyhow::ensure!(
-                target_exists,
-                crate::error::message(ErrorCode::NotFound, "binding target not found")
-            );
-        }
-        self.db.execute(
-            "DELETE FROM instance_start_bindings WHERE instance_name = ?1",
-            [instance_name],
-        )?;
-        for (idx, target) in targets.iter().enumerate() {
-            self.db.execute(
-                "INSERT INTO instance_start_bindings(instance_name, target_name, position) VALUES(?1, ?2, ?3)",
-                params![instance_name, target, idx as i64],
-            )?;
-        }
-        tx.commit()?;
         Ok(())
     }
 }

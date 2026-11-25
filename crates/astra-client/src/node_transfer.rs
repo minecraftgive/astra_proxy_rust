@@ -9,7 +9,10 @@ pub use astra_editor::node_transfer::*;
 impl Client {
     pub fn start_node_export(&mut self, share: bool) -> Input {
         let result = (|| {
-            anyhow::ensure!(self.kind == Kind::Proxy, "Select a proxy configuration");
+            anyhow::ensure!(
+                self.kind == Kind::Core,
+                "Configuration does not match this core"
+            );
             let editor = self.editor.as_ref().context("Missing editor")?;
             anyhow::ensure!(
                 editor.browsing(),
@@ -38,7 +41,7 @@ impl Client {
         mode: crate::import::MergeMode,
     ) -> Result<()> {
         anyhow::ensure!(
-            self.kind == Kind::Proxy,
+            self.kind == Kind::Core,
             "Configuration does not match this core"
         );
         let name = self.editor.as_ref().context("Missing editor")?.name.clone();
@@ -196,7 +199,7 @@ impl Client {
             return Ok(());
         };
         anyhow::ensure!(
-            self.kind == Kind::Proxy && self.draft_key(name).1 == *path,
+            self.kind == Kind::Core && self.draft_key(name).1 == *path,
             "Import target changed; reopen node import"
         );
         let editor = self.editor.as_mut().context("Missing editor")?;

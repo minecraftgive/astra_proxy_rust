@@ -89,7 +89,7 @@ impl Client {
                     &input,
                     &self.working_dir,
                     &editor.text(),
-                    Kind::Rule,
+                    crate::import::MergeTarget::Rules,
                     mode,
                 )?;
                 self.editor.as_mut().unwrap().import(imported.text)?;
@@ -253,9 +253,6 @@ impl Client {
                     Resume::Request(Action::Save { name, .. }) => {
                         return Input::Run(Action::Read(name), None);
                     }
-                    Resume::Request(Action::BindStart { name, targets }) => {
-                        self.open_bindings(name, Some(targets));
-                    }
                     Resume::Request(action) => return Input::Run(action, None),
                     Resume::Editor => {
                         self.message = "Edit the value · Enter confirm".into();
@@ -302,7 +299,7 @@ impl Prompt {
         match self {
             Self::ImportConfirm { notices, .. } => Some(notices.clone()),
             Self::ForceStart(name) => Some(format!("{}\n\n{}\n\n{}", name,
-                t("Replace previous session records for this instance and its stopped startup bindings. An unreachable previous process may still be running."),
+                t("Replace previous session records for this instance. An unreachable previous process may still be running."),
                 t("Active or inaccessible control endpoints still prevent replacement."))),
             _ => None,
         }

@@ -156,8 +156,7 @@ impl Context {
             args.extend([
                 "--core".into(),
                 match kind {
-                    Kind::Proxy => "proxy",
-                    Kind::Rule => "rule",
+                    Kind::Core => "core",
                     Kind::Server => "server",
                 }
                 .into(),

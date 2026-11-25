@@ -38,7 +38,7 @@ async fn ready(client: &ManagerClient) -> Result<Vec<Instance>> {
 }
 
 #[tokio::test]
-#[ignore = "requires freshly built manager, rule and proxy binaries"]
+#[ignore = "requires freshly built manager and core binaries"]
 async fn live_manager_crash_preserves_committed_cores_and_reaps_uncommitted_candidate() {
     let bins = std::env::var_os("ASTRA_UPDATE_TEST_BIN")
         .map(PathBuf::from)
@@ -99,52 +99,36 @@ async fn live_manager_crash_preserves_committed_cores_and_reaps_uncommitted_cand
     });
     let result: Result<()> = async {
         ready(&client).await?;
-        let rule = root.join("rules.toml");
-        let route = root.join("route.sock");
-        std::fs::write(
-            &rule,
-            format!(
-                "socket={}\ndefault_action='direct'\n",
-                toml::Value::String(route.to_string_lossy().into())
-            ),
-        )?;
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let proxy_addr = listener.local_addr()?;
         drop(listener);
-        let proxy = root.join("proxy.toml");
+        let core = root.join("core.toml");
         std::fs::write(
-            &proxy,
+            &core,
             format!(
-                "rule_socket={}\nsocks5_listen='{proxy_addr}'\ndecision_cache_ttl_secs=0\n",
-                toml::Value::String(route.to_string_lossy().into())
+                "socks5_listen='{proxy_addr}'\ndecision_cache_ttl_secs=0\n[routing]\ndefault_action='direct'\n"
             ),
         )?;
-        for (name, kind, path) in [
-            ("rules", InstanceKind::Rule, rule),
-            ("proxy", InstanceKind::Proxy, proxy),
-        ] {
-            execute(
-                &client,
-                Command::Add {
-                    name: name.into(),
-                    kind,
-                    config: path,
-                },
-            )
-            .await?;
-            execute(
-                &client,
-                Command::Start {
-                    instance: name.into(),
-                },
-            )
-            .await?;
-            identities.push((
-                config.state_dir.join(format!("{name}.sock")),
-                astra_ipc::control::identity(&config.state_dir.join(format!("{name}.sock")))
-                    .await?,
-            ));
-        }
+        execute(
+            &client,
+            Command::Add {
+                name: "core".into(),
+                kind: InstanceKind::Core,
+                config: core,
+            },
+        )
+        .await?;
+        execute(
+            &client,
+            Command::Start {
+                instance: "core".into(),
+            },
+        )
+        .await?;
+        identities.push((
+            config.state_dir.join("core.sock"),
+            astra_ipc::control::identity(&config.state_dir.join("core.sock")).await?,
+        ));
         let mut stream = tokio::net::TcpStream::connect(proxy_addr).await?;
         stream.write_all(&[5, 1, 0]).await?;
         let mut auth = [0; 2];
@@ -167,15 +151,14 @@ async fn live_manager_crash_preserves_committed_cores_and_reaps_uncommitted_cand
         std::fs::write(
             &candidate_config,
             format!(
-                "rule_socket={}\nsocks5_listen='{candidate_addr}'\n",
-                toml::Value::String(route.to_string_lossy().into())
+                "socks5_listen='{candidate_addr}'\n[routing]\ndefault_action='direct'\n"
             ),
         )?;
         let candidate_endpoint = root.join("candidate.sock");
         let log = std::fs::File::create(root.join("candidate.log"))?;
         candidate = Some(
             tokio::process::Command::new(
-                bins.join(astra_platform::platform::executable("astra-proxy")),
+                bins.join(astra_platform::platform::executable("astra-core")),
             )
             .arg(candidate_config)
             .env("ASTRA_CONTROL_SOCKET", &candidate_endpoint)
@@ -225,8 +208,8 @@ async fn live_manager_crash_preserves_committed_cores_and_reaps_uncommitted_cand
         manager = spawn();
         let rows = ready(&client).await?;
         anyhow::ensure!(
-            rows.len() == 2 && rows.iter().all(|row| row.pid.is_some()),
-            "restart did not adopt both cores"
+            rows.len() == 1 && rows.iter().all(|row| row.pid.is_some()),
+            "restart did not adopt the core"
         );
         stream.write_all(b"adopted").await?;
         let mut after = [0; 7];

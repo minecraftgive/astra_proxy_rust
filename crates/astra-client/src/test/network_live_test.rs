@@ -169,7 +169,7 @@ async fn collect(
 }
 
 #[tokio::test]
-#[ignore = "requires freshly built astra-proxy binary; all probe destinations are loopback"]
+#[ignore = "requires freshly built astra-core binary; all probe destinations are loopback"]
 async fn real_agent_and_core_batch_pages_all_tools_and_cancels_without_more_packets() {
     let directory = crate::import::tests::Fixture::new();
     let bin = std::env::var_os("ASTRA_NETWORK_TEST_BIN")
@@ -184,8 +184,8 @@ async fn real_agent_and_core_batch_pages_all_tools_and_cancels_without_more_pack
                 .to_owned()
         });
     assert!(
-        bin.join("astra-proxy").exists(),
-        "build astra-proxy before this opt-in test"
+        bin.join("astra-core").exists(),
+        "build astra-core before this opt-in test"
     );
     let state = directory.0.join("state");
     let endpoint = directory.0.join("ipc.sock");
@@ -220,7 +220,7 @@ async fn real_agent_and_core_batch_pages_all_tools_and_cancels_without_more_pack
                     operation_id: "add-profile".into(),
                     command: v::Command::Add {
                         name: "fixture".into(),
-                        kind: v::InstanceKind::Proxy,
+                        kind: v::InstanceKind::Core,
                         config,
                     },
                 })

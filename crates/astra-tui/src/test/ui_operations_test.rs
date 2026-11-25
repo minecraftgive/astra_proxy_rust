@@ -119,7 +119,7 @@ async fn server_logs_read_chunks_without_requesting_capture_control() {
     let mut ui = Ui::new(Session::default());
     // The target kind wins even when a server's log is opened from the
     // client perspective or a detached log window.
-    ui.kind = Kind::Proxy;
+    ui.kind = Kind::Core;
     ui.rows.push(Row {
         instance: Instance {
             name: "edge".into(),

@@ -173,7 +173,7 @@ fn quoted_reality_batch_candidates_and_selected_merge_preserve_native_fields() {
         let candidates = node_candidates_at(&batch, Path::new(".")).unwrap();
         assert_eq!(candidates.tags, ["🌏 香港", "🚀 日本", "🌟 新加坡"]);
         assert_eq!(
-            links(&batch, Kind::Proxy, current).unwrap().warnings,
+            links(&batch, Kind::Core, current).unwrap().warnings,
             candidates.warnings
         );
         let imported =
@@ -249,7 +249,7 @@ fn node_candidates_reject_bad_sources_and_bound_cumulative_file_sizes() {
 fn share_links_append_without_replacing_draft_or_local_settings() {
     let link = "vless://00000000-0000-4000-8000-000000000001@example.com:443?security=tls&sni=example.com&type=xhttp&mode=auto&path=%2Fhello#new-node";
     let current = "# keep comment\nstandalone=true\nstandalone_outbound='PROXY'\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='local'\nserver='localhost:1234'\n[subscriptions.local]\nurl='https://example.com/sub'\n";
-    let imported = links(link, Kind::Proxy, current).unwrap();
+    let imported = links(link, Kind::Core, current).unwrap();
     assert!(imported.text.contains("# keep comment"));
     let doc: toml::Value = toml::from_str(&imported.text).unwrap();
     assert_eq!(doc["outbounds"].as_array().unwrap().len(), 2);
@@ -257,8 +257,8 @@ fn share_links_append_without_replacing_draft_or_local_settings() {
         doc["subscriptions"]["local"]["url"].as_str(),
         Some("https://example.com/sub")
     );
-    assert!(links(link, Kind::Proxy, &imported.text).is_err());
-    assert!(links(link, Kind::Rule, current).is_err());
+    assert!(links(link, Kind::Core, &imported.text).is_err());
+    assert!(links(link, Kind::Server, current).is_err());
 }
 #[test]
 fn fragment_helpers_append_nodes_rules_and_sets_with_conflict_checks() {
@@ -273,11 +273,11 @@ fn fragment_helpers_append_nodes_rules_and_sets_with_conflict_checks() {
     assert!(load_node(node, &imported.text).is_err());
 
     let rules = "[[rules]]\nkind='domain_suffix'\nvalue='example.com'\naction='direct'\n[rule_sets.ads]\nbehavior='domain'\n";
-    let imported = load_rules(rules, "socket='rules.sock'\n").unwrap();
+    let imported = load_rules(rules, "[routing]\ndefault_action='direct'\n").unwrap();
     let value: toml::Value = toml::from_str(&imported.text).unwrap();
-    assert_eq!(value["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(value["routing"]["rules"].as_array().unwrap().len(), 1);
     assert_eq!(
-        value["rule_sets"]["ads"]["behavior"].as_str(),
+        value["routing"]["rule_sets"]["ads"]["behavior"].as_str(),
         Some("domain")
     );
     assert!(load_rules(rules, &imported.text).is_err());
@@ -288,8 +288,8 @@ fn fragment_helpers_append_nodes_rules_and_sets_with_conflict_checks() {
 fn appended_native_nodes_keep_nested_tables_with_their_node() {
     let link = "vless://00000000-0000-4000-8000-000000000001@example.com:443?security=tls&sni=example.com&type=xhttp&mode=auto&path=%2Fhello#first";
     let current = "standalone=true\n[[outbounds]]\nkind='native'\ntag='existing'\n[outbounds.config]\nprotocol='vless'\nserver='old.example:443'\n[outbounds.config.tls]\nenabled=true\nserver_name='old.example'\n";
-    let first = links(link, Kind::Proxy, current).unwrap();
-    let second = links(&link.replace("#first", "#second"), Kind::Proxy, &first.text).unwrap();
+    let first = links(link, Kind::Core, current).unwrap();
+    let second = links(&link.replace("#first", "#second"), Kind::Core, &first.text).unwrap();
     let doc: toml::Value = toml::from_str(&second.text).unwrap();
     let nodes = doc["outbounds"].as_array().unwrap();
     assert_eq!(nodes.len(), 3);
@@ -329,41 +329,42 @@ fn dropped_paths_handle_spaces_unicode_quotes_and_powershell_prefix_without_shel
 fn native_import_keeps_comments_and_rebases_both_rule_set_forms() {
     let fixture = Fixture::new();
     for sets in [
-        "[rule_sets.local]\npath='lists/local.yaml'\n",
-        "[rule_sets]\nlocal={path='lists/local.yaml'}\n",
+        "[routing.rule_sets.local]\npath='lists/local.yaml'\n",
+        "[routing.rule_sets]\nlocal={path='lists/local.yaml'}\n",
     ] {
-        let path = fixture.write("规则 TOML.toml", format!("\u{feff}# keep me\nsocket='rule.sock'\ngeoip_database='Country.mmdb'\ngeosite_database='geosite.dat'\n{sets}"));
-        let imported = load(&path, Kind::Rule, "").unwrap();
+        let path = fixture.write("核心 TOML.toml", format!("\u{feff}# keep me\nsocks5_listen='127.0.0.1:1080'\n[routing]\ndefault_action='direct'\ngeoip_database='Country.mmdb'\ngeosite_database='geosite.dat'\n{sets}"));
+        let imported = load(&path, Kind::Core, "").unwrap();
         assert!(imported.text.contains("# keep me"));
         let doc: toml::Value = toml::from_str(&imported.text).unwrap();
         assert_eq!(
-            doc["geoip_database"].as_str().unwrap(),
+            doc["routing"]["geoip_database"].as_str().unwrap(),
             fixture.0.join("Country.mmdb").to_str().unwrap()
         );
         assert_eq!(
-            doc["rule_sets"]["local"]["path"].as_str().unwrap(),
+            doc["routing"]["rule_sets"]["local"]["path"]
+                .as_str()
+                .unwrap(),
             fixture.0.join("lists/local.yaml").to_str().unwrap()
         );
-        assert_eq!(doc["socket"].as_str(), Some("rule.sock"));
         assert!(imported.warnings.is_empty());
     }
 }
 #[test]
-fn mihomo_import_selects_core_preserves_endpoint_and_stays_offline() {
+fn mihomo_import_creates_unified_core_and_stays_offline() {
     let fixture = Fixture::new();
     let path = fixture.write("配置.yml", "socks-port: 1088\nproxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080}\nrule-providers:\n  local: {type: file, behavior: domain, path: './local.yaml'}\nrules:\n  - RULE-SET,local,edge\n  - GEOSITE,cn,DIRECT\n  - MATCH,edge\n");
-    let proxy = load(&path, Kind::Proxy, "rule_socket='bound.rules'").unwrap();
-    let proxy: toml::Value = toml::from_str(&proxy.text).unwrap();
-    assert_eq!(proxy["rule_socket"].as_str(), Some("bound.rules"));
-    assert_eq!(proxy["outbounds"][0]["tag"].as_str(), Some("edge"));
-    assert!(proxy.get("rules").is_none());
-    let rules = load(&path, Kind::Rule, "socket='bound.rules'").unwrap();
-    assert!(!rules.warnings.is_empty());
-    let rules: toml::Value = toml::from_str(&rules.text).unwrap();
-    assert_eq!(rules["socket"].as_str(), Some("bound.rules"));
-    assert_eq!(rules["rules"][1]["kind"].as_str(), Some("geosite"));
+    let imported = load(&path, Kind::Core, "").unwrap();
+    assert!(!imported.warnings.is_empty());
+    let core: toml::Value = toml::from_str(&imported.text).unwrap();
+    assert_eq!(core["outbounds"][0]["tag"].as_str(), Some("edge"));
     assert_eq!(
-        rules["rule_sets"]["local"]["path"].as_str().unwrap(),
+        core["routing"]["rules"][1]["kind"].as_str(),
+        Some("geosite")
+    );
+    assert_eq!(
+        core["routing"]["rule_sets"]["local"]["path"]
+            .as_str()
+            .unwrap(),
         fixture.0.join("./local.yaml").to_str().unwrap()
     );
     assert!(!fixture.0.join("geosite").exists());
@@ -372,23 +373,65 @@ fn mihomo_import_selects_core_preserves_endpoint_and_stays_offline() {
 fn invalid_wrong_core_large_and_unsupported_inputs_are_rejected() {
     let fixture = Fixture::new();
     for (name, text, kind) in [
-        ("wrong.toml", "socket='r'", Kind::Proxy),
-        ("wrong2.toml", "standalone=true", Kind::Rule),
-        ("bad.toml", "socket=[", Kind::Rule),
-        ("empty.yaml", "", Kind::Rule),
-        ("bad.yml", "rules: ['UNSUPPORTED,test,DIRECT']", Kind::Rule),
-        ("data.txt", "socket='r'", Kind::Rule),
+        (
+            "legacy_rule.toml",
+            "socket='r'\ndefault_action='direct'\n",
+            Kind::Core,
+        ),
+        (
+            "server.toml",
+            "[[listeners]]\ntag='a'\nprotocol='socks5'\nlisten='127.0.0.1:1080'\n",
+            Kind::Core,
+        ),
+        ("wrong_server.toml", "standalone=true\n", Kind::Server),
+        ("bad.toml", "[routing\n", Kind::Core),
+        ("empty.yaml", "", Kind::Core),
+        ("bad.yml", "rules: ['UNSUPPORTED,test,DIRECT']", Kind::Core),
+        ("data.txt", "socks5_listen='127.0.0.1:1080'", Kind::Core),
     ] {
         assert!(
-            load(&fixture.write(name, text), kind, "socket='bound'").is_err(),
+            load(&fixture.write(name, text), kind, "").is_err(),
             "{name}"
         );
     }
     assert!(load(
         &fixture.write("large.toml", vec![b'a'; LIMIT + 1]),
-        Kind::Rule,
+        Kind::Core,
         ""
     )
     .is_err());
-    assert!(load(&fixture.write("binary.toml", [0xff, 0xfe]), Kind::Rule, "").is_err());
+    assert!(load(&fixture.write("binary.toml", [0xff, 0xfe]), Kind::Core, "").is_err());
+}
+
+#[test]
+fn merge_rules_at_imports_fragments_and_yaml_into_routing_section() {
+    let fixture = Fixture::new();
+    let base_core = "socks5_listen='127.0.0.1:1080'\n[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='domain_exact'\nvalue='keep.example'\naction='direct'\n";
+    let merged = merge_rules_at(
+        "[[rules]]\nkind='rule_set'\nvalue='ads'\naction='block'\n[rule_sets.ads]\nbehavior='domain'\npath='ads.txt'\n",
+        &fixture.0,
+        base_core,
+        MergeMode::Append,
+    )
+    .unwrap();
+    let doc: toml::Value = toml::from_str(&merged.text).unwrap();
+    assert_eq!(doc["routing"]["rules"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        doc["routing"]["rule_sets"]["ads"]["path"].as_str().unwrap(),
+        fixture.0.join("ads.txt").to_str().unwrap()
+    );
+
+    let replaced = merge_rules_at(
+        "rules: ['DOMAIN,only.example,REJECT', 'MATCH,DIRECT']\n",
+        &fixture.0,
+        &merged.text,
+        MergeMode::Replace,
+    )
+    .unwrap();
+    let doc: toml::Value = toml::from_str(&replaced.text).unwrap();
+    assert_eq!(doc["routing"]["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        doc["routing"]["rules"][0]["value"].as_str(),
+        Some("only.example")
+    );
 }

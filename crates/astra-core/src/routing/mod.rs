@@ -1,0 +1,341 @@
+//! Embedded routing engine, resource watcher, and revision-scoped decision cache.
+pub mod data;
+pub mod engine;
+pub mod resource;
+mod watch;
+
+use crate::{config::ProxyConfig, App};
+use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
+use astra_model::config::routing::RoutingConfig;
+use astra_model::runtime::Mode;
+use astra_model::{Inbound, Network, ProcessInfo, RouteAction, RouteRequest, Target};
+use moka::sync::Cache;
+use std::{path::Path, sync::Arc, time::Duration};
+
+pub(crate) struct EmbeddedState {
+    pub(crate) revision: u64,
+    pub(crate) rules: Arc<watch::EmbeddedRules>,
+}
+
+#[cfg(test)]
+#[path = "../test/embedded_rules_test.rs"]
+mod embedded_rules_tests;
+
+pub(crate) type DecisionCache = Cache<CacheKey, RouteAction>;
+
+pub(crate) fn decision_cache(ttl: u64) -> Option<DecisionCache> {
+    (ttl > 0).then(|| {
+        Cache::builder()
+            .max_capacity(8192)
+            .time_to_live(Duration::from_secs(ttl))
+            .build()
+    })
+}
+
+pub(crate) struct Query<'a> {
+    pub(crate) target: &'a Target,
+    pub(crate) inbound: Inbound,
+    pub(crate) network: Network,
+    pub(crate) process: Option<&'a ProcessInfo>,
+    pub(crate) destination_ip: Option<std::net::IpAddr>,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub(crate) struct CacheKey {
+    destination_ip: Option<std::net::IpAddr>,
+    target: Target,
+    revision: u64,
+    network: Network,
+    inbound: Inbound,
+    process: Option<ProcessInfo>,
+}
+
+#[derive(Hash)]
+struct CacheKeyRef<'a> {
+    destination_ip: Option<std::net::IpAddr>,
+    target: &'a Target,
+    revision: u64,
+    network: Network,
+    inbound: Inbound,
+    process: Option<&'a ProcessInfo>,
+}
+
+impl moka::Equivalent<CacheKey> for CacheKeyRef<'_> {
+    fn equivalent(&self, key: &CacheKey) -> bool {
+        self.destination_ip == key.destination_ip
+            && self.target == &key.target
+            && self.revision == key.revision
+            && self.network == key.network
+            && self.inbound == key.inbound
+            && self.process == key.process.as_ref()
+    }
+}
+
+pub(crate) struct Rules {
+    pub(crate) embedded: Option<Arc<ArcSwap<EmbeddedState>>>,
+    pub(crate) resource_watch: Option<tokio::sync::Mutex<watch::ResourceWatch>>,
+    pub(crate) standalone_action: Option<RouteAction>,
+}
+
+impl Rules {
+    pub(crate) fn new(config: &ProxyConfig, config_path: &Path) -> Result<Self> {
+        let self_routed = config.standalone || config.self_routed_inbounds();
+        let (embedded, resource_watch) = if self_routed {
+            (None, None)
+        } else {
+            let routing = config
+                .routing
+                .as_ref()
+                .context("routing table ([routing]) is required")?;
+            let canonical_config =
+                std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+            let base = canonical_config
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let mut resource_watch = watch::ResourceWatch::new(routing, &canonical_config)?;
+            let loader = resource::ResourceLoader::new(resource::LoadPolicy::PreferCache);
+            let mut rules = watch::load_embedded_from_config(base, routing, &loader)?;
+            rules.path = canonical_config;
+            if loader.served_stale() {
+                resource_watch.trigger_immediate();
+            }
+            (
+                Some(Arc::new(ArcSwap::from_pointee(EmbeddedState {
+                    revision: 1,
+                    rules: Arc::new(rules),
+                }))),
+                Some(tokio::sync::Mutex::new(resource_watch)),
+            )
+        };
+        Ok(Self {
+            standalone_action: config.standalone_tag()?.map(RouteAction::Proxy),
+            embedded,
+            resource_watch,
+        })
+    }
+
+    pub(crate) fn revision(&self) -> Option<u64> {
+        self.embedded.as_ref().map(|state| state.load().revision)
+    }
+
+    pub(crate) fn inherit_revision(&self, old: &Rules) {
+        if let (Some(embedded), Some(old_embedded)) = (&self.embedded, &old.embedded) {
+            let old_revision = old_embedded.load().revision;
+            let current = embedded.load();
+            let revision = old_revision.wrapping_add(1).max(1);
+            if revision != current.revision {
+                embedded.store(Arc::new(EmbeddedState {
+                    revision,
+                    rules: current.rules.clone(),
+                }));
+            }
+        }
+    }
+
+    pub(crate) fn compile_resources(
+        config_path: &Path,
+        base: &Path,
+        routing: &RoutingConfig,
+    ) -> Result<Arc<watch::EmbeddedRules>> {
+        let mut rules =
+            watch::load_embedded_from_config(base, routing, &resource::ResourceLoader::default())?;
+        rules.path = config_path.to_path_buf();
+        Ok(Arc::new(rules))
+    }
+
+    pub(crate) fn commit_resources(&self, rules: Arc<watch::EmbeddedRules>) -> Result<u64> {
+        let embedded = self
+            .embedded
+            .as_ref()
+            .context("embedded rule engine is not enabled")?;
+        let current = embedded.load();
+        let revision = current.revision.wrapping_add(1).max(1);
+        embedded.store(Arc::new(EmbeddedState { revision, rules }));
+        astra_model::observe::gauge!("rule.revision", "当前规则版本", "count").set(revision);
+        Ok(revision)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reload_resources(&self, base: &Path, routing: &RoutingConfig) -> Result<u64> {
+        let embedded = self
+            .embedded
+            .as_ref()
+            .context("embedded rule engine is not enabled")?;
+        let config_path = embedded.load().rules.path.clone();
+        let rules = Self::compile_resources(&config_path, base, routing)?;
+        self.commit_resources(rules)
+    }
+
+    pub(crate) fn explain_route(
+        &self,
+        request: RouteRequest,
+    ) -> std::result::Result<astra_model::control::RouteExplanation, String> {
+        let Some(embedded) = &self.embedded else {
+            return Err(
+                "Route explanation requires routing rules (disabled in standalone or self-routed mode)"
+                    .into(),
+            );
+        };
+        let state = embedded.load();
+        state.rules.explain(state.revision, request)
+    }
+
+    pub(crate) async fn decide(
+        &self,
+        mode: Mode,
+        cache: Option<&DecisionCache>,
+        query: Query<'_>,
+    ) -> Result<RouteAction> {
+        let Query {
+            target,
+            inbound,
+            network,
+            process,
+            destination_ip,
+        } = query;
+        let operation = astra_model::observe::operation!("routing", "路由决策");
+        let result = self.decide_inner(mode, cache, &query).await;
+        operation.finish(result.is_ok());
+        match &result {
+            Ok(action) => {
+                match action {
+                    RouteAction::Direct => {
+                        astra_model::observe::counter!("routing.direct", "路由：直连决策").add(1)
+                    }
+                    RouteAction::Block => {
+                        astra_model::observe::counter!("routing.block", "路由：拦截决策").add(1)
+                    }
+                    RouteAction::Proxy(_) => {
+                        astra_model::observe::counter!("routing.proxy", "路由：代理决策").add(1)
+                    }
+                }
+                tracing::debug!(target:"astra_route",phase="route",host=?target.host,port=target.port,?destination_ip,?inbound,?network,?process,?action,"route selected");
+            }
+            Err(error) => {
+                tracing::debug!(target:"astra_route",phase="route_failed",host=?target.host,port=target.port,?inbound,?network,%error,"routing failed")
+            }
+        }
+        result
+    }
+
+    async fn decide_inner(
+        &self,
+        mode: Mode,
+        cache: Option<&DecisionCache>,
+        query: &Query<'_>,
+    ) -> Result<RouteAction> {
+        let Query {
+            target,
+            inbound,
+            network,
+            process,
+            destination_ip,
+        } = *query;
+        match mode {
+            Mode::Direct => {
+                astra_model::observe::counter!("routing.cache_bypass", "路由缓存：绕过查询").add(1);
+                return Ok(RouteAction::Direct);
+            }
+            Mode::Global => {
+                astra_model::observe::counter!("routing.cache_bypass", "路由缓存：绕过查询").add(1);
+                return Ok(RouteAction::Proxy("PROXY".into()));
+            }
+            Mode::Rule => {}
+        }
+        if let Some(action) = &self.standalone_action {
+            astra_model::observe::counter!("routing.cache_bypass", "路由缓存：绕过查询").add(1);
+            return Ok(action.clone());
+        }
+        let embedded = self
+            .embedded
+            .as_ref()
+            .context("routing engine is not configured")?;
+        let state = embedded.load();
+        let revision = state.revision;
+        let key = CacheKeyRef {
+            destination_ip,
+            revision,
+            target,
+            network,
+            inbound,
+            process,
+        };
+        if let Some(cache) = cache {
+            if let Some(action) = cache.get(&key) {
+                astra_model::observe::counter!("routing.cache_hits", "路由缓存：命中").add(1);
+                return Ok(action);
+            }
+            astra_model::observe::counter!("routing.cache_misses", "路由缓存：未命中").add(1);
+        } else {
+            astra_model::observe::counter!("routing.cache_bypass", "路由缓存：绕过查询").add(1);
+        }
+        let req = RouteRequest {
+            destination_ip,
+            target: target.clone(),
+            network,
+            inbound,
+            process: process.cloned(),
+        };
+        let action = state.rules.engine.decision(&req).action;
+        if let Some(cache) = cache {
+            let key = CacheKey {
+                destination_ip,
+                revision,
+                target: target.clone(),
+                network,
+                inbound,
+                process: process.cloned(),
+            };
+            cache.insert(key, action.clone());
+            astra_model::observe::counter!("routing.cache_inserts", "路由缓存：写入").add(1);
+        }
+        Ok(action)
+    }
+}
+
+impl App {
+    pub async fn route(&self, target: &Target, inbound: Inbound) -> Result<RouteAction> {
+        self.route_network(target, inbound, Network::Tcp).await
+    }
+
+    pub(crate) async fn policy_action(
+        &self,
+        target: &Target,
+        inbound: Inbound,
+        network: Network,
+    ) -> Result<RouteAction> {
+        let restored = self.restore_fake_target(target)?;
+        let query = Query {
+            target: &restored,
+            inbound,
+            network,
+            process: None,
+            destination_ip: None,
+        };
+        self.rules
+            .decide(self.overrides.load().mode, self.cache.as_ref(), query)
+            .await
+    }
+
+    /// A policy query previews groups without advancing a balancing selector.
+    pub async fn route_network(
+        &self,
+        target: &Target,
+        inbound: Inbound,
+        network: Network,
+    ) -> Result<RouteAction> {
+        let action = self.policy_action(target, inbound, network).await?;
+        if matches!(action, RouteAction::Proxy(_))
+            && self.resolve_action(&action).await? == RouteAction::Block
+        {
+            return Ok(RouteAction::Block);
+        }
+        Ok(action)
+    }
+}
+
+#[cfg(test)]
+#[path = "../test/rules_cache_test.rs"]
+mod cache_tests;

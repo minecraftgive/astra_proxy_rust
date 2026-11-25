@@ -119,10 +119,7 @@ impl ReleaseManifest {
         ensure!(self.role == ReleaseRole::Client,
             "This is a {:?} package, not a client worker update; install it through the corresponding service maintenance restart", self.role);
         self.validate_common(options)?;
-        self.validate_components(
-            &["astra-proxy", "astra-rule", "astra-tui", "astra-manager"],
-            options,
-        )
+        self.validate_components(&["astra-core", "astra-tui", "astra-manager"], options)
     }
 
     /// Local installation accepts complete packages for each independently shipped role.
@@ -130,13 +127,9 @@ impl ReleaseManifest {
     pub fn validate_installation(&self, options: &ImportOptions) -> Result<()> {
         self.validate_common(options)?;
         let mut required = match self.role {
-            ReleaseRole::Client => vec![
-                "astra-proxy",
-                "astra-rule",
-                "astra-tui",
-                "astra-manager",
-                "astra-convert",
-            ],
+            ReleaseRole::Client => {
+                vec!["astra-core", "astra-tui", "astra-manager", "astra-convert"]
+            }
             ReleaseRole::Server => vec!["astra-server-core", "astra-server-tui", "astra-manager"],
         };
         if self.role == ReleaseRole::Client && options.target.contains("windows") {

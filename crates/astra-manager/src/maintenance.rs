@@ -67,8 +67,7 @@ async fn preflight(record: &Record) -> Result<()> {
             instance.name
         );
         let binary = match instance.kind {
-            InstanceKind::Proxy => "astra-proxy",
-            InstanceKind::Rule => "astra-rule",
+            InstanceKind::Core => "astra-core",
             InstanceKind::Server => "astra-server-core",
         };
         ensure!(

@@ -17,7 +17,7 @@ impl Config {
         ui.rows.push(Row {
             instance: Instance {
                 name: "proxy".into(),
-                kind: Kind::Proxy,
+                kind: Kind::Core,
                 config: self.0.clone(),
             },
             pid: None,

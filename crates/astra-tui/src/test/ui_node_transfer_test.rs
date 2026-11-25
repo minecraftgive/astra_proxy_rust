@@ -10,7 +10,7 @@ fn ui() -> Ui {
     let mut ui = Ui::new(Session::default());
     ui.page = PROFILES;
     let mut editor =
-        Editor::new("proxy".into(), format!("standalone=true\n{NODES}")).with_kind(Kind::Proxy);
+        Editor::new("proxy".into(), format!("standalone=true\n{NODES}")).with_kind(Kind::Core);
     for _ in 0..100 {
         if editor.selected_node_tag().ok().as_deref() == Some("first") {
             break;
@@ -117,7 +117,7 @@ fn node_transfer_multiline_import_reviews_selection_and_keeps_cancel_and_undo() 
             "proxy".into(),
             "standalone=true\n[[outbounds]]\ntag='first'\nkind='direct'\n".into(),
         )
-        .with_kind(Kind::Proxy),
+        .with_kind(Kind::Core),
     );
     let before = ui.editor.as_ref().unwrap().text();
     ui.prompt(Prompt::ImportNode(crate::import::MergeMode::Append));
@@ -275,7 +275,7 @@ fn node_transfer_selection_is_bound_to_config_path_and_ignores_repeat_toggles() 
     ui.rows.push(Row {
         instance: Instance {
             name: "proxy".into(),
-            kind: Kind::Proxy,
+            kind: Kind::Core,
             config: "first.toml".into(),
         },
         pid: None,

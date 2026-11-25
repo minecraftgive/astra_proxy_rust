@@ -46,7 +46,7 @@ fn terminal_handoff_resolves_paths_and_preserves_language_override_intent() {
     let launch = windows::Launch::detached(
         windows::View::Logs,
         Some("selected-instance".into()),
-        protocol::Kind::Rule,
+        protocol::Kind::Core,
     );
     let args = terminal_arguments(&context, &launch, false, true).unwrap();
     assert!(!args.iter().any(|arg| arg == "--lang"));
@@ -133,7 +133,7 @@ fn silent_launch_cannot_accidentally_open_a_window_or_run_maintenance() {
             validate_silent_launch(true, daemon, shutdown, operation, console, &launch).is_err()
         );
     }
-    let detached = windows::Launch::detached(windows::View::Profiles, None, protocol::Kind::Proxy);
+    let detached = windows::Launch::detached(windows::View::Profiles, None, protocol::Kind::Core);
     assert!(validate_silent_launch(true, false, false, false, false, &detached).is_err());
 }
 
@@ -247,7 +247,7 @@ impl Directory {
             profile: None,
             cargo_profile: None,
         };
-        let mut components = vec!["astra-proxy", "astra-rule", "astra-tui"];
+        let mut components = vec!["astra-core", "astra-tui"];
         if host {
             components.push("astra-manager");
         }

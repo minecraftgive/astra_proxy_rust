@@ -237,7 +237,7 @@ fn rows_from_v2_projects_instances_and_details_directly() {
     let snapshot = rows_from_v2(vec![v::Instance {
         id: "uuid-1".into(),
         name: "proxy".into(),
-        kind: v::InstanceKind::Proxy,
+        kind: v::InstanceKind::Core,
         config: PathBuf::from("proxy.toml"),
         pid: Some(42),
         state: "Running".into(),
@@ -251,7 +251,7 @@ fn rows_from_v2_projects_instances_and_details_directly() {
     }]);
     assert_eq!(snapshot.rows.len(), 1);
     assert_eq!(snapshot.rows[0].instance.name, "proxy");
-    assert_eq!(snapshot.rows[0].instance.kind, Kind::Proxy);
+    assert_eq!(snapshot.rows[0].instance.kind, Kind::Core);
     assert_eq!(snapshot.rows[0].uptime, 123);
     assert!(snapshot.rows[0].changed);
     assert!(snapshot.details.as_ref().unwrap()["proxy"].auto_start);
@@ -304,7 +304,7 @@ async fn save_document_uses_drafts_open_edit_save_directly() {
             text: text.into(),
             revision: revision.into(),
             source_revision: "src-1".into(),
-            kind: v::InstanceKind::Proxy,
+            kind: v::InstanceKind::Core,
             last_save,
         };
         let (mut stream, _) = listener.accept().await.unwrap();

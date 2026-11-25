@@ -4,7 +4,7 @@ use crate::state::Client;
 fn origin() -> Origin {
     Origin {
         selected: Some("proxy".into()),
-        view_context: (5, Kind::Proxy, Some("proxy".into())),
+        view_context: (5, Kind::Core, Some("proxy".into())),
         overlay_epoch: 2,
     }
 }
@@ -42,7 +42,7 @@ fn completion_cannot_replace_a_different_page_or_reopened_log() {
 async fn queue_limits_and_save_exclusivity_survive_cancellation() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let client = Client::new(Kind::Proxy);
+            let client = Client::new(Kind::Core);
             let mut jobs = Jobs::new(Path::new("/unused-astra-test-endpoint"), Waker::default());
             let save = Action::Save {
                 name: "proxy".into(),

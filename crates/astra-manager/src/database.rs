@@ -3,7 +3,6 @@ use crate::store::{FinishOutcome, Store, StoredInstance};
 use anyhow::Result;
 use astra_management::v2::*;
 use std::{
-    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
@@ -250,18 +249,6 @@ impl Database {
     ) -> Result<()> {
         let name = name.to_owned();
         self.write(move |s| s.set_instance_log_level(&name, level))
-            .await
-    }
-    pub async fn start_bindings(&self) -> Result<BTreeMap<String, Vec<String>>> {
-        self.call(|s| s.start_bindings()).await
-    }
-    pub async fn set_start_bindings(
-        &self,
-        instance_name: &str,
-        targets: Vec<String>,
-    ) -> Result<()> {
-        let instance_name = instance_name.to_owned();
-        self.write(move |s| s.set_start_bindings(&instance_name, targets))
             .await
     }
 }

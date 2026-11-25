@@ -37,8 +37,6 @@ pub struct RouteRequest {
     /// Synthetic Fake IP addresses must never populate this field.
     #[serde(default)]
     pub destination_ip: Option<std::net::IpAddr>,
-    pub api_version: u16,
-    pub id: u64,
     pub target: Target,
     pub network: Network,
     pub inbound: Inbound,
@@ -60,31 +58,20 @@ pub enum RouteAction {
     Proxy(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RouteResponse {
-    pub revision: u64,
-    pub api_version: u16,
-    pub id: u64,
-    pub action: RouteAction,
-}
-
 pub mod update;
 
 pub mod document;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CoreKind {
-    Proxy,
-    Rule,
+    Core,
     Server,
 }
 impl CoreKind {
     pub fn binary(self) -> &'static str {
         match (self, cfg!(windows)) {
-            (Self::Proxy, true) => "astra-proxy.exe",
-            (Self::Proxy, false) => "astra-proxy",
-            (Self::Rule, true) => "astra-rule.exe",
-            (Self::Rule, false) => "astra-rule",
+            (Self::Core, true) => "astra-core.exe",
+            (Self::Core, false) => "astra-core",
             (Self::Server, true) => "astra-server-core.exe",
             (Self::Server, false) => "astra-server-core",
         }

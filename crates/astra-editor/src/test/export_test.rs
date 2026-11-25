@@ -18,17 +18,20 @@ kind = "socks5"
 tag = "other"
 server = "127.0.0.1:1"
 
-[[rules]]
+[routing]
+default_action = "direct"
+
+[[routing.rules]]
 kind = "rule_set"
 value = "ads"
 action = "block"
 
-[[rules]]
+[[routing.rules]]
 kind = "domain_suffix"
 value = "example.com"
 action = "direct"
 
-[rule_sets.ads]
+[routing.rule_sets.ads]
 behavior = "domain"
 format = "yaml"
 payload = ["+.ads.example"]
@@ -86,7 +89,7 @@ fn multiple_nodes_keep_source_order_and_share_links_roundtrip() {
     let converted =
         astra_convert::share::convert_links(&links, &astra_convert::Options::default()).unwrap();
     assert_eq!(converted.nodes, 2);
-    let restored: toml::Value = toml::from_str(&converted.proxy).unwrap();
+    let restored: toml::Value = toml::from_str(&converted.core).unwrap();
     assert_eq!(restored["outbounds"], value["outbounds"]);
 }
 

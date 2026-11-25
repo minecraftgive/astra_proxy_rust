@@ -158,7 +158,7 @@ pub async fn metadata(socket: &std::path::Path, target: MetadataTarget) -> Metad
         unavailable: false,
     };
     let target = &result.target;
-    if target.kind == Kind::Proxy {
+    if target.kind == Kind::Core {
         result.subscriptions = if target.details.subscription_nodes_supported {
             subscription_nodes(socket, target.name.clone()).await.ok()
         } else {
@@ -168,9 +168,9 @@ pub async fn metadata(socket: &std::path::Path, target: MetadataTarget) -> Metad
                 .ok()
                 .and_then(Result::ok)
         };
-    } else if target.kind == Kind::Rule && target.details.node_tags_supported {
-        result.tags = node_tags(socket, target.name.clone()).await.ok();
-        result.unavailable = result.tags.is_none();
+        if target.details.node_tags_supported {
+            result.tags = node_tags(socket, target.name.clone()).await.ok();
+        }
     }
     result
 }
@@ -540,10 +540,6 @@ fn command_for_profile(action: &Action) -> Result<v2::Command> {
             instance: name.clone(),
             level: *level,
         },
-        Action::BindStart { name, targets } => C::BindStart {
-            instance: name.clone(),
-            targets: targets.clone(),
-        },
         Action::UpdateSubscriptions(instance) => C::UpdateSubscriptions {
             instance: instance.clone(),
         },
@@ -687,13 +683,6 @@ async fn perform_profile(
                     quit: false,
                 };
             }
-            Action::BindStart { .. } => {
-                return JobResult::Done {
-                    message,
-                    rows: instances(socket).await.ok(),
-                    quit: false,
-                }
-            }
             Action::Shutdown => {
                 return JobResult::Done {
                     message,
@@ -798,6 +787,7 @@ pub fn apply_operation<H: OperationHost>(
     let mut quit = false;
     ui.overlays.operation_failed = failed;
     if failed {
+        ui.overlays.focus_routing_on_open = false;
         ui.overlays.search_on_open = false;
     } else {
         ui.overlays.refresh_paused = false;
@@ -855,7 +845,7 @@ pub fn apply_operation<H: OperationHost>(
                     }
                 }
                 ui.kind = prepared.kind;
-                if prepared.kind == Kind::Proxy
+                if prepared.kind == Kind::Core
                     && matches!(action, Action::Create { .. } | Action::Add(_))
                 {
                     ui.active_profile = Some(name.clone());
@@ -865,6 +855,7 @@ pub fn apply_operation<H: OperationHost>(
                     ui.selections[kind] = index;
                 }
                 ui.editor = Some(prepared.editor);
+                ui.apply_pending_routing();
                 ui.apply_pending_search();
             } else {
                 ui.overlays.ready_editors.insert(name, prepared.editor);
@@ -916,7 +907,6 @@ pub fn apply_operation<H: OperationHost>(
                     | Action::Start(_)
                     | Action::ForceStart(_)
                     | Action::Restart(_)
-                    | Action::BindStart { .. }
                     | Action::UpdateTransaction { .. }
             );
             if (context.same || critical_mutation)
@@ -964,7 +954,6 @@ pub fn action_description(action: &Action) -> String {
         Action::UpdateSubscriptions(name) => ("Update subscriptions", name.as_str()),
         Action::UpdatePackage(_) => ("Import local update package", ""),
         Action::UpdateStatus => ("Update status", ""),
-        Action::BindStart { name, .. } => ("Startup bindings", name.as_str()),
         Action::Remove(name) => ("Remove", name.as_str()),
         Action::SetConfig(name, _) => ("Config path", name.as_str()),
         Action::CloneConfig(name, _) => ("Copy config", name.as_str()),

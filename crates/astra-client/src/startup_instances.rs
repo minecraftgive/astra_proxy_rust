@@ -18,55 +18,10 @@ pub fn selected(row: &Row, details: &HashMap<String, InstanceDetails>) -> bool {
 }
 
 pub fn candidates(rows: &[Row], details: &HashMap<String, InstanceDetails>) -> VecDeque<String> {
-    let mut roots = rows
-        .iter()
+    rows.iter()
         .filter(|row| selected(row, details))
         .map(|row| row.instance.name.clone())
-        .collect();
-    prioritize(&mut roots, rows, details);
-    roots
-}
-
-pub fn prioritize(
-    pending: &mut VecDeque<String>,
-    rows: &[Row],
-    details: &HashMap<String, InstanceDetails>,
-) {
-    // An explicitly selected bound Rule starts all its bound proxies. Give it
-    // priority over individual proxies using the latest bindings, without
-    // adding instances that were not selected by the initial snapshot.
-    pending.make_contiguous().sort_by_key(|name| {
-        if rows
-            .iter()
-            .any(|row| row.instance.name == *name && row.instance.kind == Kind::Rule)
-        {
-            if details
-                .get(name)
-                .is_some_and(|detail| !detail.bindings.is_empty())
-            {
-                0
-            } else {
-                2
-            }
-        } else {
-            1
-        }
-    });
-}
-
-pub fn discard_covered_proxies(
-    pending: &mut VecDeque<String>,
-    row: &Row,
-    details: &HashMap<String, InstanceDetails>,
-) {
-    if row.instance.kind == Kind::Rule {
-        if let Some(detail) = details.get(&row.instance.name) {
-            // Defer deduplication until dispatch: if the Rule is disabled or
-            // its bindings change while queued, its proxies remain eligible.
-            // Once dispatched, do not retry its plan through a bound proxy.
-            pending.retain(|name| !detail.bindings.contains(name));
-        }
-    }
+        .collect()
 }
 
 /// A file-backed record for launches that have no terminal to display errors.
@@ -113,12 +68,11 @@ pub async fn run_silent(socket: PathBuf, context: crate::windows::Context) -> Re
         }
         let mut failures = Vec::new();
         while !names.is_empty() {
-            // Starts can also start bound instances; always recheck current state.
+            // Always recheck current state in case an instance started independently.
             let current = instances(&socket)
                 .await
                 .context("Refresh instances for silent startup")?;
             let details = current.details.unwrap_or_default();
-            prioritize(&mut names, &current.rows, &details);
             let name = names.pop_front().unwrap();
             let selected = current
                 .rows
@@ -133,7 +87,7 @@ pub async fn run_silent(socket: PathBuf, context: crate::windows::Context) -> Re
                 )?;
                 continue;
             };
-            discard_covered_proxies(&mut names, row, &details);
+            let _ = row;
             log_startup(&context.home, &format!("Starting {name}"))?;
             // This dedicated request fails closed against older managers and
             // atomically rejects interactive elevation across the whole plan.

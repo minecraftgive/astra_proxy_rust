@@ -40,7 +40,7 @@ async fn configured_runtime_directories_isolate_state_and_child_environment() {
         Some(false)
     );
     for manager in managers {
-        let process = core_process(manager.bin.join("astra-proxy"), &manager.runtime_dir);
+        let process = core_process(manager.bin.join("astra-core"), &manager.runtime_dir);
         assert!(process
             .as_std()
             .get_envs()

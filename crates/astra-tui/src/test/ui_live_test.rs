@@ -9,7 +9,7 @@ fn sample() -> Ui {
     ui.rows.push(Row {
         instance: Instance {
             name: "proxy".into(),
-            kind: Kind::Proxy,
+            kind: Kind::Core,
             config: "/profiles/proxy.toml".into(),
         },
         pid: Some(42),
@@ -71,6 +71,7 @@ fn sample() -> Ui {
             ..Default::default()
         },
     );
+    ui.active_profile = Some("proxy".into());
     ui
 }
 fn key(ui: &mut Ui, code: KeyCode) -> Input {
@@ -682,9 +683,9 @@ fn cursor_tabs_and_states_are_highlighted_on_every_list_page() {
     let mut ui = sample();
     ui.rows.push(Row {
         instance: Instance {
-            name: "rules".into(),
-            kind: Kind::Rule,
-            config: "/r.toml".into(),
+            name: "server".into(),
+            kind: Kind::Server,
+            config: "/s.toml".into(),
         },
         pid: None,
         state: "Stopped".into(),
@@ -719,7 +720,7 @@ fn cursor_tabs_and_states_are_highlighted_on_every_list_page() {
         assert!(styles(&buffer, "Profiles 1")
             .iter()
             .all(|s| s.bg == selected.bg));
-        assert!(styles(&buffer, "Rule cores 1")
+        assert!(styles(&buffer, "Servers 1")
             .iter()
             .all(|s| s.bg != selected.bg));
         let state = styles(&buffer, "State: Running");
@@ -731,9 +732,11 @@ fn cursor_tabs_and_states_are_highlighted_on_every_list_page() {
         key(&mut ui, KeyCode::Right);
         key(&mut ui, KeyCode::Enter);
         let buffer = draw(&ui);
-        assert!(styles(&buffer, "Rule cores 1")
+        assert!(styles(&buffer, "Servers 1")
             .iter()
             .all(|s| s.bg == selected.bg));
+        key(&mut ui, KeyCode::Left);
+        key(&mut ui, KeyCode::Enter);
         // With focus on members, the group cursor stays visible without competing.
         ui.navigate(PROXIES);
         key(&mut ui, KeyCode::Enter);
@@ -1012,10 +1015,12 @@ fn runtime_navigation_never_changes_hidden_instances_or_disconnects_on_ctrl_d() 
     assert!(ui.prompt.is_none());
     key(&mut ui, KeyCode::Down);
     assert_eq!(ui.selections[0], 0);
-    // Rule cores selected in Profiles never replace the active profile's runtime.
+    // Other tabs/instances in Profiles never replace the active profile's runtime.
     ui.navigate(PROFILES);
-    ui.switch_core(Kind::Rule);
-    assert_eq!(ui.active_proxy().unwrap().instance.name, "proxy");
+    ui.switch_core(Kind::Server);
+    assert_eq!(ui.active_profile.as_deref(), Some("proxy"));
+    ui.switch_core(Kind::Core);
+    assert_eq!(ui.active_core().unwrap().instance.name, "proxy");
 }
 
 #[test]

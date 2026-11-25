@@ -13,7 +13,6 @@ pub(super) enum Target {
     Page(usize),
     Row(usize),
     Menu(usize),
-    Binding(usize),
     Back,
     Core,
     Runtime(astra_model::runtime::Command),
@@ -201,7 +200,7 @@ impl Ui {
     pub(super) fn render_overview(&self, f: &mut Frame<'_>, area: Rect) {
         self.record_live_viewport(live::Viewport::Overview, 0);
         self.record_live_viewport(live::Viewport::Groups, 0);
-        let Some(row) = self.active_proxy() else {
+        let Some(row) = self.active_core() else {
             f.render_widget(
                 Paragraph::new(t(
                     "No profile yet. Press 7 for Profiles, then n to create a proxy instance; : lists every command.",
@@ -481,18 +480,19 @@ impl Ui {
 
     fn instance_indicator(&self) -> Line<'static> {
         let mut spans = vec![Span::raw(" ")];
-        if let Some(proxy) = self.active_proxy() {
-            let (flag, color) = indicator_state(proxy);
+        if let Some(core) = self.active_core() {
+            let (flag, color) = indicator_state(core);
             spans.push(Span::styled(flag.to_owned(), Style::default().fg(color)));
-            spans.push(Span::raw(format!(" {} · P", proxy.instance.name)));
-        }
-        spans.push(Span::raw("   "));
-        if let Some(rule) = self.active_rule() {
-            let (flag, color) = indicator_state(rule);
-            spans.push(Span::styled(flag.to_owned(), Style::default().fg(color)));
-            spans.push(Span::raw(format!(" {} · R", rule.instance.name)));
-        } else {
-            spans.push(Span::styled("○ — · R", Style::default().fg(MUTED)));
+            spans.push(Span::raw(format!(" {}", core.instance.name)));
+            if let Some(d) = self.details.get(&core.instance.name) {
+                if !d.modes.is_empty() {
+                    let modes: Vec<_> = d.modes.iter().map(|m| t(m)).collect();
+                    spans.push(Span::styled(
+                        format!(" · {}", modes.join(" + ")),
+                        Style::default().fg(MUTED),
+                    ));
+                }
+            }
         }
         Line::from(spans)
     }
@@ -511,7 +511,7 @@ impl Ui {
         }
         let Some(snapshot) = self.live() else {
             let outbounds = self
-                .active_proxy()
+                .active_core()
                 .and_then(|r| self.details.get(&r.instance.name))
                 .map(|d| d.outbounds.join("  ·  "))
                 .unwrap_or_default();
@@ -966,19 +966,9 @@ impl Ui {
     }
 
     pub(super) fn menu_hits(&self, area: Rect, offset: usize) {
-        let count = self
-            .overlays
-            .binding_picker
-            .as_ref()
-            .map_or_else(|| self.operations().len(), |p| p.choices.len());
+        let count = self.operations().len();
         let rows = astra_tui_kit::RenderedRows::fixed(card("").inner(area), offset, count, 1);
-        self.hits.borrow_mut().bind_rows(&rows, |index| {
-            if self.overlays.binding_picker.is_some() {
-                Target::Binding(index)
-            } else {
-                Target::Menu(index)
-            }
-        });
+        self.hits.borrow_mut().bind_rows(&rows, Target::Menu);
     }
 
     pub(super) fn mouse(&mut self, mouse: MouseEvent) -> Input {
@@ -1118,12 +1108,6 @@ impl Ui {
                 } else {
                     Input::Idle
                 }
-            }
-            Some(Target::Binding(index)) => {
-                if let Some(picker) = &mut self.overlays.binding_picker {
-                    picker.selected = index;
-                }
-                self.key(event::KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))
             }
             Some(Target::Back) => self.key(event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
             Some(Target::Core) => {

@@ -65,7 +65,6 @@ impl Ui {
             || self.prompt.is_some()
             || self.recovery.is_some()
             || self.menu.is_some()
-            || self.overlays.binding_picker.is_some()
             || self.overlays.diagnostics.is_some()
             || self.overlays.explanation.is_some()
             || self.help_scroll.is_some()
@@ -149,8 +148,8 @@ impl Ui {
         let count = match self.focus.region {
             Region::Tabs => PAGES.len(),
             Region::Controls if self.editor.is_some() => 3,
-            Region::Controls if self.page == PROFILES => 3,
-            Region::Controls if self.page == OVERVIEW && self.active_proxy().is_some() => {
+            Region::Controls if self.page == PROFILES => 2,
+            Region::Controls if self.page == OVERVIEW && self.active_core().is_some() => {
                 if self.live().is_some() {
                     8
                 } else {
@@ -187,7 +186,7 @@ impl Ui {
                     })
                 }
                 Region::Controls if self.page == PROFILES => {
-                    let kind = [Kind::Proxy, Kind::Rule, Kind::Server][self.focus.cursor.min(2)];
+                    let kind = [Kind::Core, Kind::Server][self.focus.cursor.min(1)];
                     self.switch_core(kind);
                     Input::Idle
                 }
@@ -196,7 +195,7 @@ impl Ui {
                     use astra_model::runtime::Mode;
                     let runtime_count = if self.live().is_some() { 6 } else { 0 };
                     if self.page == OVERVIEW
-                        && self.active_proxy().is_some()
+                        && self.active_core().is_some()
                         && self.focus.cursor >= runtime_count
                     {
                         return Some(if self.focus.cursor == runtime_count {
@@ -232,17 +231,17 @@ impl Ui {
                 t(["Save draft", "Import", "Discard draft"][self.focus.cursor.min(2)]).into()
             }
             Region::Controls if self.page == PROFILES => {
-                t(["Proxy profiles", "Rule cores", "Servers"][self.focus.cursor.min(2)]).into()
+                t(["Profiles", "Servers"][self.focus.cursor.min(1)]).into()
             }
             Region::Controls
                 if self.page == OVERVIEW
-                    && self.active_proxy().is_some()
+                    && self.active_core().is_some()
                     && (self.live().is_none() || self.focus.cursor >= 6) =>
             {
                 let runtime_count = if self.live().is_some() { 6 } else { 0 };
                 t(if self.focus.cursor == runtime_count {
                     "Network tools"
-                } else if self.active_proxy().is_some_and(|row| row.pid.is_some()) {
+                } else if self.active_core().is_some_and(|row| row.pid.is_some()) {
                     "Disconnect profile"
                 } else {
                     "Connect profile"

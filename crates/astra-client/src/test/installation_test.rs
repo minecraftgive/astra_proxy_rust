@@ -1,6 +1,6 @@
 use super::*;
 fn fixture() -> Client {
-    let mut ui = Client::new(crate::protocol::Kind::Proxy);
+    let mut ui = Client::new(crate::protocol::Kind::Core);
     ui.installation.open = true;
     let destination = v::InstallationDestination {
         directory: Some("/home/user/.local/share/astra/client".into()),
@@ -105,7 +105,7 @@ fn detached_and_resumed_windows_do_not_schedule_first_notice() {
         ),
         (crate::windows::Launch::default(), true),
     ] {
-        let mut ui = Client::new(crate::protocol::Kind::Proxy);
+        let mut ui = Client::new(crate::protocol::Kind::Core);
         ui.initialize_installation(
             &context,
             std::path::Path::new("management.sock"),
@@ -170,7 +170,7 @@ async fn old_target_does_not_prompt_or_query_unsupported_installation() {
         );
     });
     let error = read_status(socket.clone()).await.unwrap_err();
-    let mut ui = Client::new(crate::protocol::Kind::Proxy);
+    let mut ui = Client::new(crate::protocol::Kind::Core);
     ui.installation.notice_key = Some("client:old-target".into());
     ui.installation.query_error = Some(error);
     assert!(!ui.poll_installation(&socket, true).await);
@@ -393,7 +393,7 @@ async fn opened_package_wins_over_a_resident_old_manager_and_uses_its_own_helper
     let catalog = read_catalog(socket.clone(), Some(local.directory.clone()), None)
         .await
         .unwrap();
-    let mut ui = Client::new(crate::protocol::Kind::Proxy);
+    let mut ui = Client::new(crate::protocol::Kind::Core);
     ui.installation.accept_catalog(catalog);
     assert_eq!(ui.installation.selected().unwrap().id, local.id());
     let Input::Install(mut request) = ui.installation_request() else {
@@ -463,7 +463,7 @@ async fn local_package_remains_installable_when_old_manager_has_no_installation_
         .unwrap();
     assert_eq!(catalog.status.packages.len(), 1);
     assert_eq!(catalog.status.warnings.len(), 1);
-    let mut ui = Client::new(crate::protocol::Kind::Proxy);
+    let mut ui = Client::new(crate::protocol::Kind::Core);
     ui.installation.accept_catalog(catalog);
     assert!(ui.installation.can_install());
     let Input::Install(request) = ui.installation_request() else {

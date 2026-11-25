@@ -101,7 +101,7 @@ mod unix {
         let Event::Context(context) = events.recv().await.unwrap() else {
             panic!("missing context")
         };
-        assert_eq!(context.probe_binary.name, "astra-proxy");
+        assert_eq!(context.probe_binary.name, "astra-core");
         assert_eq!(
             context.config_digest,
             Some(astra_ipc::control::config_digest("sensitive config").to_string())

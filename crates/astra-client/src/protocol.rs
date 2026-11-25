@@ -69,10 +69,6 @@ pub enum Action {
         name: String,
         level: LogLevel,
     },
-    BindStart {
-        name: String,
-        targets: Vec<String>,
-    },
     Diagnostics(String),
     ExplainRoute {
         name: String,
@@ -126,7 +122,6 @@ impl Action {
             Self::Logs(_) => "Logs",
             Self::Shutdown => "Stop all",
             Self::SetLogLevel { .. } => "Set log level",
-            Self::BindStart { .. } => "Startup bindings",
             Self::Diagnostics(_) => "Connectivity / Exit IP",
             Self::ExplainRoute { .. } => "Route explanation",
             Self::UpdateSubscriptions(_) => "Update subscriptions",
@@ -180,8 +175,7 @@ pub fn id() -> String {
 
 pub fn kind_to_v2(k: Kind) -> v::InstanceKind {
     match k {
-        Kind::Proxy => v::InstanceKind::Proxy,
-        Kind::Rule => v::InstanceKind::Rule,
+        Kind::Core => v::InstanceKind::Core,
         Kind::Server => v::InstanceKind::Server,
     }
 }

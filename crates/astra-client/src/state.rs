@@ -123,7 +123,6 @@ pub enum Operation {
     Activate,
     Edit,
     Logs,
-    Bind,
     Config,
     Copy,
     Remove,
@@ -145,7 +144,6 @@ impl Operation {
             Self::UpdateSubscriptions => "Update subscriptions",
             Self::Edit => "Edit",
             Self::Logs => "Logs",
-            Self::Bind => "Startup bindings",
             Self::Config => "Configuration path",
             Self::Copy => "Copy configuration",
             Self::Remove => "Remove",
@@ -193,7 +191,7 @@ pub struct Session {
     pub vim_keys: bool,
     pub kind: Kind,
     #[serde(deserialize_with = "read_selections")]
-    pub selections: [usize; 3],
+    pub selections: [usize; 2],
     pub editor: Option<Editor>,
     pub prompt: Option<Prompt>,
     pub input: String,
@@ -222,8 +220,8 @@ impl Default for Session {
             input_cursor: 0,
             motion: Default::default(),
             vim_keys: false,
-            kind: Kind::Proxy,
-            selections: [0; 3],
+            kind: Kind::Core,
+            selections: [0; 2],
             editor: None,
             prompt: None,
             input: String::new(),
@@ -238,29 +236,26 @@ impl Default for Session {
 pub const SESSION_LIMIT: u64 = 4 * 1024 * 1024;
 pub fn read_selections<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> std::result::Result<[usize; 3], D::Error> {
+) -> std::result::Result<[usize; 2], D::Error> {
     let old = Vec::<usize>::deserialize(deserializer)?;
-    if !(2..=3).contains(&old.len()) {
-        return Err(serde::de::Error::custom(
+    match old.as_slice() {
+        [core, server] => Ok([*core, *server]),
+        [proxy, _rule, server] => Ok([*proxy, *server]),
+        _ => Err(serde::de::Error::custom(
             "Invalid saved instance selections; original session is retained",
-        ));
+        )),
     }
-    let mut result = [0; 3];
-    result[..old.len()].copy_from_slice(&old);
-    Ok(result)
 }
 pub fn kind_index(kind: Kind) -> usize {
     match kind {
-        Kind::Proxy => 0,
-        Kind::Rule => 1,
-        Kind::Server => 2,
+        Kind::Core => 0,
+        Kind::Server => 1,
     }
 }
 pub fn next_kind(kind: Kind) -> Kind {
     match kind {
-        Kind::Proxy => Kind::Rule,
-        Kind::Rule => Kind::Server,
-        Kind::Server => Kind::Proxy,
+        Kind::Core => Kind::Server,
+        Kind::Server => Kind::Core,
     }
 }
 impl Session {
@@ -288,13 +283,8 @@ impl Session {
             "Saved keymap version is newer than this TUI; original file is retained: {}",
             path.display()
         );
-        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let needs_migration = session.session_version == 0
-            || session.keymap_version < drafts::KEYMAP_VERSION
-            || value
-                .get("selections")
-                .and_then(|v| v.as_array())
-                .is_some_and(|v| v.len() == 2);
+        let needs_migration =
+            session.session_version == 0 || session.keymap_version < drafts::KEYMAP_VERSION;
         if needs_migration {
             use astra_platform::platform::OpenOptionsExt;
             use std::io::Write;
@@ -410,7 +400,6 @@ pub struct OverlayState {
     pub memory: Option<crate::memory::View>,
     pub diagnostics: Option<crate::diagnostics::View>,
     pub explanation: Option<crate::explanation::View>,
-    pub binding_picker: Option<BindingPicker>,
     pub open_nettools: bool,
     pub overlay_epoch: u64,
     pub scroll_reset_epoch: u64,
@@ -425,6 +414,7 @@ pub struct OverlayState {
     pub notice_expiry: std::cell::Cell<Option<Instant>>,
     pub navigation_stack: Vec<usize>,
     pub ready_editors: HashMap<String, Editor>,
+    pub focus_routing_on_open: bool,
     pub search_on_open: bool,
     pub details_supported: bool,
     pub operation_failed: bool,
@@ -512,15 +502,12 @@ impl Client {
             self.active_profile = self
                 .rows
                 .iter()
-                .filter(|r| r.instance.kind == Kind::Proxy)
+                .filter(|r| r.instance.kind == Kind::Core)
                 .nth(self.selections[0])
-                .or_else(|| self.rows.iter().find(|r| r.instance.kind == Kind::Proxy))
+                .or_else(|| self.rows.iter().find(|r| r.instance.kind == Kind::Core))
                 .map(|r| r.instance.name.clone());
         }
-        for (index, kind) in [Kind::Proxy, Kind::Rule, Kind::Server]
-            .into_iter()
-            .enumerate()
-        {
+        for (index, kind) in [Kind::Core, Kind::Server].into_iter().enumerate() {
             let count = self
                 .rows
                 .iter()
@@ -702,19 +689,45 @@ impl Client {
         self.overlays.help_open = true;
         self.overlays.scroll_reset_epoch = self.overlays.scroll_reset_epoch.wrapping_add(1);
     }
-    pub fn active_proxy(&self) -> Option<&Row> {
-        if self.kind == Kind::Server {
-            return None;
-        }
+    pub fn active_core(&self) -> Option<&Row> {
         if let Some(name) = &self.active_profile {
             self.rows
                 .iter()
-                .find(|r| r.instance.kind == Kind::Proxy && &r.instance.name == name)
+                .find(|r| r.instance.kind == Kind::Core && &r.instance.name == name)
         } else {
             self.rows
                 .iter()
-                .filter(|r| r.instance.kind == Kind::Proxy)
+                .filter(|r| r.instance.kind == Kind::Core)
                 .nth(self.selections[0])
+        }
+    }
+    pub fn apply_pending_routing(&mut self) {
+        if !self.overlays.focus_routing_on_open {
+            return;
+        }
+        if self.editor.as_ref().is_some_and(Editor::browsing) {
+            self.overlays.focus_routing_on_open = false;
+            if let Some(editor) = self.editor.as_mut() {
+                if let Ok(doc) = editor.document() {
+                    let rows = editor.visible_rows(&doc);
+                    let rules = [
+                        astra_model::document::PathPart::Key("routing".into()),
+                        astra_model::document::PathPart::Key("rules".into()),
+                    ];
+                    if let Some(index) = rows
+                        .iter()
+                        .position(|row| row.path() == rules.as_slice())
+                        .or_else(|| {
+                            rows.iter().position(|row| {
+                                row.path().first()
+                                    == Some(&astra_model::document::PathPart::Key("routing".into()))
+                            })
+                        })
+                    {
+                        editor.form.selected = index;
+                    }
+                }
+            }
         }
     }
     pub fn apply_pending_search(&mut self) {
@@ -1017,10 +1030,10 @@ impl Client {
         }
     }
     pub fn terminal_export_profile(&self) -> Option<&Row> {
-        if self.page == 5 && self.kind == Kind::Proxy {
+        if self.page == 5 && self.kind == Kind::Core {
             self.selected()
         } else {
-            self.active_proxy()
+            self.active_core()
         }
     }
 }
@@ -1334,10 +1347,3 @@ impl Client {
 #[cfg(test)]
 #[path = "test/state_runtime_test.rs"]
 mod runtime_tests;
-
-pub struct BindingPicker {
-    pub name: String,
-    pub choices: Vec<(String, Kind)>,
-    pub selected: usize,
-    pub targets: Vec<String>,
-}

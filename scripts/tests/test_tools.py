@@ -177,7 +177,7 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual(resolve_binary_dir('somewhere'), Path('somewhere').resolve())
 
     def test_binary_ownership_and_roles(self):
-        self.assertEqual(set(ROLES['client'].binaries), {'astra-rule','astra-proxy','astra-tui','astra-manager','astra-convert'})
+        self.assertEqual(set(ROLES['client'].binaries), {'astra-core','astra-tui','astra-manager','astra-convert'})
         self.assertEqual(set(ROLES['server'].binaries), {'astra-server-core','astra-server-tui','astra-manager'})
         self.assertEqual(set(ROLES), {'client', 'server'})
         self.assertEqual(role_packages(['server']), ['astra-manager','astra-server-core','astra-tui'])

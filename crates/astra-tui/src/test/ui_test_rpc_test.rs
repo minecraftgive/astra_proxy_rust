@@ -33,7 +33,7 @@ pub(super) fn draft(original: &str, text: &str, revision: &str) -> Draft {
         text: text.into(),
         revision: revision.into(),
         source_revision: "test-source-revision".into(),
-        kind: InstanceKind::Proxy,
+        kind: InstanceKind::Core,
     }
 }
 pub(super) async fn save_request(

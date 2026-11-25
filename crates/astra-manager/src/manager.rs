@@ -204,10 +204,6 @@ pub(crate) enum SupervisorCommand {
         name: String,
         level: LogLevel,
     },
-    BindStart {
-        name: String,
-        targets: Vec<String>,
-    },
     UpdateSubscriptions(String),
     ExplainRoute {
         name: String,
@@ -255,7 +251,6 @@ impl SupervisorCommand {
             Self::SetLogLevel { name, level } => {
                 format!("Set log level for {name} to {}", level.as_str())
             }
-            Self::BindStart { name, .. } => format!("Bind startup dependencies for {name}"),
             Self::UpdateSubscriptions(name) => format!("Update subscriptions for {name}"),
             Self::ExplainRoute { name, .. } => format!("Explain route for {name}"),
             Self::Runtime { name, .. } => format!("Update runtime for {name}"),
@@ -298,7 +293,6 @@ fn report_windows_elevation_warning(
 #[derive(Clone, Default)]
 struct Registry {
     instances: Vec<SupervisedInstance>,
-    start_bindings: HashMap<String, Vec<String>>,
 }
 #[derive(Default)]
 struct RuntimeState {
@@ -711,11 +705,7 @@ fn ensure_config(kind: CoreKind, path: &Path) -> Result<bool> {
         set_private(parent, 0o700)?;
     }
     set_private(path, 0o600)?;
-    let template = match kind {
-        CoreKind::Proxy => include_str!("../../../configs/proxy.toml"),
-        CoreKind::Rule => include_str!("../../../configs/rule.toml"),
-        CoreKind::Server => unreachable!("server kind rejected before opening a file"),
-    };
+    let template = astra_app::Document::template(kind);
     if let Err(error) = file
         .write_all(template.as_bytes())
         .and_then(|()| file.sync_all())
@@ -734,20 +724,11 @@ impl Manager {
     }
     fn node_tags(&self, name: &str) -> Result<Vec<String>> {
         let instance = self.instance(name)?;
-        let bindings = if instance.kind == CoreKind::Rule {
-            self.bound_proxies(name)
-        } else {
-            vec![name.to_owned()]
-        };
+        anyhow::ensure!(instance.kind == CoreKind::Core, "Select a core instance");
         let mut tags = std::collections::BTreeSet::new();
-        for proxy in self.registry.instances.iter().filter(|i| {
-            i.kind == CoreKind::Proxy && (bindings.is_empty() || bindings.contains(&i.name))
-        }) {
-            let Ok(config) = read_config(&proxy.config)
-                .and_then(|text| Ok(toml::from_str::<toml::Value>(&text)?))
-            else {
-                continue;
-            };
+        if let Ok(config) =
+            read_config(&instance.config).and_then(|text| Ok(toml::from_str::<toml::Value>(&text)?))
+        {
             if let Some(nodes) = config.get("outbounds").and_then(toml::Value::as_array) {
                 tags.extend(
                     nodes
@@ -772,14 +753,14 @@ impl Manager {
     fn diagnostic_plan(&self, name: &str) -> Result<DiagnosticPlan> {
         let instance = self.instance(name)?;
         anyhow::ensure!(
-            instance.kind == CoreKind::Proxy,
-            "Select a proxy instance for diagnostics"
+            instance.kind == CoreKind::Core,
+            "Select a core instance for diagnostics"
         );
         let running = self.running.get(name);
         Ok(DiagnosticPlan {
             runtime_dir: self.runtime_dir.clone(),
             log_path: self.log(name)?,
-            executable: self.bin.join(CoreKind::Proxy.binary()),
+            executable: self.bin.join(CoreKind::Core.binary()),
             config_path: running
                 .map(|r| r.config_path.clone())
                 .unwrap_or_else(|| instance.config.clone()),
@@ -839,16 +820,7 @@ impl Manager {
             log_levels.insert(item.name, item.log_level);
         }
         anyhow::ensure!(instances.len() <= 64, "Maximum 64 instances");
-        let start_bindings = store
-            .start_bindings()
-            .await?
-            .into_iter()
-            .filter(|(name, _)| instances.iter().any(|i| &i.name == name))
-            .collect();
-        let registry = Registry {
-            instances,
-            start_bindings,
-        };
+        let registry = Registry { instances };
         let runtime = RuntimeState { log_levels };
         Ok(Self {
             updates: updates::Updates::load(&home, &bin)?,
@@ -942,27 +914,24 @@ impl Manager {
     async fn validate_text(&self, kind: CoreKind, path: &Path, text: &str) -> Result<()> {
         astra_ipc::progress::report("Validate configuration", path.display().to_string());
         use tokio::io::AsyncWriteExt;
-        let output = timeout(
-            Duration::from_secs(if kind == CoreKind::Rule { 90 } else { 20 }),
-            async {
-                let mut child = core_process(self.bin.join(kind.binary()), &self.runtime_dir)
-                    .arg("--check-stdin")
-                    .arg(path)
-                    .env_remove("ASTRA_CONTROL_SOCKET")
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .kill_on_drop(true)
-                    .spawn()?;
-                let mut stdin = child.stdin.take().context("Missing validation input")?;
-                stdin.write_all(text.as_bytes()).await?;
-                drop(stdin);
-                child
-                    .wait_with_output()
-                    .await
-                    .context("Configuration check failed")
-            },
-        )
+        let output = timeout(Duration::from_secs(20), async {
+            let mut child = core_process(self.bin.join(kind.binary()), &self.runtime_dir)
+                .arg("--check-stdin")
+                .arg(path)
+                .env_remove("ASTRA_CONTROL_SOCKET")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            let mut stdin = child.stdin.take().context("Missing validation input")?;
+            stdin.write_all(text.as_bytes()).await?;
+            drop(stdin);
+            child
+                .wait_with_output()
+                .await
+                .context("Configuration check failed")
+        })
         .await
         .context("Configuration check timed out")??;
         anyhow::ensure!(
@@ -973,170 +942,6 @@ impl Manager {
         );
         Ok(())
     }
-    fn start_plan(&self, name: &str) -> Result<Vec<String>> {
-        self.start_plan_with(name, false)
-    }
-    fn start_plan_with(&self, name: &str, force: bool) -> Result<Vec<String>> {
-        fn visit(
-            manager: &Manager,
-            name: &str,
-            force: bool,
-            active: &mut HashSet<String>,
-            done: &mut HashSet<String>,
-            plan: &mut Vec<String>,
-        ) -> Result<()> {
-            let instance = if force {
-                manager.registered_instance(name)?
-            } else {
-                manager.instance(name)?
-            };
-            if done.contains(name) {
-                return Ok(());
-            }
-            anyhow::ensure!(
-                active.insert(name.to_owned()),
-                "Startup binding cycle: {name}"
-            );
-            if let Some(targets) = manager.registry.start_bindings.get(name) {
-                for target in targets {
-                    visit(manager, target, force, active, done, plan)?;
-                }
-            } else if let Some(rule) = manager.inferred_rule(&instance) {
-                // No explicit binding: start the Rule Core this proxy uses.
-                visit(manager, &rule, force, active, done, plan)?;
-            }
-            active.remove(name);
-            done.insert(name.to_owned());
-            plan.push(name.to_owned());
-            Ok(())
-        }
-        let mut plan = Vec::new();
-        let mut active = HashSet::new();
-        let mut done = HashSet::new();
-        visit(self, name, force, &mut active, &mut done, &mut plan)?;
-        // Reverse links are expanded only for an explicitly started rule.
-        // Starting one proxy never starts its sibling proxies.
-        if self.registered_instance(name)?.kind == CoreKind::Rule {
-            for proxy in self.bound_proxies(name) {
-                visit(self, &proxy, force, &mut active, &mut done, &mut plan)?;
-            }
-        }
-        Ok(plan)
-    }
-    /// A dual-core proxy without an explicit start binding depends on the
-    /// registered Rule Core whose socket its configuration names, so starting
-    /// the proxy alone is enough; `b` remains available to override this.
-    fn inferred_rule(&self, proxy: &SupervisedInstance) -> Option<String> {
-        if proxy.kind != CoreKind::Proxy {
-            return None;
-        }
-        let table = |path: &Path| {
-            read_config(path)
-                .ok()
-                .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
-        };
-        let config = table(&proxy.config)?;
-        if config.get("standalone").and_then(toml::Value::as_bool) == Some(true) {
-            return None;
-        }
-        let wanted = astra_platform::platform::endpoint_path(config.get("rule_socket")?.as_str()?);
-        self.registry
-            .instances
-            .iter()
-            .filter(|rule| rule.kind == CoreKind::Rule)
-            .find(|rule| {
-                table(&rule.config)
-                    .and_then(|rule| {
-                        rule.get("socket")
-                            .and_then(toml::Value::as_str)
-                            .map(astra_platform::platform::endpoint_path)
-                    })
-                    .is_some_and(|socket| socket == wanted)
-            })
-            .map(|rule| rule.name.clone())
-    }
-    fn bound_proxies(&self, rule: &str) -> Vec<String> {
-        self.registry
-            .instances
-            .iter()
-            .filter(|instance| {
-                instance.kind == CoreKind::Proxy
-                    && self
-                        .registry
-                        .start_bindings
-                        .get(&instance.name)
-                        .is_some_and(|targets| targets.iter().any(|target| target == rule))
-            })
-            .map(|instance| instance.name.clone())
-            .collect()
-    }
-    async fn bind_start(&mut self, name: &str, targets: Vec<String>) -> Result<()> {
-        let instance = self.instance(name)?;
-        let mut unique = HashSet::new();
-        let targets: Vec<_> = targets
-            .into_iter()
-            .filter(|target| unique.insert(target.clone()))
-            .collect();
-        let kind = instance.kind;
-        for target in &targets {
-            anyhow::ensure!(
-                self.instance(target)?.kind != kind,
-                "Bind proxies to a rule instance"
-            );
-        }
-        if kind == CoreKind::Proxy {
-            anyhow::ensure!(targets.len() <= 1, "Select one rule instance");
-        }
-        let previous = self.registry.start_bindings.clone();
-        if kind == CoreKind::Rule {
-            // Store one canonical proxy -> rule relation for both editing directions.
-            for proxy in self.bound_proxies(name) {
-                self.registry.start_bindings.remove(&proxy);
-            }
-            self.registry.start_bindings.remove(name);
-            for proxy in targets {
-                self.registry
-                    .start_bindings
-                    .insert(proxy, vec![name.to_owned()]);
-            }
-        } else if targets.is_empty() {
-            self.registry.start_bindings.remove(name);
-        } else {
-            self.registry
-                .start_bindings
-                .insert(name.to_owned(), targets);
-        }
-        if let Err(error) = self.start_plan(name) {
-            self.registry.start_bindings = previous;
-            return Err(error);
-        }
-        let mut changed_keys: std::collections::BTreeSet<String> = previous
-            .keys()
-            .chain(self.registry.start_bindings.keys())
-            .cloned()
-            .collect();
-        changed_keys.retain(|key| previous.get(key) != self.registry.start_bindings.get(key));
-        let mut written: Vec<String> = Vec::new();
-        for key in changed_keys {
-            let new_targets = self
-                .registry
-                .start_bindings
-                .get(&key)
-                .cloned()
-                .unwrap_or_default();
-            if let Err(error) = self.store.set_start_bindings(&key, new_targets).await {
-                for old_key in written {
-                    let old_targets = previous.get(&old_key).cloned().unwrap_or_default();
-                    let _ = self.store.set_start_bindings(&old_key, old_targets).await;
-                }
-                self.registry.start_bindings = previous;
-                return Err(error);
-            }
-            written.push(key);
-        }
-        self.notify();
-        Ok(())
-    }
     async fn start(&mut self, name: &str) -> Result<()> {
         self.start_with_recovery(name, false).await
     }
@@ -1145,85 +950,36 @@ impl Manager {
     }
     async fn start_with_policy(&mut self, name: &str, force: bool, allow_uac: bool) -> Result<()> {
         self.reap()?;
-        let plan = self.start_plan_with(name, force)?;
-        // Validate the group before starting its first new process. Checks run
-        // concurrently; a Rule Core is not pre-checked because its own start
-        // compiles the same index (a failed start reports its log and rolls back).
-        let mut checks = Vec::new();
-        for item in &plan {
-            if let Some(running) = self.running.get(item) {
-                let status = control::request(&self.socket(item), Command::Status)
-                    .await
-                    .with_context(|| format!("Bound instance is unavailable: {item}"))?;
-                anyhow::ensure!(
-                    Some(status.pid) == running.child.id(),
-                    "Core PID mismatch: {item}"
-                );
-            } else {
-                let instance = if force {
-                    self.registered_instance(item)?
-                } else {
-                    self.instance(item)?
-                };
-                // Check the whole dependency plan before starting any process.
-                // Recheck at spawn as well so silent starts can never reach UAC.
-                anyhow::ensure!(
-                    allow_uac || !self.needs_elevation(&instance)? || Self::elevation_service_installed()?,
-                    "Silent startup requires manual action: {item} needs administrator permission for TUN or application routing; register the Windows privilege service or start it in the TUI"
-                );
-                if instance.kind != CoreKind::Rule {
-                    checks.push((instance.kind, instance.config));
-                }
-            }
+        if let Some(running) = self.running.get(name) {
+            let status = control::request(&self.socket(name), Command::Status)
+                .await
+                .with_context(|| format!("Instance is unavailable: {name}"))?;
+            anyhow::ensure!(
+                Some(status.pid) == running.child.id(),
+                "Core PID mismatch: {name}"
+            );
+            return Ok(());
         }
-        for result in futures_util::future::join_all(
-            checks
-                .iter()
-                .map(|(kind, config)| self.validate(*kind, config)),
-        )
-        .await
-        {
-            result?;
-        }
-        let total = plan.len() as u64;
-        let mut started: Vec<String> = Vec::new();
-        for (index, item) in plan.into_iter().enumerate() {
-            astra_ipc::progress::counted("Start dependency", item.clone(), index as u64, total);
-            if self.running.contains_key(&item) {
-                continue;
-            }
-            let result = self.start_with_options(&item, None, force, allow_uac).await;
-            if let Err(error) = result {
-                // Only processes created by this attempt are rolled back.
-                let mut rollback_errors = Vec::new();
-                if self.running.contains_key(&item) {
-                    if let Err(error) = self.stop(&item).await {
-                        rollback_errors.push(format!("{item}: {error:#}"));
-                    }
-                }
-                for started in started.iter().rev() {
-                    if let Err(error) = self.stop(started).await {
-                        rollback_errors.push(format!("{started}: {error:#}"));
-                    }
-                }
-                if !rollback_errors.is_empty() {
-                    return Err(error).with_context(|| {
-                        format!(
-                            "Start {item} failed; rollback incomplete: {}",
-                            rollback_errors.join("; ")
-                        )
-                    });
-                }
-                return Err(error).with_context(|| format!("Start bound instance {item}"));
-            }
-            astra_ipc::progress::counted("Dependency ready", item.clone(), index as u64 + 1, total);
-            started.push(item);
-        }
+        let instance = if force {
+            self.registered_instance(name)?
+        } else {
+            self.instance(name)?
+        };
+        // Recheck at spawn as well so silent starts can never reach UAC.
+        anyhow::ensure!(
+            allow_uac || !self.needs_elevation(&instance)? || Self::elevation_service_installed()?,
+            "Silent startup requires manual action: {name} needs administrator permission for TUN or application routing; register the Windows privilege service or start it in the TUI"
+        );
+        self.validate(instance.kind, &instance.config).await?;
+        astra_ipc::progress::counted("Start instance", name.to_owned(), 0, 1);
+        self.start_with_options(name, None, force, allow_uac)
+            .await?;
+        astra_ipc::progress::counted("Instance ready", name.to_owned(), 1, 1);
         Ok(())
     }
     fn needs_elevation(&self, instance: &SupervisedInstance) -> Result<bool> {
         #[cfg(windows)]
-        return Ok(instance.kind == CoreKind::Proxy
+        return Ok(instance.kind == CoreKind::Core
             && (astra_platform::runtime::load_overrides_in(&self.runtime_dir, &instance.config)?
                 .tun
                 == Some(true)
@@ -1299,10 +1055,6 @@ impl Manager {
             }
         }
         Ok(ManagedChild::Elevated(spawned?))
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
-    async fn start_one(&mut self, name: &str) -> Result<()> {
-        self.start_with(name, None).await
     }
     /// Start a core, or adopt `prepared`: a replacement authorized through the
     /// service or UAC that binds the endpoint once its predecessor exits.
@@ -1397,14 +1149,8 @@ impl Manager {
         self.notify();
         let ready_started = tokio::time::Instant::now();
         let mut last_progress = tokio::time::Instant::now() - Duration::from_secs(1);
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_secs(if instance.kind == CoreKind::Rule {
-                60
-            } else if elevate {
-                30
-            } else {
-                10
-            });
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(if elevate { 30 } else { 10 });
         while tokio::time::Instant::now() < deadline {
             if last_progress.elapsed() >= Duration::from_millis(300) {
                 astra_ipc::progress::report(
@@ -1597,14 +1343,10 @@ impl Manager {
         let Some(previous_pid) = self.running.get(name).and_then(|r| r.child.id()) else {
             return Ok(false);
         };
-        if instance.kind != CoreKind::Proxy
-            || astra_platform::runtime::load_overrides_in(&self.runtime_dir,&instance.config)?.tun != Some(true)
+        if instance.kind != CoreKind::Core
+            || astra_platform::runtime::load_overrides_in(&self.runtime_dir, &instance.config)?.tun
+                != Some(true)
             || astra_platform::elevation::is_elevated()?
-            // Missing dependencies need start()'s ordered startup and rollback.
-            || self
-                .start_plan(name)?
-                .iter()
-                .any(|item| item != name && !self.running.contains_key(item))
         {
             return Ok(false);
         }
@@ -1622,7 +1364,7 @@ impl Manager {
         if let Err(error) = result {
             self.recover_handover(name, Some(previous_pid), true)
                 .await
-                .context("Restore proxy core after failed restart")?;
+                .context("Restore core after failed restart")?;
             return Err(error);
         }
         Ok(true)
@@ -1638,63 +1380,61 @@ impl Manager {
         if let Err(error) = self.reap() {
             failures.push(format!("observe cores: {error:#}"));
         }
-        for kind in [CoreKind::Proxy, CoreKind::Rule] {
-            let names: Vec<_> = self
-                .registry
-                .instances
-                .iter()
-                .filter(|i| i.kind == kind && self.running.contains_key(&i.name))
-                .map(|i| i.name.clone())
-                .collect();
-            let endpoints: Vec<_> = names
-                .iter()
-                .map(|name| (self.socket(name), self.running[name].child.stop_command()))
-                .collect();
-            let responses =
-                futures_util::future::join_all(endpoints.into_iter().map(
-                    |(socket, command)| async move { control::request(&socket, command).await },
-                ))
+        let names: Vec<_> = self
+            .registry
+            .instances
+            .iter()
+            .filter(|i| i.kind == CoreKind::Core && self.running.contains_key(&i.name))
+            .map(|i| i.name.clone())
+            .collect();
+        let endpoints: Vec<_> = names
+            .iter()
+            .map(|name| (self.socket(name), self.running[name].child.stop_command()))
+            .collect();
+        let responses = futures_util::future::join_all(
+            endpoints
+                .into_iter()
+                .map(|(socket, command)| async move { control::request(&socket, command).await }),
+        )
+        .await;
+        let mut waits = Vec::new();
+        for (name, response) in names.into_iter().zip(responses) {
+            let Some(mut run) = self.running.remove(&name) else {
+                continue;
+            };
+            waits.push(async move {
+                let outcome = async {
+                    if response.is_err() {
+                        run.child.kill().await?;
+                    }
+                    match timeout(Duration::from_secs(30), run.child.wait()).await {
+                        Ok(result) => {
+                            result?;
+                        }
+                        Err(_) => run.child.kill().await?,
+                    }
+                    Ok::<(), std::io::Error>(())
+                }
                 .await;
-            let mut waits = Vec::new();
-            for (name, response) in names.into_iter().zip(responses) {
-                let Some(mut run) = self.running.remove(&name) else {
-                    continue;
-                };
-                waits.push(async move {
-                    let outcome = async {
-                        if response.is_err() {
-                            run.child.kill().await?;
-                        }
-                        match timeout(Duration::from_secs(30), run.child.wait()).await {
-                            Ok(result) => {
-                                result?;
-                            }
-                            Err(_) => run.child.kill().await?,
-                        }
-                        Ok::<(), std::io::Error>(())
+                (name, run, outcome)
+            });
+        }
+        for (name, run, outcome) in futures_util::future::join_all(waits).await {
+            match outcome {
+                Ok(()) => {
+                    let _ = astra_platform::platform::recover_stale_endpoint(&self.socket(&name));
+                    if let Err(error) = self.forget_process(&name) {
+                        failures.push(format!("{name} identity cleanup: {error:#}"));
                     }
-                    .await;
-                    (name, run, outcome)
-                });
-            }
-            for (name, run, outcome) in futures_util::future::join_all(waits).await {
-                match outcome {
-                    Ok(()) => {
-                        let _ =
-                            astra_platform::platform::recover_stale_endpoint(&self.socket(&name));
-                        if let Err(error) = self.forget_process(&name) {
-                            failures.push(format!("{name} identity cleanup: {error:#}"));
-                        }
-                        self.exits.insert(name, "Stopped".into());
-                    }
-                    Err(error) => {
-                        failures.push(format!("{name}: {error:#}"));
-                        self.running.insert(name, run);
-                    }
+                    self.exits.insert(name, "Stopped".into());
+                }
+                Err(error) => {
+                    failures.push(format!("{name}: {error:#}"));
+                    self.running.insert(name, run);
                 }
             }
-            self.notify();
         }
+        self.notify();
         anyhow::ensure!(
             failures.is_empty(),
             "Shutdown incomplete: {}",
@@ -1754,43 +1494,7 @@ impl Manager {
         let directory = self.config_home.join("configs");
         private_dir(&directory)?;
         let config = directory.join(format!("{name}.toml"));
-        if ensure_config(kind, &config)? {
-            let mut document: toml_edit::DocumentMut = read_config(&config)?.parse()?;
-            let socket = if kind == CoreKind::Rule {
-                if self
-                    .registry
-                    .instances
-                    .iter()
-                    .any(|i| i.kind == CoreKind::Rule)
-                {
-                    self.home.join(format!("{name}.r"))
-                } else {
-                    self.home.join("rule.r")
-                }
-            } else {
-                self.registry
-                    .instances
-                    .iter()
-                    .filter(|i| i.kind == CoreKind::Rule)
-                    .find_map(|i| {
-                        read_config(&i.config)
-                            .ok()
-                            .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
-                            .and_then(|v| {
-                                v.get("socket")
-                                    .and_then(toml::Value::as_str)
-                                    .map(PathBuf::from)
-                            })
-                    })
-                    .unwrap_or_else(|| self.home.join("rule.r"))
-            };
-            document[if kind == CoreKind::Rule {
-                "socket"
-            } else {
-                "rule_socket"
-            }] = toml_edit::value(socket.to_str().context("Socket path is not UTF-8")?);
-            atomic_write(&config, document.to_string().as_bytes())?;
-        }
+        ensure_config(kind, &config)?;
         self.add(SupervisedInstance { name, kind, config }).await
     }
     async fn save_typed(
@@ -1850,8 +1554,6 @@ impl Manager {
         }
         let message = if !running {
             "Validated and saved; instance stopped; configuration applies on next start. Previous file: state directory backups/"
-        } else if instance.kind == CoreKind::Rule {
-            "Validated and saved; rule source loaded. F6 shows synchronization for new connections. Previous file: state directory backups/"
         } else {
             "Validated and saved; new connections use the reloaded configuration. Previous file: state directory backups/"
         };
@@ -1899,9 +1601,6 @@ impl Manager {
             SupervisorCommand::SetLogLevel { name, level } => Ok(SupervisorResult::Done(
                 self.execute_set_log_level(name, level).await?,
             )),
-            SupervisorCommand::BindStart { name, targets } => Ok(SupervisorResult::Done(
-                self.execute_bind_start(name, targets).await?,
-            )),
             SupervisorCommand::Remove(name) => {
                 Ok(SupervisorResult::Done(self.execute_remove(name).await?))
             }
@@ -1914,19 +1613,11 @@ impl Manager {
                     allowed.len() == names.len(),
                     "Duplicate maintenance instance"
                 );
-                let mut ordered = Vec::new();
                 for name in &names {
-                    for dependency in self.start_plan(name)? {
-                        if allowed.contains(&dependency) && !ordered.contains(&dependency) {
-                            ordered.push(dependency);
-                        }
-                    }
-                }
-                for name in &ordered {
                     let instance = self.instance(name)?;
                     self.validate(instance.kind, &instance.config).await?;
                 }
-                for name in ordered {
+                for name in names {
                     if self.running.contains_key(&name) {
                         continue;
                     }
@@ -2046,8 +1737,8 @@ impl Manager {
         let _ = allow_uac;
         let instance = self.instance(&name)?;
         anyhow::ensure!(
-            instance.kind == CoreKind::Proxy,
-            "Runtime controls require a proxy instance"
+            instance.kind == CoreKind::Core,
+            "Runtime controls require a core instance"
         );
         let running = self.running.get(&name).context("Instance is not running")?;
         let expected = running.child.id();
@@ -2157,13 +1848,13 @@ impl Manager {
         request: astra_model::RouteRequest,
     ) -> Result<astra_model::control::RouteExplanation> {
         anyhow::ensure!(
-            matches!(self.instance(&name)?.kind, CoreKind::Rule | CoreKind::Proxy),
-            "Select a rule or proxy instance"
+            self.instance(&name)?.kind == CoreKind::Core,
+            "Select a core instance"
         );
         let running = self
             .running
             .get(&name)
-            .context("Start the rule instance before querying a route")?;
+            .context("Start the core instance before querying a route")?;
         let explanation = control::explain_route(&self.socket(&name), request).await?;
         anyhow::ensure!(
             Some(explanation.pid) == running.child.id(),
@@ -2196,11 +1887,6 @@ impl Manager {
         Ok(level.as_str().into())
     }
 
-    async fn execute_bind_start(&mut self, name: String, targets: Vec<String>) -> Result<String> {
-        self.bind_start(&name, targets).await?;
-        Ok("Startup bindings saved".into())
-    }
-
     async fn execute_remove(&mut self, name: String) -> Result<String> {
         anyhow::ensure!(
             !self.running.contains_key(&name),
@@ -2210,10 +1896,6 @@ impl Manager {
         let old = self.registry.clone();
         self.registry.instances.retain(|i| i.name != name);
         let previous_level = self.runtime.log_levels.remove(&name);
-        self.registry.start_bindings.remove(&name);
-        for targets in self.registry.start_bindings.values_mut() {
-            targets.retain(|target| target != &name);
-        }
         if let Err(e) = self.store.remove_instance(&name).await {
             self.registry = old;
             if let Some(level) = previous_level {
@@ -2242,8 +1924,8 @@ impl Manager {
 
     async fn execute_update_subscriptions(&mut self, name: String) -> Result<String> {
         anyhow::ensure!(
-            self.instance(&name)?.kind == CoreKind::Proxy,
-            "Select a proxy instance"
+            self.instance(&name)?.kind == CoreKind::Core,
+            "Select a core instance"
         );
         if !self.running.contains_key(&name) {
             return self.diagnostic_plan(&name)?.run_refresh().await;
@@ -2260,10 +1942,8 @@ impl Manager {
 
     async fn execute_restart(&mut self, name: String) -> Result<String> {
         let i = self.instance(&name)?;
-        // Validate before stopping so a bad file never causes downtime;
-        // start() checks the not-yet-running dependencies itself.
+        // Validate before stopping so a bad file never causes downtime.
         self.validate(i.kind, &i.config).await?;
-        self.start_plan(&name)?;
         #[cfg(windows)]
         if self.restart_elevated(&name).await? {
             return Ok("Restarted with current configuration".into());
@@ -2370,7 +2050,7 @@ impl Manager {
             text
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let elevation_supported = instance.kind == CoreKind::Proxy
+        let elevation_supported = instance.kind == CoreKind::Core
             && elevation::supported()
             && self
                 .running
@@ -2397,15 +2077,6 @@ impl Manager {
             runtime_supported: true,
             elevation_supported,
             explanation_supported: true,
-            bindings: if instance.kind == CoreKind::Rule {
-                self.bound_proxies(&instance.name)
-            } else {
-                self.registry
-                    .start_bindings
-                    .get(&instance.name)
-                    .cloned()
-                    .unwrap_or_default()
-            },
             log_level: self.level(&instance.name),
             ..InstanceDetails::default()
         };
@@ -2416,79 +2087,68 @@ impl Manager {
             return details;
         };
         details.auto_start = config_auto_start(&config);
-        if instance.kind == CoreKind::Rule {
-            details.modes.push("Rules".into());
+        let standalone = config
+            .get("standalone")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        details
+            .modes
+            .push(if standalone { "Standalone" } else { "Rules" }.into());
+        if !standalone {
             details.rules = config
-                .get("rules")
+                .get("routing")
+                .and_then(|routing| routing.get("rules"))
                 .and_then(toml::Value::as_array)
                 .map_or(0, Vec::len);
-            if let Some(socket) = config.get("socket").and_then(toml::Value::as_str) {
+        }
+        for (key, label) in [
+            ("socks5_listen", "SOCKS5"),
+            ("http_listen", "HTTP"),
+            ("mixed_listen", "Mixed"),
+        ] {
+            if let Some(address) = config.get(key).and_then(toml::Value::as_str) {
                 details
                     .listeners
-                    .push(format!("IPC {}", preview(socket, 128)));
+                    .push(format!("{label} {}", preview(address, 128)));
             }
-        } else {
-            details.modes.push(
-                if config
-                    .get("standalone")
-                    .and_then(toml::Value::as_bool)
-                    .unwrap_or(false)
-                {
-                    "Standalone"
-                } else {
-                    "Rules"
-                }
-                .into(),
-            );
-            for (key, label) in [
-                ("socks5_listen", "SOCKS5"),
-                ("http_listen", "HTTP"),
-                ("mixed_listen", "Mixed"),
-            ] {
-                if let Some(address) = config.get(key).and_then(toml::Value::as_str) {
-                    details
-                        .listeners
-                        .push(format!("{label} {}", preview(address, 128)));
-                }
+        }
+        for (key, mode) in [("tproxy", "TPROXY"), ("redirect", "REDIRECT")] {
+            if config.get(key).is_some() {
+                details.modes.push(mode.into());
             }
-            for (key, mode) in [("tproxy", "TPROXY"), ("redirect", "REDIRECT")] {
-                if config.get(key).is_some() {
-                    details.modes.push(mode.into());
-                }
-            }
-            if let Some(outbounds) = config.get("outbounds").and_then(toml::Value::as_array) {
-                details.outbound_count = outbounds.len();
-                details.outbounds = outbounds
-                    .iter()
-                    .filter_map(|outbound| {
-                        outbound
-                            .get("tag")
-                            .and_then(toml::Value::as_str)
-                            .map(|tag| preview(tag, 96))
-                    })
-                    .take(4)
-                    .collect();
-            }
-            if let Some(groups) = config.get("proxy_groups").and_then(toml::Value::as_table) {
-                details.outbound_count += groups.len();
-                details
-                    .outbounds
-                    .extend(groups.iter().take(4).map(|(name, group)| {
-                        let mode = group
-                            .get("mode")
-                            .and_then(toml::Value::as_str)
-                            .unwrap_or("select");
-                        format!("{} [{}]", preview(name, 64), mode)
-                    }));
-            }
-            if !config
-                .get("proxy_groups")
-                .and_then(toml::Value::as_table)
-                .is_some_and(|g| g.contains_key("PROXY"))
-            {
-                details.outbound_count += 1;
-                details.outbounds.push("PROXY [select]".into());
-            }
+        }
+        if let Some(outbounds) = config.get("outbounds").and_then(toml::Value::as_array) {
+            details.outbound_count = outbounds.len();
+            details.outbounds = outbounds
+                .iter()
+                .filter_map(|outbound| {
+                    outbound
+                        .get("tag")
+                        .and_then(toml::Value::as_str)
+                        .map(|tag| preview(tag, 96))
+                })
+                .take(4)
+                .collect();
+        }
+        if let Some(groups) = config.get("proxy_groups").and_then(toml::Value::as_table) {
+            details.outbound_count += groups.len();
+            details
+                .outbounds
+                .extend(groups.iter().take(4).map(|(name, group)| {
+                    let mode = group
+                        .get("mode")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or("select");
+                    format!("{} [{}]", preview(name, 64), mode)
+                }));
+        }
+        if !config
+            .get("proxy_groups")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|g| g.contains_key("PROXY"))
+        {
+            details.outbound_count += 1;
+            details.outbounds.push("PROXY [select]".into());
         }
         details
     }

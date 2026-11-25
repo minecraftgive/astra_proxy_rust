@@ -44,7 +44,7 @@ def reachable(name, visiting=()):
 frontends = {'astra-tui', 'astra-tui-kit', 'ratatui', 'crossterm'}
 ui_crates = {'astra-tui', 'astra-tui-kit'}
 libraries = ('astra-i18n', 'astra-editor')
-application_cores = {'astra-proxy', 'astra-server-core', 'astra-rule', 'astra-manager'}
+application_cores = {'astra-core', 'astra-server-core', 'astra-manager'}
 for name in graph:
     all_deps = reachable(name)
     if name not in ('astra-tui', 'astra-tui-kit') and all_deps & frontends:
@@ -75,14 +75,14 @@ for path in scripts.rglob('*.py'):
 
 protocols = ROOT / "crates/astra-protocols"
 manifest = tomllib.loads((protocols / "Cargo.toml").read_text(encoding="utf-8"))
-for forbidden in ("astra-proxy", "astra-server-core", "astra-server-api"):
+for forbidden in ("astra-core", "astra-server-core", "astra-server-api"):
     if forbidden in manifest.get("dependencies", {}):
         errors.append(f"protocol library depends on application: {forbidden}")
 for name in ("socks5", "http", "trojan", "vless", "vmess", "shadowsocks", "tuic", "hysteria2"):
     if not any(p.exists() for p in (protocols / "src" / f"{name}.rs", protocols / "src" / name / "mod.rs")):
         errors.append(f"missing protocol module: {name}")
 os_pattern = re.compile(r"std::os::|windows_sys::|#\[cfg\([^\n]*(?:windows|unix|target_os)|cfg!\([^)]*(?:windows|unix|target_os)")
-for package in ("astra-protocols", "astra-proxy", "astra-server-core", "astra-nettool"):
+for package in ("astra-protocols", "astra-core", "astra-server-core", "astra-nettool"):
     source = ROOT / "crates" / package / "src"
     for path in source.rglob("*.rs"):
         if any(part in ('platform', 'test') for part in path.relative_to(source).parts):
@@ -93,7 +93,7 @@ for package in ("astra-protocols", "astra-proxy", "astra-server-core", "astra-ne
         text = re.split(r'#\[cfg\((?:test\b|all\(test\b)', text, maxsplit=1)[0]
         if os_pattern.search(text):
             errors.append(f"OS dependency outside adaptation layer: {path.relative_to(ROOT)}")
-    if package in ("astra-proxy", "astra-server-core"):
+    if package in ("astra-core", "astra-server-core"):
         entry = (source / "main.rs").read_text(encoding="utf-8")
         if len(entry.splitlines()) > 8 or "mod " in entry:
             errors.append(f"entrypoint must only start the application library: {package}")

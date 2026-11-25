@@ -60,7 +60,7 @@ impl Client {
         self.dns_state.detail = false;
         self.runtime_picker = None;
         if page == LOGS && self.viewer.is_none() {
-            if let Some(name) = self.log_source(true) {
+            if let Some(name) = self.log_source() {
                 return self.open_logs(name);
             }
         }
@@ -96,7 +96,7 @@ impl Client {
                 .map(|r| Action::Logs(r.instance.name.clone())),
             Some(View::Diagnostics) => self
                 .selected()
-                .filter(|r| r.instance.kind == Kind::Proxy)
+                .filter(|r| r.instance.kind == Kind::Core)
                 .map(|r| Action::Diagnostics(r.instance.name.clone())),
             _ => None,
         }
@@ -105,14 +105,14 @@ impl Client {
         let kind = if view == View::Profiles {
             self.kind
         } else {
-            Kind::Proxy
+            Kind::Core
         };
         let instance = match view {
             View::TuiLog => None,
             View::Logs if self.viewer.is_some() => self.viewer.as_ref().map(|v| v.name.clone()),
             View::Diagnostics => self.overlays.diagnostics.as_ref().map(|v| v.name.clone()),
             View::Profiles => self.selected().map(|r| r.instance.name.clone()),
-            _ => self.active_proxy().map(|r| r.instance.name.clone()),
+            _ => self.active_core().map(|r| r.instance.name.clone()),
         };
         Launch::detached(view, instance, kind)
     }

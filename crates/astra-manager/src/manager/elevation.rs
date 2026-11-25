@@ -106,8 +106,8 @@ pub(super) async fn prepare(
     );
     let instance = manager.instance(&name)?;
     anyhow::ensure!(
-        instance.kind == CoreKind::Proxy,
-        "TUN requires a proxy instance"
+        instance.kind == CoreKind::Core,
+        "TUN requires a core instance"
     );
     let running = manager
         .running
@@ -152,8 +152,8 @@ pub(super) async fn prepare(
         .clone()
         .context("Elevation is unavailable outside the manager service")?;
     let sudo = find_sudo()?;
-    let program = unix_handoff::inspect_program(&manager.bin.join(CoreKind::Proxy.binary()))
-        .context("Resolve the proxy core for elevation")?;
+    let program = unix_handoff::inspect_program(&manager.bin.join(CoreKind::Core.binary()))
+        .context("Resolve the core binary for elevation")?;
     // Created here, as the user, so the root core never has to create
     // directories on a path the user controls.
     let runtime_dir = manager.runtime_dir.clone();

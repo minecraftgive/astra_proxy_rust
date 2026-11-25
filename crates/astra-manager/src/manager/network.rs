@@ -174,7 +174,7 @@ impl DiagnosticPlan {
             probe_binary: {
                 let info = astra_platform::build_info!();
                 ProbeBinaryIdentity {
-                    name: "astra-proxy".into(),
+                    name: "astra-core".into(),
                     version: info.version,
                     compiled_at: info.compiled_at,
                     target: info.target,

@@ -19,21 +19,14 @@ impl Fixture {
             ReleaseRole::Client => {
                 if cfg!(windows) {
                     &[
-                        "astra-proxy",
-                        "astra-rule",
+                        "astra-core",
                         "astra-tui",
                         "astra-manager",
                         "astra-convert",
                         "astra-service",
                     ]
                 } else {
-                    &[
-                        "astra-proxy",
-                        "astra-rule",
-                        "astra-tui",
-                        "astra-manager",
-                        "astra-convert",
-                    ]
+                    &["astra-core", "astra-tui", "astra-manager", "astra-convert"]
                 }
             }
             ReleaseRole::Server => &["astra-server-core", "astra-server-tui", "astra-manager"],

@@ -116,7 +116,7 @@ pub fn rows_for(
     if kind == astra_model::CoreKind::Server {
         server_rows(doc, path, t)
     } else {
-        rows(doc, path, kind == astra_model::CoreKind::Proxy, platform, t)
+        rows(doc, path, true, platform, t)
     }
 }
 
@@ -326,7 +326,9 @@ pub fn rows(
     platform: Platform,
     t: fn(&str) -> &str,
 ) -> Vec<Row> {
-    if matches!(path.last(), Some(Part::Key(k)) if k == "rules" || k == "outbounds") {
+    if path == [Part::Key("outbounds".into())]
+        || path == [Part::Key("routing".into()), Part::Key("rules".into())]
+    {
         return collection(doc, path)
             .map(|a| {
                 a.iter()
@@ -348,150 +350,117 @@ pub fn rows(
     let choice = Spec::choice;
     let max = u32::MAX as i64;
     let mut fields = if path.is_empty() {
-        if is_proxy {
-            vec![
-                Spec {
-                    kind: Type::Boolean,
-                    ..text(
-                        "standalone",
-                        t("独立代理模式（无需 Rule Core）"),
-                        "false",
-                        false,
-                    )
-                },
-                text("standalone_outbound", t("独立模式出站标签"), "", false),
-                text(
-                    "rule_socket",
-                    t("规则 Core Socket"),
-                    "/tmp/astra-rule.sock",
-                    !doc.get("standalone")
-                        .and_then(Item::as_bool)
-                        .unwrap_or(false)
-                        && doc
-                            .get("rule_file")
-                            .and_then(Item::as_str)
-                            .is_none_or(|file| file.trim().is_empty()),
-                ),
-                text("rule_file", t("内嵌规则配置文件（可选）"), "", false),
-                text("socks5_listen", t("SOCKS5 监听地址（留空禁用）"), "", false),
-                text("http_listen", t("HTTP 监听地址（留空禁用）"), "", false),
-                text("mixed_listen", t("Mixed listener"), "", false),
-                Spec {
-                    kind: Type::StringList,
-                    ..text("authentication", t("Inbound authentication"), "[]", false)
-                },
-                number("ipc_connections", t("IPC 连接数"), 8, 1, 128),
-                number(
-                    "decision_timeout_ms",
-                    t("规则查询超时（毫秒）"),
-                    500,
-                    1,
-                    i64::MAX,
-                ),
-                number("connect_timeout_secs", t("连接超时（秒）"), 8, 1, i64::MAX),
-                number(
-                    "diagnostic_connect_timeout_secs",
-                    t("诊断 TCP/代理连接超时（秒）"),
-                    3,
-                    1,
-                    astra_model::diagnostics::MAX_CONNECT_TIMEOUT_SECS as i64,
-                ),
-                number(
-                    "shutdown_timeout_secs",
-                    t("停止等待时间（秒）"),
-                    2,
-                    0,
-                    i64::MAX,
-                ),
-                number("max_connections", t("最大连接数"), 4096, 1, max),
-                number(
-                    "decision_cache_ttl_secs",
-                    t("决策缓存时间（秒，0 禁用）"),
-                    5,
-                    0,
-                    i64::MAX,
-                ),
-                number("max_udp_flows", t("最大 UDP 流数"), 512, 1, 65536),
-                number(
-                    "udp_targets_per_association",
-                    t("每个 UDP 关联的目标数"),
-                    32,
-                    1,
-                    65536,
-                ),
-                Spec {
-                    kind: Type::Boolean,
-                    ..text(
-                        "watch_config",
-                        t("自动监测配置文件并热重载"),
-                        "false",
-                        false,
-                    )
-                },
-                number(
-                    "udp_idle_timeout_secs",
-                    t("UDP 空闲超时（秒）"),
-                    120,
-                    1,
-                    i64::MAX,
-                ),
-                Spec {
-                    kind: Type::StringList,
-                    ..text("lan_allowed_ips", t("Allowed source CIDRs"), "[]", false)
-                },
-                Spec {
-                    kind: Type::StringList,
-                    ..text("lan_disallowed_ips", t("Blocked source CIDRs"), "[]", false)
-                },
-                Spec {
-                    kind: Type::StringList,
-                    ..text(
-                        "skip_auth_prefixes",
-                        t("Skip authentication for CIDRs"),
-                        "[]",
-                        false,
-                    )
-                },
-                auto_start(t),
-            ]
-        } else {
-            vec![
-                text("socket", t("规则监听 Socket"), "/tmp/astra-rule.sock", true),
-                text("default_action", t("默认路由动作"), "direct", true),
-                text("geosite_database", t("GeoSite 数据库"), "", false),
-                text("geosite_url", t("GeoSite 下载地址"), "", false),
-                number(
-                    "geosite_interval",
-                    t("GeoSite 更新间隔（秒）"),
-                    86400,
-                    1,
-                    31536000,
-                ),
-                text("geoip_database", t("GeoIP 数据库"), "", false),
-                text("geoip_url", t("GeoIP 下载地址"), "", false),
-                number(
-                    "geoip_interval",
-                    t("GeoIP 更新间隔（秒）"),
-                    86400,
-                    1,
-                    31536000,
-                ),
-                Spec {
-                    kind: Type::Boolean,
-                    ..text("direct_local", t("本地 IP 直连"), "true", false)
-                },
-                Spec {
-                    kind: Type::Boolean,
-                    ..text(
-                        "watch_config",
-                        t("自动监测配置文件并热重载"),
-                        "false",
-                        false,
-                    )
-                },
-                auto_start(t),
-            ]
-        }
+        let _ = is_proxy;
+        vec![
+            Spec {
+                kind: Type::Boolean,
+                ..text(
+                    "standalone",
+                    t("独立代理模式（无需 [routing] 规则表）"),
+                    "false",
+                    false,
+                )
+            },
+            text("standalone_outbound", t("独立模式出站标签"), "", false),
+            text("socks5_listen", t("SOCKS5 监听地址（留空禁用）"), "", false),
+            text("http_listen", t("HTTP 监听地址（留空禁用）"), "", false),
+            text("mixed_listen", t("Mixed listener"), "", false),
+            Spec {
+                kind: Type::StringList,
+                ..text("authentication", t("Inbound authentication"), "[]", false)
+            },
+            number("connect_timeout_secs", t("连接超时（秒）"), 8, 1, i64::MAX),
+            number(
+                "diagnostic_connect_timeout_secs",
+                t("诊断 TCP/代理连接超时（秒）"),
+                3,
+                1,
+                astra_model::diagnostics::MAX_CONNECT_TIMEOUT_SECS as i64,
+            ),
+            number(
+                "shutdown_timeout_secs",
+                t("停止等待时间（秒）"),
+                2,
+                0,
+                i64::MAX,
+            ),
+            number("max_connections", t("最大连接数"), 4096, 1, max),
+            number(
+                "decision_cache_ttl_secs",
+                t("决策缓存时间（秒，0 禁用）"),
+                5,
+                0,
+                i64::MAX,
+            ),
+            number("max_udp_flows", t("最大 UDP 流数"), 512, 1, 65536),
+            number(
+                "udp_targets_per_association",
+                t("每个 UDP 关联的目标数"),
+                32,
+                1,
+                65536,
+            ),
+            Spec {
+                kind: Type::Boolean,
+                ..text(
+                    "watch_config",
+                    t("自动监测配置文件并热重载"),
+                    "false",
+                    false,
+                )
+            },
+            number(
+                "udp_idle_timeout_secs",
+                t("UDP 空闲超时（秒）"),
+                120,
+                1,
+                i64::MAX,
+            ),
+            Spec {
+                kind: Type::StringList,
+                ..text("lan_allowed_ips", t("Allowed source CIDRs"), "[]", false)
+            },
+            Spec {
+                kind: Type::StringList,
+                ..text("lan_disallowed_ips", t("Blocked source CIDRs"), "[]", false)
+            },
+            Spec {
+                kind: Type::StringList,
+                ..text(
+                    "skip_auth_prefixes",
+                    t("Skip authentication for CIDRs"),
+                    "[]",
+                    false,
+                )
+            },
+            auto_start(t),
+        ]
+    } else if path == [Part::Key("routing".into())] {
+        vec![
+            text("default_action", t("默认路由动作"), "direct", true),
+            text("geosite_database", t("GeoSite 数据库"), "", false),
+            text("geosite_url", t("GeoSite 下载地址"), "", false),
+            number(
+                "geosite_interval",
+                t("GeoSite 更新间隔（秒）"),
+                86400,
+                1,
+                31536000,
+            ),
+            text("geoip_database", t("GeoIP 数据库"), "", false),
+            text("geoip_url", t("GeoIP 下载地址"), "", false),
+            number(
+                "geoip_interval",
+                t("GeoIP 更新间隔（秒）"),
+                86400,
+                1,
+                31536000,
+            ),
+            Spec {
+                kind: Type::Boolean,
+                ..text("direct_local", t("本地 IP 直连"), "true", false)
+            },
+        ]
     } else if matches!(path, [Part::Key(root), Part::Key(_)] if root == "process_bindings") {
         let mut fields = vec![choice(
             "kind",
@@ -620,7 +589,7 @@ pub fn rows(
             });
         }
         fields
-    } else if path.len() == 2 && matches!(&path[0],Part::Key(key) if key=="rule_sets") {
+    } else if path.len() == 3 && rule_set_name(path).is_some() {
         vec![
             Spec {
                 kind: Type::Boolean,
@@ -877,7 +846,8 @@ pub fn rows(
             "0.0.0.0:7893",
             true,
         )]
-    } else if matches!(path.last(), Some(Part::Index(_))) && last_key(path) == Some("rules") {
+    } else if matches!(path, [Part::Key(r), Part::Key(k), Part::Index(_)] if r == "routing" && k == "rules")
+    {
         vec![
             choice("kind", t("匹配类型"), "domain_suffix", RULE_KINDS, true),
             text("value", t("匹配内容"), "example.com", true),
@@ -1035,11 +1005,8 @@ pub fn rows(
     } else {
         vec![]
     };
-    let chain_preview = if is_proxy {
-        chain_preview(doc, path)
-    } else {
-        None
-    };
+    let chain_preview = chain_preview(doc, path);
+    let _ = is_proxy;
     for field in &mut fields {
         if field.key == "port" && last_key(path) == Some("config") {
             field.required = true;
@@ -1066,8 +1033,7 @@ pub fn rows(
             "kind" => t("↑↓ 选择；切换节点类型会重置专用字段并保留标签，保存前检查凭据").into(),
             "protocol" => t("↑↓ 选择；保留可复用参数，重置不适用的协议字段，保存前检查凭据").into(),
             "standalone" => {
-                t("true：全部 TCP/UDP 入站使用固定出站，不连接 Rule Core；false：使用规则分流")
-                    .into()
+                t("true：全部 TCP/UDP 入站使用固定出站；false：使用 [routing] 规则分流").into()
             }
             "standalone_outbound" => {
                 t("Select an existing node; leave empty to use the only node").into()
@@ -1106,24 +1072,23 @@ pub fn rows(
         .map(Row::Field)
         .collect();
     let groups: Vec<(&str, &str)> = if path.is_empty() {
-        if is_proxy {
-            vec![
-                ("system_proxy", t("系统代理（SOCKS）")),
-                ("tun", t("TUN 接管")),
-                ("dns", "DNS / Fake IP"),
-                ("tproxy", "TPROXY (TCP/UDP)"),
-                ("redirect", "REDIRECT (TCP)"),
-                ("process_bindings", t("分应用代理")),
-                ("outbounds", t("出站节点")),
-                ("proxy_groups", t("Proxy groups")),
-                ("subscriptions", t("Subscriptions")),
-            ]
-        } else {
-            vec![
-                ("rules", t("路由规则（按顺序匹配）")),
-                ("rule_sets", t("规则集")),
-            ]
-        }
+        vec![
+            ("system_proxy", t("系统代理（SOCKS）")),
+            ("tun", t("TUN 接管")),
+            ("dns", "DNS / Fake IP"),
+            ("tproxy", "TPROXY (TCP/UDP)"),
+            ("redirect", "REDIRECT (TCP)"),
+            ("process_bindings", t("分应用代理")),
+            ("routing", t("Routing")),
+            ("outbounds", t("出站节点")),
+            ("proxy_groups", t("Proxy groups")),
+            ("subscriptions", t("Subscriptions")),
+        ]
+    } else if path == [Part::Key("routing".into())] {
+        vec![
+            ("rules", t("路由规则（按顺序匹配）")),
+            ("rule_sets", t("规则集")),
+        ]
     } else if get("kind") == "native" && matches!(path.last(), Some(Part::Index(_))) {
         vec![("config", t("协议参数"))]
     } else if last_key(path) == Some("config") {

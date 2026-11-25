@@ -6,7 +6,7 @@ use ratatui::{layout::Rect, style::Modifier};
 
 impl Ui {
     pub(super) fn render_rules(&self, f: &mut Frame<'_>, area: Rect) {
-        let Some(proxy) = self.active_proxy() else {
+        let Some(core) = self.active_core() else {
             f.render_widget(
                 Paragraph::new(t("No profile yet · 7 then n to create one"))
                     .style(Style::default().fg(MUTED))
@@ -16,119 +16,93 @@ impl Ui {
             return;
         };
         let bold = Style::default().add_modifier(Modifier::BOLD);
-        let mut lines = vec![];
-        match self.active_rule() {
-            Some(rule) => {
-                let details = self.details.get(&rule.instance.name);
-                let users: Vec<_> = self
-                    .rows
-                    .iter()
-                    .filter(|r| {
-                        r.instance.kind == Kind::Proxy
-                            && self
-                                .details
-                                .get(&r.instance.name)
-                                .is_some_and(|d| d.bindings.contains(&rule.instance.name))
-                    })
-                    .map(|r| r.instance.name.as_str())
-                    .collect();
-                let running = rule.pid.is_some();
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        if running { " ● " } else { " ○ " },
-                        Style::default().fg(if running { Color::Green } else { MUTED }),
-                    ),
-                    Span::styled(rule.instance.name.clone(), bold),
-                    Span::styled(
-                        format!(
-                            "  ·  {}{}",
-                            t(&rule.state),
-                            if running {
-                                format!(" {}", duration(rule.uptime))
-                            } else {
-                                String::new()
-                            }
-                        ),
-                        Style::default().fg(MUTED),
-                    ),
-                ]));
-                if let Some(d) = details {
-                    lines.push(Line::raw(format!(
-                        "   {}  ·  {} {}",
-                        tr!("{} rules", d.rules),
-                        t("Log level"),
-                        d.log_level.as_str().to_uppercase()
-                    )));
-                }
-                if users.len() > 1 {
-                    lines.push(Line::styled(
-                        tr!(
-                            "   Shared by {}; edits apply to all of them",
-                            users.join(", ")
-                        ),
-                        Style::default().fg(Color::Yellow),
-                    ));
-                }
-                if rule.changed {
-                    lines.push(Line::styled(
-                        t("   Changed on disk but not applied · reload it in Profiles"),
-                        Style::default().fg(Color::Yellow),
-                    ));
-                }
-                lines.push(Line::raw(""));
-                lines.push(Line::from(vec![
-                    Span::styled(" t ", Style::default().fg(Color::White).bg(BLUE)),
-                    Span::raw(format!(
-                        " {}",
-                        t("Test a route: host[:port] [tcp|udp] [process]")
-                    )),
-                ]));
+        let details = self.details.get(&core.instance.name);
+        let standalone = details.is_some_and(|d| d.modes.iter().any(|m| m == "Standalone"));
+        let running = core.pid.is_some();
+        let mut lines = vec![Line::from(vec![
+            Span::styled(
+                if running { " ● " } else { " ○ " },
+                Style::default().fg(if running { Color::Green } else { MUTED }),
+            ),
+            Span::styled(core.instance.name.clone(), bold),
+            Span::styled(
+                format!(
+                    "  ·  {}{}",
+                    t(&core.state),
+                    if running {
+                        format!(" {}", duration(core.uptime))
+                    } else {
+                        String::new()
+                    }
+                ),
+                Style::default().fg(MUTED),
+            ),
+        ])];
+        if let Some(d) = details {
+            let summary = if standalone {
+                t("Standalone").to_owned()
+            } else {
+                tr!("{} rules", d.rules)
+            };
+            lines.push(Line::raw(format!(
+                "   {summary}  ·  {} {}",
+                t("Log level"),
+                d.log_level.as_str().to_uppercase()
+            )));
+        }
+        if core.changed {
+            lines.push(Line::styled(
+                t("   Changed on disk but not applied · reload it in Profiles"),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+        lines.push(Line::raw(""));
+        if standalone {
+            lines.push(Line::raw(tr!(
+                "{} runs in standalone mode: every connection uses one outbound without routing rules.",
+                core.instance.name
+            )));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled(" t ", Style::default().fg(Color::White).bg(BLUE)),
+                Span::raw(format!(
+                    " {}",
+                    t("Test a route: host[:port] [tcp|udp] [process]")
+                )),
+            ]));
+            lines.push(Line::styled(
+                t("   Shows the matching rule, the expanded entry and the final action. Uses the applied rules; sends no traffic."),
+                Style::default().fg(MUTED),
+            ));
+            if !running {
                 lines.push(Line::styled(
-                    t("   Shows the matching rule, the expanded entry and the final action. Uses the applied rules; sends no traffic."),
-                    Style::default().fg(MUTED),
-                ));
-                if !running {
-                    lines.push(Line::styled(
-                        t("   Route tests need the rule core running · c connects the profile and its rule core"),
-                        Style::default().fg(Color::Yellow),
-                    ));
-                }
-                lines.push(Line::raw(""));
-                lines.push(Line::from(vec![
-                    Span::styled(" / ", Style::default().fg(Color::White).bg(BLUE)),
-                    Span::raw(format!(
-                        " {}",
-                        t("Search rules: opens the rule editor with search; Enter jumps to the next match")
-                    )),
-                ]));
-                lines.push(Line::from(vec![
-                    Span::styled(" e ", Style::default().fg(Color::White).bg(BLUE)),
-                    Span::raw(format!(
-                        " {}",
-                        t("Edit rules (Ctrl-T inside the editor tests a route)")
-                    )),
-                ]));
-                lines.push(Line::from(vec![
-                    Span::styled(" 6 ", Style::default().fg(Color::White).bg(BLUE)),
-                    Span::raw(format!(" {}", t("Logs · ] shows this rule core; set capture level ROUTE for each decision"))),
-                ]));
-            }
-            None => {
-                let standalone = self
-                    .details
-                    .get(&proxy.instance.name)
-                    .is_some_and(|d| d.modes.iter().any(|m| m == "Standalone"));
-                lines.push(Line::raw(if standalone {
-                    tr!("{} runs in standalone mode: every connection uses one outbound and no rule core.", proxy.instance.name)
-                } else {
-                    tr!("{} has no rule core bound.", proxy.instance.name)
-                }));
-                lines.push(Line::styled(
-                    t("Ctrl-P opens configuration selection. Tab to type, choose Proxy or Rules, then Enter to the list and Enter to select. Rule selection keeps the active proxy. In Profiles, select the proxy and press b to bind a rule core. To create a rule core: 7 → Right → Insert."),
-                    Style::default().fg(MUTED),
+                    t("   Route tests need the core running · c connects the profile"),
+                    Style::default().fg(Color::Yellow),
                 ));
             }
         }
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled(" / ", Style::default().fg(Color::White).bg(BLUE)),
+            Span::raw(format!(
+                " {}",
+                t("Search rules: opens the rule editor with search; Enter jumps to the next match")
+            )),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(" e ", Style::default().fg(Color::White).bg(BLUE)),
+            Span::raw(format!(
+                " {}",
+                t("Edit rules (Ctrl-T inside the editor tests a route)")
+            )),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(" 6 ", Style::default().fg(Color::White).bg(BLUE)),
+            Span::raw(format!(
+                " {}",
+                t("Logs · set capture level ROUTE for each decision")
+            )),
+        ]));
         f.render_widget(
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })
@@ -139,18 +113,16 @@ impl Ui {
 
     pub(super) fn render_logs_page(&self, f: &mut Frame<'_>, area: Rect) {
         let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
-        let proxy = self.active_proxy().map(|r| r.instance.name.clone());
-        let rule = self.active_rule().map(|r| r.instance.name.clone());
+        let core = self.active_core().map(|r| r.instance.name.clone());
         let current = self.viewer.as_ref().map(|v| v.name.clone());
         let mut spans = vec![Span::styled(
             format!(" {} ", t("Source")),
             Style::default().fg(MUTED),
         )];
-        for (key, label, name) in [("[", "Proxy core", &proxy), ("]", "Rule core", &rule)] {
-            let Some(name) = name else { continue };
+        if let Some(name) = &core {
             let on = current.as_ref() == Some(name);
             spans.push(Span::styled(
-                format!(" {key} {} · {name} ", t(label)),
+                format!(" [ {} · {name} ", t("Core")),
                 if on {
                     Style::default().bg(BLUE).fg(Color::White)
                 } else {
@@ -159,10 +131,7 @@ impl Ui {
             ));
             spans.push(Span::raw(" "));
         }
-        if let Some(name) = current
-            .as_ref()
-            .filter(|n| Some(*n) != proxy.as_ref() && Some(*n) != rule.as_ref())
-        {
+        if let Some(name) = current.as_ref().filter(|n| Some(*n) != core.as_ref()) {
             spans.push(Span::styled(
                 format!(" {name} "),
                 Style::default().bg(BLUE).fg(Color::White),
@@ -177,8 +146,8 @@ impl Ui {
             viewer.render(f, rows[1]);
         } else {
             f.render_widget(
-                Paragraph::new(if proxy.is_some() {
-                    t("Log closed · Enter or [ opens the proxy log, ] the rule core log")
+                Paragraph::new(if core.is_some() {
+                    t("Log closed · Enter or [ opens the core log")
                 } else {
                     t("No profile yet · 7 then n to create one")
                 })
@@ -190,7 +159,7 @@ impl Ui {
     }
 
     pub(super) fn render_profiles(&self, f: &mut Frame<'_>, area: Rect) {
-        let active = self.active_proxy().map(|r| r.instance.name.clone());
+        let active = self.active_core().map(|r| r.instance.name.clone());
         let items: Vec<ListItem> = self
             .rows()
             .iter()
@@ -245,9 +214,6 @@ impl Ui {
                     } else {
                         details.listeners.join(" · ")
                     };
-                    if !details.bindings.is_empty() {
-                        summary.push_str(&format!("  → {}", details.bindings.join(", ")));
-                    }
                     if summary.is_empty() {
                         summary = t("No listeners").into();
                     }

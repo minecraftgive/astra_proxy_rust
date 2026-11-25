@@ -79,7 +79,7 @@ async fn silent_start_never_creates_a_missing_configuration() {
     manager
         .insert_test_instance(SupervisedInstance {
             name: "missing".into(),
-            kind: CoreKind::Proxy,
+            kind: CoreKind::Core,
             config: missing.clone(),
         })
         .await
@@ -94,7 +94,7 @@ async fn silent_start_never_creates_a_missing_configuration() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn silent_start_rejects_tun_for_entire_dependency_plan_before_spawning() {
+async fn silent_start_rejects_tun_for_core_before_spawning() {
     if astra_platform::elevation::is_elevated().unwrap()
         || astra_platform::windows_service::installed().unwrap()
     {
@@ -112,28 +112,18 @@ async fn silent_start_rejects_tun_for_entire_dependency_plan_before_spawning() {
     )
     .await
     .unwrap();
-    for (name, kind, text) in [
-        ("rules", CoreKind::Rule, "default_action='direct'\n"),
-        ("proxy", CoreKind::Proxy, "standalone=true\n"),
-    ] {
-        let config = temp.0.join(format!("{name}.toml"));
-        fs::write(&config, text).unwrap();
-        manager
-            .insert_test_instance(SupervisedInstance {
-                name: name.into(),
-                kind,
-                config,
-            })
-            .await
-            .unwrap();
-    }
+    let config = temp.0.join("proxy.toml");
+    fs::write(&config, "standalone=true\n").unwrap();
     manager
-        .bind_start("proxy", vec!["rules".into()])
+        .insert_test_instance(SupervisedInstance {
+            name: "proxy".into(),
+            kind: CoreKind::Core,
+            config: config.clone(),
+        })
         .await
         .unwrap();
-    let proxy = manager.instance("proxy").unwrap();
     let overrides =
-        astra_platform::storage::runtime_path_in(&manager.runtime_dir, &proxy.config, "overrides")
+        astra_platform::storage::runtime_path_in(&manager.runtime_dir, &config, "overrides")
             .unwrap();
     astra_platform::storage::write_json(
         &overrides,
@@ -143,20 +133,16 @@ async fn silent_start_rejects_tun_for_entire_dependency_plan_before_spawning() {
         },
     )
     .unwrap();
-    // Starting the rule expands its proxy binding too; neither root may prompt.
-    for name in ["proxy", "rules"] {
-        let error = manager
-            .execute(SupervisorCommand::StartSilent(name.into()))
-            .await
-            .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("needs administrator permission"),
-            "{error:#}"
-        );
-        assert!(manager.running.is_empty());
-        assert!(astra_platform::log_sessions::current(&manager.home, "proxy").is_none());
-        assert!(astra_platform::log_sessions::current(&manager.home, "rules").is_none());
-    }
+    let error = manager
+        .execute(SupervisorCommand::StartSilent("proxy".into()))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("needs administrator permission"),
+        "{error:#}"
+    );
+    assert!(manager.running.is_empty());
+    assert!(astra_platform::log_sessions::current(&manager.home, "proxy").is_none());
     // A WFP-only instance needs the same preflight with the TUN switch off.
     fs::remove_file(&overrides).unwrap();
     fs::write(
@@ -218,15 +204,10 @@ async fn control_endpoint_recovery_preserves_live_and_unknown_owners() {
     drop(unresponsive);
 }
 #[tokio::test]
-async fn node_suggestions_use_full_tags_from_bound_proxies_and_never_include_credentials() {
+async fn node_suggestions_use_full_tags_from_core_and_never_include_credentials() {
     let temp = Temp::new();
     let mut manager = Manager::load(temp.0.clone(), PathBuf::new()).await.unwrap();
-    for (name, kind) in [
-        ("r1", CoreKind::Rule),
-        ("r2", CoreKind::Rule),
-        ("p1", CoreKind::Proxy),
-        ("p2", CoreKind::Proxy),
-    ] {
+    for (name, kind) in [("p1", CoreKind::Core), ("p2", CoreKind::Core)] {
         manager
             .insert_test_instance(SupervisedInstance {
                 name: name.into(),
@@ -246,30 +227,26 @@ async fn node_suggestions_use_full_tags_from_bound_proxies_and_never_include_cre
         "[[outbounds]]\nkind='socks5'\ntag='other'\nserver='127.0.0.1:1080'\n",
     )
     .unwrap();
-    assert_eq!(manager.node_tags("r1").unwrap().len(), 11);
-    manager.bind_start("p1", vec!["r1".into()]).await.unwrap();
-    manager.bind_start("p2", vec!["r2".into()]).await.unwrap();
-    let tags = manager.node_tags("r1").unwrap();
+    let tags = manager.node_tags("p1").unwrap();
     assert!(!tags
         .iter()
         .any(|tag| tag.contains("secret-should-not-leak")));
     assert_eq!(tags.len(), 10);
     assert!(tags.contains(&"节点-8".into()));
     assert!(!tags.contains(&"other".into()));
-    assert_eq!(manager.node_tags("r2").unwrap(), ["PROXY", "other"]);
     assert_eq!(manager.node_tags("p2").unwrap(), ["PROXY", "other"]);
     assert!(manager.node_tags("missing").is_err());
     let path = temp.0.join("p1.toml");
     let mut text = fs::read_to_string(&path).unwrap();
     text.push_str("\n[proxy_groups.choose]\nmode='select'\nmembers=['节点-0','节点-8']\n");
     fs::write(&path, text).unwrap();
-    assert!(manager.node_tags("r1").unwrap().contains(&"choose".into()));
+    assert!(manager.node_tags("p1").unwrap().contains(&"choose".into()));
 
     fs::write(temp.0.join("p2.toml"), "invalid TOML").unwrap();
-    assert!(manager.node_tags("r2").unwrap().is_empty());
+    assert!(manager.node_tags("p2").unwrap().is_empty());
 }
 #[tokio::test]
-async fn diagnostic_plan_freezes_saved_configuration_and_rejects_rule_instances() {
+async fn diagnostic_plan_freezes_saved_configuration_and_rejects_server_instances() {
     let temp = Temp::new();
     let path = temp.0.join("proxy.toml");
     fs::write(&path, "standalone=true\n").unwrap();
@@ -279,7 +256,7 @@ async fn diagnostic_plan_freezes_saved_configuration_and_rejects_rule_instances(
     manager
         .insert_test_instance(SupervisedInstance {
             name: "proxy".into(),
-            kind: CoreKind::Proxy,
+            kind: CoreKind::Core,
             config: path.clone(),
         })
         .await
@@ -288,7 +265,7 @@ async fn diagnostic_plan_freezes_saved_configuration_and_rejects_rule_instances(
     fs::write(&path, "changed after request").unwrap();
     assert_eq!(plan.text, "standalone=true\n");
     assert!(!plan.running);
-    manager.registry.instances[0].kind = CoreKind::Rule;
+    manager.registry.instances[0].kind = CoreKind::Server;
     assert!(manager.diagnostic_plan("proxy").is_err());
 }
 #[tokio::test]
@@ -331,7 +308,7 @@ async fn live_diagnostics_stream_updates_early_and_cancel_closes_core() {
     supervisor
         .execute(SupervisorCommand::Add(SupervisedInstance {
             name: "proxy".into(),
-            kind: CoreKind::Proxy,
+            kind: CoreKind::Core,
             config: source,
         }))
         .await
@@ -433,7 +410,7 @@ async fn live_stopped_subscription_update_keeps_manager_responsive() {
     supervisor
         .execute(SupervisorCommand::Add(SupervisedInstance {
             name: "proxy".into(),
-            kind: CoreKind::Proxy,
+            kind: CoreKind::Core,
             config: source.clone(),
         }))
         .await
@@ -527,7 +504,7 @@ async fn live_diagnostics_use_running_snapshot_keep_manager_responsive_and_cance
     supervisor
         .execute(SupervisorCommand::Add(SupervisedInstance {
             name: "proxy".into(),
-            kind: CoreKind::Proxy,
+            kind: CoreKind::Core,
             config: source.clone(),
         }))
         .await
@@ -603,141 +580,6 @@ async fn live_diagnostics_use_running_snapshot_keep_manager_responsive_and_cance
     task.await.unwrap().unwrap();
 }
 #[tokio::test]
-async fn startup_bindings_are_proxy_to_one_rule_and_persistent() {
-    let temp = Temp::new();
-    let mut manager = Manager::load(temp.0.clone(), PathBuf::from("/unused"))
-        .await
-        .unwrap();
-    for (name, kind) in [
-        ("proxy", CoreKind::Proxy),
-        ("other-proxy", CoreKind::Proxy),
-        ("rules-a", CoreKind::Rule),
-        ("rules-b", CoreKind::Rule),
-    ] {
-        manager
-            .insert_test_instance(SupervisedInstance {
-                name: name.into(),
-                kind,
-                config: temp.0.join(format!("{name}.toml")),
-            })
-            .await
-            .unwrap();
-    }
-    manager
-        .bind_start("proxy", vec!["rules-a".into(), "rules-a".into()])
-        .await
-        .unwrap();
-    manager
-        .bind_start("other-proxy", vec!["rules-a".into()])
-        .await
-        .unwrap();
-    assert_eq!(manager.start_plan("proxy").unwrap(), ["rules-a", "proxy"]);
-    assert!(manager
-        .bind_start("proxy", vec!["rules-a".into(), "rules-b".into()])
-        .await
-        .is_err());
-    assert!(manager
-        .bind_start("proxy", vec!["other-proxy".into()])
-        .await
-        .is_err());
-    assert!(manager
-        .bind_start("rules-b", vec!["rules-a".into()])
-        .await
-        .is_err());
-    assert!(manager
-        .bind_start("proxy", vec!["missing".into()])
-        .await
-        .is_err());
-    let restored = Manager::load(temp.0.clone(), PathBuf::from("/unused"))
-        .await
-        .unwrap();
-    assert_eq!(restored.start_plan("proxy").unwrap(), ["rules-a", "proxy"]);
-    manager
-        .registry
-        .start_bindings
-        .insert("rules-a".into(), vec!["proxy".into()]);
-    assert!(manager.start_plan("proxy").is_err());
-    manager.bind_start("rules-a", Vec::new()).await.unwrap();
-    manager.bind_start("proxy", Vec::new()).await.unwrap();
-    assert_eq!(manager.start_plan("proxy").unwrap(), ["proxy"]);
-}
-#[tokio::test]
-async fn rule_bindings_edit_the_same_relation_and_start_rule_before_all_proxies() {
-    let temp = Temp::new();
-    let mut manager = Manager::load(temp.0.clone(), PathBuf::from("/unused"))
-        .await
-        .unwrap();
-    for (name, kind) in [
-        ("rule-a", CoreKind::Rule),
-        ("rule-b", CoreKind::Rule),
-        ("proxy-a", CoreKind::Proxy),
-        ("proxy-b", CoreKind::Proxy),
-    ] {
-        manager
-            .insert_test_instance(SupervisedInstance {
-                name: name.into(),
-                kind,
-                config: temp.0.join(format!("{name}.toml")),
-            })
-            .await
-            .unwrap();
-    }
-    manager
-        .bind_start(
-            "rule-a",
-            vec!["proxy-b".into(), "proxy-a".into(), "proxy-a".into()],
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        manager.start_plan("rule-a").unwrap(),
-        ["rule-a", "proxy-a", "proxy-b"]
-    );
-    assert_eq!(
-        manager.start_plan("proxy-a").unwrap(),
-        ["rule-a", "proxy-a"]
-    );
-    assert_eq!(
-        manager
-            .details(&manager.instance("rule-a").unwrap())
-            .bindings,
-        ["proxy-a", "proxy-b"]
-    );
-    assert_eq!(
-        manager
-            .details(&manager.instance("proxy-a").unwrap())
-            .bindings,
-        ["rule-a"]
-    );
-    assert!(manager
-        .bind_start("rule-a", vec!["rule-b".into()])
-        .await
-        .is_err());
-    assert!(manager
-        .bind_start("rule-a", vec!["missing".into()])
-        .await
-        .is_err());
-    assert_eq!(manager.bound_proxies("rule-a"), ["proxy-a", "proxy-b"]);
-    manager
-        .bind_start("rule-b", vec!["proxy-b".into()])
-        .await
-        .unwrap();
-    assert_eq!(manager.bound_proxies("rule-a"), ["proxy-a"]);
-    let restored = Manager::load(temp.0.clone(), PathBuf::from("/unused"))
-        .await
-        .unwrap();
-    assert_eq!(
-        restored.start_plan("rule-b").unwrap(),
-        ["rule-b", "proxy-b"]
-    );
-    manager.bind_start("rule-a", Vec::new()).await.unwrap();
-    assert_eq!(manager.start_plan("proxy-a").unwrap(), ["proxy-a"]);
-    assert_eq!(
-        manager.start_plan("proxy-b").unwrap(),
-        ["rule-b", "proxy-b"]
-    );
-}
-#[tokio::test]
 async fn each_core_start_gets_its_own_log_session() {
     let temp = Temp::new();
     let manager = Manager::load(temp.0.clone(), PathBuf::from("/unused"))
@@ -758,88 +600,36 @@ async fn each_core_start_gets_its_own_log_session() {
     assert_eq!(manager.tail("core", 2048), "core failed to bind");
 }
 #[tokio::test]
-async fn proxy_without_binding_starts_the_rule_core_its_config_uses() {
-    let temp = Temp::new();
-    let mut manager = Manager::load(temp.0.clone(), PathBuf::from("/unused"))
-        .await
-        .unwrap();
-    let socket = toml::Value::String(temp.0.join("rule.r").to_string_lossy().into_owned());
-    let files = [
-        (
-            "other",
-            CoreKind::Rule,
-            "socket = 'elsewhere'\ndefault_action = 'direct'\n".to_owned(),
-        ),
-        (
-            "rules",
-            CoreKind::Rule,
-            format!("socket = {socket}\ndefault_action = 'direct'\n"),
-        ),
-        (
-            "proxy",
-            CoreKind::Proxy,
-            format!("rule_socket = {socket}\n"),
-        ),
-        (
-            "solo",
-            CoreKind::Proxy,
-            format!("standalone = true\nrule_socket = {socket}\n"),
-        ),
-    ];
-    for (name, kind, text) in files {
-        let config = temp.0.join(format!("{name}.toml"));
-        fs::write(&config, text).unwrap();
-        manager
-            .insert_test_instance(SupervisedInstance {
-                name: name.into(),
-                kind,
-                config,
-            })
-            .await
-            .unwrap();
-    }
-    assert_eq!(manager.start_plan("proxy").unwrap(), ["rules", "proxy"]);
-    assert_eq!(manager.start_plan("solo").unwrap(), ["solo"]);
-    // An explicit binding still wins over the inferred one.
-    manager
-        .bind_start("proxy", vec!["other".into()])
-        .await
-        .unwrap();
-    assert_eq!(manager.start_plan("proxy").unwrap(), ["other", "proxy"]);
-}
-#[tokio::test]
 async fn auto_start_summary_requires_an_explicit_top_level_boolean_in_readable_toml() {
     let temp = Temp::new();
     let manager = Manager::load(temp.0.clone(), PathBuf::from("/unused"))
         .await
         .unwrap();
-    for kind in [CoreKind::Proxy, CoreKind::Rule] {
-        let instance = SupervisedInstance {
-            name: "configured".into(),
-            kind,
-            config: temp.0.join("configured.toml"),
-        };
-        for (text, expected, unavailable) in [
-            ("auto_start = true\n", true, false),
-            ("auto_start = false\n", false, false),
-            ("# no opt-in\n", false, false),
-            ("auto_start = 'true'\n", false, false),
-            ("auto_start = 1\n", false, false),
-            ("auto_start = [true]\n", false, false),
-            ("[nested]\nauto_start = true\n", false, false),
-            ("auto_start = true\ninvalid = [\n", false, true),
-        ] {
-            fs::write(&instance.config, text).unwrap();
-            let details = manager.details(&instance);
-            assert_eq!(details.auto_start, expected, "{kind:?}: {text}");
-            assert_eq!(details.config_unavailable, unavailable, "{kind:?}: {text}");
-        }
-        fs::remove_file(&instance.config).unwrap();
+    let instance = SupervisedInstance {
+        name: "configured".into(),
+        kind: CoreKind::Core,
+        config: temp.0.join("configured.toml"),
+    };
+    for (text, expected, unavailable) in [
+        ("auto_start = true\n", true, false),
+        ("auto_start = false\n", false, false),
+        ("# no opt-in\n", false, false),
+        ("auto_start = 'true'\n", false, false),
+        ("auto_start = 1\n", false, false),
+        ("auto_start = [true]\n", false, false),
+        ("[nested]\nauto_start = true\n", false, false),
+        ("auto_start = true\ninvalid = [\n", false, true),
+    ] {
+        fs::write(&instance.config, text).unwrap();
         let details = manager.details(&instance);
-        assert!(!details.auto_start);
-        assert!(details.config_unavailable);
-        assert!(!instance.config.exists());
+        assert_eq!(details.auto_start, expected, "{text}");
+        assert_eq!(details.config_unavailable, unavailable, "{text}");
     }
+    fs::remove_file(&instance.config).unwrap();
+    let details = manager.details(&instance);
+    assert!(!details.auto_start);
+    assert!(details.config_unavailable);
+    assert!(!instance.config.exists());
 }
 
 #[tokio::test]
@@ -847,16 +637,12 @@ async fn instance_summary_contains_endpoints_modes_tags_and_no_credentials() {
     let temp = Temp::new();
     let config = temp.0.join("proxy.toml");
     fs::write(&config, "standalone=true\nhttp_listen='127.0.0.1:8080'\n[tun]\nname='Astra'\n[[outbounds]]\ntag='edge'\nkind='socks5'\nserver='127.0.0.1:1080'\npassword='do-not-expose'\n").unwrap();
-    let mut manager = Manager::load(temp.0.clone(), PathBuf::from("/unused"))
+    let manager = Manager::load(temp.0.clone(), PathBuf::from("/unused"))
         .await
         .unwrap();
-    manager
-        .registry
-        .start_bindings
-        .insert("proxy".into(), vec!["rules".into()]);
     let instance = SupervisedInstance {
         name: "proxy".into(),
-        kind: CoreKind::Proxy,
+        kind: CoreKind::Core,
         config,
     };
     let details = manager.details(&instance);
@@ -864,10 +650,17 @@ async fn instance_summary_contains_endpoints_modes_tags_and_no_credentials() {
     assert_eq!(details.listeners, ["HTTP 127.0.0.1:8080"]);
     assert_eq!(details.outbounds, ["edge", "PROXY [select]"]);
     assert_eq!(details.outbound_count, 2);
-    assert_eq!(details.bindings, ["rules"]);
     assert!(!serde_json::to_string(&details)
         .unwrap()
         .contains("do-not-expose"));
+    fs::write(
+        &instance.config,
+        "[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='port'\nvalue='25'\naction='block'\n",
+    )
+    .unwrap();
+    let rules_details = manager.details(&instance);
+    assert_eq!(rules_details.modes, ["Rules"]);
+    assert_eq!(rules_details.rules, 1);
     let large = format!(
         "standalone=true\n{}",
         format!("[[outbounds]]\ntag='{}'\n", "a".repeat(40000)).repeat(12)
@@ -882,7 +675,7 @@ async fn instance_summary_contains_endpoints_modes_tags_and_no_credentials() {
 }
 #[tokio::test]
 #[ignore = "requires freshly built core binaries"]
-async fn live_force_start_replaces_blocked_bound_sessions_and_keeps_running_cores() {
+async fn live_force_start_replaces_blocked_session_and_keeps_running_core() {
     let temp = Temp::new();
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy_address = reservation.local_addr().unwrap();
@@ -897,257 +690,94 @@ async fn live_force_start_replaces_blocked_bound_sessions_and_keeps_running_core
     )
     .await
     .unwrap();
-    let route = temp.0.join("rule.r");
-    for (name, kind, text) in [
-        (
-            "rules",
-            CoreKind::Rule,
-            format!(
-                "socket={:?}\ndefault_action='direct'\n",
-                route.to_string_lossy()
-            ),
-        ),
-        (
-            "proxy",
-            CoreKind::Proxy,
-            format!(
-                "rule_socket={:?}\nmixed_listen='{proxy_address}'\n",
-                route.to_string_lossy()
-            ),
-        ),
-    ] {
-        let config = temp.0.join(format!("{name}.toml"));
-        fs::write(&config, text).unwrap();
-        manager
-            .insert_test_instance(SupervisedInstance {
-                name: name.into(),
-                kind,
-                config,
-            })
-            .await
-            .unwrap();
-        fs::write(
-            home.join("processes").join(format!("{name}.json")),
-            b"invalid old session",
-        )
-        .unwrap();
-        #[cfg(windows)]
-        fs::write(manager.socket(name), b"").unwrap();
-        #[cfg(unix)]
-        drop(std::os::unix::net::UnixListener::bind(manager.socket(name)).unwrap());
-    }
+    let config = temp.0.join("core.toml");
+    fs::write(
+        &config,
+        format!("mixed_listen='{proxy_address}'\n[routing]\ndefault_action='direct'\n"),
+    )
+    .unwrap();
     manager
-        .bind_start("proxy", vec!["rules".into()])
+        .insert_test_instance(SupervisedInstance {
+            name: "core".into(),
+            kind: CoreKind::Core,
+            config,
+        })
         .await
         .unwrap();
+    fs::write(
+        home.join("processes").join("core.json"),
+        b"invalid old session",
+    )
+    .unwrap();
+    #[cfg(windows)]
+    fs::write(manager.socket("core"), b"").unwrap();
+    #[cfg(unix)]
+    drop(std::os::unix::net::UnixListener::bind(manager.socket("core")).unwrap());
     manager.recover_processes().await.unwrap();
     assert!(manager
-        .execute(SupervisorCommand::Start("proxy".into()))
+        .execute(SupervisorCommand::Start("core".into()))
         .await
         .is_err());
     drop(reservation);
     let result = manager
-        .execute(SupervisorCommand::ForceStart("proxy".into()))
+        .execute(SupervisorCommand::ForceStart("core".into()))
         .await;
-    let first: Vec<_> = ["rules", "proxy"]
-        .map(|name| manager.running.get(name).and_then(|run| run.child.id()))
-        .into();
+    let first = manager.running.get("core").and_then(|run| run.child.id());
     let repeat = if result.is_ok() {
         manager
-            .execute(SupervisorCommand::ForceStart("proxy".into()))
+            .execute(SupervisorCommand::ForceStart("core".into()))
             .await
     } else {
         Ok(SupervisorResult::Done("not retried".into()))
     };
-    let second: Vec<_> = ["rules", "proxy"]
-        .map(|name| manager.running.get(name).and_then(|run| run.child.id()))
-        .into();
-    let records: Vec<_> = ["rules", "proxy"]
-        .map(|name| fs::read(home.join("processes").join(format!("{name}.json"))).ok())
-        .into();
+    let second = manager.running.get("core").and_then(|run| run.child.id());
+    let record_bytes = fs::read(home.join("processes").join("core.json")).ok();
     let cleared = manager.blocked.is_empty();
     let cleanup = manager.stop_all().await;
     result.unwrap();
     repeat.unwrap();
     cleanup.unwrap();
     assert!(cleared);
-    assert!(first.iter().all(Option::is_some));
+    assert!(first.is_some());
     assert_eq!(
         first, second,
-        "force start must reuse already managed running dependencies"
+        "force start must reuse already managed running core"
     );
-    for bytes in records {
-        let record: serde_json::Value = serde_json::from_slice(&bytes.unwrap()).unwrap();
-        assert_eq!(record["version"], 1);
-        assert!(record["identity"]["boot_id"]
-            .as_str()
-            .is_some_and(|boot| !boot.is_empty()));
-    }
+    let record: serde_json::Value = serde_json::from_slice(&record_bytes.unwrap()).unwrap();
+    assert_eq!(record["version"], 1);
+    assert!(record["identity"]["boot_id"]
+        .as_str()
+        .is_some_and(|boot| !boot.is_empty()));
 }
 
-#[tokio::test]
-#[ignore = "requires freshly built core binaries"]
-async fn live_bound_start_reuses_running_dependencies_and_rolls_back_new_ones() {
-    let temp = Temp::new();
-    let bin = test_binaries();
-    let route = temp.0.join("rule.r");
-    let rules = temp.0.join("rule.toml");
-    fs::write(
-        &rules,
-        format!(
-            "socket={:?}\ndefault_action='direct'\n",
-            route.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let proxy = temp.0.join("proxy.toml");
-    fs::write(
-        &proxy,
-        format!(
-            "rule_socket={:?}\nsocks5_listen='{}'\n",
-            route.to_string_lossy(),
-            occupied.local_addr().unwrap()
-        ),
-    )
-    .unwrap();
-    let mut manager = Manager::load(temp.0.clone(), bin).await.unwrap();
-    manager
-        .insert_test_instance(SupervisedInstance {
-            name: "rules".into(),
-            kind: CoreKind::Rule,
-            config: rules,
-        })
-        .await
-        .unwrap();
-    manager
-        .insert_test_instance(SupervisedInstance {
-            name: "proxy".into(),
-            kind: CoreKind::Proxy,
-            config: proxy,
-        })
-        .await
-        .unwrap();
-    manager
-        .bind_start("proxy", vec!["rules".into()])
-        .await
-        .unwrap();
-    assert!(manager.start("proxy").await.is_err());
-    assert!(
-        manager.running.is_empty(),
-        "Newly started dependency must be rolled back"
-    );
-    manager.start_one("rules").await.unwrap();
-    let pid = manager.running["rules"].child.id();
-    assert!(manager.start("proxy").await.is_err());
-    assert_eq!(
-        manager.running["rules"].child.id(),
-        pid,
-        "Existing dependency must be kept"
-    );
-    drop(occupied);
-    manager.start("proxy").await.unwrap();
-    let proxy_pid = manager.running["proxy"].child.id();
-    let rows = manager.list().await.unwrap();
-    assert!(
-        rows.iter().all(|row| !row.changed),
-        "Canonical path spelling must not create a pending reload"
-    );
-    manager.start("proxy").await.unwrap();
-    assert_eq!(manager.running["rules"].child.id(), pid);
-    assert_eq!(manager.running["proxy"].child.id(), proxy_pid);
-    manager.stop("proxy").await.unwrap();
-    assert!(manager.running.contains_key("rules"));
-    let proxy_two = temp.0.join("proxy-two.toml");
-    let blocked = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    fs::write(
-        &proxy_two,
-        format!(
-            "rule_socket={:?}\nsocks5_listen='{}'\n",
-            route.to_string_lossy(),
-            blocked.local_addr().unwrap()
-        ),
-    )
-    .unwrap();
-    manager
-        .insert_test_instance(SupervisedInstance {
-            name: "proxy-two".into(),
-            kind: CoreKind::Proxy,
-            config: proxy_two,
-        })
-        .await
-        .unwrap();
-    manager
-        .bind_start("rules", vec!["proxy".into(), "proxy-two".into()])
-        .await
-        .unwrap();
-    assert!(manager.start("rules").await.is_err());
-    assert_eq!(
-        manager.running.len(),
-        1,
-        "A failed second proxy rolls back the first newly started proxy"
-    );
-    assert_eq!(manager.running["rules"].child.id(), pid);
-    drop(blocked);
-    manager.start("rules").await.unwrap();
-    assert_eq!(manager.running["rules"].child.id(), pid);
-    assert_eq!(manager.running.len(), 3);
-    let pids: Vec<_> = ["rules", "proxy", "proxy-two"]
-        .iter()
-        .map(|name| manager.running[*name].child.id())
-        .collect();
-    manager.start("rules").await.unwrap();
-    assert_eq!(
-        pids,
-        ["rules", "proxy", "proxy-two"]
-            .iter()
-            .map(|name| manager.running[*name].child.id())
-            .collect::<Vec<_>>()
-    );
-    manager.stop_all().await.unwrap();
-    #[cfg(windows)]
-    for name in ["rules", "proxy", "proxy-two"] {
-        fs::write(manager.socket(name), b"").unwrap();
-    }
-    manager.start("rules").await.unwrap();
-    assert_eq!(manager.running.len(), 3);
-    manager.stop_all().await.unwrap();
-}
 #[test]
 fn defaults_create_parents_are_private_and_preserve_existing_files() {
     let temp = Temp::new();
-    for kind in [CoreKind::Proxy, CoreKind::Rule] {
-        let path = temp.0.join(kind.binary()).join("config.toml");
-        assert!(ensure_config(kind, &path).unwrap());
-        let document: toml::Value = toml::from_str(&read_config(&path).unwrap()).unwrap();
-        assert!(document
-            .get(if kind == CoreKind::Proxy {
-                "rule_socket"
-            } else {
-                "socket"
-            })
-            .is_some());
-        #[cfg(unix)]
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        fs::write(&path, "# user configuration").unwrap();
-        assert!(!ensure_config(kind, &path).unwrap());
-        assert_eq!(read_config(&path).unwrap(), "# user configuration");
-    }
+    let path = temp.0.join(CoreKind::Core.binary()).join("config.toml");
+    assert!(ensure_config(CoreKind::Core, &path).unwrap());
+    let document: toml::Value = toml::from_str(&read_config(&path).unwrap()).unwrap();
+    assert!(document.get("routing").is_some());
+    assert!(document.get("outbounds").is_some());
+    #[cfg(unix)]
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    fs::write(&path, "# user configuration").unwrap();
+    assert!(!ensure_config(CoreKind::Core, &path).unwrap());
+    assert_eq!(read_config(&path).unwrap(), "# user configuration");
 }
 #[test]
 fn default_creation_errors_can_be_fixed_and_retried_without_overwrite() {
     let temp = Temp::new();
     let directory = temp.0.join("blocked");
     fs::write(&directory, "existing file").unwrap();
-    let path = directory.join("rule.toml");
-    assert!(ensure_config(CoreKind::Rule, &path).is_err());
+    let path = directory.join("core.toml");
+    assert!(ensure_config(CoreKind::Core, &path).is_err());
     assert_eq!(fs::read_to_string(&directory).unwrap(), "existing file");
     fs::remove_file(&directory).unwrap();
-    assert!(ensure_config(CoreKind::Rule, &path).unwrap());
-    assert!(!ensure_config(CoreKind::Rule, &path).unwrap());
+    assert!(ensure_config(CoreKind::Core, &path).unwrap());
+    assert!(!ensure_config(CoreKind::Core, &path).unwrap());
 }
 
 #[test]
@@ -1171,10 +801,9 @@ fn atomic_save_and_private_permissions() {
 }
 #[tokio::test]
 #[ignore = "run after cargo build --workspace"]
-async fn live_bound_configs_streaming_and_runtime_log_level() {
+async fn live_core_config_streaming_and_runtime_log_level() {
     use astra_management::config::ManagerConfig;
     use astra_management::v2::{LogChunk, LogCursor, Query, Request, RequestBody, ResponseBody};
-    use tokio::io::AsyncWriteExt;
     let temp = Temp::new();
     let home = temp.0.join("state");
     let bin = test_binaries();
@@ -1187,37 +816,27 @@ async fn live_bound_configs_streaming_and_runtime_log_level() {
     .unwrap();
     let task = service.start_native().await.unwrap();
     let supervisor = service.supervisor().unwrap().clone();
-    for (name, kind) in [("rules", CoreKind::Rule), ("proxy", CoreKind::Proxy)] {
-        supervisor
-            .execute(SupervisorCommand::Create {
-                name: name.into(),
-                kind,
-            })
-            .await
-            .unwrap();
-    }
+    supervisor
+        .execute(SupervisorCommand::Create {
+            name: "core".into(),
+            kind: CoreKind::Core,
+        })
+        .await
+        .unwrap();
     let canonical_home = fs::canonicalize(&home).unwrap();
     let rows = supervisor.list().await.unwrap();
     assert_eq!(
         rows[0].instance.config,
-        canonical_home.join("config/configs/rules.toml")
+        canonical_home.join("config/configs/core.toml")
     );
-    assert_eq!(
-        rows[1].instance.config,
-        canonical_home.join("config/configs/proxy.toml")
-    );
-    let rule_config: toml::Value =
+    let core_config: toml::Value =
         toml::from_str(&fs::read_to_string(&rows[0].instance.config).unwrap()).unwrap();
-    let proxy_config: toml::Value =
-        toml::from_str(&fs::read_to_string(&rows[1].instance.config).unwrap()).unwrap();
-    assert_eq!(
-        rule_config["socket"].as_str(),
-        proxy_config["rule_socket"].as_str()
-    );
+    assert!(core_config.get("routing").is_some());
+    assert!(core_config.get("rule_socket").is_none());
     assert!(supervisor
         .execute(SupervisorCommand::Create {
-            name: "rules".into(),
-            kind: CoreKind::Rule,
+            name: "core".into(),
+            kind: CoreKind::Core,
         })
         .await
         .is_err());
@@ -1225,7 +844,7 @@ async fn live_bound_configs_streaming_and_runtime_log_level() {
         .handle(Request::new(
             "log-initial",
             RequestBody::Query(Query::LogChunk {
-                instance: "rules".into(),
+                instance: "core".into(),
                 cursor: None,
                 session: None,
             }),
@@ -1236,7 +855,7 @@ async fn live_bound_configs_streaming_and_runtime_log_level() {
         Ok(ResponseBody::LogChunk(LogChunk::Waiting))
     ));
     supervisor
-        .execute(SupervisorCommand::Start("rules".into()))
+        .execute(SupervisorCommand::Start("core".into()))
         .await
         .unwrap();
     async fn until(
@@ -1251,7 +870,7 @@ async fn live_bound_configs_streaming_and_runtime_log_level() {
                     .handle(Request::new(
                         "log-poll",
                         RequestBody::Query(Query::LogChunk {
-                            instance: "rules".into(),
+                            instance: "core".into(),
                             cursor: cursor.clone(),
                             session: None,
                         }),
@@ -1277,92 +896,62 @@ async fn live_bound_configs_streaming_and_runtime_log_level() {
         .unwrap()
     }
     let mut cursor = None;
-    until(&service, &mut cursor, "Rule Core ready").await;
+    until(&service, &mut cursor, "configuration committed").await;
     let pid = supervisor.list().await.unwrap()[0].pid;
     supervisor
         .execute(SupervisorCommand::SetLogLevel {
-            name: "rules".into(),
+            name: "core".into(),
             level: LogLevel::Route,
         })
         .await
         .unwrap();
-    assert_eq!(
-        supervisor.log_level("rules").await.unwrap(),
-        LogLevel::Route
-    );
+    assert_eq!(supervisor.log_level("core").await.unwrap(), LogLevel::Route);
     assert_eq!(pid, supervisor.list().await.unwrap()[0].pid);
     supervisor
         .execute(SupervisorCommand::SetLogLevel {
-            name: "rules".into(),
+            name: "core".into(),
             level: LogLevel::Debug,
         })
         .await
         .unwrap();
     assert_eq!(pid, supervisor.list().await.unwrap()[0].pid);
-    let route = PathBuf::from(rule_config["socket"].as_str().unwrap());
-    let mut bad = astra_platform::platform::LocalStream::connect(&route)
-        .await
-        .unwrap();
-    bad.write_all(&[0, 0, 0, 0]).await.unwrap();
-    drop(bad);
-    let text = until(&service, &mut cursor, "IPC peer disconnected").await;
-    assert!(text.contains("DEBUG"));
-    assert!(!text.contains('\x1b'));
+    let _ = until(&service, &mut cursor, "listening").await;
     supervisor
         .execute(SupervisorCommand::SetLogLevel {
-            name: "rules".into(),
+            name: "core".into(),
             level: LogLevel::Error,
         })
         .await
         .unwrap();
-    let previous = fs::metadata(home.join("rules.log")).unwrap().len();
-    let mut bad = astra_platform::platform::LocalStream::connect(&route)
-        .await
-        .unwrap();
-    bad.write_all(&[0, 0, 0, 0]).await.unwrap();
-    drop(bad);
+    let previous = fs::metadata(home.join("core.log")).unwrap().len();
     sleep(Duration::from_millis(250)).await;
-    assert_eq!(
-        fs::metadata(home.join("rules.log")).unwrap().len(),
-        previous
-    );
+    assert_eq!(fs::metadata(home.join("core.log")).unwrap().len(), previous);
     supervisor.shutdown().await.unwrap();
     task.await.unwrap().unwrap();
     let manager = Manager::load(home.clone(), PathBuf::new()).await.unwrap();
-    assert_eq!(manager.level("rules"), LogLevel::Error);
+    assert_eq!(manager.level("core"), LogLevel::Error);
     assert_eq!(
-        manager.instance("rules").unwrap().config,
-        canonical_home.join("config/configs/rules.toml")
+        manager.instance("core").unwrap().config,
+        canonical_home.join("config/configs/core.toml")
     );
 }
 /// Requires freshly built core binaries; exercises the actual management IPC.
 #[tokio::test]
 #[ignore = "run after cargo build --workspace"]
-async fn live_cores_and_config_lifecycle() {
+async fn live_core_and_config_lifecycle() {
     use astra_management::config::ManagerConfig;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let temp = Temp::new();
     let home = temp.0.join("state");
     let bin = test_binaries();
-    let route_socket = temp.0.join("rule.sock");
-    let rule_path = temp.0.join("rule.toml");
-    let proxy_path = temp.0.join("proxy.toml");
-    let rule_text = format!(
-        "socket = {:?}\ndefault_action = \"direct\"\n",
-        route_socket.to_str().unwrap()
-    );
-    fs::write(&rule_path, &rule_text).unwrap();
+    let core_path = temp.0.join("core.toml");
     let reserve = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy_addr = reserve.local_addr().unwrap();
     drop(reserve);
-    fs::write(
-        &proxy_path,
-        format!(
-            "rule_socket = {:?}\nsocks5_listen = \"{proxy_addr}\"\ndecision_cache_ttl_secs = 0\n",
-            route_socket.to_str().unwrap()
-        ),
-    )
-    .unwrap();
+    let core_text = format!(
+        "socks5_listen = \"{proxy_addr}\"\ndecision_cache_ttl_secs = 0\n[routing]\ndefault_action = \"direct\"\n"
+    );
+    fs::write(&core_path, &core_text).unwrap();
     let service = crate::agent::AgentService::new(ManagerConfig {
         state_dir: home.clone(),
         config_dir: home.join("config"),
@@ -1372,32 +961,27 @@ async fn live_cores_and_config_lifecycle() {
     .unwrap();
     let task = service.start_native().await.unwrap();
     let supervisor = service.supervisor().unwrap().clone();
-    for (name, kind, config) in [
-        ("rules", CoreKind::Rule, rule_path.clone()),
-        ("proxy", CoreKind::Proxy, proxy_path.clone()),
-    ] {
-        supervisor
-            .execute(SupervisorCommand::Add(SupervisedInstance {
-                name: name.into(),
-                kind,
-                config,
-            }))
-            .await
-            .unwrap();
-        supervisor
-            .execute(SupervisorCommand::Start(name.into()))
-            .await
-            .unwrap();
-    }
+    supervisor
+        .execute(SupervisorCommand::Add(SupervisedInstance {
+            name: "core".into(),
+            kind: CoreKind::Core,
+            config: core_path.clone(),
+        }))
+        .await
+        .unwrap();
+    supervisor
+        .execute(SupervisorCommand::Start("core".into()))
+        .await
+        .unwrap();
     let rows = supervisor.list().await.unwrap();
     assert!(rows.iter().all(|r| r.state == "Running" && r.pid.is_some()));
-    let proxy_pid = rows
+    let core_pid = rows
         .iter()
-        .find(|row| row.instance.name == "proxy")
+        .find(|row| row.instance.name == "core")
         .unwrap()
         .pid;
     supervisor
-        .execute(SupervisorCommand::Start("proxy".into()))
+        .execute(SupervisorCommand::Start("core".into()))
         .await
         .unwrap();
     assert_eq!(
@@ -1406,40 +990,40 @@ async fn live_cores_and_config_lifecycle() {
             .await
             .unwrap()
             .iter()
-            .find(|row| row.instance.name == "proxy")
+            .find(|row| row.instance.name == "core")
             .unwrap()
             .pid,
-        proxy_pid
+        core_pid
     );
     assert!(supervisor
-        .execute(SupervisorCommand::Remove("rules".into()))
+        .execute(SupervisorCommand::Remove("core".into()))
         .await
         .is_err());
     assert!(supervisor
-        .save("rules".into(), rule_text.clone(), "invalid = [".into())
+        .save("core".into(), core_text.clone(), "invalid = [".into())
         .await
         .is_err());
-    assert_eq!(fs::read_to_string(&rule_path).unwrap(), rule_text);
-    let modified = format!("{rule_text}# edited\n");
+    assert_eq!(fs::read_to_string(&core_path).unwrap(), core_text);
+    let modified = format!("{core_text}# edited\n");
     supervisor
-        .save("rules".into(), rule_text.clone(), modified.clone())
+        .save("core".into(), core_text.clone(), modified.clone())
         .await
         .unwrap();
     assert_eq!(
-        fs::read_to_string(home.join("backups/rules.toml.bak")).unwrap(),
-        rule_text
+        fs::read_to_string(home.join("backups/core.toml.bak")).unwrap(),
+        core_text
     );
     assert!(!supervisor.list().await.unwrap()[0].changed);
     assert!(supervisor
-        .save("rules".into(), rule_text, modified)
+        .save("core".into(), core_text, modified)
         .await
         .is_err());
     supervisor
-        .execute(SupervisorCommand::Restart("rules".into()))
+        .execute(SupervisorCommand::Restart("core".into()))
         .await
         .unwrap();
     assert!(!supervisor.list().await.unwrap()[0].changed);
-    // Real SOCKS5 CONNECT + echo after independently restarting Rule Core.
+    // Real SOCKS5 CONNECT + echo after restarting Astra Core.
     let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let echo_port = echo.local_addr().unwrap().port();
     let echo_task = tokio::spawn(async move {
@@ -1470,8 +1054,8 @@ async fn live_cores_and_config_lifecycle() {
     supervisor
         .execute(SupervisorCommand::Add(SupervisedInstance {
             name: "conflict".into(),
-            kind: CoreKind::Proxy,
-            config: proxy_path,
+            kind: CoreKind::Core,
+            config: core_path,
         }))
         .await
         .unwrap();
@@ -1486,10 +1070,9 @@ async fn live_cores_and_config_lifecycle() {
     );
     supervisor.shutdown().await.unwrap();
     task.await.unwrap().unwrap();
-    assert!(!route_socket.exists());
-    assert!(!home.join("proxy.sock").exists());
+    assert!(!home.join("core.sock").exists());
     let manager = Manager::load(home, PathBuf::new()).await.unwrap();
-    assert_eq!(manager.registry.instances.len(), 3);
+    assert_eq!(manager.registry.instances.len(), 2);
     assert!(manager.running.is_empty());
 }
 
@@ -1545,4 +1128,94 @@ async fn tui_log_source_streams_private_file() {
     assert!(removed.result.is_err());
     supervisor.shutdown().await.unwrap();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn explain_route_queries_running_core_control_socket_directly() {
+    let temp = Temp::new();
+    let config = temp.0.join("core.toml");
+    fs::write(&config, "[routing]\ndefault_action='direct'\n").unwrap();
+    let mut manager = Manager::load(temp.0.clone(), PathBuf::from("unused"))
+        .await
+        .unwrap();
+    manager
+        .insert_test_instance(SupervisedInstance {
+            name: "core".into(),
+            kind: CoreKind::Core,
+            config: config.clone(),
+        })
+        .await
+        .unwrap();
+    let socket = manager.socket("core");
+    let control = control::Control::bind(Some(socket.clone())).unwrap();
+    let explain_config = config.clone();
+    let task = tokio::spawn(async move {
+        control
+            .run_with_runtime(
+                |_| async { Ok(()) },
+                || async { Err("no config".into()) },
+                move |req| {
+                    let config = explain_config.clone();
+                    async move {
+                        Ok(astra_model::control::RouteExplanation {
+                            api_version: astra_ipc::API_VERSION,
+                            pid: std::process::id(),
+                            revision: 7,
+                            config,
+                            request: req,
+                            action: astra_model::RouteAction::Proxy("edge".into()),
+                            path: "rule#0 domain_suffix example.com".into(),
+                            default_action: "direct".into(),
+                            condition: Some(("domain_suffix".into(), "example.com".into())),
+                        })
+                    }
+                },
+                || async { Ok(()) },
+                |_| async { Err("no runtime".into()) },
+            )
+            .await
+            .unwrap();
+    });
+    let identity = control::identity(&socket).await.unwrap();
+    manager
+        .start_with_options(
+            "core",
+            Some(ManagedChild::Reattached(recovery::Reattached {
+                identity,
+                endpoint: socket.clone(),
+            })),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let request = astra_model::RouteRequest {
+        target: astra_model::Target {
+            host: "app.example.com".into(),
+            port: 443,
+        },
+        network: astra_model::Network::Tcp,
+        inbound: astra_model::Inbound::Socks5,
+        destination_ip: None,
+        process: None,
+    };
+    let SupervisorResult::RouteExplanation(explanation) = manager
+        .execute(SupervisorCommand::ExplainRoute {
+            name: "core".into(),
+            request,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected RouteExplanation");
+    };
+    assert_eq!(explanation.pid, std::process::id());
+    assert_eq!(
+        explanation.action,
+        astra_model::RouteAction::Proxy("edge".into())
+    );
+    assert_eq!(explanation.path, "rule#0 domain_suffix example.com");
+    manager.running.remove("core");
+    control::request(&socket, Command::Stop).await.unwrap();
+    task.await.unwrap();
 }

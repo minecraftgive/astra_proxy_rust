@@ -230,7 +230,7 @@ fn connection_search_cycles_filtered_results_by_identity_and_wraps() {
     ui.rows.push(Row {
         instance: Instance {
             name: "proxy".into(),
-            kind: Kind::Proxy,
+            kind: Kind::Core,
             config: "proxy.toml".into(),
         },
         pid: Some(42),

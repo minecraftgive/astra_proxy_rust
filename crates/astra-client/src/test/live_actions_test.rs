@@ -5,11 +5,11 @@ use crate::{
 };
 use astra_model::runtime::{Connection, Group, Member};
 fn client() -> Client {
-    let mut client = Client::new(Kind::Proxy);
+    let mut client = Client::new(Kind::Core);
     client.rows = vec![Row {
         instance: Instance {
             name: "proxy".into(),
-            kind: Kind::Proxy,
+            kind: Kind::Core,
             config: "proxy.toml".into(),
         },
         pid: Some(42),
@@ -151,7 +151,7 @@ fn paused_connection_keeps_identity_and_revalidates_against_current_live_sample(
     ));
 }
 #[test]
-fn server_actions_never_fall_back_to_an_active_proxy() {
+fn server_actions_never_fall_back_to_an_active_core() {
     let mut client = client();
     assert!(matches!(
         client.server_action(crate::intents::ServerAction::Toggle),
@@ -174,6 +174,6 @@ fn server_actions_never_fall_back_to_an_active_proxy() {
     );
     assert!(client.operations().iter().all(|operation| !matches!(
         operation,
-        Operation::Bind | Operation::Diagnostics | Operation::NetTools | Operation::ForceStart
+        Operation::Explain | Operation::Diagnostics | Operation::NetTools | Operation::ForceStart
     )));
 }

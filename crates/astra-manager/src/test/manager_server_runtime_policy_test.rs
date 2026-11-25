@@ -119,7 +119,7 @@ async fn ordinary_dns_telemetry_survives_runtime_query_and_live_subscription() {
             Route {
                 instance: SupervisedInstance {
                     name: "proxy".into(),
-                    kind: CoreKind::Proxy,
+                    kind: CoreKind::Core,
                     config: home.path().join("proxy.toml"),
                 },
                 pid: Some(std::process::id()),

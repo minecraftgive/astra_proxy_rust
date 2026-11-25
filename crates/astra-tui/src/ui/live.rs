@@ -165,7 +165,6 @@ impl Ui {
             && self.prompt.is_none()
             && self.recovery.is_none()
             && self.menu.is_none()
-            && self.overlays.binding_picker.is_none()
             && self.client.overlays.diagnostics.is_none()
             && self.client.overlays.explanation.is_none()
             && self.help_scroll.is_none()
@@ -612,7 +611,7 @@ impl Ui {
                 KeyCode::Char(' ') => return Some(self.toggle_live_pause()),
                 KeyCode::Char('X') => {
                     if count > 0 {
-                        let row = self.active_proxy()?;
+                        let row = self.active_core()?;
                         let (name, pid) = (row.instance.name.clone(), row.pid);
                         self.prompt(Prompt::CloseAll { name, pid });
                     }
@@ -694,7 +693,7 @@ impl Ui {
     }
 
     fn runtime_control_actions(&self) -> Vec<(&'static str, Target)> {
-        let Some(row) = self.active_proxy() else {
+        let Some(row) = self.active_core() else {
             return Vec::new();
         };
         vec![
@@ -711,7 +710,7 @@ impl Ui {
     }
 
     pub(super) fn runtime_controls_height(&self, width: u16) -> u16 {
-        if self.active_proxy().is_none() {
+        if self.active_core().is_none() {
             return 0;
         }
         let inner_width = width.saturating_sub(2) as usize;
@@ -733,7 +732,7 @@ impl Ui {
 
     /// Mode switches stay left; profile actions occupy the right edge of Controls.
     pub(super) fn render_runtime_modes(&self, f: &mut Frame<'_>, area: Rect) {
-        if self.active_proxy().is_none() || area.width < 4 || area.height < 3 {
+        if self.active_core().is_none() || area.width < 4 || area.height < 3 {
             return;
         }
         let block = self.focused_card("CONTROLS", focus::Region::Controls);
@@ -788,7 +787,7 @@ impl Ui {
     }
 
     fn render_not_live(&self, f: &mut Frame<'_>, area: Rect, title: &str) {
-        let text = match self.active_proxy() {
+        let text = match self.active_core() {
             None => t("No profile yet · 7 then n to create one").to_owned(),
             Some(row) if row.pid.is_none() => {
                 tr!("{} is not connected · c connect", row.instance.name)

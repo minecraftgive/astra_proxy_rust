@@ -8,7 +8,7 @@ fn arguments_keep_custom_storage_language_instance_and_literal_paths() {
         bin: "C:/core;bin".into(),
         language: Language::Traditional,
     };
-    let launch = Launch::detached(View::Connections, Some("edge".into()), Kind::Proxy);
+    let launch = Launch::detached(View::Connections, Some("edge".into()), Kind::Core);
     let args = context.arguments(&launch);
     assert!(args.windows(2).any(|a| a
         == [
@@ -19,13 +19,13 @@ fn arguments_keep_custom_storage_language_instance_and_literal_paths() {
         ["--lang", "zh-TW"],
         ["--view", "connections"],
         ["--instance", "edge"],
-        ["--core", "proxy"],
+        ["--core", "core"],
     ] {
         assert!(args.windows(2).any(|a| a == pair.map(OsString::from)));
     }
     assert_ne!(
         launch.window_id,
-        Launch::detached(View::Connections, None, Kind::Proxy).window_id
+        Launch::detached(View::Connections, None, Kind::Core).window_id
     );
     assert!(View::parse("bad").is_err());
     assert_eq!(View::parse("tools").unwrap(), View::Rules);
@@ -55,10 +55,10 @@ fn window_sessions_cannot_escape_state_directory_or_overwrite_primary() {
         .session_path(&home)
         .is_err());
     }
-    let first = Launch::detached(View::Logs, None, Kind::Proxy)
+    let first = Launch::detached(View::Logs, None, Kind::Core)
         .session_path(&home)
         .unwrap();
-    let second = Launch::detached(View::Logs, None, Kind::Proxy)
+    let second = Launch::detached(View::Logs, None, Kind::Core)
         .session_path(&home)
         .unwrap();
     assert_ne!(first, second);

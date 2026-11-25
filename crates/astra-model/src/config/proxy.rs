@@ -134,10 +134,6 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub auto_start: bool,
     #[serde(default)]
-    pub rule_socket: String,
-    #[serde(default)]
-    pub rule_file: Option<String>,
-    #[serde(default)]
     pub standalone: bool,
     pub standalone_outbound: Option<String>,
     #[serde(default = "default_shutdown_timeout")]
@@ -162,10 +158,6 @@ pub struct ProxyConfig {
     pub dns: Option<super::dns::Config>,
     pub tproxy: Option<Transparent>,
     pub redirect: Option<Transparent>,
-    #[serde(default = "default_workers")]
-    pub ipc_connections: usize,
-    #[serde(default = "default_timeout")]
-    pub decision_timeout_ms: u64,
     #[serde(default = "default_connect_timeout")]
     pub connect_timeout_secs: u64,
     /// TCP/proxy handshake budget for node diagnostics and exit probes.
@@ -181,6 +173,8 @@ pub struct ProxyConfig {
     pub udp_idle_timeout_secs: u64,
     #[serde(default = "default_cache_ttl")]
     pub decision_cache_ttl_secs: u64,
+    #[serde(default)]
+    pub routing: Option<super::routing::RoutingConfig>,
     #[serde(default)]
     pub outbounds: Vec<OutboundConfig>,
     #[serde(default)]
@@ -201,12 +195,6 @@ fn default_shutdown_timeout() -> u64 {
     // Client sessions are mostly long-lived keep-alive tunnels that would hold
     // the full window; a short grace period keeps quitting responsive.
     2
-}
-fn default_workers() -> usize {
-    8
-}
-fn default_timeout() -> u64 {
-    500
 }
 fn default_connect_timeout() -> u64 {
     8
@@ -338,19 +326,8 @@ impl ProxyConfig {
         }
         self.validate_modes_structure()?;
         self.standalone_tag()?;
-        if self
-            .rule_file
-            .as_deref()
-            .is_some_and(|file| file.trim().is_empty())
-        {
-            bail!("rule_file cannot be empty");
-        }
-        if !self.standalone
-            && !self.self_routed_inbounds()
-            && self.rule_socket.is_empty()
-            && self.rule_file.is_none()
-        {
-            bail!("rule_socket or rule_file is required unless standalone = true");
+        if !self.standalone && !self.self_routed_inbounds() && self.routing.is_none() {
+            bail!("routing table ([routing]) is required unless standalone = true");
         }
         if self.http_listen.is_none()
             && self.mixed_listen.is_none()
@@ -366,14 +343,10 @@ impl ProxyConfig {
         {
             bail!("at least one inbound listener must be configured");
         }
-        if self.ipc_connections == 0
-            || self.ipc_connections > 128
-            || self.max_connections == 0
-            || self.max_connections > u32::MAX as usize
-        {
+        if self.max_connections == 0 || self.max_connections > u32::MAX as usize {
             bail!("invalid connection limits");
         }
-        if self.decision_timeout_ms == 0 || self.connect_timeout_secs == 0 {
+        if self.connect_timeout_secs == 0 {
             bail!("timeouts must be positive");
         }
         anyhow::ensure!(
@@ -422,6 +395,10 @@ impl ProxyConfig {
         crate::chain::validate(&self.proxy_groups, &map)?;
         if !self.proxy_groups.is_empty() && map.keys().any(|tag| crate::groups::builtin(tag)) {
             bail!("outbound tags DIRECT and REJECT are reserved when using proxy groups");
+        }
+        if let Some(routing) = &self.routing {
+            routing.validate_structure()?;
+            routing.validate_actions(&self.outbounds, &self.proxy_groups)?;
         }
         anyhow::ensure!(
             self.process_bindings.len() <= 256,
@@ -510,5 +487,84 @@ impl ProxyConfig {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_proxy_json() -> serde_json::Value {
+        serde_json::json!({
+            "socks5_listen": "127.0.0.1:1080",
+            "outbounds": [{
+                "tag": "edge",
+                "kind": "socks5",
+                "server": "127.0.0.1:7890"
+            }],
+            "proxy_groups": {
+                "PROXY": {
+                    "mode": "select",
+                    "include_all": true
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn missing_routing_is_rejected_unless_standalone_or_self_routed() {
+        let base = minimal_proxy_json();
+        let cfg: ProxyConfig = serde_json::from_value(base.clone()).unwrap();
+        let err = cfg.validate_structure().unwrap_err().to_string();
+        assert!(
+            err.contains("routing table ([routing]) is required"),
+            "{err}"
+        );
+
+        let mut standalone = base.clone();
+        standalone["standalone"] = true.into();
+        let cfg: ProxyConfig = serde_json::from_value(standalone).unwrap();
+        cfg.validate_structure().unwrap();
+
+        let self_routed: ProxyConfig = serde_json::from_value(serde_json::json!({
+            "dns": {
+                "enable": true,
+                "listen": ["127.0.0.1:1053"]
+            }
+        }))
+        .unwrap();
+        self_routed.validate_structure().unwrap();
+    }
+
+    #[test]
+    fn routing_actions_validate_outbound_and_group_targets() {
+        let mut ok = minimal_proxy_json();
+        ok["routing"] = serde_json::json!({
+            "default_action": "proxy:PROXY",
+            "rules": [
+                { "kind": "domain_exact", "value": "example.com", "action": "proxy:edge" },
+                { "kind": "domain_suffix", "value": "local.test", "action": "direct" },
+                { "kind": "port", "value": "25", "action": "block" }
+            ]
+        });
+        let cfg: ProxyConfig = serde_json::from_value(ok.clone()).unwrap();
+        cfg.validate_structure().unwrap();
+
+        let mut unknown_default = ok.clone();
+        unknown_default["routing"]["default_action"] = "proxy:missing".into();
+        let cfg: ProxyConfig = serde_json::from_value(unknown_default).unwrap();
+        assert!(cfg.validate_structure().is_err());
+
+        let mut unknown_rule = ok.clone();
+        unknown_rule["routing"]["rules"][0]["action"] = "proxy:missing".into();
+        let cfg: ProxyConfig = serde_json::from_value(unknown_rule).unwrap();
+        assert!(cfg.validate_structure().is_err());
+
+        for builtin in ["proxy:DIRECT", "proxy:REJECT", "DIRECT", "REJECT"] {
+            let mut bad_builtin = ok.clone();
+            bad_builtin["routing"]["rules"][0]["action"] = builtin.into();
+            let cfg: ProxyConfig = serde_json::from_value(bad_builtin).unwrap();
+            assert!(cfg.validate_structure().is_err(), "{builtin}");
+        }
     }
 }

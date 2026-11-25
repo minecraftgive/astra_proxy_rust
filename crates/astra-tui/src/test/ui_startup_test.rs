@@ -40,8 +40,8 @@ fn assert_start(action: Option<Action>, name: &str) {
 fn resumed_interface_does_not_start_stopped_auto_start_instances() {
     let mut ui = Ui::new(Session::default());
     ui.rows = vec![
-        row("proxy", Kind::Proxy, None),
-        row("rule", Kind::Rule, None),
+        row("core", Kind::Core, None),
+        row("server", Kind::Server, None),
     ];
     enable_all(&mut ui);
     let mut startup = Instances::resumed();
@@ -57,18 +57,16 @@ fn waits_for_initial_snapshot_and_only_starts_stopped_instances_once() {
     let mut startup = Instances::new(&Launch::default());
     assert!(next(&mut startup, &ui, false).is_none());
     ui.rows = vec![
-        row("running", Kind::Proxy, Some(12)),
-        row("proxy", Kind::Proxy, None),
-        row("rule", Kind::Rule, None),
+        row("running", Kind::Core, Some(12)),
+        row("core", Kind::Core, None),
         row("server", Kind::Server, None),
     ];
     enable_all(&mut ui);
-    assert_start(next(&mut startup, &ui, true), "proxy");
+    assert_start(next(&mut startup, &ui, true), "core");
     assert_start(next(&mut startup, &ui, true), "server");
-    assert_start(next(&mut startup, &ui, true), "rule");
     // An unchanged stopped state (including a failed start) is not retried.
     assert!(next(&mut startup, &ui, true).is_none());
-    ui.rows.push(row("created-later", Kind::Proxy, None));
+    ui.rows.push(row("created-later", Kind::Core, None));
     assert!(next(&mut startup, &ui, false).is_none());
     assert!(next(&mut startup, &ui, true).is_none());
 }
@@ -76,8 +74,8 @@ fn waits_for_initial_snapshot_and_only_starts_stopped_instances_once() {
 #[test]
 fn detached_windows_and_unselected_instances_never_queue_starts() {
     let mut ui = Ui::new(Session::default());
-    ui.rows.push(row("proxy", Kind::Proxy, None));
-    let launch = Launch::detached(crate::windows::View::Dashboard, None, Kind::Proxy);
+    ui.rows.push(row("core", Kind::Core, None));
+    let launch = Launch::detached(crate::windows::View::Dashboard, None, Kind::Core);
     enable_all(&mut ui);
     let mut detached = Instances::new(&launch);
     assert!(next(&mut detached, &ui, true).is_none());
@@ -87,15 +85,25 @@ fn detached_windows_and_unselected_instances_never_queue_starts() {
 }
 
 #[test]
-fn only_configs_with_auto_start_are_selected_including_an_independent_bound_rule() {
+fn only_configs_with_auto_start_and_healthy_states_are_selected() {
     let mut ui = Ui::new(Session::default());
     ui.rows = vec![
-        row("missing-details", Kind::Proxy, None),
-        row("default-off", Kind::Proxy, None),
-        row("unavailable", Kind::Proxy, None),
-        row("rule", Kind::Rule, None),
+        row("missing-details", Kind::Core, None),
+        row("default-off", Kind::Core, None),
+        row("unavailable", Kind::Core, None),
+        row("core", Kind::Core, None),
         row("server", Kind::Server, None),
     ];
+    for state in [
+        "Unreachable",
+        "Unresponsive",
+        "Exited: 1",
+        "Session recovery required",
+    ] {
+        let mut row = row(state, Kind::Core, None);
+        row.state = state.into();
+        ui.rows.push(row);
+    }
     ui.details
         .insert("default-off".into(), InstanceDetails::default());
     ui.details.insert(
@@ -106,11 +114,24 @@ fn only_configs_with_auto_start_are_selected_including_an_independent_bound_rule
             ..Default::default()
         },
     );
+    for state in [
+        "Unreachable",
+        "Unresponsive",
+        "Exited: 1",
+        "Session recovery required",
+    ] {
+        ui.details.insert(
+            state.into(),
+            InstanceDetails {
+                auto_start: true,
+                ..Default::default()
+            },
+        );
+    }
     ui.details.insert(
-        "rule".into(),
+        "core".into(),
         InstanceDetails {
             auto_start: true,
-            bindings: vec!["default-off".into()],
             ..Default::default()
         },
     );
@@ -122,14 +143,13 @@ fn only_configs_with_auto_start_are_selected_including_an_independent_bound_rule
         },
     );
     let mut startup = Instances::new(&Launch::default());
-    // Selecting only the rule must still dispatch it; the manager owns bindings.
-    assert_start(next(&mut startup, &ui, true), "rule");
+    assert_start(next(&mut startup, &ui, true), "core");
     assert_start(next(&mut startup, &ui, true), "server");
     assert!(next(&mut startup, &ui, true).is_none());
     ui.details.get_mut("default-off").unwrap().auto_start = true;
     assert!(next(&mut startup, &ui, true).is_none());
     let mut reopened = Instances::new(&Launch::default());
-    ui.details.get_mut("rule").unwrap().auto_start = false;
+    ui.details.get_mut("core").unwrap().auto_start = false;
     assert_start(next(&mut reopened, &ui, true), "default-off");
 }
 
@@ -137,9 +157,9 @@ fn only_configs_with_auto_start_are_selected_including_an_independent_bound_rule
 fn rechecks_running_and_removed_instances_before_dispatch() {
     let mut ui = Ui::new(Session::default());
     ui.rows = vec![
-        row("first", Kind::Proxy, None),
-        row("bound", Kind::Rule, None),
-        row("removed", Kind::Proxy, None),
+        row("first", Kind::Core, None),
+        row("already-up", Kind::Core, None),
+        row("removed", Kind::Core, None),
         row("last", Kind::Server, None),
     ];
     enable_all(&mut ui);
@@ -155,8 +175,8 @@ fn rechecks_running_and_removed_instances_before_dispatch() {
 fn disabling_cancels_pending_starts_and_reenabling_does_not_rearm() {
     let mut ui = Ui::new(Session::default());
     ui.rows = vec![
-        row("first", Kind::Proxy, None),
-        row("second", Kind::Rule, None),
+        row("first", Kind::Core, None),
+        row("second", Kind::Core, None),
     ];
     enable_all(&mut ui);
     let mut startup = Instances::new(&Launch::default());
@@ -171,8 +191,8 @@ fn disabling_cancels_pending_starts_and_reenabling_does_not_rearm() {
 fn a_recovery_prompt_pauses_pending_starts_until_dismissed() {
     let mut ui = Ui::new(Session::default());
     ui.rows = vec![
-        row("first", Kind::Proxy, None),
-        row("second", Kind::Rule, None),
+        row("first", Kind::Core, None),
+        row("second", Kind::Core, None),
     ];
     enable_all(&mut ui);
     let mut startup = Instances::new(&Launch::default());
@@ -187,93 +207,11 @@ fn a_recovery_prompt_pauses_pending_starts_until_dismissed() {
 }
 
 #[test]
-fn prioritizes_selected_rule_plans_and_does_not_retry_them_through_bound_proxies() {
-    let mut ui = Ui::new(Session::default());
-    ui.rows = vec![
-        row("rule", Kind::Rule, None),
-        row("proxy", Kind::Proxy, None),
-        row("opted-out-proxy", Kind::Proxy, None),
-    ];
-    ui.details.insert(
-        "rule".into(),
-        InstanceDetails {
-            bindings: vec!["proxy".into(), "opted-out-proxy".into()],
-            ..Default::default()
-        },
-    );
-    for state in [
-        "Unreachable",
-        "Unresponsive",
-        "Exited: 1",
-        "Session recovery required",
-    ] {
-        let mut row = row(state, Kind::Proxy, None);
-        row.state = state.into();
-        ui.rows.push(row);
-    }
-    enable_all(&mut ui);
-    ui.details.get_mut("opted-out-proxy").unwrap().auto_start = false;
-    let mut startup = Instances::new(&Launch::default());
-    // The rule's normal plan includes both proxies, including its opted-out
-    // dependency. Starting only "proxy" would omit the other bound proxy.
-    assert_start(next(&mut startup, &ui, true), "rule");
-    // A failed rule plan must not be retried by starting "proxy" independently.
-    assert!(next(&mut startup, &ui, true).is_none());
-}
-
-#[test]
-fn a_rule_disabled_before_dispatch_does_not_hide_a_selected_proxy() {
-    let mut ui = Ui::new(Session::default());
-    ui.rows = vec![
-        row("rule", Kind::Rule, None),
-        row("proxy", Kind::Proxy, None),
-    ];
-    enable_all(&mut ui);
-    ui.details.get_mut("rule").unwrap().bindings = vec!["proxy".into()];
-    let mut startup = Instances::new(&Launch::default());
-    assert!(startup.prepare(&ui, true));
-    ui.details.get_mut("rule").unwrap().auto_start = false;
-    assert_start(next(&mut startup, &ui, true), "proxy");
-    assert!(next(&mut startup, &ui, true).is_none());
-}
-
-#[test]
-fn a_rule_binding_removed_before_dispatch_keeps_the_selected_proxy() {
-    let mut ui = Ui::new(Session::default());
-    ui.rows = vec![
-        row("rule", Kind::Rule, None),
-        row("proxy", Kind::Proxy, None),
-    ];
-    enable_all(&mut ui);
-    ui.details.get_mut("rule").unwrap().bindings = vec!["proxy".into()];
-    let mut startup = Instances::new(&Launch::default());
-    assert!(startup.prepare(&ui, true));
-    ui.details.get_mut("rule").unwrap().bindings.clear();
-    assert_start(next(&mut startup, &ui, true), "proxy");
-    assert_start(next(&mut startup, &ui, true), "rule");
-}
-
-#[test]
-fn new_rule_bindings_are_prioritized_before_a_proxy_can_start_only_part_of_the_plan() {
-    let mut ui = Ui::new(Session::default());
-    ui.rows = vec![
-        row("proxy", Kind::Proxy, None),
-        row("rule", Kind::Rule, None),
-    ];
-    enable_all(&mut ui);
-    let mut startup = Instances::new(&Launch::default());
-    assert!(startup.prepare(&ui, true));
-    ui.details.get_mut("rule").unwrap().bindings = vec!["proxy".into(), "opted-out-proxy".into()];
-    assert_start(next(&mut startup, &ui, true), "rule");
-    assert!(next(&mut startup, &ui, true).is_none());
-}
-
-#[test]
 fn configuration_review_pauses_remaining_starts() {
     let mut ui = Ui::new(Session::default());
     ui.rows = vec![
-        row("first", Kind::Proxy, None),
-        row("second", Kind::Proxy, None),
+        row("first", Kind::Core, None),
+        row("second", Kind::Core, None),
     ];
     enable_all(&mut ui);
     let mut startup = Instances::new(&Launch::default());
@@ -292,8 +230,7 @@ fn snapshot(rows: Vec<Row>) -> astra_management::v2::ResponseBody {
                 id: row.instance.name.clone(),
                 name: row.instance.name,
                 kind: match row.instance.kind {
-                    Kind::Proxy => v::InstanceKind::Proxy,
-                    Kind::Rule => v::InstanceKind::Rule,
+                    Kind::Core => v::InstanceKind::Core,
                     Kind::Server => v::InstanceKind::Server,
                 },
                 config: row.instance.config,
@@ -322,20 +259,20 @@ async fn wait_refresh(startup: &mut Instances) {
 }
 
 #[tokio::test]
-async fn refresh_after_each_start_skips_bound_instances_even_when_ui_feed_is_stale() {
+async fn refresh_after_each_start_skips_externally_started_instances_even_when_ui_feed_is_stale() {
     use astra_management::v2 as v;
     let fixture = crate::import::tests::Fixture::new();
     let socket = fixture.0.join("management.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
     let initial = vec![
-        row("first", Kind::Proxy, None),
-        row("bound", Kind::Rule, None),
+        row("first", Kind::Core, None),
+        row("started-externally", Kind::Server, None),
     ];
     let snapshots = [
         initial.clone(),
         vec![
-            row("first", Kind::Proxy, Some(1)),
-            row("bound", Kind::Rule, Some(2)),
+            row("first", Kind::Core, Some(1)),
+            row("started-externally", Kind::Server, Some(2)),
         ],
     ];
     let server = tokio::spawn(async move {
@@ -381,8 +318,8 @@ async fn refresh_failure_cancels_remaining_startup_requests() {
     });
     let mut ui = Ui::new(Session::default());
     ui.rows = vec![
-        row("first", Kind::Proxy, None),
-        row("second", Kind::Proxy, None),
+        row("first", Kind::Core, None),
+        row("second", Kind::Core, None),
     ];
     enable_all(&mut ui);
     let mut startup = Instances::new(&Launch::default());
@@ -412,14 +349,14 @@ async fn refreshed_config_cancels_start_even_when_the_ui_still_shows_auto_start(
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
     let server = tokio::spawn(async move {
         let (stream, request) = test_rpc::next(&listener).await;
-        let mut response = snapshot(vec![row("proxy", Kind::Proxy, None)]);
+        let mut response = snapshot(vec![row("proxy", Kind::Core, None)]);
         if let v::ResponseBody::Instances(rows) = &mut response {
             rows[0].details.as_mut().unwrap().auto_start = false;
         }
         test_rpc::reply(stream, request, response).await;
     });
     let mut ui = Ui::new(Session::default());
-    ui.rows = vec![row("proxy", Kind::Proxy, None)];
+    ui.rows = vec![row("proxy", Kind::Core, None)];
     enable_all(&mut ui);
     let mut startup = Instances::new(&Launch::default());
     assert!(startup.poll(&mut ui, &socket, true).await.is_none());
@@ -466,7 +403,7 @@ async fn silent_start_ignores_ui_preferences_and_session_when_no_instances_opt_i
             request.body,
             v::RequestBody::Query(v::Query::Instances)
         ));
-        let mut response = snapshot(vec![row("default-off", Kind::Proxy, None)]);
+        let mut response = snapshot(vec![row("default-off", Kind::Core, None)]);
         if let v::ResponseBody::Instances(rows) = &mut response {
             rows[0].details = Some(InstanceDetails::default());
         }
@@ -490,7 +427,7 @@ async fn silent_start_ignores_ui_preferences_and_session_when_no_instances_opt_i
 }
 
 #[tokio::test]
-async fn silent_start_rechecks_dependencies_and_never_falls_back_to_interactive_commands() {
+async fn silent_start_rechecks_instances_and_never_falls_back_to_interactive_commands() {
     use astra_management::v2 as v;
     use std::sync::{Arc, Mutex};
     let fixture = crate::import::tests::Fixture::new();
@@ -500,12 +437,12 @@ async fn silent_start_rechecks_dependencies_and_never_falls_back_to_interactive_
     let recorded = starts.clone();
     let server = tokio::spawn(async move {
         let rows = Arc::new(Mutex::new(vec![
-            row("already-running", Kind::Proxy, Some(9)),
-            row("default-off", Kind::Proxy, None),
-            row("first", Kind::Proxy, None),
-            row("disabled-later", Kind::Proxy, None),
-            row("bound-rule", Kind::Rule, None),
-            row("unsupported", Kind::Proxy, None),
+            row("already-running", Kind::Core, Some(9)),
+            row("default-off", Kind::Core, None),
+            row("first", Kind::Core, None),
+            row("disabled-later", Kind::Core, None),
+            row("started-elsewhere", Kind::Core, None),
+            row("unsupported", Kind::Core, None),
             row("last", Kind::Server, None),
         ]));
         let mut peers = tokio::task::JoinSet::new();
@@ -551,7 +488,7 @@ async fn silent_start_rechecks_dependencies_and_never_falls_back_to_interactive_
                             Err("Unsupported start_silent: update manager")
                         } else {
                             for row in rows.lock().unwrap().iter_mut() {
-                                if row.instance.name == *instance || (instance == "first" && row.instance.name == "bound-rule") {
+                                if row.instance.name == *instance || (instance == "first" && row.instance.name == "started-elsewhere") {
                                     row.pid = Some(11);
                                     row.state = "Running".into();
                                 }
@@ -582,7 +519,7 @@ async fn silent_start_rechecks_dependencies_and_never_falls_back_to_interactive_
     assert!(log.contains("Started first"));
     assert!(log.contains("Failed unsupported"));
     assert!(log.contains("Started last"));
-    assert!(log.contains("Skipped bound-rule"));
+    assert!(log.contains("Skipped started-elsewhere"));
     assert!(log.contains("Skipped disabled-later"));
     assert!(!log.contains("Starting default-off"));
     assert!(!fixture.0.join("ui-session.json").exists());

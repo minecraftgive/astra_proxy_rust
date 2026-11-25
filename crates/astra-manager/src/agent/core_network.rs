@@ -58,17 +58,17 @@ impl AgentService {
                     "Target instance not found".into(),
                 )
             })?;
-        if row.kind != InstanceKind::Proxy {
+        if row.kind != InstanceKind::Core {
             return Err((
                 CoreQueryStatus::Unsupported,
-                "Network core observation requires a proxy instance".into(),
+                "Network core observation requires a core instance".into(),
             )
                 .into());
         }
         let pid = row.pid.ok_or_else(|| {
             (
                 CoreQueryStatus::CoreError,
-                "Target proxy instance is not running".into(),
+                "Target core instance is not running".into(),
             )
         })?;
         Ok((
@@ -94,7 +94,7 @@ impl AgentService {
             if identity.process.pid != pid {
                 return Err((
                     CoreQueryStatus::ProtocolError,
-                    "Managed proxy process changed during identity observation; refresh instances"
+                    "Managed core process changed during identity observation; refresh instances"
                         .into(),
                 )
                     .into());
