@@ -40,6 +40,7 @@ mod terminal_export;
 mod test_rpc;
 mod update;
 use crate::editor::Editor;
+use crate::kit::{TerminalOptions, TerminalSession};
 use crate::logs;
 use crate::protocol::*;
 use crate::{
@@ -47,7 +48,6 @@ use crate::{
 };
 use crate::{i18n::t, tr};
 use anyhow::{Context, Result};
-use astra_tui_kit::{TerminalOptions, TerminalSession};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use monitor::Render as _;
 #[cfg(test)]
@@ -97,7 +97,7 @@ struct Ui {
     overview_member: Option<usize>,
     /// First time each transient notice was shown; errors remain until resolved.
     /// Next expiry from the last rendered notices, consumed once to wake an idle UI.
-    hits: std::cell::RefCell<astra_tui_kit::HitMap<dashboard::Target>>,
+    hits: std::cell::RefCell<crate::kit::HitMap<dashboard::Target>>,
     menu: Option<usize>,
     /// The pending Diagnostics action was requested as network tools.
     vim_g: bool,
@@ -834,8 +834,8 @@ impl Ui {
             },
         )
     }
-    fn draw(&self, terminal: &mut astra_tui_kit::Screen) -> Result<()> {
-        astra_tui_kit::frame::draw(terminal, |frame| {
+    fn draw(&self, terminal: &mut crate::kit::Screen) -> Result<()> {
+        crate::kit::frame::draw(terminal, |frame| {
             self.render(frame);
             self.animations.finish_frame(frame);
         })?;
@@ -1188,7 +1188,7 @@ async fn elevate(
     socket: &std::path::Path,
     name: String,
     expected_pid: Option<u32>,
-    terminal: &mut astra_tui_kit::Screen,
+    terminal: &mut crate::kit::Screen,
     screen: &mut TerminalSession,
 ) {
     let offer = match prepare_elevation(socket, name.clone(), expected_pid).await {
@@ -1268,7 +1268,7 @@ async fn elevate(
     _socket: &std::path::Path,
     _name: String,
     _expected_pid: Option<u32>,
-    _terminal: &mut astra_tui_kit::Screen,
+    _terminal: &mut crate::kit::Screen,
     _screen: &mut TerminalSession,
 ) {
     ui.message = t("TUN elevation is only available on Linux").into();

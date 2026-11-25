@@ -136,7 +136,7 @@ pub struct Viewer {
     pub viewport_width: Cell<u16>,
     pub source: std::path::PathBuf,
     /// Sessions of this source, newest first, as listed when connecting.
-    pub sessions: Vec<astra_management::v2::LogSession>,
+    pub sessions: Vec<astra_ipc::management::v2::LogSession>,
     /// Local directory holding this source's session files (display only).
     pub source_dir: std::path::PathBuf,
     pub vim_g: bool,
@@ -281,7 +281,7 @@ impl Viewer {
     /// Install the session list fetched for this source.
     pub fn set_sessions(
         &mut self,
-        sessions: Vec<astra_management::v2::LogSession>,
+        sessions: Vec<astra_ipc::management::v2::LogSession>,
         source_dir: std::path::PathBuf,
     ) {
         self.sessions = sessions;

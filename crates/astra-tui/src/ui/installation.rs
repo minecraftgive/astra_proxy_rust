@@ -1,7 +1,7 @@
 //! Local frontend packages and manager-discovered packages share one installation view.
 use super::*;
 #[cfg(test)]
-use astra_management::v2 as v;
+use astra_ipc::management::v2 as v;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{layout::Rect, style::Modifier};
 
@@ -192,7 +192,7 @@ impl Ui {
                 use astra_client::installation::DetailKind;
                 match detail.kind {
                     DetailKind::Package { selected, .. } => Line::styled(
-                        astra_tui_kit::text::truncate_cells(
+                        crate::kit::text::truncate_cells(
                             &format!("{} {}", if selected { "›" } else { " " }, detail.text),
                             sections[1].width as usize,
                             "…",
@@ -346,7 +346,7 @@ impl Ui {
                 StepState::Pending => ("·", Style::default().fg(dashboard::MUTED)),
             };
             let item = format!("{mark} {}", row.label);
-            let cells = astra_tui_kit::text::width(&item);
+            let cells = crate::kit::text::width(&item);
             let gap = if used == 0 { 0 } else { 3 };
             if used > 0 && used + gap + cells > width {
                 lines.push(Vec::new());
@@ -357,7 +357,7 @@ impl Ui {
             }
             used += cells;
             lines.last_mut().unwrap().push(Span::styled(
-                astra_tui_kit::text::truncate_cells(&item, width, "…"),
+                crate::kit::text::truncate_cells(&item, width, "…"),
                 style,
             ));
         }

@@ -1,5 +1,5 @@
 use anyhow::{ensure, Result};
-use astra_management::v2::ErrorCode;
+use astra_ipc::management::v2::ErrorCode;
 use astra_model::network_state::{Interface, InterfaceKind, Snapshot};
 
 pub(super) fn physical_interface(

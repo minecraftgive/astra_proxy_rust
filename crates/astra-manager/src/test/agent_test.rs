@@ -46,7 +46,7 @@ async fn installation_capability_is_read_only_and_remote_helpers_are_rejected() 
         .handle(Request::new("hello", RequestBody::Query(Query::Hello)))
         .await;
     assert!(
-        matches!(hello.result, Ok(ResponseBody::Hello(Hello { version, role, build_id, .. })) if version == astra_management::v2::VERSION && role == "agent" && build_id == env!("CARGO_PKG_VERSION"))
+        matches!(hello.result, Ok(ResponseBody::Hello(Hello { version, role, build_id, .. })) if version == astra_ipc::management::v2::VERSION && role == "agent" && build_id == env!("CARGO_PKG_VERSION"))
     );
     let status = agent
         .handle_remote(Request::new(
@@ -395,7 +395,7 @@ async fn monitor_queries_resolve_instance_ids_and_are_readonly_for_core_and_serv
                 operation_id: "explain-stopped".into(),
                 command: Command::ExplainRoute {
                     instance: core_id,
-                    request: astra_management::v2::RouteQuery {
+                    request: astra_ipc::management::v2::RouteQuery {
                         host: "example.com".into(),
                         port: 443,
                         network: astra_model::Network::Tcp,

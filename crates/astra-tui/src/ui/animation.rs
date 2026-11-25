@@ -1,5 +1,5 @@
 //! Presentation-only motion and frame post-processing.
-use astra_tui_kit::theme::{BLUE, SELECTED_KEEP_MARK, SELECTED_MARK};
+use crate::kit::theme::{BLUE, SELECTED_KEEP_MARK, SELECTED_MARK};
 use ratatui::{style::Color, Frame};
 use std::{
     cell::Cell,
@@ -90,7 +90,7 @@ impl Motion {
     }
     pub(super) fn set_marquee(&self, marquee: Marquee) {
         self.marquee.set(marquee);
-        astra_tui_kit::theme::set_selection_mark(marquee.text || marquee.background);
+        crate::kit::theme::set_selection_mark(marquee.text || marquee.background);
     }
     pub(super) fn marquee_interval(&self) -> Duration {
         Duration::from_secs_f32(1.0 / f32::from(self.marquee.get().fps.max(1)))

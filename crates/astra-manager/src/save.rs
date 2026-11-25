@@ -1,4 +1,4 @@
-use astra_management::v2::{ErrorCode, SaveOutcome, SaveState};
+use astra_ipc::management::v2::{ErrorCode, SaveOutcome, SaveState};
 #[derive(Debug)]
 pub(crate) struct SaveFailure {
     pub outcome: SaveOutcome,
@@ -25,7 +25,7 @@ impl std::error::Error for SaveFailure {
 
 pub(crate) fn for_operation(error: anyhow::Error, operation_id: &str) -> anyhow::Error {
     let code = crate::error::code(&error);
-    let unknown = matches!(code, astra_management::v2::ErrorCode::OutcomeUnknown);
+    let unknown = matches!(code, astra_ipc::management::v2::ErrorCode::OutcomeUnknown);
     let mut outcome = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<SaveFailure>())
@@ -83,7 +83,7 @@ pub(crate) fn failed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use astra_management::v2::ErrorCode;
+    use astra_ipc::management::v2::ErrorCode;
 
     #[test]
     fn lost_save_receipt_does_not_claim_the_write_was_rejected() {

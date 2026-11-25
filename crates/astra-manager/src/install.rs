@@ -1,7 +1,7 @@
 //! Installation always runs on the selected agent, using discovered packages.
 //! Frontends never supply filesystem roots or choose a privileged destination.
 use anyhow::{Context, Result};
-use astra_management::{config::ManagerConfig, v2::*};
+use astra_ipc::management::{config::ManagerConfig, v2::*};
 use astra_platform::installation::InstallScope;
 use astra_update::{installation as engine, ImportOptions, ReleaseManifest};
 use sha2::{Digest, Sha256};
@@ -50,7 +50,7 @@ fn inspect(path: &Path) -> Result<Source> {
     anyhow::ensure!(
         serde_json::from_slice::<ReleaseManifest>(&bytes)? == manifest,
         crate::error::message(
-            astra_management::v2::ErrorCode::Conflict,
+            astra_ipc::management::v2::ErrorCode::Conflict,
             "Conflict: package manifest changed while inspecting; refresh installation status"
         )
     );
@@ -183,7 +183,7 @@ fn selected(config: &ManagerConfig, id: &str, release: &str) -> Result<Source> {
         .find(|source| source.id == id && source.manifest.release_id == release)
         .ok_or_else(|| {
             crate::error::message(
-                astra_management::v2::ErrorCode::Conflict,
+                astra_ipc::management::v2::ErrorCode::Conflict,
                 "Conflict: the selected package is missing or changed; refresh installation status",
             )
         })
@@ -207,7 +207,7 @@ pub(crate) fn execute(
     )?;
     let installed = match outcome {
         engine::InstallOutcome::Installed(status) => status,
-        engine::InstallOutcome::RequiresLocalAction(_) => anyhow::bail!(crate::error::message(astra_management::v2::ErrorCode::RequiresLocalAction, "RequiresLocalAction: system installation requires administrator approval on the target machine; open its local TUI and choose Settings > Installation")),
+        engine::InstallOutcome::RequiresLocalAction(_) => anyhow::bail!(crate::error::message(astra_ipc::management::v2::ErrorCode::RequiresLocalAction, "RequiresLocalAction: system installation requires administrator approval on the target machine; open its local TUI and choose Settings > Installation")),
     };
     let directory = installed
         .directory
@@ -228,10 +228,10 @@ pub(crate) fn execute(
 /// Contract form of one engine progress observation.
 pub(crate) fn progress_payload(
     progress: engine::InstallProgress,
-) -> astra_management::v2::InstallationProgress {
-    use astra_management::v2::InstallationStep as Step;
+) -> astra_ipc::management::v2::InstallationProgress {
+    use astra_ipc::management::v2::InstallationStep as Step;
     use engine::InstallStep;
-    astra_management::v2::InstallationProgress {
+    astra_ipc::management::v2::InstallationProgress {
         step: match progress.step {
             InstallStep::Preparing => Step::Preparing,
             InstallStep::Copying => Step::Copying,

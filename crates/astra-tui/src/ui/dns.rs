@@ -32,10 +32,10 @@ fn color(row: &DnsQuery) -> Color {
     }
 }
 fn fit(value: &str, width: usize) -> String {
-    astra_tui_kit::text::truncate_cells(value, width, "…")
+    crate::kit::text::truncate_cells(value, width, "…")
 }
 fn pad(value: &str, width: usize) -> String {
-    astra_tui_kit::text::pad_cells(&fit(value, width), width)
+    crate::kit::text::pad_cells(&fit(value, width), width)
 }
 
 impl Ui {

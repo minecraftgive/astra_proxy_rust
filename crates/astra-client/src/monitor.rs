@@ -1,7 +1,7 @@
 //! Rendering-free monitor history, sampling and keyboard controls.
 use crate::{i18n::t, input::KeyCode};
 use anyhow::{Context, Result};
-use astra_management::v2::MonitorSnapshot;
+use astra_ipc::management::v2::MonitorSnapshot;
 use futures_util::FutureExt;
 use std::{
     collections::VecDeque,

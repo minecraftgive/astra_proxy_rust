@@ -108,7 +108,7 @@ fn header_preflight_accepts_new_empty_memory_and_active_wal_databases() {
 }
 #[test]
 fn failed_updates_never_become_successful_tasks() {
-    use astra_management::updates::{
+    use astra_ipc::management::updates::{
         UpdateIntent, UpdateOperation, UpdatePhase, UpdateRequest, UpdateStatus,
     };
     let store = memory();

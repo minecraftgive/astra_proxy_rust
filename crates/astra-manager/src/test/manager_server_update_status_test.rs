@@ -1,5 +1,5 @@
 use super::*;
-use astra_management::updates::{UpdateIntent, UpdateRequest};
+use astra_ipc::management::updates::{UpdateIntent, UpdateRequest};
 
 #[tokio::test]
 async fn read_and_watch_update_status_do_not_enter_the_mutation_queue() {

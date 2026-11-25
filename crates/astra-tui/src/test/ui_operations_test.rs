@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn force_start_skips_configuration_preparation_that_blocks_unverified_sessions() {
-    use astra_management::v2 as v;
+    use astra_ipc::management::v2 as v;
     let fixture = crate::import::tests::Fixture::new();
     let socket = fixture.0.join("management.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
@@ -17,7 +17,7 @@ async fn force_start_skips_configuration_preparation_that_blocks_unverified_sess
                 }
             };
             peers.spawn(async move {
-                let request: v::Request = astra_management::client::receive(&mut stream)
+                let request: v::Request = astra_ipc::management::client::receive(&mut stream)
                     .await
                     .unwrap();
                 let response = match &request.body {
@@ -64,7 +64,7 @@ async fn force_start_skips_configuration_preparation_that_blocks_unverified_sess
 
 #[tokio::test]
 async fn server_logs_read_chunks_without_requesting_capture_control() {
-    use astra_management::v2 as v;
+    use astra_ipc::management::v2 as v;
     let fixture = crate::import::tests::Fixture::new();
     let socket = fixture.0.join("management.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();

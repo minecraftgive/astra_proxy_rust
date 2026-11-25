@@ -154,7 +154,7 @@ async fn real_log_stream_releases_rows_while_retaining_the_complete_local_file()
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        use astra_management::{client, v2::*};
+        use astra_ipc::management::{client, v2::*};
         let request: Request = client::receive(&mut stream).await.unwrap();
         assert!(matches!(
             request.body,
@@ -190,7 +190,7 @@ async fn real_log_stream_releases_rows_while_retaining_the_complete_local_file()
         },
     );
     view.set_sessions(
-        vec![astra_management::v2::LogSession {
+        vec![astra_ipc::management::v2::LogSession {
             id: "20260101T000000.000Z".into(),
             started_ms: "1767225600000".into(),
             size: text.len().to_string(),
@@ -340,7 +340,7 @@ fn session_picker_selects_earlier_sessions_without_persisting_the_choice() {
     // Without listed sessions the picker does not open.
     assert!(matches!(view.key(key(KeyCode::Char('s'))), Command::None));
     assert!(view.browsing());
-    let session = |id: &str, current| astra_management::v2::LogSession {
+    let session = |id: &str, current| astra_ipc::management::v2::LogSession {
         id: id.into(),
         started_ms: "1767225600000".into(),
         size: "2048".into(),

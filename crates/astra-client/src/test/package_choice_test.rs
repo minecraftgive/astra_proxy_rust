@@ -47,14 +47,14 @@ pub(crate) fn select(root: &Path, selected: &Package) -> PathBuf {
 pub(crate) fn maintenance_record(
     root: &Path,
     target: &Package,
-) -> astra_management::maintenance::Record {
+) -> astra_ipc::management::maintenance::Record {
     serde_json::from_value(serde_json::json!({
         "version": 1, "operation_id": "test-switch", "checkpoint_id": "test-checkpoint", "phase": "complete",
         "release_id": target.release_id, "target": target.directory, "manifest_sha256": target.manifest_sha256,
         "coordinator": target.directory.join("astra-manager"), "coordinator_sha256": "unused", "helper_sha256": "unused",
         "previous": root.join("old"), "old_epoch": "old",
         "old_process": astra_platform::lifecycle::capture(std::process::id()).unwrap(),
-        "config": astra_management::config::ManagerConfig { state_dir: root.join("state"), ..Default::default() },
+        "config": astra_ipc::management::config::ManagerConfig { state_dir: root.join("state"), ..Default::default() },
         "instances": [], "restored": [], "service_update": false,
     })).unwrap()
 }
@@ -127,7 +127,7 @@ fn unfinished_maintenance_takes_priority_over_the_version_prompt() {
     let new = package(&root.0.join("new"), b"new");
     select(&root.0, &old);
     let mut record = maintenance_record(&root.0, &new);
-    record.phase = astra_management::maintenance::Phase::Prepared;
-    astra_management::maintenance::write(&record).unwrap();
+    record.phase = astra_ipc::management::maintenance::Phase::Prepared;
+    astra_ipc::management::maintenance::write(&record).unwrap();
     assert!(Choice::discover(&options(&root.0, &new)).unwrap().is_none());
 }

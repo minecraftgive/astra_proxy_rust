@@ -1,6 +1,6 @@
 //! Resumable bounded artifacts. An artifact ID can never address an arbitrary host path.
 use anyhow::{Context, Result};
-use astra_management::v2::*;
+use astra_ipc::management::v2::*;
 use base64::Engine;
 use sha2::Digest;
 use std::{
@@ -95,7 +95,7 @@ pub fn handle(root: &Path, max: u64, command: ArtifactCommand) -> Result<Respons
                 anyhow::ensure!(
                     existing.size == size && existing.sha256.eq_ignore_ascii_case(&sha256),
                     crate::error::message(
-                        astra_management::v2::ErrorCode::Conflict,
+                        astra_ipc::management::v2::ErrorCode::Conflict,
                         "Conflict: artifact ID identifies different content"
                     )
                 );
@@ -167,7 +167,7 @@ pub fn handle(root: &Path, max: u64, command: ArtifactCommand) -> Result<Respons
                 anyhow::ensure!(
                     end <= received,
                     crate::error::message(
-                        astra_management::v2::ErrorCode::Conflict,
+                        astra_ipc::management::v2::ErrorCode::Conflict,
                         "Conflict: overlapping chunk extends past persisted cursor"
                     )
                 );
@@ -177,7 +177,7 @@ pub fn handle(root: &Path, max: u64, command: ArtifactCommand) -> Result<Respons
                 anyhow::ensure!(
                     previous == bytes,
                     crate::error::message(
-                        astra_management::v2::ErrorCode::Conflict,
+                        astra_ipc::management::v2::ErrorCode::Conflict,
                         "Conflict: retried chunk contains different data"
                     )
                 );
@@ -185,7 +185,7 @@ pub fn handle(root: &Path, max: u64, command: ArtifactCommand) -> Result<Respons
                 anyhow::ensure!(
                     offset == received,
                     crate::error::message(
-                        astra_management::v2::ErrorCode::Conflict,
+                        astra_ipc::management::v2::ErrorCode::Conflict,
                         "Conflict: artifact cursor changed"
                     )
                 );

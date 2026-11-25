@@ -1,6 +1,6 @@
 //! Durable request identity for staged package updates.
 use super::*;
-use astra_management::updates::{
+use astra_ipc::management::updates::{
     UpdateIntent, UpdateOperation, UpdatePhase, UpdateRequest, UpdateStatus,
 };
 use astra_update::{ImportOptions, ReleaseStore};

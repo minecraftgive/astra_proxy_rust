@@ -153,13 +153,13 @@ async fn runtime_feed_decodes_v2_dns_records_directly() {
     let payload = expected.clone();
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let request: v::Request = astra_management::client::receive(&mut stream)
+        let request: v::Request = astra_ipc::management::client::receive(&mut stream)
             .await
             .unwrap();
         assert!(
             matches!(request.body, v::RequestBody::Query(v::Query::Runtime { instance }) if instance == "dns-profile")
         );
-        astra_management::client::send(
+        astra_ipc::management::client::send(
             &mut stream,
             &v::Response::success(
                 request.id,
@@ -264,7 +264,7 @@ async fn monitor_maps_durable_v2_identity_to_the_tui_request_name() {
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let request: v::Request = astra_management::client::receive(&mut stream)
+        let request: v::Request = astra_ipc::management::client::receive(&mut stream)
             .await
             .unwrap();
         assert!(
@@ -276,7 +276,7 @@ async fn monitor_maps_durable_v2_identity_to_the_tui_request_name() {
             memory_bytes: Some("9007199254740993".into()),
             ..Default::default()
         };
-        astra_management::client::send(
+        astra_ipc::management::client::send(
             &mut stream,
             &v::Response::success(request.id, v::ResponseBody::Monitor(snapshot)),
         )
@@ -308,14 +308,14 @@ async fn save_document_uses_drafts_open_edit_save_directly() {
             last_save,
         };
         let (mut stream, _) = listener.accept().await.unwrap();
-        let req: v::Request = astra_management::client::receive(&mut stream)
+        let req: v::Request = astra_ipc::management::client::receive(&mut stream)
             .await
             .unwrap();
         assert!(matches!(
             req.body,
             v::RequestBody::Drafts(v::DraftCommand::Open { .. })
         ));
-        astra_management::client::send(
+        astra_ipc::management::client::send(
             &mut stream,
             &v::Response::success(
                 req.id,
@@ -326,13 +326,13 @@ async fn save_document_uses_drafts_open_edit_save_directly() {
         .unwrap();
 
         let (mut stream, _) = listener.accept().await.unwrap();
-        let req: v::Request = astra_management::client::receive(&mut stream)
+        let req: v::Request = astra_ipc::management::client::receive(&mut stream)
             .await
             .unwrap();
         assert!(
             matches!(req.body, v::RequestBody::Drafts(v::DraftCommand::Edit { ref text, .. }) if text == "edited")
         );
-        astra_management::client::send(
+        astra_ipc::management::client::send(
             &mut stream,
             &v::Response::success(
                 req.id,
@@ -343,14 +343,14 @@ async fn save_document_uses_drafts_open_edit_save_directly() {
         .unwrap();
 
         let (mut stream, _) = listener.accept().await.unwrap();
-        let req: v::Request = astra_management::client::receive(&mut stream)
+        let req: v::Request = astra_ipc::management::client::receive(&mut stream)
             .await
             .unwrap();
         assert!(matches!(
             req.body,
             v::RequestBody::Drafts(v::DraftCommand::Save { .. })
         ));
-        astra_management::client::send(
+        astra_ipc::management::client::send(
             &mut stream,
             &v::Response::success(
                 req.id,

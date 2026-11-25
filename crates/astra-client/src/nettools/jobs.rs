@@ -1,5 +1,5 @@
 use super::*;
-use astra_management::v2 as v;
+use astra_ipc::management::v2 as v;
 use astra_model::nettool::Event;
 use serde_json::Value;
 use std::time::{Duration, Instant};

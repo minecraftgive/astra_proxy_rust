@@ -2,7 +2,7 @@
 //! Test harness threads normally have more stack than the 1 MiB Windows main
 //! thread and previously hid a stack overflow in both Connect and Logs.
 use super::*;
-use astra_management::v2 as v;
+use astra_ipc::management::v2 as v;
 
 const CHILD: &str = "ui::stack_tests::background_stack_child";
 const CASE_ENV: &str = "ASTRA_TUI_STACK_TEST_CASE";
@@ -101,7 +101,7 @@ async fn exercise(case: String) {
             };
             let prepared = prepared.clone();
             peers.spawn(async move {
-                let request: v::Request = astra_management::client::receive(&mut stream)
+                let request: v::Request = astra_ipc::management::client::receive(&mut stream)
                     .await
                     .unwrap();
                 let response = match &request.body {

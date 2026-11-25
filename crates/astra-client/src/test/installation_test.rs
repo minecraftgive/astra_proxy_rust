@@ -34,7 +34,7 @@ async fn next(
     listener: &astra_platform::platform::LocalListener,
 ) -> (astra_platform::platform::LocalStream, v::Request) {
     let (mut stream, _) = listener.accept().await.unwrap();
-    let request = astra_management::client::receive(&mut stream)
+    let request = astra_ipc::management::client::receive(&mut stream)
         .await
         .unwrap();
     (stream, request)
@@ -44,7 +44,7 @@ async fn reply(
     request: v::Request,
     body: v::ResponseBody,
 ) {
-    astra_management::client::send(&mut stream, &v::Response::success(request.id, body))
+    astra_ipc::management::client::send(&mut stream, &v::Response::success(request.id, body))
         .await
         .unwrap();
 }

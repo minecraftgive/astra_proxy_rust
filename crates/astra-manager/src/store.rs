@@ -1,7 +1,7 @@
 //! Durable operation identities and revision-checked drafts, owned by the executing agent.
 use anyhow::{Context, Result};
 mod network;
-use astra_management::v2::*;
+use astra_ipc::management::v2::*;
 use astra_model::{logging::LogLevel, CoreKind};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
@@ -413,7 +413,7 @@ impl Store {
         });
         if let Some(ResponseBody::UpdateStatus(status)) = result {
             if let Some(operation) = &status.operation {
-                use astra_management::updates::UpdatePhase;
+                use astra_ipc::management::updates::UpdatePhase;
                 task.state = match operation.phase {
                     UpdatePhase::Failed => TaskState::Failed,
                     _ => task.state,

@@ -23,7 +23,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp, contextlib.ExitStack() as stack:
         root = Path(tmp)
-        source = ROOT / "crates/astra-process-routing"
+        source = ROOT / "crates/astra-platform"
         probe = root / "probe"
         subprocess.run(["xcrun", "swiftc", "-target", f"{platform.machine()}-apple-macos15",
                         "-parse-as-library", str(source / "native/macos/Policy.swift"), str(source / "native/macos/Channel.swift"),

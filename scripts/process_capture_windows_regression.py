@@ -56,7 +56,7 @@ def exercise(args, report):
         control = directory / "control" / "client.exe"
         for path in (selected, control):
             path.parent.mkdir()
-        subprocess.run(["rustc", "--edition=2021", str(ROOT / "crates/astra-process-routing/src/test/native_echo_client.rs"),
+        subprocess.run(["rustc", "--edition=2021", str(ROOT / "crates/astra-platform/src/test/native_echo_client.rs"),
                         "-o", str(selected)], check=True)
         shutil.copyfile(selected, control)
         with contextlib.ExitStack() as stack:

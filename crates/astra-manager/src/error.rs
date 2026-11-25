@@ -1,5 +1,5 @@
 //! Internal error classification. Display text is never part of the protocol contract.
-use astra_management::v2::{ApiError, ErrorCode, Response};
+use astra_ipc::management::v2::{ApiError, ErrorCode, Response};
 
 #[derive(Debug)]
 pub(crate) struct AgentError {
@@ -60,7 +60,7 @@ pub(crate) fn api_error(error: &anyhow::Error) -> ApiError {
 
 pub(crate) fn response(id: String, error: anyhow::Error) -> Response {
     Response {
-        version: astra_management::v2::VERSION,
+        version: astra_ipc::management::v2::VERSION,
         id,
         result: Err(api_error(&error)),
     }
@@ -101,7 +101,7 @@ mod tests {
     #[test]
     fn save_uncertainty_and_details_survive_wrapping() {
         let failure = crate::save::failed(
-            astra_management::v2::SaveState::OutcomeUnknown,
+            astra_ipc::management::v2::SaveState::OutcomeUnknown,
             Some(true),
             None,
             "保存结果待确认",
@@ -112,7 +112,7 @@ mod tests {
         let details = response.details.unwrap();
         assert!(matches!(
             details.state,
-            astra_management::v2::SaveState::OutcomeUnknown
+            astra_ipc::management::v2::SaveState::OutcomeUnknown
         ));
         assert_eq!(details.disk_saved, Some(true));
         assert_eq!(details.runtime_applied, None);

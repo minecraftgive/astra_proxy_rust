@@ -118,7 +118,7 @@ pub struct View {
     pub scroll: usize,
     pub context: jobs::Context,
     pub operation_id: Option<String>,
-    pub report_state: Option<astra_management::v2::NetworkState>,
+    pub report_state: Option<astra_ipc::management::v2::NetworkState>,
     pub details: Vec<serde_json::Value>,
     pub path_stale: bool,
     client: crate::network_diagnostics::Client,

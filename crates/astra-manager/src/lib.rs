@@ -6,7 +6,7 @@ mod maintenance_privilege;
 mod manager;
 mod monitor;
 mod network;
-use astra_management::subscription_view;
+use astra_ipc::management::subscription_view;
 use astra_platform::tui_log;
 pub use manager::{atomic_write, private_dir};
 pub mod agent;

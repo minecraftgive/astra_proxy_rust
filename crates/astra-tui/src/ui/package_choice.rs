@@ -8,7 +8,7 @@ pub(crate) fn choose_package(choice: &Choice) -> Result<Option<bool>> {
         bracketed_paste: false,
     })?;
     let result = (|| -> Result<Option<bool>> {
-        let mut terminal = astra_tui_kit::frame::screen()?;
+        let mut terminal = crate::kit::frame::screen()?;
         loop {
             terminal.draw(|frame| {
                 let text = format!(

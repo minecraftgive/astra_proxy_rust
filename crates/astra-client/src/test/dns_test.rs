@@ -137,7 +137,7 @@ fn changed_profile_generation_and_cancel_never_dispatch_a_pending_query() {
 
 #[tokio::test]
 async fn query_dispatches_once_to_agent_and_retains_dns_answer() {
-    use astra_management::v2 as v;
+    use astra_ipc::management::v2 as v;
     use astra_model::nettool::{Attempt, Egress, Event, Probe, Summary};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -155,7 +155,7 @@ async fn query_dispatches_once_to_agent_and_retains_dns_answer() {
                 _ = &mut stopped => break,
                 accepted = listener.accept() => accepted.unwrap(),
             };
-            let request: v::Request = astra_management::client::receive(&mut stream)
+            let request: v::Request = astra_ipc::management::client::receive(&mut stream)
                 .await
                 .unwrap();
             let body = match request.body {
@@ -230,9 +230,12 @@ async fn query_dispatches_once_to_agent_and_retains_dns_answer() {
                 }
                 other => panic!("unexpected request {other:?}"),
             };
-            astra_management::client::send(&mut stream, &v::Response::success(request.id, body))
-                .await
-                .unwrap();
+            astra_ipc::management::client::send(
+                &mut stream,
+                &v::Response::success(request.id, body),
+            )
+            .await
+            .unwrap();
         }
     });
     let mut client = client();

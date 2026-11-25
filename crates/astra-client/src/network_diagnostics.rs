@@ -1,6 +1,6 @@
 //! Shared asynchronous diagnostic API. Dropping an observer never cancels its task.
 use anyhow::{ensure, Result};
-use astra_management::{v2 as v, ManagerClient};
+use astra_ipc::management::{v2 as v, ManagerClient};
 use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},

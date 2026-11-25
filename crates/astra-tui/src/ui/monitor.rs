@@ -5,7 +5,7 @@ use astra_client::monitor::rates;
 pub use astra_client::monitor::View;
 use astra_client::monitor::{bytes, mean_duration_ms, number, trend, LIMIT};
 #[cfg(test)]
-use astra_management::v2::MonitorSnapshot;
+use astra_ipc::management::v2::MonitorSnapshot;
 use ratatui::layout::Rect;
 pub(super) trait Render {
     fn render(&self, f: &mut Frame<'_>, area: Rect) -> u16;

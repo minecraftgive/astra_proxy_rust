@@ -15,7 +15,7 @@ pub(super) async fn run_local(
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     ui.load_startup_context(&context);
     ui.client.updates.maintenance.register(&context)?;
-    let mut startup = if resume_ui || astra_management::maintenance::pending(&context.home)? {
+    let mut startup = if resume_ui || astra_ipc::management::maintenance::pending(&context.home)? {
         startup::Instances::resumed()
     } else {
         startup::Instances::new(&launch)
@@ -44,7 +44,7 @@ pub(super) async fn run_local(
     let mut opening: Vec<tokio::task::JoinHandle<Result<()>>> = Vec::new();
     ui.mouse_request = None;
     ui.client.updates.maintenance.terminal = cfg!(unix);
-    if astra_management::maintenance::pending(&context.home)? {
+    if astra_ipc::management::maintenance::pending(&context.home)? {
         ui.client.installation.notice = false;
         ui.client.installation.open = true;
     }
@@ -52,7 +52,7 @@ pub(super) async fn run_local(
         mouse: ui.client.preferences.mouse,
         bracketed_paste: true,
     })?;
-    let mut terminal = astra_tui_kit::frame::screen()?;
+    let mut terminal = crate::kit::frame::screen()?;
     let mut jobs = background::Jobs::new(&socket);
     let mut feeds = background::Feeds::new(&socket);
     if let Some(name) = ui.active_log.clone() {
@@ -474,7 +474,7 @@ impl Ui {
     fn restart_ready(&self) -> bool {
         let ready = !self.client.tasks.running()
             && !self.client.installation.busy()
-            && (!self.client.installation.visible() || self.client.updates.launch.pending() || self.client.updates.maintenance.record.as_ref().is_some_and(|r| matches!(r.phase, astra_management::maintenance::Phase::Ready | astra_management::maintenance::Phase::Complete)))
+            && (!self.client.installation.visible() || self.client.updates.launch.pending() || self.client.updates.maintenance.record.as_ref().is_some_and(|r| matches!(r.phase, astra_ipc::management::maintenance::Phase::Ready | astra_ipc::management::maintenance::Phase::Complete)))
             && !self.overlays.persistence_paused
             && self.recovery.is_none()
             // Confirmation overlays are intentionally not persisted.

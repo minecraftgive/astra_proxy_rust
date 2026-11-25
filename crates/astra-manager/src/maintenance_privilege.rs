@@ -1,8 +1,8 @@
 //! One operation-scoped privileged peer, authenticated by OS process identity.
 use anyhow::{ensure, Context, Result};
 #[cfg(unix)]
-use astra_management::v2::*;
-use astra_management::{
+use astra_ipc::management::v2::*;
+use astra_ipc::management::{
     client::{receive, send},
     maintenance::{self as m, Record},
 };
@@ -82,8 +82,8 @@ impl Privilege {
                     ticket,
                 })
             };
-            let reply = astra_management::ManagerClient::new(_record.config.endpoint())
-                .request_v2(astra_management::v2::Request::new(
+            let reply = astra_ipc::management::ManagerClient::new(_record.config.endpoint())
+                .request_v2(astra_ipc::management::v2::Request::new(
                     uuid::Uuid::new_v4().to_string(),
                     command(None),
                 ))
@@ -96,8 +96,8 @@ impl Privilege {
             let offer: astra_platform::unix_handoff::Offer = serde_json::from_value(value)?;
             let ticket = offer.ticket.clone();
             self.call(Request::Tun(offer)).await?;
-            astra_management::ManagerClient::new(_record.config.endpoint())
-                .request_v2(astra_management::v2::Request::new(
+            astra_ipc::management::ManagerClient::new(_record.config.endpoint())
+                .request_v2(astra_ipc::management::v2::Request::new(
                     uuid::Uuid::new_v4().to_string(),
                     command(Some(ticket)),
                 ))

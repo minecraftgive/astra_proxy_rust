@@ -397,7 +397,7 @@ impl Ui {
         let field = ALL_FIELDS[row];
         let current = self.setting_index(field);
         let marker = if selected { " › " } else { "   " };
-        let label = astra_tui_kit::text::pad_cells(t(field.label()), label_width);
+        let label = crate::kit::text::pad_cells(t(field.label()), label_width);
         let marquee = self.animations.marquee();
         let mut spans = vec![
             Span::styled(marker, Style::default().fg(Color::Cyan)),

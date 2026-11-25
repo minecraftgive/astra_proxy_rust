@@ -42,10 +42,11 @@ impl InstanceSupervisor {
 async fn in_process_actor_preserves_typed_errors_and_context() {
     let home = tempfile::tempdir().unwrap();
     let (client, actor) = InstanceSupervisor::with_test_actor(home.path().to_path_buf(), |_, _| {
-        Err(
-            crate::error::message(astra_management::v2::ErrorCode::Conflict, "名称已被使用")
-                .context("native action"),
+        Err(crate::error::message(
+            astra_ipc::management::v2::ErrorCode::Conflict,
+            "名称已被使用",
         )
+        .context("native action"))
     })
     .await
     .unwrap();
@@ -55,7 +56,7 @@ async fn in_process_actor_preserves_typed_errors_and_context() {
         .unwrap_err();
     assert!(matches!(
         crate::error::code(&error),
-        astra_management::v2::ErrorCode::Conflict
+        astra_ipc::management::v2::ErrorCode::Conflict
     ));
     assert!(format!("{error:#}").contains("名称已被使用"));
     actor.abort();

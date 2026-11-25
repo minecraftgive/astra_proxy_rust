@@ -1,7 +1,7 @@
 //! Independent local maintenance coordinator. It outlives both frontends and hosts.
 use crate::agent::maintenance::verify_target;
 use anyhow::{ensure, Context, Result};
-use astra_management::{
+use astra_ipc::management::{
     maintenance::{self as m, Phase, Record},
     v2::*,
 };
@@ -9,7 +9,7 @@ use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::io::AsyncWriteExt;
 
 async fn request(record: &Record, body: RequestBody) -> Result<ResponseBody> {
-    let reply = astra_management::ManagerClient::new(record.config.endpoint())
+    let reply = astra_ipc::management::ManagerClient::new(record.config.endpoint())
         .request_v2(Request::new(uuid::Uuid::new_v4().to_string(), body))
         .await?;
     reply
@@ -111,7 +111,7 @@ async fn preflight(record: &Record) -> Result<()> {
     Ok(())
 }
 
-fn target_config(record: &Record) -> Result<astra_management::config::ManagerConfig> {
+fn target_config(record: &Record) -> Result<astra_ipc::management::config::ManagerConfig> {
     let mut config = record.config.clone();
     config.bin_dir = record.target.clone();
     config.validate()?;
@@ -165,10 +165,13 @@ async fn cleanup(record: &mut Record, child: &mut Option<std::process::Child>) -
         let endpoint = instance.endpoint(&record.config.state_dir);
         let stopped = tokio::time::timeout(Duration::from_secs(15), async {
             let identity = if instance.kind == InstanceKind::Server {
-                astra_management::server::call(&endpoint, astra_management::server::Action::Status)
-                    .await?
-                    .identity
-                    .context("Missing server cleanup identity")?
+                astra_ipc::management::server::call(
+                    &endpoint,
+                    astra_ipc::management::server::Action::Status,
+                )
+                .await?
+                .identity
+                .context("Missing server cleanup identity")?
             } else {
                 astra_ipc::control::identity(&endpoint).await?
             };
@@ -177,9 +180,9 @@ async fn cleanup(record: &mut Record, child: &mut Option<std::process::Child>) -
                 "Process identity changed; will not stop it"
             );
             if instance.kind == InstanceKind::Server {
-                astra_management::server::call(
+                astra_ipc::management::server::call(
                     &endpoint,
-                    astra_management::server::Action::StopIdentified {
+                    astra_ipc::management::server::Action::StopIdentified {
                         boot_id: identity.boot_id,
                         force: true,
                     },
@@ -427,7 +430,7 @@ async fn execute(record: &mut Record, spawned: &mut Option<std::process::Child>)
         .await
         {
             if hello.epoch != record.old_epoch
-                && hello.version == astra_management::v2::VERSION
+                && hello.version == astra_ipc::management::v2::VERSION
                 && hello.build_id == env!("CARGO_PKG_VERSION")
             {
                 record.new_epoch = Some(hello.epoch);

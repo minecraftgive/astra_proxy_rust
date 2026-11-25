@@ -125,7 +125,7 @@ impl Ui {
         let lines: Vec<Line> = lines
             .into_iter()
             .map(|line| {
-                Line::from(astra_tui_kit::text::truncate_cells(
+                Line::from(crate::kit::text::truncate_cells(
                     &line,
                     area.width as usize,
                     "…",
@@ -153,9 +153,8 @@ fn compact_path(path: &ChainPath, width: usize) -> String {
         String::new()
     };
     let name_width = width.saturating_sub(17 + middle.len()) / 2;
-    let first = astra_tui_kit::text::truncate_cells(&path.hops[0].name, name_width, "…");
-    let last =
-        astra_tui_kit::text::truncate_cells(&path.hops.last().unwrap().name, name_width, "…");
+    let first = crate::kit::text::truncate_cells(&path.hops[0].name, name_width, "…");
+    let last = crate::kit::text::truncate_cells(&path.hops.last().unwrap().name, name_width, "…");
     format!("entry {first} → {middle}exit {last}")
 }
 

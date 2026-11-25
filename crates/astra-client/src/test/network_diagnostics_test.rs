@@ -33,7 +33,7 @@ async fn request_preserves_the_typed_api_error() {
     let client = Client::for_target(socket);
     let server = tokio::spawn(async move {
         let (mut stream, request) = next(&listener).await;
-        astra_management::client::send(
+        astra_ipc::management::client::send(
             &mut stream,
             &v::Response::error(
                 request.id,
@@ -137,7 +137,7 @@ async fn next(
     listener: &astra_platform::platform::LocalListener,
 ) -> (astra_platform::platform::LocalStream, v::Request) {
     let (mut stream, _) = listener.accept().await.unwrap();
-    let request = astra_management::client::receive(&mut stream)
+    let request = astra_ipc::management::client::receive(&mut stream)
         .await
         .unwrap();
     (stream, request)
@@ -147,7 +147,7 @@ async fn reply(
     request: v::Request,
     body: v::ResponseBody,
 ) {
-    astra_management::client::send(&mut stream, &v::Response::success(request.id, body))
+    astra_ipc::management::client::send(&mut stream, &v::Response::success(request.id, body))
         .await
         .unwrap();
 }

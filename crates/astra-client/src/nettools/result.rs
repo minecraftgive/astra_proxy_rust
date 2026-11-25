@@ -1,7 +1,7 @@
 //! Single-column result presentation shared by GUI and TUI. Findings come from
 //! the backend analysis event; nothing here derives a diagnostic conclusion.
 use super::*;
-use astra_management::v2::NetworkState;
+use astra_ipc::management::v2::NetworkState;
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;

@@ -6,7 +6,7 @@ use crate::{
     state::{Client, Input},
 };
 use anyhow::Result;
-use astra_management::v2 as v;
+use astra_ipc::management::v2 as v;
 use futures_util::FutureExt;
 pub use local::prepare_elevation;
 use std::{path::PathBuf, time::Duration};

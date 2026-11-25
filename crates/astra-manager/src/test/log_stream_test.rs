@@ -140,7 +140,7 @@ async fn first_open_reads_a_bounded_window_in_full_chunks() {
 
 #[test]
 fn read_chunk_handles_missing_append_rotation_truncation_and_window() {
-    use astra_management::v2::{ErrorCode, LogChunk as V2LogChunk, LogCursor as V2LogCursor};
+    use astra_ipc::management::v2::{ErrorCode, LogChunk as V2LogChunk, LogCursor as V2LogCursor};
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("direct.log");

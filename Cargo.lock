@@ -215,9 +215,12 @@ dependencies = [
  "anyhow",
  "astra-convert",
  "astra-model",
+ "astra-platform",
  "serde",
+ "serde_json",
  "toml",
  "toml_edit",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -225,11 +228,9 @@ name = "astra-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "astra-app",
  "astra-convert",
- "astra-editor",
- "astra-i18n",
  "astra-ipc",
- "astra-management",
  "astra-manager",
  "astra-model",
  "astra-platform",
@@ -284,7 +285,6 @@ dependencies = [
  "astra-model",
  "astra-nettool",
  "astra-platform",
- "astra-process-routing",
  "astra-protocols",
  "async-trait",
  "base64 0.22.1",
@@ -342,30 +342,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "astra-editor"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "astra-app",
- "astra-convert",
- "astra-i18n",
- "astra-model",
- "astra-platform",
- "serde",
- "serde_json",
- "toml",
- "toml_edit",
- "unicode-segmentation",
-]
-
-[[package]]
-name = "astra-i18n"
-version = "0.1.0"
-dependencies = [
- "anyhow",
-]
-
-[[package]]
 name = "astra-ipc"
 version = "0.1.0"
 dependencies = [
@@ -375,21 +351,6 @@ dependencies = [
  "astra-platform",
  "bincode",
  "futures-util",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "astra-management"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "astra-ipc",
- "astra-model",
- "astra-platform",
  "libc",
  "serde",
  "serde_json",
@@ -397,6 +358,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -406,10 +369,8 @@ dependencies = [
  "anyhow",
  "astra-app",
  "astra-ipc",
- "astra-management",
  "astra-model",
  "astra-platform",
- "astra-process-routing",
  "astra-update",
  "base64 0.22.1",
  "futures-util",
@@ -474,13 +435,16 @@ name = "astra-platform"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "astra-model",
+ "aya",
  "bincode",
  "chrono",
  "crossterm",
  "libc",
  "serde",
  "serde_json",
+ "sha2",
  "socket2 0.6.5",
  "tempfile",
  "tokio",
@@ -488,21 +452,6 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "windows",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "astra-process-routing"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arc-swap",
- "astra-model",
- "aya",
- "libc",
- "sha2",
- "tempfile",
- "tokio",
  "windows-sys 0.61.2",
 ]
 
@@ -544,7 +493,6 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "astra-ipc",
- "astra-management",
  "astra-model",
  "astra-platform",
  "astra-protocols",
@@ -586,11 +534,9 @@ dependencies = [
  "astra-app",
  "astra-client",
  "astra-ipc",
- "astra-management",
  "astra-manager",
  "astra-model",
  "astra-platform",
- "astra-tui-kit",
  "astra-update",
  "chrono",
  "crossterm",
@@ -602,16 +548,6 @@ dependencies = [
  "tokio",
  "toml",
  "toml_edit",
-]
-
-[[package]]
-name = "astra-tui-kit"
-version = "0.1.0"
-dependencies = [
- "crossterm",
- "ratatui",
- "serde",
- "serde_json",
  "unicode-segmentation",
 ]
 

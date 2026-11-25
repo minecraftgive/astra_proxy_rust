@@ -291,10 +291,10 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
         protocol::configure(endpoint.clone());
         let hello = protocol::request(
             &endpoint,
-            astra_management::v2::RequestBody::Query(astra_management::v2::Query::Hello),
+            astra_ipc::management::v2::RequestBody::Query(astra_ipc::management::v2::Query::Hello),
         )
         .await?;
-        if let astra_management::v2::ResponseBody::Hello(hello) = hello {
+        if let astra_ipc::management::v2::ResponseBody::Hello(hello) = hello {
             anyhow::ensure!(hello.role == "agent", "Unsupported manager endpoint role");
             astra_client::protocol::check_hello(&hello)?;
         }

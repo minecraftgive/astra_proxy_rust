@@ -32,3 +32,4 @@ pub async fn run_server() -> anyhow::Result<()> {
     entry::run(Some(protocol::Kind::Server)).await
 }
 mod input;
+pub mod kit;

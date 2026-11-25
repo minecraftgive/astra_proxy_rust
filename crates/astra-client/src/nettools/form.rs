@@ -303,7 +303,9 @@ impl View {
         }
         Ok(())
     }
-    pub fn full_check_request(&self) -> Result<astra_management::v2::NetworkBatchRequest, String> {
+    pub fn full_check_request(
+        &self,
+    ) -> Result<astra_ipc::management::v2::NetworkBatchRequest, String> {
         let primary = self.egresses[self.egress].clone();
         self.check_interface(&primary)?;
         let comparison = self.comparison.map(|i| self.egresses[i].clone());
@@ -326,7 +328,7 @@ impl View {
             nat,
         )
     }
-    pub fn request(&self) -> Result<astra_management::v2::NetworkDiagnosticsRequest, String> {
+    pub fn request(&self) -> Result<astra_ipc::management::v2::NetworkDiagnosticsRequest, String> {
         let target = self.target.trim();
         if target.is_empty() {
             return Err(t("Enter a target").into());
@@ -379,7 +381,7 @@ impl View {
                 probes_per_hop: 3,
             },
         };
-        let mut request: astra_management::v2::NetworkDiagnosticsRequest = Request {
+        let mut request: astra_ipc::management::v2::NetworkDiagnosticsRequest = Request {
             config: String::new(),
             egress,
             probe,

@@ -1,7 +1,7 @@
 //! Rendering-independent services shared by Astra frontends.
-pub use astra_editor::{drafts, editor, export, highlight, import, input, text_input};
-pub use astra_i18n as i18n;
-pub use astra_i18n::tr;
+pub use astra_app::editor::{drafts, editor, export, highlight, import, input, text_input};
+pub use astra_app::i18n;
+pub use astra_app::tr;
 pub use astra_platform::client_os::{clipboard, network_interfaces, terminals};
 pub mod availability;
 pub mod external_editor;
@@ -14,7 +14,7 @@ pub mod startup;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub mod startup_unix;
 pub mod windows;
-pub use astra_management::subscription_view;
+pub use astra_ipc::management::subscription_view;
 pub use astra_platform::tui_log;
 pub mod bootstrap;
 pub mod commands;

@@ -33,7 +33,7 @@ def main():
         target, control = (root / name / "client" for name in ("bound", "control"))
         target.parent.mkdir()
         control.parent.mkdir()
-        subprocess.run(["rustc", "--edition", "2021", ROOT / "crates/astra-process-routing/src/test/native_echo_client.rs",
+        subprocess.run(["rustc", "--edition", "2021", ROOT / "crates/astra-platform/src/test/native_echo_client.rs",
                         "-o", target], check=True)
         shutil.copy2(target, control)
         endpoint = root / "capture"

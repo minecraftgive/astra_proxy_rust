@@ -4,7 +4,7 @@ use crate::{
     protocol::Inbound,
 };
 use anyhow::{ensure, Context, Result};
-use astra_management::server::{Action, Reply, Request, VERSION};
+use astra_ipc::management::server::{Action, Reply, Request, VERSION};
 use astra_platform::supervision::{transient_io, Task};
 use std::{
     collections::VecDeque,

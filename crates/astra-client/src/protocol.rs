@@ -1,10 +1,10 @@
 //! Typed management v2 client transport and lightweight frontend UI actions.
 use anyhow::Result;
-pub use astra_management::v2::{
+pub use astra_ipc::management::v2::{
     self, updates, InstanceDetails, LogChunk, LogCursor, LogLevel, LogSession, StoragePaths,
     SubscriptionNodes,
 };
-use astra_management::{v2 as v, ManagerClient};
+use astra_ipc::management::{v2 as v, ManagerClient};
 pub use astra_model::CoreKind as Kind;
 use serde::{Deserialize, Serialize};
 use std::{

@@ -132,7 +132,7 @@ async fn slow_save_keeps_navigation_live_and_preserves_newer_draft() {
         let server=tokio::spawn(async move {
             let (stream, request)=test_rpc::save_request(&listener,"standalone=false\n","standalone=true\n").await;
             entered.notify_one();finish.notified().await;
-            test_rpc::reply(stream,request,astra_management::v2::ResponseBody::Draft(test_rpc::draft("standalone=true\n","standalone=true\n","2"))).await;
+            test_rpc::reply(stream,request,astra_ipc::management::v2::ResponseBody::Draft(test_rpc::draft("standalone=true\n","standalone=true\n","2"))).await;
         });
         let mut ui=Ui::new(Session::default());
         ui.editor=Some(Editor::new("proxy".into(),"standalone=true\n".into()).with_kind(Kind::Core));
@@ -167,7 +167,7 @@ async fn state_feed_reconnects_after_server_disconnects() {
     let path = std::env::temp_dir().join(format!("astra-ui-feed-{}.sock", std::process::id()));
     let listener = astra_platform::platform::LocalListener::bind(&path).unwrap();
     let server = tokio::spawn(async move {
-        use astra_management::v2::*;
+        use astra_ipc::management::v2::*;
         for name in ["first", "reconnected"] {
             let (stream, request) = test_rpc::next(&listener).await;
             assert!(matches!(request.body, RequestBody::Query(Query::Instances)));

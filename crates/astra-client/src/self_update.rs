@@ -112,10 +112,10 @@ pub fn resolve_installation(
     package: &crate::installation::Completed,
 ) -> Result<Option<windows::Context>> {
     let scope = match package.scope {
-        astra_management::v2::InstallationScope::User => {
+        astra_ipc::management::v2::InstallationScope::User => {
             astra_update::installation::InstallScope::User
         }
-        astra_management::v2::InstallationScope::System => {
+        astra_ipc::management::v2::InstallationScope::System => {
             astra_update::installation::InstallScope::System
         }
     };
@@ -187,10 +187,11 @@ fn restart_command(context: &windows::Context, launch: &windows::Launch) -> Comm
 /// Called only after checkpointing drafts and restoring the terminal. No host
 /// command is sent: the replacement frontend reconnects to the existing host.
 pub fn restart(context: &windows::Context, launch: &windows::Launch) -> Result<()> {
-    let token = astra_management::maintenance::begin_switch(&context.home, &context.executable)?;
+    let token =
+        astra_ipc::management::maintenance::begin_switch(&context.home, &context.executable)?;
     let result = restart_inner(context, launch, token.as_deref());
     if let (Some(token), Err(error)) = (token, &result) {
-        let _ = astra_management::maintenance::fail_switch(
+        let _ = astra_ipc::management::maintenance::fail_switch(
             &context.home,
             &token,
             &format!("{error:#}"),

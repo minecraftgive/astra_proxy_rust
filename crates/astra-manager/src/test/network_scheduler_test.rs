@@ -593,7 +593,7 @@ async fn closed_scheduler_or_queue_is_internal_not_capacity_conflict() {
 #[tokio::test]
 async fn corrupt_maintenance_record_is_internal_not_busy() {
     let (root, scheduler) = scheduler();
-    let directory = astra_management::maintenance::directory(root.path());
+    let directory = astra_ipc::management::maintenance::directory(root.path());
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(directory.join("current.json"), "not valid JSON").unwrap();
     let error = scheduler

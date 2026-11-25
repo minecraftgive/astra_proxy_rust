@@ -3,7 +3,7 @@ use crate::manager::{
 };
 use crate::store;
 use anyhow::{Context, Result};
-use astra_management::{config::ManagerConfig, v2::*};
+use astra_ipc::management::{config::ManagerConfig, v2::*};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -402,7 +402,7 @@ impl AgentService {
             Query::RunningProcesses { filter } => {
                 anyhow::ensure!(filter.len() <= 4096, "process search exceeds 4096 bytes");
                 let (programs, truncated) = tokio::task::spawn_blocking(move || {
-                    astra_process_routing::search_processes(&filter)
+                    astra_platform::process_routing::search_processes(&filter)
                 })
                 .await?;
                 ResponseBody::RunningProcesses {
@@ -419,7 +419,7 @@ impl AgentService {
             } => {
                 if let Some(error) = self.diagnostics.outcome_failure(&operation_id) {
                     anyhow::bail!(crate::error::message(
-                        astra_management::v2::ErrorCode::OutcomeUnknown,
+                        astra_ipc::management::v2::ErrorCode::OutcomeUnknown,
                         format!(
                             "outcome unknown: diagnostic outcome could not be persisted: {error}"
                         )
@@ -432,7 +432,7 @@ impl AgentService {
                 )
             }
             Query::MaintenanceStatus => ResponseBody::MaintenanceStatus(
-                astra_management::maintenance::read(&self.config.state_dir)?.map(Box::new),
+                astra_ipc::management::maintenance::read(&self.config.state_dir)?.map(Box::new),
             ),
             Query::Hello => ResponseBody::Hello(Hello {
                 version: VERSION,
@@ -513,7 +513,7 @@ impl AgentService {
                 anyhow::ensure!(
                     self.server_path(&instance).await?.is_none(),
                     crate::error::message(
-                        astra_management::v2::ErrorCode::Unsupported,
+                        astra_ipc::management::v2::ErrorCode::Unsupported,
                         "Unsupported: server cores do not expose a configurable log capture level"
                     )
                 );
@@ -525,9 +525,9 @@ impl AgentService {
             }),
             Query::Runtime { instance } => {
                 if self.server_path(&instance).await?.is_some() {
-                    let r = astra_management::server::call(
+                    let r = astra_ipc::management::server::call(
                         &self.server_endpoint(&instance),
-                        astra_management::server::Action::Status,
+                        astra_ipc::management::server::Action::Status,
                     )
                     .await?;
                     ResponseBody::Runtime(RuntimeSnapshot::Server(ServerSnapshot {
@@ -553,7 +553,7 @@ impl AgentService {
                     anyhow::ensure!(
                         row.instance.kind == astra_model::CoreKind::Core,
                         crate::error::message(
-                            astra_management::v2::ErrorCode::Unsupported,
+                            astra_ipc::management::v2::ErrorCode::Unsupported,
                             "Unsupported: core runtime snapshot unavailable"
                         )
                     );
@@ -564,9 +564,9 @@ impl AgentService {
             }
             Query::Logs { instance } => {
                 let text = if self.server_path(&instance).await?.is_some() {
-                    astra_management::server::call(
+                    astra_ipc::management::server::call(
                         &self.server_endpoint(&instance),
-                        astra_management::server::Action::Logs,
+                        astra_ipc::management::server::Action::Logs,
                     )
                     .await?
                     .logs
@@ -643,7 +643,7 @@ impl AgentService {
             Query::Task { operation_id } => {
                 if let Some(error) = self.diagnostics.outcome_failure(&operation_id) {
                     anyhow::bail!(crate::error::message(
-                        astra_management::v2::ErrorCode::OutcomeUnknown,
+                        astra_ipc::management::v2::ErrorCode::OutcomeUnknown,
                         format!(
                             "outcome unknown: diagnostic outcome could not be persisted: {error}"
                         )
@@ -711,9 +711,9 @@ impl AgentService {
             })
             .collect();
         for (name, config) in self.servers().await? {
-            let status = astra_management::server::call(
+            let status = astra_ipc::management::server::call(
                 &self.server_endpoint(&name),
-                astra_management::server::Action::Status,
+                astra_ipc::management::server::Action::Status,
             )
             .await
             .ok();
@@ -807,7 +807,7 @@ impl AgentService {
     async fn submit_network(&self, id: String, command: Command) -> Result<Task> {
         if let Some(error) = self.diagnostics.outcome_failure(&id) {
             anyhow::bail!(crate::error::message(
-                astra_management::v2::ErrorCode::OutcomeUnknown,
+                astra_ipc::management::v2::ErrorCode::OutcomeUnknown,
                 format!("outcome unknown: {error}")
             ));
         }
@@ -1213,11 +1213,13 @@ impl AgentService {
                     crate::artifacts::package_view(&root, &artifact_id)
                 })
                 .await??;
-                SupervisorCommand::UpdateTransaction(astra_management::updates::UpdateRequest::new(
-                    astra_management::updates::UpdateIntent::Stage {
-                        package: package.path.clone(),
-                    },
-                ))
+                SupervisorCommand::UpdateTransaction(
+                    astra_ipc::management::updates::UpdateRequest::new(
+                        astra_ipc::management::updates::UpdateIntent::Stage {
+                            package: package.path.clone(),
+                        },
+                    ),
+                )
             }
             Command::Shutdown => {
                 let mut failures = Vec::new();
@@ -1286,7 +1288,7 @@ impl AgentService {
                 .iter()
                 .any(|i| i.name.eq_ignore_ascii_case(name)),
             crate::error::message(
-                astra_management::v2::ErrorCode::Conflict,
+                astra_ipc::management::v2::ErrorCode::Conflict,
                 "Conflict: instance name already exists"
             )
         );
@@ -1329,7 +1331,7 @@ impl AgentService {
             }
             Command::SetLogLevel { .. } => {
                 anyhow::bail!(crate::error::message(
-                    astra_management::v2::ErrorCode::Unsupported,
+                    astra_ipc::management::v2::ErrorCode::Unsupported,
                     "Unsupported: server cores do not expose a configurable log capture level"
                 ));
             }
@@ -1424,9 +1426,11 @@ impl AgentService {
         astra_platform::platform::background_command(&mut command, true);
         let mut child = ServerCandidate(Some(command.spawn()?));
         for _ in 0..100 {
-            if let Ok(status) =
-                astra_management::server::call(&endpoint, astra_management::server::Action::Status)
-                    .await
+            if let Ok(status) = astra_ipc::management::server::call(
+                &endpoint,
+                astra_ipc::management::server::Action::Status,
+            )
+            .await
             {
                 let ready = (|| -> Result<_> {
                     let identity = status
@@ -1448,9 +1452,9 @@ impl AgentService {
                         return Err(error);
                     }
                 };
-                if let Err(error) = astra_management::server::call(
+                if let Err(error) = astra_ipc::management::server::call(
                     &endpoint,
-                    astra_management::server::Action::CommitService {
+                    astra_ipc::management::server::Action::CommitService {
                         boot_id: identity.boot_id.clone(),
                     },
                 )
@@ -1492,9 +1496,9 @@ impl AgentService {
     }
     async fn reload_server(&self, name: &str) -> Result<()> {
         let previous = self.verify_server(name).await?;
-        let reply = astra_management::server::call(
+        let reply = astra_ipc::management::server::call(
             &self.server_endpoint(name),
-            astra_management::server::Action::Reload { path: None },
+            astra_ipc::management::server::Action::Reload { path: None },
         )
         .await?;
         let identity = reply.identity.ok_or_else(|| {
@@ -1529,9 +1533,9 @@ impl AgentService {
             astra_platform::lifecycle::matches_live(&recorded.process)?,
             "Recorded server process has exited"
         );
-        let status = astra_management::server::call(
+        let status = astra_ipc::management::server::call(
             &self.server_endpoint(name),
-            astra_management::server::Action::Status,
+            astra_ipc::management::server::Action::Status,
         )
         .await?;
         let actual = status
@@ -1572,9 +1576,9 @@ impl AgentService {
             Err(error) => return Err(error.into()),
         }
         let identity = self.verify_server(name).await?;
-        astra_management::server::call(
+        astra_ipc::management::server::call(
             &endpoint,
-            astra_management::server::Action::StopIdentified {
+            astra_ipc::management::server::Action::StopIdentified {
                 boot_id: identity.boot_id.clone(),
                 force: false,
             },
@@ -1593,9 +1597,9 @@ impl AgentService {
                 .map_err(|error| anyhow::anyhow!("Could not observe server exit: {error}"))?;
         }
         if stopped.is_err() {
-            astra_management::server::call(
+            astra_ipc::management::server::call(
                 &endpoint,
-                astra_management::server::Action::StopIdentified {
+                astra_ipc::management::server::Action::StopIdentified {
                     boot_id: identity.boot_id,
                     force: true,
                 },
@@ -1681,7 +1685,7 @@ impl AgentService {
                 anyhow::ensure!(
                     draft.revision == expected_revision,
                     crate::error::message(
-                        astra_management::v2::ErrorCode::Conflict,
+                        astra_ipc::management::v2::ErrorCode::Conflict,
                         "Conflict: draft changed in another frontend"
                     )
                 );
@@ -1770,7 +1774,7 @@ impl AgentService {
         anyhow::ensure!(
             draft.revision == expected && draft.source_revision == source,
             crate::error::message(
-                astra_management::v2::ErrorCode::Conflict,
+                astra_ipc::management::v2::ErrorCode::Conflict,
                 "Conflict: draft revision changed"
             )
         );
@@ -1779,14 +1783,14 @@ impl AgentService {
         anyhow::ensure!(
             current.path == draft.path && current.kind == draft.kind,
             crate::error::message(
-                astra_management::v2::ErrorCode::Conflict,
+                astra_ipc::management::v2::ErrorCode::Conflict,
                 "Conflict: instance configuration binding changed"
             )
         );
         anyhow::ensure!(
             current.revision == source,
             crate::error::message(
-                astra_management::v2::ErrorCode::Conflict,
+                astra_ipc::management::v2::ErrorCode::Conflict,
                 "Conflict: source configuration changed; draft retained"
             )
         );
@@ -1795,7 +1799,7 @@ impl AgentService {
             anyhow::ensure!(
                 store::revision(&bounded_text(&draft.path)?) == source,
                 crate::error::message(
-                    astra_management::v2::ErrorCode::Conflict,
+                    astra_ipc::management::v2::ErrorCode::Conflict,
                     "Conflict: source changed during validation"
                 )
             );

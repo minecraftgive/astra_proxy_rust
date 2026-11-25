@@ -1,5 +1,5 @@
 use super::*;
-use astra_management::v2 as v;
+use astra_ipc::management::v2 as v;
 use serde_json::json;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -57,7 +57,7 @@ async fn next(
         .await
         .unwrap()
         .unwrap();
-    let request = astra_management::client::receive(&mut stream)
+    let request = astra_ipc::management::client::receive(&mut stream)
         .await
         .unwrap();
     (stream, request)
@@ -67,7 +67,7 @@ async fn reply(
     request: v::Request,
     body: v::ResponseBody,
 ) {
-    astra_management::client::send(&mut stream, &v::Response::success(request.id, body))
+    astra_ipc::management::client::send(&mut stream, &v::Response::success(request.id, body))
         .await
         .unwrap();
 }
@@ -146,7 +146,7 @@ async fn single_and_batch_receipts_use_typed_codes_and_never_replay() {
                 );
                 let id = operation_id.clone();
                 if let Some(code) = code {
-                    astra_management::client::send(
+                    astra_ipc::management::client::send(
                         &mut stream,
                         &v::Response::error(
                             request.id,

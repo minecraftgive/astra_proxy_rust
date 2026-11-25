@@ -271,7 +271,7 @@ async fn diagnostic_plan_freezes_saved_configuration_and_rejects_server_instance
 #[tokio::test]
 #[ignore = "requires freshly built core binaries"]
 async fn live_diagnostics_stream_updates_early_and_cancel_closes_core() {
-    use astra_management::config::ManagerConfig;
+    use astra_ipc::management::config::ManagerConfig;
     use astra_model::diagnostics::Event;
     use tokio::io::AsyncReadExt;
     let temp = Temp::new();
@@ -364,8 +364,8 @@ async fn live_diagnostics_stream_updates_early_and_cancel_closes_core() {
 #[tokio::test]
 #[ignore = "requires freshly built core binaries"]
 async fn live_stopped_subscription_update_keeps_manager_responsive() {
-    use astra_management::config::ManagerConfig;
-    use astra_management::v2::{LogChunk, Query, Request, RequestBody, ResponseBody};
+    use astra_ipc::management::config::ManagerConfig;
+    use astra_ipc::management::v2::{LogChunk, Query, Request, RequestBody, ResponseBody};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let temp = Temp::new();
     let home = temp.0.join("state");
@@ -470,7 +470,7 @@ async fn live_stopped_subscription_update_keeps_manager_responsive() {
 #[tokio::test]
 #[ignore = "requires freshly built core binaries"]
 async fn live_diagnostics_use_running_snapshot_keep_manager_responsive_and_cancel_child() {
-    use astra_management::config::ManagerConfig;
+    use astra_ipc::management::config::ManagerConfig;
     use tokio::io::AsyncReadExt;
     let temp = Temp::new();
     let home = temp.0.join("state");
@@ -802,8 +802,10 @@ fn atomic_save_and_private_permissions() {
 #[tokio::test]
 #[ignore = "run after cargo build --workspace"]
 async fn live_core_config_streaming_and_runtime_log_level() {
-    use astra_management::config::ManagerConfig;
-    use astra_management::v2::{LogChunk, LogCursor, Query, Request, RequestBody, ResponseBody};
+    use astra_ipc::management::config::ManagerConfig;
+    use astra_ipc::management::v2::{
+        LogChunk, LogCursor, Query, Request, RequestBody, ResponseBody,
+    };
     let temp = Temp::new();
     let home = temp.0.join("state");
     let bin = test_binaries();
@@ -939,7 +941,7 @@ async fn live_core_config_streaming_and_runtime_log_level() {
 #[tokio::test]
 #[ignore = "run after cargo build --workspace"]
 async fn live_core_and_config_lifecycle() {
-    use astra_management::config::ManagerConfig;
+    use astra_ipc::management::config::ManagerConfig;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let temp = Temp::new();
     let home = temp.0.join("state");
@@ -1078,8 +1080,8 @@ async fn live_core_and_config_lifecycle() {
 
 #[tokio::test]
 async fn tui_log_source_streams_private_file() {
-    use astra_management::config::ManagerConfig;
-    use astra_management::v2::{LogChunk, Query, Request, RequestBody, ResponseBody};
+    use astra_ipc::management::config::ManagerConfig;
+    use astra_ipc::management::v2::{LogChunk, Query, Request, RequestBody, ResponseBody};
     let temp = Temp::new();
     let service = crate::agent::AgentService::new(ManagerConfig {
         state_dir: temp.0.clone(),

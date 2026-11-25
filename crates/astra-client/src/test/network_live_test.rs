@@ -190,12 +190,12 @@ async fn real_agent_and_core_batch_pages_all_tools_and_cancels_without_more_pack
     let state = directory.0.join("state");
     let endpoint = directory.0.join("ipc.sock");
     let manager = tokio::spawn(astra_manager::run_config(
-        astra_management::config::ManagerConfig {
+        astra_ipc::management::config::ManagerConfig {
             state_dir: state,
             config_dir: directory.0.join("configs"),
             runtime_dir: Some(directory.0.join("run")),
             bin_dir: bin,
-            local_ipc: astra_management::config::LocalIpc {
+            local_ipc: astra_ipc::management::config::LocalIpc {
                 endpoint: Some(endpoint.clone()),
             },
             ..Default::default()

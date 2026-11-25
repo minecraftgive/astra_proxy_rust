@@ -1,7 +1,7 @@
 //! One Agent-owned batch; all child processes are joined before cancellation is acknowledged.
 use super::{network_admission, AgentService};
 use anyhow::{ensure, Context, Result};
-use astra_management::v2::*;
+use astra_ipc::management::v2::*;
 use astra_model::{
     nettool::{Event, Probe},
     network_analysis::ProjectContext,

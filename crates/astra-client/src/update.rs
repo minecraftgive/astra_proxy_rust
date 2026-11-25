@@ -161,7 +161,7 @@ impl Restart {
             return Ok(idle.then_some(target));
         }
         if client.updates.maintenance.record.as_ref().is_some_and(|r| {
-            r.phase == astra_management::maintenance::Phase::Complete
+            r.phase == astra_ipc::management::maintenance::Phase::Complete
                 && r.new_process.as_ref().is_some_and(|process| {
                     astra_platform::lifecycle::matches_live(process).is_ok_and(|live| live)
                 })
@@ -410,8 +410,9 @@ impl Command {
             Self::MaintenanceLog => {
                 if let Some(record) = &ui.updates.maintenance.record {
                     use std::io::{Read, Seek, SeekFrom};
-                    let path = astra_management::maintenance::directory(&record.config.state_dir)
-                        .join("operation.log");
+                    let path =
+                        astra_ipc::management::maintenance::directory(&record.config.state_dir)
+                            .join("operation.log");
                     let read = (|| -> std::io::Result<String> {
                         let mut file = std::fs::File::open(&path)?;
                         let length = file.metadata()?.len();

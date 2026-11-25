@@ -60,7 +60,8 @@ async fn monitor_server_command_returns_internal_json_without_changing_status_la
     let task = tokio::spawn(run(config, endpoint.clone(), prepared));
     let reply = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(reply) = astra_management::server::call(&endpoint, Action::Monitor).await {
+            if let Ok(reply) = astra_ipc::management::server::call(&endpoint, Action::Monitor).await
+            {
                 break reply;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -77,12 +78,12 @@ async fn monitor_server_command_returns_internal_json_without_changing_status_la
         .iter()
         .any(|m| m.name == "server.udp.buffer_capacity"));
     assert!(!reply.logs.contains("secret"));
-    let status = astra_management::server::call(&endpoint, Action::Status)
+    let status = astra_ipc::management::server::call(&endpoint, Action::Status)
         .await
         .unwrap();
     assert_eq!(status.pid, reply.pid);
     assert!(status.logs.is_empty());
-    astra_management::server::call(&endpoint, Action::Stop)
+    astra_ipc::management::server::call(&endpoint, Action::Stop)
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), task)

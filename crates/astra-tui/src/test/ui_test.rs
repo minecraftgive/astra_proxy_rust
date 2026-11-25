@@ -896,7 +896,7 @@ async fn save_conflicts_read_disk_once_and_keep_original_and_draft() {
         let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
         let disk = "standalone=true\n# external edit\n";
         let server = tokio::spawn(async move {
-            use astra_management::v2::*;
+            use astra_ipc::management::v2::*;
             let (stream, request) =
                 test_rpc::save_request(&listener, "standalone=true\n", "standalone=false\n").await;
             test_rpc::error(stream, request, error).await;

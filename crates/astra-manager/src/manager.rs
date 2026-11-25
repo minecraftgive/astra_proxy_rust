@@ -136,7 +136,7 @@ mod server;
 mod updates;
 use anyhow::{bail, Context, Result};
 use astra_ipc::control;
-use astra_management::v2::{InstanceDetails, LogLevel, MonitorSnapshot, SaveOutcome};
+use astra_ipc::management::v2::{InstanceDetails, LogLevel, MonitorSnapshot, SaveOutcome};
 use astra_model::{control::Command, CoreKind};
 use astra_platform::platform::set_private;
 use astra_platform::platform::DirBuilderExt;
@@ -228,7 +228,7 @@ pub(crate) enum SupervisorCommand {
         text: String,
     },
     MaintenanceRestore(Vec<String>),
-    UpdateTransaction(astra_management::updates::UpdateRequest),
+    UpdateTransaction(astra_ipc::management::updates::UpdateRequest),
     Shutdown,
 }
 
@@ -270,7 +270,7 @@ pub(crate) enum SupervisorResult {
     Runtime(astra_model::runtime::Snapshot),
     RouteExplanation(astra_model::control::RouteExplanation),
     Save(SaveOutcome),
-    UpdateStatus(Box<astra_management::updates::UpdateStatus>),
+    UpdateStatus(Box<astra_ipc::management::updates::UpdateStatus>),
     ElevationOffer(serde_json::Value),
 }
 
@@ -431,7 +431,7 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
             && !name.eq_ignore_ascii_case("management")
             && !name.to_ascii_lowercase().starts_with("server-")
             && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
-        crate::error::message(astra_management::v2::ErrorCode::InvalidRequest, "instance name must contain 1..24 ASCII letters, digits, dash or underscore; manager, management and server-* are reserved")
+        crate::error::message(astra_ipc::management::v2::ErrorCode::InvalidRequest, "instance name must contain 1..24 ASCII letters, digits, dash or underscore; manager, management and server-* are reserved")
     );
     Ok(())
 }
@@ -867,7 +867,7 @@ impl Manager {
             .cloned()
             .ok_or_else(|| {
                 crate::error::message(
-                    astra_management::v2::ErrorCode::NotFound,
+                    astra_ipc::management::v2::ErrorCode::NotFound,
                     "Unknown instance",
                 )
             })
@@ -1502,15 +1502,15 @@ impl Manager {
         name: String,
         original: String,
         text: String,
-    ) -> Result<astra_management::v2::SaveOutcome> {
+    ) -> Result<astra_ipc::management::v2::SaveOutcome> {
         use crate::save::{failed, outcome};
-        use astra_management::v2::SaveState;
+        use astra_ipc::management::v2::SaveState;
         anyhow::ensure!(text.len() <= CONFIG_LIMIT, "Configuration exceeds 480 KiB");
         let instance = self.instance(&name)?;
         anyhow::ensure!(
             read_config(&instance.config)? == original,
             crate::error::message(
-                astra_management::v2::ErrorCode::Conflict,
+                astra_ipc::management::v2::ErrorCode::Conflict,
                 "Conflict: file changed on disk; reopen before editing"
             )
         );
@@ -1519,7 +1519,7 @@ impl Manager {
         anyhow::ensure!(
             read_config(&instance.config)? == original,
             crate::error::message(
-                astra_management::v2::ErrorCode::Conflict,
+                astra_ipc::management::v2::ErrorCode::Conflict,
                 "Conflict: file changed during validation; reopen before editing"
             )
         );
@@ -1622,7 +1622,7 @@ impl Manager {
                         continue;
                     }
                     #[cfg(windows)]
-                    if let Some(process) = astra_management::maintenance::read(&self.home)?
+                    if let Some(process) = astra_ipc::management::maintenance::read(&self.home)?
                         .and_then(|r| r.candidates.get(&name).cloned())
                     {
                         let socket = self.socket(&name);

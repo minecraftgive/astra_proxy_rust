@@ -222,8 +222,8 @@ fn configuration_review_pauses_remaining_starts() {
     assert_start(next(&mut startup, &ui, true), "second");
 }
 
-fn snapshot(rows: Vec<Row>) -> astra_management::v2::ResponseBody {
-    use astra_management::v2 as v;
+fn snapshot(rows: Vec<Row>) -> astra_ipc::management::v2::ResponseBody {
+    use astra_ipc::management::v2 as v;
     v::ResponseBody::Instances(
         rows.into_iter()
             .map(|row| v::Instance {
@@ -260,7 +260,7 @@ async fn wait_refresh(startup: &mut Instances) {
 
 #[tokio::test]
 async fn refresh_after_each_start_skips_externally_started_instances_even_when_ui_feed_is_stale() {
-    use astra_management::v2 as v;
+    use astra_ipc::management::v2 as v;
     let fixture = crate::import::tests::Fixture::new();
     let socket = fixture.0.join("management.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
@@ -304,7 +304,7 @@ async fn refresh_after_each_start_skips_externally_started_instances_even_when_u
 
 #[tokio::test]
 async fn refresh_failure_cancels_remaining_startup_requests() {
-    use astra_management::v2 as v;
+    use astra_ipc::management::v2 as v;
     let fixture = crate::import::tests::Fixture::new();
     let socket = fixture.0.join("management.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
@@ -343,7 +343,7 @@ async fn refresh_failure_cancels_remaining_startup_requests() {
 
 #[tokio::test]
 async fn refreshed_config_cancels_start_even_when_the_ui_still_shows_auto_start() {
-    use astra_management::v2 as v;
+    use astra_ipc::management::v2 as v;
     let fixture = crate::import::tests::Fixture::new();
     let socket = fixture.0.join("management.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
@@ -390,7 +390,7 @@ fn startup_log_creates_missing_state_directory_for_early_errors() {
 
 #[tokio::test]
 async fn silent_start_ignores_ui_preferences_and_session_when_no_instances_opt_in() {
-    use astra_management::v2 as v;
+    use astra_ipc::management::v2 as v;
     let fixture = crate::import::tests::Fixture::new();
     let session = "this saved session is not read in silent mode";
     fixture.write("ui-session.json", session);
@@ -428,7 +428,7 @@ async fn silent_start_ignores_ui_preferences_and_session_when_no_instances_opt_i
 
 #[tokio::test]
 async fn silent_start_rechecks_instances_and_never_falls_back_to_interactive_commands() {
-    use astra_management::v2 as v;
+    use astra_ipc::management::v2 as v;
     use std::sync::{Arc, Mutex};
     let fixture = crate::import::tests::Fixture::new();
     let socket = fixture.0.join("management.sock");
@@ -460,7 +460,7 @@ async fn silent_start_rechecks_instances_and_never_falls_back_to_interactive_com
             let rows = rows.clone();
             let recorded = recorded.clone();
             peers.spawn(async move {
-                let request: v::Request = astra_management::client::receive(&mut stream).await.unwrap();
+                let request: v::Request = astra_ipc::management::client::receive(&mut stream).await.unwrap();
                 let response = match &request.body {
                     v::RequestBody::Query(v::Query::Instances) => {
                         let rows = rows.lock().unwrap();

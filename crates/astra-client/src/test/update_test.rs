@@ -25,7 +25,7 @@ fn installed_package(directory: &str) -> crate::installation::Completed {
         manifest_sha256: None,
         source: directory.into(),
         release_id: "new-release".into(),
-        scope: astra_management::v2::InstallationScope::User,
+        scope: astra_ipc::management::v2::InstallationScope::User,
         directory: directory.into(),
     }
 }
@@ -57,7 +57,7 @@ async fn installation_completion_requires_the_target_backend_to_be_running() {
         ..restart_context()
     };
     let mut client = Client::new(crate::protocol::Kind::Core);
-    client.installation.result = Some(astra_management::v2::InstallationResult {
+    client.installation.result = Some(astra_ipc::management::v2::InstallationResult {
         role: "client".into(),
         directory: target.directory.clone(),
         entry: root.0.join("entry"),
@@ -68,11 +68,11 @@ async fn installation_completion_requires_the_target_backend_to_be_running() {
     client.installation.activation = Some(Activation::Waiting);
     let mut restart = Restart::default();
     let mut record = maintenance_record(&root.0, &target);
-    astra_management::maintenance::write(&record).unwrap();
+    astra_ipc::management::maintenance::write(&record).unwrap();
     restart.poll_client(&mut client, &context, true).unwrap();
     assert_eq!(client.installation.activation, Some(Activation::Waiting));
     record.new_process = Some(astra_platform::lifecycle::capture(std::process::id()).unwrap());
-    astra_management::maintenance::write(&record).unwrap();
+    astra_ipc::management::maintenance::write(&record).unwrap();
     restart.poll_client(&mut client, &context, true).unwrap();
     assert_eq!(client.installation.activation, Some(Activation::Running));
     // A historical completed switch must not mark a later installation as running.
@@ -81,7 +81,7 @@ async fn installation_completion_requires_the_target_backend_to_be_running() {
     assert_eq!(client.installation.activation, Some(Activation::Waiting));
     client.installation.result.as_mut().unwrap().directory = target.directory;
     record.new_process.as_mut().unwrap().started = "no-longer-the-recorded-process".into();
-    astra_management::maintenance::write(&record).unwrap();
+    astra_ipc::management::maintenance::write(&record).unwrap();
     restart.poll_client(&mut client, &context, true).unwrap();
     assert_eq!(client.installation.activation, Some(Activation::Waiting));
 }

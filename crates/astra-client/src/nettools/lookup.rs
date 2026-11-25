@@ -1,5 +1,5 @@
 use super::*;
-use astra_management::v2 as v;
+use astra_ipc::management::v2 as v;
 use std::{net::IpAddr, time::Duration};
 
 pub(super) fn addresses(input: &str) -> Result<Vec<String>, String> {

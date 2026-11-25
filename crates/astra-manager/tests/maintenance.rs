@@ -1,6 +1,6 @@
 //! Real process maintenance regression; run with ASTRA_TEST_BIN_DIR after building roles.
 use anyhow::{Context, Result};
-use astra_management::{config::ManagerConfig, maintenance as m, v2::*, ManagerClient};
+use astra_ipc::management::{config::ManagerConfig, maintenance as m, v2::*, ManagerClient};
 use sha2::{Digest, Sha256};
 use std::{
     path::PathBuf,
@@ -112,7 +112,7 @@ impl Fixture {
     async fn query(&self, q: Query) -> Result<ResponseBody> {
         self.request(RequestBody::Query(q)).await
     }
-    async fn execute(&self, c: astra_management::v2::Command) -> Result<ResponseBody> {
+    async fn execute(&self, c: astra_ipc::management::v2::Command) -> Result<ResponseBody> {
         self.request(RequestBody::Execute {
             operation_id: uuid::Uuid::new_v4().to_string(),
             command: c,
@@ -177,7 +177,9 @@ impl Fixture {
             record.phase = m::Phase::Cancelled;
             let _ = m::write(&record);
         }
-        let _ = self.execute(astra_management::v2::Command::Shutdown).await;
+        let _ = self
+            .execute(astra_ipc::management::v2::Command::Shutdown)
+            .await;
         let _ = self.host.wait();
     }
 }
@@ -203,17 +205,17 @@ async fn switches_real_backend_and_restores_exact_instances_on_both_roles() -> R
                 let text=if server {"allow_private_targets=true\nshutdown_timeout_secs=0\n[[listeners]]\ntag=\"test\"\nprotocol=\"socks5\"\nlisten=\"127.0.0.1:0\"\n[[listeners.users]]\nname=\"test\"\npassword=\"test-pass\"\n"} else {"standalone=true\nsocks5_listen=\"127.0.0.1:0\"\nshutdown_timeout_secs=0\n[[outbounds]]\nkind=\"socks5\"\ntag=\"node\"\nserver=\"127.0.0.1:9\"\n"};
                 let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
                 std::fs::write(&config,format!("auto_start = {}\n{}", name == "running", text.replace("127.0.0.1:0", &format!("127.0.0.1:{port}"))))?;
-                f.execute(astra_management::v2::Command::Add{name:name.into(),kind:if server{InstanceKind::Server}else{InstanceKind::Core},config}).await?;
+                f.execute(astra_ipc::management::v2::Command::Add{name:name.into(),kind:if server{InstanceKind::Server}else{InstanceKind::Core},config}).await?;
             }
-            f.execute(astra_management::v2::Command::StartSilent{instance:"running".into()}).await?;
+            f.execute(astra_ipc::management::v2::Command::StartSilent{instance:"running".into()}).await?;
             if !server {
-                f.execute(astra_management::v2::Command::Stop { instance:"stopped".into() }).await?;
-                f.execute(astra_management::v2::Command::Runtime { instance:"running".into(), command:RuntimeCommand::SetMode(astra_model::runtime::Mode::Direct), expected_pid:None }).await?;
+                f.execute(astra_ipc::management::v2::Command::Stop { instance:"stopped".into() }).await?;
+                f.execute(astra_ipc::management::v2::Command::Runtime { instance:"running".into(), command:RuntimeCommand::SetMode(astra_model::runtime::Mode::Direct), expected_pid:None }).await?;
             }
             let record=f.prepare().await?;
             assert_eq!(record.instances.len(), 1);
             assert!(f.prepare().await.is_err(), "A second window cannot replace the frozen target");
-            assert!(f.execute(astra_management::v2::Command::Start{instance:"stopped".into()}).await.is_err());
+            assert!(f.execute(astra_ipc::management::v2::Command::Start{instance:"stopped".into()}).await.is_err());
             let result=f.helper(&record,"run").await?;
             assert_eq!(result.phase,m::Phase::Complete,"{:?}; {}",result.error,f.root.path().display());
             assert!(f.host.try_wait()?.is_some());
@@ -234,7 +236,7 @@ async fn switches_real_backend_and_restores_exact_instances_on_both_roles() -> R
             assert_eq!(selection["manifest_sha256"], result.manifest_sha256);
             // An old shortcut must still select the new host on the next silent startup.
             let new_process = result.new_process.as_ref().context("new host identity")?;
-            let _ = f.execute(astra_management::v2::Command::Shutdown).await;
+            let _ = f.execute(astra_ipc::management::v2::Command::Shutdown).await;
             tokio::time::timeout(Duration::from_secs(15), async {
                 while astra_platform::lifecycle::matches_live(new_process)? {
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -412,13 +414,13 @@ async fn partial_restore_failure_cleans_new_business_and_waits_for_explicit_retr
         }
         let config = f.config.config_dir.join(format!("{name}.toml"));
         std::fs::write(&config, format!("allow_private_targets=true\nshutdown_timeout_secs=0\n[[listeners]]\ntag='test'\nprotocol='socks5'\nlisten='127.0.0.1:{port}'\n[[listeners.users]]\nname='test'\npassword='test-pass'\n"))?;
-        f.execute(astra_management::v2::Command::Add {
+        f.execute(astra_ipc::management::v2::Command::Add {
             name: name.into(),
             kind: InstanceKind::Server,
             config,
         })
         .await?;
-        f.execute(astra_management::v2::Command::Start {
+        f.execute(astra_ipc::management::v2::Command::Start {
             instance: name.into(),
         })
         .await?;
@@ -508,7 +510,7 @@ async fn killed_coordinator_keeps_recovery_pending_and_retry_replaces_its_backen
     assert!(m::pending(&f.config.state_dir)?);
     assert!(f.host.try_wait()?.is_some());
     assert!(f
-        .execute(astra_management::v2::Command::Shutdown)
+        .execute(astra_ipc::management::v2::Command::Shutdown)
         .await
         .is_err());
     drop(lease);

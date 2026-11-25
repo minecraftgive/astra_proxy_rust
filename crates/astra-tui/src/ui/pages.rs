@@ -246,8 +246,7 @@ impl Ui {
             .block(block)
             .highlight_style(crate::theme::selected())
             .highlight_symbol("› ");
-        let rows =
-            astra_tui_kit::SelectableList::render(f, list, area, content, &mut state, count, 2);
+        let rows = crate::kit::SelectableList::render(f, list, area, content, &mut state, count, 2);
         self.profile_viewport.set(rows.visible_capacity);
         self.hits.borrow_mut().bind_rows(&rows, Target::Row);
         if area.width >= 40 {

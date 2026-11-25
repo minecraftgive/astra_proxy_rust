@@ -69,7 +69,7 @@ impl Choice {
             || options.operation.is_some()
             || options.resume_ui
             || options.launch.window_id.is_some()
-            || astra_management::maintenance::pending(&options.home)?
+            || astra_ipc::management::maintenance::pending(&options.home)?
         {
             return Ok(None);
         }

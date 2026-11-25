@@ -20,6 +20,7 @@ pub mod command;
 pub mod diagnostic_path;
 pub mod monitor;
 pub mod network_snapshot;
+pub mod process_routing;
 pub mod recovery;
 pub mod runtime;
 pub mod supervision;

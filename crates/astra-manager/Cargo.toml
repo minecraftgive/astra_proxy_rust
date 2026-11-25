@@ -11,7 +11,6 @@ path = "src/main.rs"
 name = "astra-service"
 path = "src/service_main.rs"
 [dependencies]
-astra-process-routing = { path = "../astra-process-routing" }
 astra-platform = { path = "../astra-platform" }
 anyhow.workspace = true
 tokio.workspace = true
@@ -21,7 +20,6 @@ toml.workspace = true
 toml_edit = "0.23"
 futures-util = "0.3"
 astra-ipc = { path = "../astra-ipc" }
-astra-management = { path = "../astra-management" }
 astra-app = { path = "../astra-app" }
 astra-model = { path = "../astra-model" }
 astra-update = { path = "../astra-update" }

@@ -34,12 +34,12 @@ def main():
         multiarch = subprocess.check_output(["cc", "-print-multiarch"], text=True).strip()
         subprocess.run(["clang", "-target", "bpf", "-O2", "-g", f"-I/usr/include/{multiarch}",
                         *shlex.split(args.bpf_cflags), "-c",
-                        ROOT / "crates/astra-process-routing/native/linux/capture.bpf.c", "-o", obj], check=True)
+                        ROOT / "crates/astra-platform/native/linux/capture.bpf.c", "-o", obj], check=True)
         core = executable("build", "-p", "astra-proxy", "--bin", "astra-proxy")
-        tests = executable("test", "-p", "astra-process-routing", "--lib", "--no-run")
+        tests = executable("test", "-p", "astra-platform", "--lib", "--no-run")
         subprocess.run([*(["sudo"] if os.geteuid() else []), "unshare", "--net", "env",
                         f"ASTRA_CAPTURE_OBJECT={obj}", f"ASTRA_CAPTURE_CORE={core}", tests,
-                        "--ignored", "--exact", "linux::tests::isolated_capture", "--nocapture"], check=True)
+                        "--ignored", "--exact", "process_routing::linux::tests::isolated_capture", "--nocapture"], check=True)
 
 
 if __name__ == "__main__":

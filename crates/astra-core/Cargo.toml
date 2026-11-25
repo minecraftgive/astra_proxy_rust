@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-astra-process-routing = { path = "../astra-process-routing" }
 mimalloc = "0.1"
 astra-model = { path = "../astra-model" }
 astra-platform = { path = "../astra-platform" }

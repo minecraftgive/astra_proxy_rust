@@ -896,7 +896,7 @@ impl Ui {
                 groups_area,
                 &mut state,
             );
-            let rows = astra_tui_kit::RenderedRows::fixed(
+            let rows = crate::kit::RenderedRows::fixed(
                 card("").inner(groups_area),
                 state.offset(),
                 snapshot.groups.len(),
@@ -983,7 +983,7 @@ impl Ui {
                 Target::Runtime(Command::TestGroup(group.name.clone())),
             );
         }
-        let rows = astra_tui_kit::RenderedRows::fixed(
+        let rows = crate::kit::RenderedRows::fixed(
             card("").inner(members_area),
             state.offset(),
             group.members.len(),
@@ -1087,7 +1087,7 @@ impl Ui {
                 area,
                 &mut state,
             );
-            let rows = astra_tui_kit::RenderedRows::fixed(
+            let rows = crate::kit::RenderedRows::fixed(
                 card("").inner(area),
                 state.offset(),
                 connections.len(),
@@ -1262,7 +1262,7 @@ impl Ui {
             body.height.saturating_sub(1),
         );
         let geometry =
-            astra_tui_kit::RenderedRows::fixed(content, state.offset(), connections.len(), 1);
+            crate::kit::RenderedRows::fixed(content, state.offset(), connections.len(), 1);
         self.record_live_viewport(Viewport::Connections, geometry.visible_capacity);
         self.hits
             .borrow_mut()

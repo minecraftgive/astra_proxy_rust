@@ -1,8 +1,8 @@
 //! A serialized mutation actor with fast non-blocking reads and background status polling.
 use super::*;
 mod group_diagnostic;
+use astra_ipc::management::updates::UpdateStatus;
 use astra_ipc::progress;
-use astra_management::updates::UpdateStatus;
 use futures_util::{stream, StreamExt};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -236,7 +236,7 @@ impl Hub {
     fn route(&self, name: &str) -> Result<Route> {
         self.base.borrow().routes.get(name).cloned().ok_or_else(|| {
             crate::error::message(
-                astra_management::v2::ErrorCode::NotFound,
+                astra_ipc::management::v2::ErrorCode::NotFound,
                 "Unknown instance",
             )
         })
@@ -351,10 +351,10 @@ impl InstanceSupervisor {
             .context("Native actor stopped")?;
         let result = loop {
             tokio::select! {
-                result = &mut receiver => break result.map_err(|error| crate::error::classified(astra_management::v2::ErrorCode::OutcomeUnknown, anyhow::Error::new(error).context("Save outcome unknown; native actor stopped")))?,
+                result = &mut receiver => break result.map_err(|error| crate::error::classified(astra_ipc::management::v2::ErrorCode::OutcomeUnknown, anyhow::Error::new(error).context("Save outcome unknown; native actor stopped")))?,
                 changed = updates.changed() => {
                     if changed.is_err() {
-                        break receiver.await.map_err(|error| crate::error::classified(astra_management::v2::ErrorCode::OutcomeUnknown, anyhow::Error::new(error).context("Save outcome unknown; native actor stopped")))?;
+                        break receiver.await.map_err(|error| crate::error::classified(astra_ipc::management::v2::ErrorCode::OutcomeUnknown, anyhow::Error::new(error).context("Save outcome unknown; native actor stopped")))?;
                     }
                     let update = updates.borrow_and_update().clone();
                     if let Some(update) = update {
@@ -468,7 +468,8 @@ impl InstanceSupervisor {
     pub(crate) async fn subscription_nodes(
         &self,
         name: &str,
-    ) -> Result<std::collections::BTreeMap<String, astra_management::v2::SubscriptionNodes>> {
+    ) -> Result<std::collections::BTreeMap<String, astra_ipc::management::v2::SubscriptionNodes>>
+    {
         let reader = self.hub.reader();
         let name = name.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -662,10 +663,10 @@ impl InstanceSupervisor {
                 .context("Native actor stopped")?;
             loop {
                 tokio::select! {
-                    result = &mut response => break result.map_err(|error| crate::error::classified(astra_management::v2::ErrorCode::OutcomeUnknown, anyhow::Error::new(error).context("Native actor outcome unknown")))?,
+                    result = &mut response => break result.map_err(|error| crate::error::classified(astra_ipc::management::v2::ErrorCode::OutcomeUnknown, anyhow::Error::new(error).context("Native actor outcome unknown")))?,
                     changed = updates.changed() => {
                         if changed.is_err() {
-                            break response.await.map_err(|error| crate::error::classified(astra_management::v2::ErrorCode::OutcomeUnknown, anyhow::Error::new(error).context("Native actor outcome unknown")))?;
+                            break response.await.map_err(|error| crate::error::classified(astra_ipc::management::v2::ErrorCode::OutcomeUnknown, anyhow::Error::new(error).context("Native actor outcome unknown")))?;
                         }
                         let update = updates.borrow_and_update().clone();
                         if let Some(update) = update {

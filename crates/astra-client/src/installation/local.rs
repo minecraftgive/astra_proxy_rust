@@ -68,7 +68,7 @@ pub(super) fn install(
     progress: watch::Sender<Option<astra_ipc::progress::Progress>>,
 ) -> Result<v::InstallationResult> {
     ensure!(
-        !astra_management::maintenance::pending(&context.home)?,
+        !astra_ipc::management::maintenance::pending(&context.home)?,
         "Finish or recover maintenance before installing"
     );
     package.verify()?;

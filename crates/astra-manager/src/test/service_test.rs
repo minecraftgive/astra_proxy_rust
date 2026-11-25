@@ -1,5 +1,5 @@
 use super::*;
-use astra_management::ManagerClient;
+use astra_ipc::management::ManagerClient;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -289,7 +289,7 @@ printf '%s\n' '{"event":"done"}'
             operation_id: "add-proxy".into(),
             command: Command::Add {
                 name: "proxy".into(),
-                kind: astra_management::v2::InstanceKind::Core,
+                kind: astra_ipc::management::v2::InstanceKind::Core,
                 config: source.clone(),
             },
         },
@@ -316,7 +316,7 @@ printf '%s\n' '{"event":"done"}'
     let mut connection = astra_platform::platform::connect_trusted(&endpoint)
         .await
         .unwrap();
-    astra_management::client::send(
+    astra_ipc::management::client::send(
         &mut connection,
         &Request::new("disconnected-frontend", command.clone()),
     )

@@ -3,7 +3,7 @@ pub(crate) mod file_limit;
 pub mod mode_config;
 pub mod network_recovery;
 pub(crate) mod privilege;
-pub(crate) use astra_process_routing::owner as process;
+pub(crate) use astra_platform::process_routing::owner as process;
 pub(crate) mod system_dns;
 #[cfg(not(windows))]
 #[path = "unix_system_proxy.rs"]

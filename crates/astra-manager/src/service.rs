@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use astra_management::{
+use astra_ipc::management::{
     config::{AgentConfig, ManagerConfig},
     v2::*,
 };
@@ -86,7 +86,7 @@ pub async fn run() -> Result<()> {
         } else {
             RequestBody::Query(Query::Agents)
         };
-        let response = astra_management::ManagerClient::new(config.endpoint())
+        let response = astra_ipc::management::ManagerClient::new(config.endpoint())
             .request_v2(Request::new(id, body))
             .await?;
         match response.result {
@@ -114,7 +114,7 @@ pub async fn run_config(mut config: ManagerConfig) -> Result<()> {
         crate::private_dir(runtime)?;
     }
     if let Ok(id) = std::env::var("ASTRA_MAINTENANCE_OPERATION") {
-        use astra_management::maintenance as m;
+        use astra_ipc::management::maintenance as m;
         let mut record =
             m::read(&config.state_dir)?.context("Missing maintenance launch record")?;
         let own = astra_platform::lifecycle::capture(std::process::id())?;
@@ -129,7 +129,7 @@ pub async fn run_config(mut config: ManagerConfig) -> Result<()> {
         m::write(&record)?;
     } else {
         anyhow::ensure!(
-            !astra_management::maintenance::pending(&config.state_dir)?,
+            !astra_ipc::management::maintenance::pending(&config.state_dir)?,
             "Unfinished maintenance: open the local interface and explicitly retry or restore the previous version"
         );
     }
@@ -186,7 +186,7 @@ async fn serve_local(
             let _permit = permit;
             let request = match tokio::time::timeout(
                 Duration::from_secs(5),
-                astra_management::client::receive::<_, Request>(&mut stream),
+                astra_ipc::management::client::receive::<_, Request>(&mut stream),
             )
             .await
             {
@@ -196,7 +196,7 @@ async fn serve_local(
             let response = agent.handle(request).await;
             let _ = tokio::time::timeout(
                 Duration::from_secs(5),
-                astra_management::client::send(&mut stream, &response),
+                astra_ipc::management::client::send(&mut stream, &response),
             )
             .await;
         });

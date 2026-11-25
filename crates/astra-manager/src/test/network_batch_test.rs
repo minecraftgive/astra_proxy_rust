@@ -105,7 +105,7 @@ fn nat_in_batch_still_requires_manual_interface_and_matching_exit() {
 #[cfg(unix)]
 mod live {
     use super::*;
-    use astra_management::config::ManagerConfig;
+    use astra_ipc::management::config::ManagerConfig;
     use std::{os::unix::fs::PermissionsExt, path::Path};
     async fn agent(root: &Path) -> (Arc<AgentService>, tokio::task::JoinHandle<Result<()>>) {
         let config = ManagerConfig {
@@ -153,8 +153,8 @@ printf '%s\n' '{{"event":"done"}}'
         assert!(response.result.is_ok(), "{response:?}");
         (agent, task)
     }
-    fn execute(id: &str, command: Command) -> astra_management::v2::Request {
-        astra_management::v2::Request::new(
+    fn execute(id: &str, command: Command) -> astra_ipc::management::v2::Request {
+        astra_ipc::management::v2::Request::new(
             id,
             RequestBody::Execute {
                 operation_id: id.into(),

@@ -1,7 +1,9 @@
 //! "完整检查": a fixed set of probes run as one backend batch, so the shared
 //! analysis rules (DNS/certificate differences, HTTPS vs STUN exit, IPv4 vs
 //! IPv6 exit) have the evidence they compare. No rules run here.
-use astra_management::v2::{NetworkBatchProject, NetworkBatchRequest, NetworkDiagnosticsRequest};
+use astra_ipc::management::v2::{
+    NetworkBatchProject, NetworkBatchRequest, NetworkDiagnosticsRequest,
+};
 use astra_model::nettool::{AddressFamily, Egress, Probe, Request};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

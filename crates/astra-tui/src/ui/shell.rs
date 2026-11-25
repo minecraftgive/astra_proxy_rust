@@ -869,7 +869,7 @@ impl Ui {
         let mut state = ListState::default().with_selected(
             (!empty).then_some(palette.selected.min(entries.len().saturating_sub(1))),
         );
-        let geometry = astra_tui_kit::SelectableList::render(
+        let geometry = crate::kit::SelectableList::render(
             f,
             List::new(items)
                 .highlight_style(crate::theme::selected())
@@ -923,7 +923,7 @@ impl Ui {
 
 /// Pad terminal columns rather than Unicode scalar count (Chinese scopes are double width).
 fn palette_column(text: &str, width: usize) -> String {
-    astra_tui_kit::text::fit_column(text, width)
+    crate::kit::text::fit_column(text, width)
 }
 
 #[cfg(test)]

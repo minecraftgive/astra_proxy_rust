@@ -1,7 +1,7 @@
 //! Agent-owned diagnostic jobs. Transport lifetimes never own probe lifetimes.
 use anyhow::{Context, Result};
 mod analysis;
-use astra_management::v2::*;
+use astra_ipc::management::v2::*;
 use std::{
     collections::HashMap,
     future::Future,
@@ -195,7 +195,7 @@ impl Scheduler {
             )
         );
         anyhow::ensure!(
-            !astra_management::maintenance::pending(&self.state_dir)?,
+            !astra_ipc::management::maintenance::pending(&self.state_dir)?,
             crate::error::message(ErrorCode::Conflict, "Maintenance is pending")
         );
         Ok(())

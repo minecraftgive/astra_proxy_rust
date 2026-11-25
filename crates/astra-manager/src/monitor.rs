@@ -1,5 +1,5 @@
 //! Read-only diagnostics sampled outside the serialized mutation actor.
-use astra_management::v2::MonitorSnapshot;
+use astra_ipc::management::v2::MonitorSnapshot;
 use astra_model::CoreKind;
 use std::{
     path::Path,
@@ -118,7 +118,7 @@ pub(crate) async fn server(name: &str, socket: &Path) -> anyhow::Result<MonitorS
     }
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        astra_management::server::call(socket, astra_management::server::Action::Status),
+        astra_ipc::management::server::call(socket, astra_ipc::management::server::Action::Status),
     )
     .await;
     let status = match result {
@@ -143,7 +143,10 @@ pub(crate) async fn server(name: &str, socket: &Path) -> anyhow::Result<MonitorS
         process(status.pid),
         tokio::time::timeout(
             Duration::from_secs(2),
-            astra_management::server::call(socket, astra_management::server::Action::Monitor)
+            astra_ipc::management::server::call(
+                socket,
+                astra_ipc::management::server::Action::Monitor
+            )
         )
     );
     apply_process(&mut snapshot, sample);

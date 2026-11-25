@@ -11,7 +11,7 @@ async fn late_tui_log_failure_does_not_reopen_a_replaced_overlay_and_current_fai
                 let release = std::sync::Arc::new(tokio::sync::Notify::new());
                 let (entered, finish) = (started.clone(), release.clone());
                 let server = tokio::spawn(async move {
-                    use astra_management::v2::*;
+                    use astra_ipc::management::v2::*;
                     let (stream, request) = test_rpc::next(&listener).await;
                     assert!(matches!(&request.body,RequestBody::Query(Query::LogLevel{instance}) if instance=="@tui"));
                     entered.notify_one();finish.notified().await;

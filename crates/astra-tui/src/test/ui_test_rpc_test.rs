@@ -1,5 +1,5 @@
 //! Test peers speak the same framed v2 protocol as production frontends.
-use astra_management::{
+use astra_ipc::management::{
     client::{receive, send},
     v2::*,
 };

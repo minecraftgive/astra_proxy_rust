@@ -10,7 +10,7 @@ pub(super) fn wrap(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> 
         let mut spans = Vec::new();
         let mut used = 0;
         for grapheme in line.styled_graphemes(Style::default()) {
-            let cells = astra_tui_kit::text::width(grapheme.symbol);
+            let cells = crate::kit::text::width(grapheme.symbol);
             if used > 0 && used + cells > width {
                 output.push(Line::from(std::mem::take(&mut spans)));
                 used = 0;

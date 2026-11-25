@@ -1,5 +1,5 @@
 use super::*;
-use astra_management::maintenance::{self as m, Phase, Record};
+use astra_ipc::management::maintenance::{self as m, Phase, Record};
 use sha2::{Digest, Sha256};
 
 pub(crate) fn manifest_hash(directory: &Path) -> Result<String> {
@@ -41,7 +41,7 @@ impl AgentService {
         anyhow::ensure!(
             !m::pending(&self.config.state_dir)?,
             crate::error::message(
-                astra_management::v2::ErrorCode::Conflict,
+                astra_ipc::management::v2::ErrorCode::Conflict,
                 "Conflict: maintenance is pending; use its local recovery controls"
             )
         );
@@ -60,7 +60,7 @@ impl AgentService {
                 anyhow::ensure!(
                     expected_epoch == self.identity.boot_id,
                     crate::error::message(
-                        astra_management::v2::ErrorCode::Conflict,
+                        astra_ipc::management::v2::ErrorCode::Conflict,
                         "Conflict: manager changed before maintenance"
                     )
                 );
@@ -387,7 +387,7 @@ impl AgentService {
         anyhow::ensure!(
             record.operation_id == id,
             crate::error::message(
-                astra_management::v2::ErrorCode::Conflict,
+                astra_ipc::management::v2::ErrorCode::Conflict,
                 "Conflict: maintenance operation changed"
             )
         );

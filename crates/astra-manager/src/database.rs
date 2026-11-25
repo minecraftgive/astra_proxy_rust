@@ -1,7 +1,7 @@
 //! A bounded dedicated SQLite executor. Filesystem/database waits never occupy a Tokio worker.
 use crate::store::{FinishOutcome, Store, StoredInstance};
 use anyhow::Result;
-use astra_management::v2::*;
+use astra_ipc::management::v2::*;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},

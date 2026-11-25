@@ -1,7 +1,7 @@
 //! Frontend coordination for the independent maintenance helper.
 use crate::{waker::Waker, windows::Context};
 use anyhow::{ensure, Context as _, Result};
-use astra_management::{
+use astra_ipc::management::{
     maintenance::{self as m, Phase, Record},
     v2::*,
 };
@@ -455,7 +455,7 @@ pub async fn authorize_terminal(record: Record, action: &'static str) -> Result<
 pub fn local_endpoint(home: &Path) -> Result<std::path::PathBuf> {
     let saved = m::directory(home).join("manager.toml");
     if saved.is_file() {
-        let config = astra_management::config::ManagerConfig::load(&saved)?;
+        let config = astra_ipc::management::config::ManagerConfig::load(&saved)?;
         ensure!(
             config.state_dir == home,
             "Saved maintenance configuration uses different storage"

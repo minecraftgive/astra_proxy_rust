@@ -1,5 +1,5 @@
 use super::*;
-use astra_management::ManagerClient;
+use astra_ipc::management::ManagerClient;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::{sleep, timeout},

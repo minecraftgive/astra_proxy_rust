@@ -80,7 +80,8 @@ async fn session(mut stream: LocalStream, app: Arc<App>) -> Result<()> {
         "invalid process ingress target or version"
     );
     ensure!(
-        header.source_pid > 0 && !astra_process_routing::owner::own_process(header.source_pid),
+        header.source_pid > 0
+            && !astra_platform::process_routing::owner::own_process(header.source_pid),
         "recaptured Astra forwarder"
     );
     let session = super::Flow::new(

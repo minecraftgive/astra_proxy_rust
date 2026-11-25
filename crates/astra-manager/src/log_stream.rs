@@ -78,9 +78,9 @@ fn sync_file_identity(file: &std::fs::File) -> io::Result<(u64, u64)> {
 /// Read one bounded chunk directly into typed management v2 types without an IPC stream pair.
 pub fn read_chunk<'a>(
     path: &std::path::Path,
-    cursor: impl Into<Option<&'a astra_management::v2::LogCursor>>,
-) -> anyhow::Result<astra_management::v2::LogChunk> {
-    use astra_management::v2::{ErrorCode, LogChunk, LogCursor};
+    cursor: impl Into<Option<&'a astra_ipc::management::v2::LogCursor>>,
+) -> anyhow::Result<astra_ipc::management::v2::LogChunk> {
+    use astra_ipc::management::v2::{ErrorCode, LogChunk, LogCursor};
     use std::io::{Read, Seek, SeekFrom};
 
     let cursor = cursor.into();

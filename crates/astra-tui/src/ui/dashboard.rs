@@ -35,11 +35,11 @@ pub(super) enum Target {
 }
 
 fn fit_cells(text: &str, width: usize) -> String {
-    astra_tui_kit::text::truncate_cells(text, width, "…")
+    crate::kit::text::truncate_cells(text, width, "…")
 }
 
 fn pad_cells(text: &str, width: usize) -> String {
-    astra_tui_kit::text::pad_cells(text, width)
+    crate::kit::text::pad_cells(text, width)
 }
 
 /// Current instance state as the uppercase colour code used by the layouts.
@@ -54,7 +54,7 @@ fn indicator_state(row: &Row) -> (&'static str, Color) {
 }
 
 pub(super) fn card(title: &str) -> Block<'_> {
-    astra_tui_kit::Panel::new(format!(" {} ", t(title))).block()
+    crate::kit::Panel::new(format!(" {} ", t(title))).block()
 }
 
 impl Ui {
@@ -215,7 +215,7 @@ impl Ui {
         let notice_lines: usize = notices
             .iter()
             .map(|(_, text)| {
-                (astra_tui_kit::text::width(text) + 3)
+                (crate::kit::text::width(text) + 3)
                     .div_ceil(area.width.saturating_sub(2).max(1) as usize)
                     .max(1)
             })
@@ -967,7 +967,7 @@ impl Ui {
 
     pub(super) fn menu_hits(&self, area: Rect, offset: usize) {
         let count = self.operations().len();
-        let rows = astra_tui_kit::RenderedRows::fixed(card("").inner(area), offset, count, 1);
+        let rows = crate::kit::RenderedRows::fixed(card("").inner(area), offset, count, 1);
         self.hits.borrow_mut().bind_rows(&rows, Target::Menu);
     }
 

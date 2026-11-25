@@ -13,7 +13,7 @@ async fn network_state_is_sampled_at_target_agent_without_mutation_lock_or_nativ
         .handle(Request::new("hello", RequestBody::Query(Query::Hello)))
         .await;
     assert!(
-        matches!(hello.result, Ok(ResponseBody::Hello(Hello { version, role, build_id, .. })) if version == astra_management::v2::VERSION && role == "agent" && build_id == env!("CARGO_PKG_VERSION"))
+        matches!(hello.result, Ok(ResponseBody::Hello(Hello { version, role, build_id, .. })) if version == astra_ipc::management::v2::VERSION && role == "agent" && build_id == env!("CARGO_PKG_VERSION"))
     );
     let _mutation = agent.mutation.lock().await;
     let result = tokio::time::timeout(

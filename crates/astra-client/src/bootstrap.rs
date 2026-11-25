@@ -33,7 +33,7 @@ pub fn selected_startup_release(
     home: &Path,
     explicit_bin: bool,
 ) -> Result<Option<(PathBuf, PathBuf)>> {
-    if astra_management::maintenance::pending(home)? {
+    if astra_ipc::management::maintenance::pending(home)? {
         return Ok(None);
     }
     if explicit_bin {
@@ -380,7 +380,7 @@ pub async fn ensure_manager(
     context: &windows::Context,
     silent: bool,
 ) -> Result<()> {
-    if astra_management::maintenance::pending(&context.home)? {
+    if astra_ipc::management::maintenance::pending(&context.home)? {
         return Ok(());
     }
     if protocol::instances(socket).await.is_err() {
@@ -399,9 +399,10 @@ pub async fn ensure_manager(
             .mode(0o600)
             .open(context.home.join("manager.log"))?;
         let mut command = Command::new(manager_binary);
-        let saved = astra_management::maintenance::directory(&context.home).join("manager.toml");
+        let saved =
+            astra_ipc::management::maintenance::directory(&context.home).join("manager.toml");
         if saved.is_file() {
-            let config = astra_management::config::ManagerConfig::load(&saved)?;
+            let config = astra_ipc::management::config::ManagerConfig::load(&saved)?;
             anyhow::ensure!(
                 config.state_dir == context.home && config.config_dir == context.config,
                 "Saved maintenance configuration uses different storage directories"
@@ -480,10 +481,10 @@ pub async fn prepare(options: &Options) -> Result<Prepared> {
         protocol::configure(endpoint.clone());
         let hello = protocol::request(
             &endpoint,
-            astra_management::v2::RequestBody::Query(astra_management::v2::Query::Hello),
+            astra_ipc::management::v2::RequestBody::Query(astra_ipc::management::v2::Query::Hello),
         )
         .await?;
-        if let astra_management::v2::ResponseBody::Hello(hello) = hello {
+        if let astra_ipc::management::v2::ResponseBody::Hello(hello) = hello {
             anyhow::ensure!(hello.role == "agent", "Unsupported manager endpoint role");
             protocol::check_hello(&hello)?;
         }

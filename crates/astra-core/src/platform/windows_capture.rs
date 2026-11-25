@@ -3,7 +3,9 @@ use crate::inbound::{Flow, FlowPolicy};
 use crate::{proxy::session::Binding, runtime::Current, App};
 use anyhow::{ensure, Context, Result};
 use astra_model::{Inbound, Network, Target};
-use astra_process_routing::windows::{udp, AppClaim, BlockLease, RedirectContext, TcpRedirector};
+use astra_platform::process_routing::windows::{
+    udp, AppClaim, BlockLease, RedirectContext, TcpRedirector,
+};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
@@ -150,7 +152,7 @@ fn scoped_binding(destination: SocketAddr, binding: Binding) -> Result<Binding> 
 async fn tcp(stream: TcpStream, source: SocketAddr, app: Arc<App>, binding: Binding) -> Result<()> {
     let ctx = RedirectContext::read(&stream)?;
     ensure!(
-        ctx.source_pid != 0 && !astra_process_routing::owner::own_process(ctx.source_pid),
+        ctx.source_pid != 0 && !astra_platform::process_routing::owner::own_process(ctx.source_pid),
         "invalid WFP source PID"
     );
     forward_tcp(

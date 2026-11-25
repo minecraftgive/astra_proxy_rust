@@ -5,8 +5,8 @@ use std::time::Instant;
 /// Cached local and selected-manager metadata. Read-only requests never enter
 /// the operation queue, and failures retain the last known manager data.
 pub struct ProgramInformation {
-    pub local: Option<astra_management::v2::ProgramInfo>,
-    pub data: Option<astra_management::v2::ProgramInfo>,
+    pub local: Option<astra_ipc::management::v2::ProgramInfo>,
+    pub data: Option<astra_ipc::management::v2::ProgramInfo>,
     pub loading: bool,
     pub error: Option<String>,
     pub local_error: Option<String>,

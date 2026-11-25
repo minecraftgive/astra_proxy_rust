@@ -41,21 +41,32 @@ def reachable(name, visiting=()):
     return result
 
 
-frontends = {'astra-tui', 'astra-tui-kit', 'ratatui', 'crossterm'}
-ui_crates = {'astra-tui', 'astra-tui-kit'}
-libraries = ('astra-i18n', 'astra-editor')
+frontends = {'astra-tui', 'ratatui', 'crossterm'}
+ui_crates = {'astra-tui'}
+libraries = (
+    'astra-model',
+    'astra-platform',
+    'astra-ipc',
+    'astra-protocols',
+    'astra-dns',
+    'astra-nettool',
+    'astra-convert',
+    'astra-app',
+    'astra-update',
+    'astra-client',
+)
 application_cores = {'astra-core', 'astra-server-core', 'astra-manager'}
 for name in graph:
     all_deps = reachable(name)
-    if name not in ('astra-tui', 'astra-tui-kit') and all_deps & frontends:
+    if name not in ui_crates and all_deps & frontends:
         errors.append(f'Non-TUI package depends on terminal rendering: {name}: {sorted(all_deps & frontends)}')
-    if name in ('astra-model', 'astra-platform', 'astra-resource', 'astra-protocols', 'astra-nettool', 'astra-management', 'astra-app', 'astra-client', 'astra-tui', 'astra-tui-kit', *libraries):
+    if name in (*libraries, *ui_crates):
         forbidden = all_deps & application_cores
         if forbidden:
             errors.append(f'Library/frontend depends on application core: {name}: {sorted(forbidden)}')
     if name in libraries and (all_deps & ui_crates):
         errors.append(f'Library depends on UI crate: {name}: {sorted(all_deps & ui_crates)}')
-    if name in ('astra-client', 'astra-tui', *libraries) and (graph.get(name, set()) & {'windows', 'windows-sys', 'libc'}):
+    if name in ('astra-client', 'astra-tui', 'astra-app', 'astra-model', 'astra-convert', 'astra-dns', 'astra-protocols') and (graph.get(name, set()) & {'windows', 'windows-sys', 'libc'}):
         errors.append(f'Frontend/client directly depends on OS crate: {name}: {sorted(graph.get(name, set()) & {"windows", "windows-sys", "libc"})}')
     if name == 'astra-model' and 'tokio' in all_deps:
         errors.append('astra-model must remain a synchronous data model')
