@@ -99,7 +99,7 @@ fn independent_coordinator_hash_survives_payload_damage_but_rejects_helper_damag
     std::fs::create_dir(&record.coordinator).unwrap();
     let path = record
         .coordinator
-        .join(astra_platform::platform::executable("astra-host"));
+        .join(astra_platform::platform::executable("astra-manager"));
     std::fs::write(&path, b"fixed-helper").unwrap();
     record.helper_sha256 = format!("{:x}", Sha256::digest(b"fixed-helper"));
     std::fs::write(record.coordinator.join("astra-rule"), b"damaged").unwrap();

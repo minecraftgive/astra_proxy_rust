@@ -228,6 +228,18 @@ pub fn rows_from_v2(items: Vec<v::Instance>) -> RowsSnapshot {
     }
 }
 
+pub fn check_hello(hello: &v::Hello) -> Result<()> {
+    anyhow::ensure!(
+        hello.version == v::VERSION && hello.build_id == env!("CARGO_PKG_VERSION"),
+        "Manager protocol or build mismatch (expected protocol v{}, build {}; got protocol v{}, build {}). Run maintenance restart to switch to the current manager.",
+        v::VERSION,
+        env!("CARGO_PKG_VERSION"),
+        hello.version,
+        hello.build_id,
+    );
+    Ok(())
+}
+
 pub async fn request(socket: &Path, body: v::RequestBody) -> Result<v::ResponseBody> {
     let endpoint = TARGET
         .get_or_init(Default::default)

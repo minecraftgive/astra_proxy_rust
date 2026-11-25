@@ -133,7 +133,7 @@ impl AgentService {
                 let helper_sha256 = manifest
                     .files
                     .iter()
-                    .find(|file| file.path == astra_platform::platform::executable("astra-host"))
+                    .find(|file| file.path == astra_platform::platform::executable("astra-manager"))
                     .context("Complete package lacks maintenance helper")?
                     .sha256
                     .clone();

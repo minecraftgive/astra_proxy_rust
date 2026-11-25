@@ -7,7 +7,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const CAPABILITY: &str = "maintenance-restart-v1";
 pub const LIMIT: u64 = 4 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -297,7 +296,7 @@ pub fn coordinator(record: &Record) -> Result<PathBuf> {
     use std::io::Read;
     let binary = record
         .coordinator
-        .join(astra_platform::platform::executable("astra-host"));
+        .join(astra_platform::platform::executable("astra-manager"));
     let mut file =
         astra_platform::installation::open_package_file(&binary)?.take(512 * 1024 * 1024 + 1);
     let mut hash = Sha256::new();

@@ -161,7 +161,7 @@ where
                 let baseline = status();
                 let future: Pin<Box<dyn Future<Output=Response> + Send + '_>> = match work.command {
                     Command::CommitService { boot_id } => { let mut reply = status(); reply.error = if boot_id != astra_platform::lifecycle::boot_id() {Some("Core boot changed; readiness commit rejected".into())} else {control.candidate.commit().err().map(|e|e.to_string())}; Box::pin(async move {Response::Status(reply)}) }
-                    Command::Identity => { let mut identity = astra_platform::lifecycle::identity(applied_snapshot())?; identity.capabilities = Some(control.capabilities.clone()); Box::pin(async move { Response::Identity(identity) }) }
+                    Command::Identity => { let identity = astra_platform::lifecycle::identity(applied_snapshot())?; Box::pin(async move { Response::Identity(identity) }) }
                     Command::RuntimeTelemetry { expected_boot_id } => {
                         let sample = control.telemetry.clone();
                         Box::pin(async move {
@@ -187,7 +187,7 @@ where
                                     Ok(_) => FakeIpLookupOutcome::Failed("Invalid mapping provider result".into()),
                                     Err(error) => FakeIpLookupOutcome::Failed(error.chars().take(512).collect()),
                                 }
-                            } else { FakeIpLookupOutcome::Unsupported };
+                            } else { FakeIpLookupOutcome::Failed("Fake-IP lookup is not supported by this core".into()) };
                             Response::FakeIpLookup(FakeIpLookupResponse { version: 1, boot_id, outcome })
                         })
                     }
@@ -354,11 +354,7 @@ async fn write_response(
         return send(stream, &Event::Reply(response)).await;
     }
     match response {
-        Response::Identity(value) => {
-            timeout(Duration::from_secs(3), identity_wire::send(stream, &value))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "slow identity subscriber"))?
-        }
+        Response::Identity(value) => send(stream, &value).await,
         Response::FakeIpLookup(value) => send(stream, &value).await,
         Response::Status(value) => send(stream, &value).await,
         Response::Config(value) => send(stream, &value).await,

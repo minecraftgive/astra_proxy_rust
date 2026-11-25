@@ -1,9 +1,135 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod elevation;
-mod legacy_network;
 mod nettool_environment;
 mod network;
-use legacy_network::pipe_events;
+
+async fn read_bounded(reader: impl tokio::io::AsyncRead + Unpin, limit: usize) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    reader
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await?;
+    anyhow::ensure!(
+        bytes.len() <= limit,
+        "Diagnostic process output exceeded limit"
+    );
+    Ok(bytes)
+}
+
+async fn write_stdin(stdin: Option<tokio::process::ChildStdin>, payload: Vec<u8>) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    if let Some(mut stdin) = stdin {
+        if let Err(error) = stdin.write_all(&payload).await {
+            if error.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(error.into());
+            }
+        }
+        let _ = stdin.shutdown().await;
+    }
+    Ok(())
+}
+
+async fn collect(
+    child: &mut tokio::process::Child,
+    payload: Vec<u8>,
+) -> Result<std::process::Output> {
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().context("Missing diagnostic stdout")?;
+    let stderr = child.stderr.take();
+    let io_result = async {
+        tokio::try_join!(
+            write_stdin(stdin, payload),
+            read_bounded(stdout, 1024 * 1024),
+            async {
+                match stderr {
+                    Some(stderr) => read_bounded(stderr, 64 * 1024).await,
+                    None => Ok(Vec::new()),
+                }
+            },
+        )
+    }
+    .await;
+    let (_, stdout, stderr) = match io_result {
+        Ok(parts) => parts,
+        Err(error) => {
+            let _ = network::terminate(child).await;
+            return Err(error);
+        }
+    };
+    let status = child.wait().await?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+async fn pipe_events<E: serde::de::DeserializeOwned>(
+    (executable, runtime_dir): (PathBuf, PathBuf),
+    flag: &str,
+    config_path: PathBuf,
+    payload: Vec<u8>,
+    output: tokio::sync::mpsc::Sender<E>,
+    incompatible: &str,
+    mut inspect: impl FnMut(&mut E) -> bool,
+) -> Result<()> {
+    use tokio::io::AsyncBufReadExt;
+    let mut child = core_process(executable, &runtime_dir)
+        .arg(flag)
+        .arg(config_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().context("Missing diagnostic stdout")?;
+    let stderr = child.stderr.take().context("Missing diagnostic stderr")?;
+    let write_task = tokio::spawn(write_stdin(stdin, payload));
+    let stderr_task = tokio::spawn(read_bounded(stderr, 16 * 1024));
+    let mut lines = tokio::io::BufReader::new(stdout).lines();
+    let mut done = false;
+    let stream_result: Result<()> = async {
+        while let Some(line) = lines.next_line().await? {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let mut event: E = serde_json::from_str(&line).context(incompatible.to_owned())?;
+            done = inspect(&mut event);
+            if output.send(event).await.is_err() {
+                anyhow::bail!("Diagnostic receiver closed");
+            }
+            if done {
+                break;
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = stream_result {
+        let _ = network::terminate(&mut child).await;
+        let _ = write_task.await;
+        let _ = stderr_task.await;
+        return Err(error);
+    }
+    let _ = write_task.await;
+    let status = child.wait().await?;
+    let stderr_bytes = stderr_task
+        .await
+        .unwrap_or_else(|_| Ok(Vec::new()))
+        .unwrap_or_default();
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr_bytes);
+        let detail = detail.trim();
+        if detail.is_empty() {
+            anyhow::bail!("{incompatible}: diagnostic process exited with {status}");
+        }
+        anyhow::bail!("{incompatible}: {detail}");
+    }
+    anyhow::ensure!(done, "{incompatible}");
+    Ok(())
+}
 mod probes;
 mod recovery;
 mod server;
@@ -412,52 +538,6 @@ impl DiagnosticPlan {
         )
         .await
     }
-    async fn nettool(
-        mut self,
-        mut request: astra_model::nettool::Request,
-        output: tokio::sync::mpsc::Sender<astra_model::nettool::Event>,
-    ) -> Result<()> {
-        use astra_model::nettool::Event;
-        let outbound = matches!(request.egress, astra_model::nettool::Egress::Outbound(_));
-        if outbound {
-            self.refresh().await?;
-            request.config = self.text;
-        } else {
-            // System/interface measurements do not need a profile or its
-            // cached nodes, relative assets, or group initialization.
-            request.config.clear();
-        }
-        let payload = serde_json::to_vec(&request)?;
-        let running = self.running && outbound;
-        let mut environment = nettool_environment::Environment::new(&self.runtime_dir, !outbound)?;
-        let config_path = environment.absolute(&self.config_path)?;
-        let mut command = environment.command(&self.executable)?;
-        command
-            .arg("--nettool-stream")
-            .arg(config_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let result = async {
-            let mut child = environment.spawn(&mut command)?;
-            legacy_network::pipe_child_events(
-                &mut child,
-                payload,
-                output,
-                "Update proxy core to use network tools",
-                |event: &mut Event| {
-                    if let Event::Started { running_config, .. } = event {
-                        *running_config = running;
-                    }
-                    matches!(event, Event::Done)
-                },
-            )
-            .await
-        }
-        .await;
-        environment.finish(result)
-    }
     async fn run_diagnostics(
         self,
         targets: Option<Vec<String>>,
@@ -541,7 +621,7 @@ impl DiagnosticPlan {
                 .stderr(refresh_log.map(Stdio::from).unwrap_or_else(Stdio::piped))
                 .kill_on_drop(true)
                 .spawn()?;
-            let output = legacy_network::collect(&mut child, payload).await?;
+            let output = collect(&mut child, payload).await?;
             anyhow::ensure!(
                 output.status.success(),
                 "Diagnostic core failed: {}",
@@ -742,9 +822,7 @@ impl Manager {
         let runtime_dir = fs::canonicalize(runtime_dir)?;
         private_dir(&config_home)?;
         private_dir(&config_home.join("configs"))?;
-        store
-            .migrate_legacy_registry(config_home.clone(), home.clone())
-            .await?;
+        // Manager state opened without legacy registry migration.
         let stored = store.instances().await?;
         let mut instances = Vec::new();
         let mut log_levels = HashMap::new();

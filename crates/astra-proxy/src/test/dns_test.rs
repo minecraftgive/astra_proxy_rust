@@ -73,7 +73,7 @@ async fn udp_upstream_retries_truncated_responses_over_tcp() {
         stream.write_all(&reply).await.unwrap();
     });
     let app = app(&format!(
-        "nameserver=['udp://{address}']\nplaintext_bypass=true"
+        "proxy_nameserver=['udp://{address}']\ndirect_nameserver=['udp://{address}']\nplaintext_bypass=true"
     ));
     let query = wire::query("truncate.example", RecordType::A).unwrap();
     let reply = tokio::time::timeout(
@@ -285,7 +285,7 @@ fn local_lookups_use_the_configured_resolver_even_without_a_listener() {
         .all(|raw| astra_dns::Upstream::parse(raw).unwrap().is_encrypted()));
     assert!(!resolver.config.fake_ip && resolver.config.listen.is_empty());
     // Disabled service: lookups keep the configured encrypted upstreams.
-    let app = core("[dns]\nenable=false\nnameserver=['tls://9.9.9.9']\n");
+    let app = core("[dns]\nenable=false\ndirect_nameserver=['tls://9.9.9.9']\n");
     assert!(app.dns.is_none());
     assert_eq!(
         app.resolver().unwrap().config.direct_nameserver,
@@ -349,7 +349,7 @@ async fn proxy_server_dns_is_direct_with_unavailable_proxy_and_disabled_service(
     use meow_common::HostResolver;
     let (direct_dns, queries) = udp_mock().await;
     for enabled in [true, false] {
-        let source = format!("standalone=true\nstandalone_outbound='main'\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='Node.Direct-Dns.Example:9'\n[proxy_groups.main]\nmembers=['node']\n[dns]\nenable={enabled}\nlisten=[]\nplaintext_bypass=true\nrespect_rules=true\nquery_timeout_ms=100\nnameserver=['tcp://127.0.0.1:9']\nproxy_server_nameserver=['udp://{direct_dns}']\nfake_ip=true\n[dns.nameserver_policy]\n'node.direct-dns.example'=['tcp://127.0.0.1:9']\n");
+        let source = format!("standalone=true\nstandalone_outbound='main'\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='Node.Direct-Dns.Example:9'\n[proxy_groups.main]\nmembers=['node']\n[dns]\nenable={enabled}\nlisten=[]\nplaintext_bypass=true\nrespect_rules=true\nquery_timeout_ms=100\nproxy_nameserver=['tcp://127.0.0.1:9']\ndirect_nameserver=['udp://{direct_dns}']\nfake_ip=true\n[dns.nameserver_policy]\n'node.direct-dns.example'=['tcp://127.0.0.1:9']\n");
         let app = Arc::new(
             App::from_text(&std::env::temp_dir().join("direct-dns-test.toml"), source).unwrap(),
         );
@@ -399,15 +399,6 @@ async fn direct_query_bootstraps_its_upstream_without_a_rule_core() {
     );
 }
 
-#[tokio::test]
-async fn legacy_nameserver_supplies_direct_lookup_when_no_dedicated_list() {
-    let (upstream, queries) = udp_mock().await;
-    let app = core(&format!("[[outbounds]]\nkind='socks5'\ntag='node'\nserver='node.empty-direct-dns.example:9'\n[dns]\nlisten=[]\nplaintext_bypass=true\nrespect_rules=true\nnameserver=['udp://{upstream}']\n"));
-    app.lookup_real("node.empty-direct-dns.example", 443)
-        .await
-        .unwrap();
-    assert_eq!(queries.load(Ordering::SeqCst), 1);
-}
 fn app_with_service() -> App {
     app("")
 }

@@ -41,14 +41,14 @@ impl Fixture {
             std::fs::create_dir(directory)?;
             let components = if server {
                 vec![
-                    "astra-host",
+                    "astra-manager",
                     "astra-manager",
                     "astra-server-core",
                     "astra-server-tui",
                 ]
             } else {
                 let mut names = vec![
-                    "astra-host",
+                    "astra-manager",
                     "astra-manager",
                     "astra-tui",
                     "astra-proxy",
@@ -79,7 +79,7 @@ impl Fixture {
         let file = root.path().join("manager.toml");
         std::fs::write(&file, toml::to_string(&config)?)?;
         let log = std::fs::File::create(root.path().join("old.log"))?;
-        let host = Command::new(old.join(astra_platform::platform::executable("astra-host")))
+        let host = Command::new(old.join(astra_platform::platform::executable("astra-manager")))
             .args(["--config"])
             .arg(file)
             .stdin(Stdio::null())
@@ -145,7 +145,7 @@ impl Fixture {
         Ok(Command::new(
             record
                 .coordinator
-                .join(astra_platform::platform::executable("astra-host")),
+                .join(astra_platform::platform::executable("astra-manager")),
         )
         .arg(format!("--maintenance-{action}"))
         .arg(&self.config.state_dir)
@@ -334,7 +334,7 @@ async fn cancellation_and_lost_helper_never_start_a_second_backend() -> Result<(
     // process identity retained, exactly as recovery observes after a crash.
     let mut exited = Command::new(
         f.new
-            .join(astra_platform::platform::executable("astra-host")),
+            .join(astra_platform::platform::executable("astra-manager")),
     )
     .arg("--help")
     .stdout(Stdio::null())
@@ -361,7 +361,7 @@ async fn failed_new_backend_stays_stopped_until_manual_previous() -> Result<()> 
     // during startup. All hashes are valid, simulating a packaged runtime bug.
     let coordinator = f.root.path().join("coordinator");
     std::fs::create_dir(&coordinator)?;
-    let host = astra_platform::platform::executable("astra-host");
+    let host = astra_platform::platform::executable("astra-manager");
     std::fs::copy(f.new.join(&host), coordinator.join(&host))?;
     record.coordinator = coordinator;
     std::fs::copy(

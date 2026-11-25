@@ -31,19 +31,13 @@ pub struct ReleaseFile {
 #[serde(deny_unknown_fields)]
 pub struct ReleaseManifest {
     pub schema_version: u32,
-    /// Legacy manifests without a role are client worker bundles.
-    #[serde(default)]
     pub role: ReleaseRole,
     pub release_id: String,
     pub target: String,
     pub components: BTreeMap<String, String>,
     pub files: Vec<ReleaseFile>,
-    /// Build metadata is absent from legacy release manifests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
-    /// Only present in legacy packages built with the removed fast/runtime modes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cargo_profile: Option<String>,
 }
@@ -126,7 +120,7 @@ impl ReleaseManifest {
             "This is a {:?} package, not a client worker update; install it through the corresponding service maintenance restart", self.role);
         self.validate_common(options)?;
         self.validate_components(
-            &["astra-proxy", "astra-rule", "astra-tui", "astra-host"],
+            &["astra-proxy", "astra-rule", "astra-tui", "astra-manager"],
             options,
         )
     }
@@ -140,16 +134,10 @@ impl ReleaseManifest {
                 "astra-proxy",
                 "astra-rule",
                 "astra-tui",
-                "astra-host",
                 "astra-manager",
                 "astra-convert",
             ],
-            ReleaseRole::Server => vec![
-                "astra-server-core",
-                "astra-server-tui",
-                "astra-manager",
-                "astra-host",
-            ],
+            ReleaseRole::Server => vec!["astra-server-core", "astra-server-tui", "astra-manager"],
         };
         if self.role == ReleaseRole::Client && options.target.contains("windows") {
             required.push("astra-service");
@@ -162,27 +150,14 @@ impl ReleaseManifest {
             self.schema_version == 1,
             "Unsupported release manifest schema"
         );
-        match (
-            self.profile.as_deref(),
-            self.mode.as_deref(),
-            self.cargo_profile.as_deref(),
-        ) {
-            (None, None, None) => {}
-            // Current packages: the workspace has exactly the dev and release Cargo profiles.
-            (Some(profile), None, Some(cargo_profile)) => ensure!(
-                matches!((profile, cargo_profile), ("debug", "dev") | ("release", "release")),
-                "Invalid build metadata: profile={profile}, cargo_profile={cargo_profile}"
-            ),
-            // Packages built before the build modes were removed remain importable.
-            (Some(profile), Some(mode), Some(cargo_profile)) => ensure!(
+        match (self.profile.as_deref(), self.cargo_profile.as_deref()) {
+            (None, None) => {}
+            (Some(profile), Some(cargo_profile)) => ensure!(
                 matches!(
-                    (profile, mode, cargo_profile),
-                    ("debug", "fast", "dev")
-                        | ("release", "fast", "release-fast")
-                        | ("debug", "runtime", "dev-runtime")
-                        | ("release", "runtime", "release-runtime")
+                    (profile, cargo_profile),
+                    ("debug", "dev") | ("release", "release")
                 ),
-                "Invalid build metadata: profile={profile}, mode={mode}, cargo_profile={cargo_profile}"
+                "Invalid build metadata: profile={profile}, cargo_profile={cargo_profile}"
             ),
             _ => bail!("Build metadata requires profile and cargo_profile together"),
         }

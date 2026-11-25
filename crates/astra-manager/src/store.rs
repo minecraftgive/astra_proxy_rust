@@ -4,9 +4,8 @@ mod network;
 use astra_management::v2::*;
 use astra_model::{logging::LogLevel, CoreKind};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -14,7 +13,6 @@ use std::{
 // Pin rusqlite's current default rather than depend on a changeable library policy.
 pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_NON_SERVER_INSTANCES: usize = 64;
-const LEGACY_MIGRATION_NAME: &str = "legacy_instances_v1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredInstance {
@@ -22,32 +20,6 @@ pub struct StoredInstance {
     pub kind: CoreKind,
     pub config: PathBuf,
     pub log_level: LogLevel,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyRegistry {
-    #[serde(default)]
-    instances: Vec<LegacyInstance>,
-    #[serde(default)]
-    log_levels: HashMap<String, LogLevel>,
-    #[serde(default)]
-    start_bindings: HashMap<String, Vec<String>>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyInstance {
-    name: String,
-    kind: CoreKind,
-    config: PathBuf,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyRuntimeState {
-    #[serde(default)]
-    log_levels: HashMap<String, LogLevel>,
 }
 
 struct ImmediateTx<'a>(&'a Connection, bool);
@@ -525,9 +497,6 @@ impl Store {
                 "diagnostics_event" => Some(EventPayload::Diagnostics(serde_json::from_str(
                     &event.message,
                 )?)),
-                "nettool_event" => {
-                    Some(EventPayload::NetTool(serde_json::from_str(&event.message)?))
-                }
                 "installation_event" => Some(EventPayload::Installation(serde_json::from_str(
                     &event.message,
                 )?)),
@@ -861,192 +830,6 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
-    }
-    pub fn migrate_legacy_registry(&self, config_dir: PathBuf, state_dir: PathBuf) -> Result<bool> {
-        let already_migrated: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM migrations WHERE name = ?1)",
-            [LEGACY_MIGRATION_NAME],
-            |row| row.get(0),
-        )?;
-        if already_migrated {
-            return Ok(false);
-        }
-
-        let primary = config_dir.join("instances.toml");
-        let fallback = state_dir.join("instances.toml");
-        let registry_path = if primary.exists() {
-            Some(primary)
-        } else if fallback.exists() {
-            Some(fallback)
-        } else {
-            None
-        };
-        let runtime_path = state_dir.join("runtime.json");
-
-        if registry_path.is_none() && !runtime_path.exists() {
-            let has_non_server: bool = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM instances WHERE kind != 'server')",
-                [],
-                |row| row.get(0),
-            )?;
-            if has_non_server {
-                self.db.execute(
-                    "INSERT OR IGNORE INTO migrations(name, applied_at_ms) VALUES(?1, ?2)",
-                    params![LEGACY_MIGRATION_NAME, now()],
-                )?;
-            }
-            return Ok(false);
-        }
-
-        let mut registry = if let Some(path) = &registry_path {
-            let text = std::fs::read_to_string(path).with_context(|| {
-                format!(
-                    "Read legacy registry {}; original file is retained",
-                    path.display()
-                )
-            })?;
-            toml::from_str::<LegacyRegistry>(&text).with_context(|| {
-                format!(
-                    "Parse legacy registry {}; original file is retained",
-                    path.display()
-                )
-            })?
-        } else {
-            LegacyRegistry::default()
-        };
-
-        anyhow::ensure!(
-            registry.instances.len() <= MAX_NON_SERVER_INSTANCES,
-            crate::error::message(ErrorCode::InvalidRequest, "Maximum 64 instances")
-        );
-        let mut names = HashSet::new();
-        for instance in &registry.instances {
-            validate_instance_name(&instance.name).with_context(|| {
-                format!(
-                    "Invalid legacy registry entry {}; original file is retained",
-                    registry_path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| instance.name.clone())
-                )
-            })?;
-            anyhow::ensure!(
-                instance.kind != CoreKind::Server,
-                crate::error::message(
-                    ErrorCode::InvalidRequest,
-                    "Server entries cannot be loaded from legacy registry; original file is retained"
-                )
-            );
-            anyhow::ensure!(
-                names.insert(instance.name.to_ascii_lowercase()),
-                crate::error::message(
-                    ErrorCode::Conflict,
-                    "Duplicate instance name in legacy registry; original file is retained"
-                )
-            );
-        }
-
-        let runtime = if runtime_path.exists() {
-            let bytes = std::fs::read(&runtime_path).with_context(|| {
-                format!(
-                    "Read legacy runtime state {}; original file is retained",
-                    runtime_path.display()
-                )
-            })?;
-            serde_json::from_slice::<LegacyRuntimeState>(&bytes).with_context(|| {
-                format!(
-                    "Parse legacy runtime state {}; original file is retained",
-                    runtime_path.display()
-                )
-            })?
-        } else {
-            LegacyRuntimeState {
-                log_levels: std::mem::take(&mut registry.log_levels),
-            }
-        };
-        let log_levels = runtime.log_levels;
-
-        // Validate against existing SQLite state before opening a write transaction.
-        let mut existing_stmt = self.db.prepare("SELECT name FROM instances")?;
-        let existing_names: HashSet<String> = existing_stmt
-            .query_map([], |row| Ok(row.get::<_, String>(0)?.to_ascii_lowercase()))?
-            .collect::<std::result::Result<_, _>>()?;
-        drop(existing_stmt);
-        for instance in &registry.instances {
-            anyhow::ensure!(
-                !existing_names.contains(&instance.name.to_ascii_lowercase()),
-                crate::error::message(
-                    ErrorCode::Conflict,
-                    "Legacy instance name collides with existing instance in database"
-                )
-            );
-        }
-
-        let tx = ImmediateTx::begin(&self.db)?;
-        let already_migrated_in_tx: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM migrations WHERE name = ?1)",
-            [LEGACY_MIGRATION_NAME],
-            |row| row.get(0),
-        )?;
-        if already_migrated_in_tx {
-            return Ok(false);
-        }
-
-        let base_pos: i64 = self.db.query_row(
-            "SELECT COALESCE(MAX(position) + 1, 0) FROM instances",
-            [],
-            |row| row.get(0),
-        )?;
-        for (idx, instance) in registry.instances.iter().enumerate() {
-            let level = log_levels.get(&instance.name).copied().unwrap_or_default();
-            self.db.execute(
-                "INSERT INTO instances(name, kind, config, log_level, position) VALUES(?1, ?2, ?3, ?4, ?5)",
-                params![
-                    instance.name,
-                    kind_str(instance.kind),
-                    instance.config.to_string_lossy(),
-                    level.as_str(),
-                    base_pos + idx as i64
-                ],
-            )?;
-            self.db.execute(
-                "INSERT OR IGNORE INTO identities(name, id) VALUES(?1, ?2)",
-                params![instance.name, uuid::Uuid::new_v4().to_string()],
-            )?;
-        }
-
-        let mut known_stmt = self.db.prepare("SELECT name FROM instances")?;
-        let known_names: HashSet<String> = known_stmt
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<std::result::Result<_, _>>()?;
-        drop(known_stmt);
-
-        let sorted_bindings: BTreeMap<String, Vec<String>> =
-            registry.start_bindings.into_iter().collect();
-        for (instance_name, targets) in sorted_bindings {
-            if !known_names.contains(&instance_name) {
-                continue;
-            }
-            let mut seen = HashSet::new();
-            let mut pos = 0i64;
-            for target in targets {
-                if !known_names.contains(&target) || !seen.insert(target.clone()) {
-                    continue;
-                }
-                self.db.execute(
-                    "INSERT INTO instance_start_bindings(instance_name, target_name, position) VALUES(?1, ?2, ?3)",
-                    params![instance_name, target, pos],
-                )?;
-                pos += 1;
-            }
-        }
-
-        self.db.execute(
-            "INSERT INTO migrations(name, applied_at_ms) VALUES(?1, ?2)",
-            params![LEGACY_MIGRATION_NAME, now()],
-        )?;
-        tx.commit()?;
-        Ok(true)
     }
 }
 pub fn now() -> String {

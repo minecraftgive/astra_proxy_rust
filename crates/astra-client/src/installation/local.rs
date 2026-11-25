@@ -155,7 +155,7 @@ pub async fn prepare_elevation(
             );
             let program = package
                 .directory
-                .join(astra_platform::platform::executable("astra-host"));
+                .join(astra_platform::platform::executable("astra-manager"));
             ensure!(
                 program.is_file(),
                 "Complete package lacks installation helper"

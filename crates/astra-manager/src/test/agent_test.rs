@@ -46,7 +46,7 @@ async fn installation_capability_is_read_only_and_remote_helpers_are_rejected() 
         .handle(Request::new("hello", RequestBody::Query(Query::Hello)))
         .await;
     assert!(
-        matches!(hello.result, Ok(ResponseBody::Hello(Hello { capabilities, .. })) if capabilities.contains(&"installation".into()))
+        matches!(hello.result, Ok(ResponseBody::Hello(Hello { version, role, build_id, .. })) if version == astra_management::v2::VERSION && role == "agent" && build_id == env!("CARGO_PKG_VERSION"))
     );
     let status = agent
         .handle_remote(Request::new(
@@ -239,36 +239,30 @@ async fn remote_instance_metadata_refreshes_per_config_auto_start_for_every_core
         ..Default::default()
     };
     let agent = AgentService::new(config.clone()).unwrap();
-    #[derive(serde::Serialize)]
-    struct LegacyInstanceFixture {
-        name: String,
-        kind: astra_model::CoreKind,
-        config: PathBuf,
-    }
-    #[derive(serde::Serialize)]
-    struct RegistryFixture {
-        instances: Vec<LegacyInstanceFixture>,
-    }
     let instances: Vec<_> = [
         ("proxy", astra_model::CoreKind::Proxy),
         ("rule", astra_model::CoreKind::Rule),
     ]
     .into_iter()
-    .map(|(name, kind)| LegacyInstanceFixture {
-        name: name.into(),
-        kind,
-        config: config.config_dir.join(format!("{name}.toml")),
-    })
+    .map(|(name, kind)| (name, kind, config.config_dir.join(format!("{name}.toml"))))
     .collect();
-    for instance in &instances {
-        std::fs::write(&instance.config, "auto_start = true\n").unwrap();
+    std::fs::create_dir_all(&config.config_dir).unwrap();
+    for (_, _, path) in &instances {
+        std::fs::write(path, "auto_start = true\n").unwrap();
     }
-    let mut paths: Vec<_> = instances.iter().map(|i| i.config.clone()).collect();
-    std::fs::write(
-        config.config_dir.join("instances.toml"),
-        toml::to_string(&RegistryFixture { instances }).unwrap(),
-    )
-    .unwrap();
+    let mut paths: Vec<_> = instances.iter().map(|(_, _, p)| p.clone()).collect();
+    for (name, kind, path) in instances {
+        agent
+            .store
+            .add_instance(crate::store::StoredInstance {
+                name: name.into(),
+                kind,
+                config: path,
+                log_level: Default::default(),
+            })
+            .await
+            .unwrap();
+    }
     let native = agent.start_native().await.unwrap();
     let server_path = config.config_dir.join("server.toml");
     std::fs::write(&server_path, "auto_start = true\n").unwrap();
@@ -623,7 +617,9 @@ async fn server_logs_remain_readable_without_log_level_control() {
         assert!(!error.message.contains("Unknown instance"));
     }
     let text = b"Server ready: saved log remains available\n";
-    std::fs::write(config.state_dir.join("server-server.log"), text).unwrap();
+    let older =
+        astra_platform::log_sessions::new_session(&config.state_dir, "server-server").unwrap();
+    std::fs::write(&older, text).unwrap();
     let ResponseBody::LogChunk(LogChunk::Data { bytes, .. }) = agent
         .query(Query::LogChunk {
             instance: identity.clone(),
@@ -651,7 +647,6 @@ async fn server_logs_remain_readable_without_log_level_control() {
     };
     assert_eq!(sessions.len(), 2);
     assert!(sessions[0].current && !sessions[1].current);
-    assert!(sessions[1].id.contains("-legacy"));
     for (session, expected) in [
         (None, b"second session\n".as_slice()),
         (Some(sessions[1].id.clone()), text.as_slice()),

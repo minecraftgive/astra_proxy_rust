@@ -6,9 +6,6 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-pub(crate) const LEGACY_NOTICE: &str =
-    "目标 Agent 版本过旧，不支持后台网络诊断；请更新后再使用网络工具";
-
 /// Keep the server's structured error available to callers. Transport and
 /// protocol failures deliberately remain distinct from a rejected submission.
 #[derive(Debug)]
@@ -33,12 +30,7 @@ pub(crate) fn submission_rejected(error: &anyhow::Error) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Availability {
-    Available {
-        epoch: String,
-        capabilities: Vec<String>,
-    },
-    /// Keep offering the legacy NetTool interface on this Agent.
-    Legacy { epoch: String },
+    Available { epoch: String },
 }
 
 #[derive(Debug, Clone)]
@@ -82,30 +74,13 @@ impl Client {
             .map_err(|error| ApiFailure(error).into())
     }
 
-    /// Check manager capabilities. Do not treat malformed replies or transport
-    /// errors as legacy.
+    /// Check manager protocol and build identity.
     pub async fn availability(&self) -> Result<Availability> {
         match self.request(v::RequestBody::Query(v::Query::Hello)).await? {
             v::ResponseBody::Hello(hello) => {
-                ensure!(
-                    hello.version == v::VERSION,
-                    "Protocol error: unsupported Hello version"
-                );
+                crate::protocol::check_hello(&hello)?;
                 ensure!(hello.role == "agent", "Target does not support diagnostics");
-                Ok(
-                    if hello
-                        .capabilities
-                        .iter()
-                        .any(|c| c == v::NETWORK_DIAGNOSTICS_CAPABILITY)
-                    {
-                        Availability::Available {
-                            epoch: hello.epoch,
-                            capabilities: hello.capabilities,
-                        }
-                    } else {
-                        Availability::Legacy { epoch: hello.epoch }
-                    },
-                )
+                Ok(Availability::Available { epoch: hello.epoch })
             }
             _ => anyhow::bail!("Protocol error: expected Agent Hello"),
         }
@@ -120,11 +95,8 @@ impl Client {
         instance: String,
         request: impl Into<v::NetworkDiagnosticsRequest>,
     ) -> Result<v::Task> {
-        let Availability::Available { capabilities, .. } = self.availability().await? else {
-            anyhow::bail!("Unsupported: this Agent supports legacy network tools only");
-        };
+        self.availability().await?;
         let request = request.into();
-        validate_capabilities(&capabilities, &request)?;
         let response = self
             .request(v::RequestBody::Execute {
                 operation_id: operation_id.clone(),
@@ -140,10 +112,8 @@ impl Client {
         instance: String,
         request: v::NetworkBatchRequest,
     ) -> Result<v::Task> {
-        let Availability::Available { capabilities, .. } = self.availability().await? else {
-            anyhow::bail!("Unsupported: this Agent supports legacy network tools only");
-        };
-        validate_batch_capabilities(&capabilities, &request)?;
+        self.availability().await?;
+        validate_batch(&request)?;
         let response = self
             .request(v::RequestBody::Execute {
                 operation_id: operation_id.clone(),
@@ -273,40 +243,6 @@ pub(crate) fn validate_page(report: &v::NetworkReport, previous: Option<&str>) -
     Ok(())
 }
 
-/// Every Agent with the job interface also ships the tool and resolution
-/// capabilities; the per-tool ones below are still checked so a request is
-/// never silently degraded by an Agent that ignores an option.
-pub(crate) fn validate_capabilities(
-    capabilities: &[String],
-    request: &v::NetworkDiagnosticsRequest,
-) -> Result<()> {
-    use astra_model::nettool::{Egress, Probe};
-    let has = |cap: &str| capabilities.iter().any(|item| item == cap);
-    ensure!(
-        has("network_diagnostics_tools_v1") && has("network_diagnostics_resolution_v1"),
-        "Unsupported: {LEGACY_NOTICE}"
-    );
-    if matches!(request.egress, Egress::Outbound(_)) {
-        ensure!(
-            has("network_diagnostics_pinned_v1"),
-            "Unsupported: Agent 未声明固定出口能力；未提交探测"
-        );
-    }
-    if matches!(request.probe, Probe::Nat { .. }) {
-        ensure!(
-            has("network_diagnostics_nat_v1"),
-            "Unsupported: Agent 未声明物理网卡 NAT 能力"
-        );
-    }
-    if matches!(request.probe, Probe::Trace { .. } | Probe::Icmp { .. }) {
-        ensure!(
-            has("network_diagnostics_path_v1"),
-            "Unsupported: Agent 未声明 TUN 感知路径能力"
-        );
-    }
-    Ok(())
-}
-
 fn task_response(response: v::ResponseBody, operation_id: &str) -> Result<v::Task> {
     match response {
         v::ResponseBody::Task(task) => {
@@ -345,22 +281,10 @@ mod tests;
 #[path = "test/network_live_test.rs"]
 mod live_tests;
 
-pub(crate) fn validate_batch_capabilities(
-    capabilities: &[String],
-    request: &v::NetworkBatchRequest,
-) -> Result<()> {
-    ensure!(
-        capabilities
-            .iter()
-            .any(|capability| capability == v::NETWORK_BATCH_CAPABILITY),
-        "Unsupported: Agent 未声明批量诊断能力；未提交探测"
-    );
+pub(crate) fn validate_batch(request: &v::NetworkBatchRequest) -> Result<()> {
     ensure!(
         !request.projects.is_empty() && request.projects.len() <= 32,
         "请选择 1–32 个诊断项目"
     );
-    for project in &request.projects {
-        validate_capabilities(capabilities, &project.request)?;
-    }
     Ok(())
 }

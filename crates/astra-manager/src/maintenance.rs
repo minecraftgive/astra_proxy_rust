@@ -399,7 +399,7 @@ async fn execute(record: &mut Record, spawned: &mut Option<std::process::Child>)
     let mut command = std::process::Command::new(
         record
             .target
-            .join(astra_platform::platform::executable("astra-host")),
+            .join(astra_platform::platform::executable("astra-manager")),
     );
     command
         .env("ASTRA_MAINTENANCE_OPERATION", &record.operation_id)
@@ -428,7 +428,8 @@ async fn execute(record: &mut Record, spawned: &mut Option<std::process::Child>)
         .await
         {
             if hello.epoch != record.old_epoch
-                && hello.capabilities.iter().any(|c| c == m::CAPABILITY)
+                && hello.version == astra_management::v2::VERSION
+                && hello.build_id == env!("CARGO_PKG_VERSION")
             {
                 record.new_epoch = Some(hello.epoch);
                 break;

@@ -8,9 +8,6 @@ license.workspace = true
 name = "astra-manager"
 path = "src/main.rs"
 [[bin]]
-name = "astra-host"
-path = "src/host_main.rs"
-[[bin]]
 name = "astra-service"
 path = "src/service_main.rs"
 [dependencies]

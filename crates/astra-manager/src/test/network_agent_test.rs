@@ -15,7 +15,7 @@ fn test_agent(root: &Path) -> Arc<AgentService> {
 fn diagnostic() -> Command {
     Command::NetworkDiagnostics {
         instance: "proxy".into(),
-        request: NetToolRequest {
+        request: NetworkDiagnosticsRequest {
             egress: astra_model::nettool::Egress::System,
             probe: astra_model::nettool::Probe::Tcp {
                 host: "127.0.0.1".into(),
@@ -24,8 +24,9 @@ fn diagnostic() -> Command {
             count: 1,
             interval_ms: "0".into(),
             timeout_ms: "100".into(),
-        }
-        .into(),
+            resolver: None,
+            family: None,
+        },
     }
 }
 

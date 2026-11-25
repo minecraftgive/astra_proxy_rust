@@ -73,14 +73,8 @@ async fn lookup(
     else {
         anyhow::bail!("协议错误：Agent 身份响应类型不匹配");
     };
-    anyhow::ensure!(
-        hello.version == v::VERSION && hello.role == "agent",
-        "协议错误：目标不是受支持的 Agent"
-    );
-    anyhow::ensure!(
-        hello.capabilities.iter().any(|c| c == "core_network_v1"),
-        "此 Agent 不支持读取核心映射"
-    );
+    crate::protocol::check_hello(&hello)?;
+    anyhow::ensure!(hello.role == "agent", "协议错误：目标不是受支持的 Agent");
     let v::ResponseBody::NetworkCore(core) = client
         .request(v::RequestBody::Query(v::Query::NetworkCore {
             instance: instance.clone(),
@@ -102,13 +96,6 @@ async fn lookup(
     let identity = core
         .identity
         .ok_or_else(|| anyhow::anyhow!("协议错误：核心身份缺失"))?;
-    let capabilities = identity
-        .capabilities
-        .ok_or_else(|| anyhow::anyhow!("能力无法确认：核心未声明能力；未发送映射查询"))?;
-    anyhow::ensure!(
-        capabilities.iter().any(|c| c == "fake_ip_lookup_v1"),
-        "核心不支持 Fake-IP 查询；未发送新命令"
-    );
     let expected = addresses.clone();
     let v::ResponseBody::FakeIpLookup(reply) = client
         .request(v::RequestBody::Query(v::Query::FakeIpLookup {

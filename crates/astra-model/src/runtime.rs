@@ -156,10 +156,8 @@ pub struct DnsResolverStatus {
     pub ipv6: bool,
     pub respect_rules: bool,
     pub listen: Vec<std::net::SocketAddr>,
-    #[serde(alias = "nameservers")]
     pub proxy_nameserver: Vec<DnsServer>,
     pub fallback: Vec<DnsServer>,
-    #[serde(alias = "proxy_server_nameserver")]
     pub direct_nameserver: Vec<DnsServer>,
     pub policy_count: usize,
 }

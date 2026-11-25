@@ -245,12 +245,11 @@ impl Directory {
             components: Default::default(),
             files: Vec::new(),
             profile: None,
-            mode: None,
             cargo_profile: None,
         };
         let mut components = vec!["astra-proxy", "astra-rule", "astra-tui"];
         if host {
-            components.push("astra-host");
+            components.push("astra-manager");
         }
         for component in components {
             let name = astra_platform::platform::executable(component);
@@ -291,7 +290,7 @@ fn startup_uses_verified_current_host_and_explicit_bin_bypasses_selection() {
     assert_eq!(directory, store.release_dir("selected").unwrap());
     assert_eq!(
         host,
-        directory.join(astra_platform::platform::executable("astra-host"))
+        directory.join(astra_platform::platform::executable("astra-manager"))
     );
     std::fs::write(store.root().join("current.json"), b"invalid").unwrap();
     assert!(selected_startup_release(&home, true).unwrap().is_none());
@@ -305,12 +304,12 @@ fn startup_does_not_fall_back_when_selected_release_has_no_host() {
     let manifest_path = store.release_dir("selected").unwrap().join("manifest.json");
     let mut manifest: ReleaseManifest =
         serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-    manifest.components.remove("astra-host");
+    manifest.components.remove("astra-manager");
     std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     assert!(selected_startup_release(&home, false)
         .unwrap_err()
         .to_string()
-        .contains("astra-host"));
+        .contains("astra-manager"));
     store.clear_current().unwrap();
     assert!(selected_startup_release(&home, false).unwrap().is_none());
 }

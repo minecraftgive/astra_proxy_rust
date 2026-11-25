@@ -23,7 +23,6 @@ pub struct Context {
     pub network: Option<Value>,
     pub runtime: Option<Value>,
     pub core: Option<Value>,
-    pub capabilities: Vec<String>,
     pub notice: Option<String>,
 }
 pub(super) enum Update {
@@ -63,16 +62,12 @@ pub(super) async fn run(
     waker: crate::waker::Waker,
 ) {
     let result = async {
-        let available = tokio::select! {
-            result = tokio::time::timeout(Duration::from_secs(8), client.availability()) => result??,
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(8), client.availability()) => { result??; },
             _ = async { let _ = cancel.wait_for(|stop| *stop).await; } => return Ok(()),
         };
         if *cancel.borrow() { return Ok(()); }
         let id = operation_id();
-        let crate::network_diagnostics::Availability::Available { capabilities, .. } = &available else {
-            anyhow::bail!("{}", crate::network_diagnostics::LEGACY_NOTICE);
-        };
-        crate::network_diagnostics::validate_capabilities(capabilities, &request)?;
         // Publish identity before the request: lost acceptance replies remain queryable.
         send(&sender, &waker, Update::Accepted(id.clone())).await?;
         let submission = tokio::select! {
@@ -237,23 +232,18 @@ impl View {
                     else {
                         anyhow::bail!("Protocol error: expected Agent Hello");
                     };
+                    crate::protocol::check_hello(&hello)?;
                     anyhow::ensure!(hello.role == "agent", "Select a target Agent");
-                    context.capabilities = hello.capabilities;
-                    if context.capabilities.iter().any(|c| c == "network_state_v1") {
-                        match client
-                            .request(v::RequestBody::Query(v::Query::NetworkState))
-                            .await?
-                        {
-                            v::ResponseBody::NetworkState(snapshot) => {
-                                context.network = Some(serde_json::to_value(snapshot)?)
-                            }
-                            _ => {
-                                anyhow::bail!("Protocol error: expected target Agent network state")
-                            }
+                    match client
+                        .request(v::RequestBody::Query(v::Query::NetworkState))
+                        .await?
+                    {
+                        v::ResponseBody::NetworkState(snapshot) => {
+                            context.network = Some(serde_json::to_value(snapshot)?)
                         }
-                    } else {
-                        context.notice =
-                            Some("此 Agent 未提供网络状态；不使用客户端本机网卡代替".into());
+                        _ => {
+                            anyhow::bail!("Protocol error: expected target Agent network state")
+                        }
                     }
                     match client
                         .request(v::RequestBody::Query(v::Query::Runtime {
@@ -267,43 +257,21 @@ impl View {
                         Ok(_) => context.notice = Some("实例未提供代理运行快照".into()),
                         Err(error) => context.notice = Some(format!("运行快照不可读：{error:#}")),
                     }
-                    if context
-                        .capabilities
-                        .iter()
-                        .any(|cap| cap == "core_network_v1")
+                    match client
+                        .request(v::RequestBody::Query(v::Query::NetworkCore { instance }))
+                        .await
                     {
-                        match client
-                            .request(v::RequestBody::Query(v::Query::NetworkCore { instance }))
-                            .await
-                        {
-                            Ok(v::ResponseBody::NetworkCore(core)) => {
-                                context.core = Some(serde_json::to_value(core)?)
-                            }
-                            Ok(_) => {
-                                context.notice = Some("协议错误：核心能力响应类型不匹配".into())
-                            }
-                            Err(error) => {
-                                context.notice = Some(format!("核心能力读取失败：{error:#}"))
-                            }
+                        Ok(v::ResponseBody::NetworkCore(core)) => {
+                            context.core = Some(serde_json::to_value(core)?)
                         }
+                        Ok(_) => context.notice = Some("协议错误：核心能力响应类型不匹配".into()),
+                        Err(error) => context.notice = Some(format!("核心能力读取失败：{error:#}")),
                     }
                     Ok::<_, anyhow::Error>(())
                 })
                 .await;
                 match result {
-                    Ok(Ok(())) => {
-                        if !context
-                            .capabilities
-                            .iter()
-                            .any(|cap| cap == v::NETWORK_DIAGNOSTICS_CAPABILITY)
-                        {
-                            let notice = crate::network_diagnostics::LEGACY_NOTICE;
-                            context.notice = Some(match context.notice.take() {
-                                Some(existing) => format!("{notice}；{existing}"),
-                                None => notice.into(),
-                            });
-                        }
-                    }
+                    Ok(Ok(())) => {}
                     Ok(Err(error)) => context.notice = Some(format!("网络状态读取失败：{error:#}")),
                     Err(_) => context.notice = Some("网络状态读取超时".into()),
                 }
@@ -447,12 +415,11 @@ async fn run_batch(
     waker: crate::waker::Waker,
 ) {
     let result = async {
-        let available = tokio::select! {
-            result = tokio::time::timeout(Duration::from_secs(8), client.availability()) => result??,
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(8), client.availability()) => { result??; },
             _ = async { let _ = cancel.wait_for(|stop| *stop).await; } => return Ok(()),
         };
-        let crate::network_diagnostics::Availability::Available { capabilities, .. } = available else { anyhow::bail!("{}", crate::network_diagnostics::LEGACY_NOTICE); };
-        crate::network_diagnostics::validate_batch_capabilities(&capabilities, &request)?;
+        crate::network_diagnostics::validate_batch(&request)?;
         if *cancel.borrow() { return Ok(()); }
         let id = operation_id();
         send(&sender, &waker, Update::Accepted(id.clone())).await?;
@@ -483,10 +450,7 @@ impl View {
         if self.running() {
             return;
         }
-        if let Err(error) = crate::network_diagnostics::validate_batch_capabilities(
-            &self.context.capabilities,
-            &request,
-        ) {
+        if let Err(error) = crate::network_diagnostics::validate_batch(&request) {
             self.error = Some(error.to_string());
             return;
         }

@@ -1,25 +1,33 @@
 use super::*;
 
 #[test]
-fn new_request_keeps_legacy_json_fields_and_defaults_the_resolver() {
-    let legacy = NetToolRequest {
+fn request_converts_from_core_request_and_defaults_optional_fields() {
+    let base = astra_model::nettool::Request {
+        config: "ignored".into(),
         egress: astra_model::nettool::Egress::System,
         probe: astra_model::nettool::Probe::Tcp {
             host: "example.test".into(),
             port: 443,
         },
         count: 1,
-        interval_ms: "0".into(),
-        timeout_ms: "1000".into(),
+        interval_ms: 0,
+        timeout_ms: 1000,
     };
-    let value = serde_json::to_value(&legacy).unwrap();
-    assert!(value.get("resolver").is_none());
-    let detailed: NetworkDiagnosticsRequest = serde_json::from_value(value.clone()).unwrap();
-    assert!(detailed.resolver.is_none());
-    let mut roundtrip = serde_json::to_value(detailed).unwrap();
-    roundtrip.as_object_mut().unwrap().remove("resolver");
-    roundtrip.as_object_mut().unwrap().remove("family");
-    assert_eq!(roundtrip, value);
+    let request: NetworkDiagnosticsRequest = base.into();
+    let value = serde_json::to_value(&request).unwrap();
+    assert_eq!(value["resolver"], serde_json::Value::Null);
+    assert_eq!(value["family"], serde_json::Value::Null);
+    let minimal = serde_json::json!({
+        "egress": {"kind": "system"},
+        "probe": {"kind": "tcp", "host": "example.test", "port": 443},
+        "count": 1,
+        "interval_ms": "0",
+        "timeout_ms": "1000"
+    });
+    let decoded: NetworkDiagnosticsRequest = serde_json::from_value(minimal).unwrap();
+    assert!(decoded.resolver.is_none());
+    assert!(decoded.family.is_none());
+    assert_eq!(decoded.into_core().unwrap().timeout_ms, 1000);
 }
 
 #[test]

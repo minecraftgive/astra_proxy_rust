@@ -70,9 +70,7 @@ pub async fn run() -> Result<()> {
                 args.next().context("--lang requires value")?;
             }
             "--help" | "-h" => {
-                println!(
-                    "astra-manager --config manager.toml\nLocal management v2 service.\nastra-host is the local-agent compatibility executable."
-                );
+                println!("astra-manager --config manager.toml\nLocal management v2 service.");
                 return Ok(());
             }
             _ => anyhow::bail!("Unknown manager argument: {arg}"),

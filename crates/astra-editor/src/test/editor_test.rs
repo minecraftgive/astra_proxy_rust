@@ -1110,16 +1110,6 @@ fn optional_fields_delete_and_required_fields_remain_protected() {
         .is_none());
 }
 #[test]
-fn legacy_draft_migrates_to_forms_without_losing_source() {
-    let old = serde_json::json!({"name":"rules","original":"socket = '/tmp/a'\ndefault_action = 'direct'\n","lines":["socket = '/tmp/b'","default_action = 'direct'", ""],"row":1,"col":3});
-    let mut e: Editor = serde_json::from_value(old).unwrap();
-    e.normalize();
-    assert!(e.text().contains("/tmp/b"));
-    assert!(e.original.contains("/tmp/a"));
-    field(&mut e, "socket", "/tmp/c");
-    assert_eq!(e.document().unwrap()["socket"].as_str(), Some("/tmp/c"));
-}
-#[test]
 fn rule_categories_fold_with_vim_keys_without_changing_configuration() {
     let mut e = rules();
     let original = e.text();
@@ -1296,29 +1286,6 @@ fn node_fold_state_follows_reordering_and_deletion_and_survives_session_restore(
     assert_eq!(
         restored.document().unwrap()["outbounds"][0]["tag"].as_str(),
         Some("edge")
-    );
-}
-#[test]
-fn legacy_nested_field_input_migrates_to_flat_page_without_losing_draft() {
-    let mut e = native();
-    e.form.flat = false;
-    e.form.path = node_path();
-    e.form.path.extend(path(&["config", "tls"]));
-    e.form.mode = Mode::Field {
-        key: "ca_file".into(),
-        input: TextInput::new("remembered CA.pem".into()),
-        reveal: false,
-    };
-    let mut e: Editor = serde_json::from_slice(&serde_json::to_vec(&e).unwrap()).unwrap();
-    e.normalize();
-    assert!(e.form.flat);
-    assert_eq!(e.form.expanded_nodes, vec![0]);
-    assert!(matches!(&e.form.mode,Mode::Field{input,..} if input.text == "remembered CA.pem"));
-    press(&mut e, KeyCode::Enter);
-    let doc = e.document().unwrap();
-    assert_eq!(
-        doc["outbounds"][0]["config"]["tls"]["ca_file"].as_str(),
-        Some("remembered CA.pem")
     );
 }
 #[test]

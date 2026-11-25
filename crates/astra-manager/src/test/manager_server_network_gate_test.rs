@@ -86,30 +86,18 @@ async fn manager_socket_and_header_probes_share_agent_nat_exclusion_and_reap_bef
             )
             .await
     });
-    let request = astra_model::nettool::Request {
-        config: String::new(),
-        egress: astra_model::nettool::Egress::System,
-        probe: astra_model::nettool::Probe::Tcp {
-            host: "127.0.0.1".into(),
-            port: 9,
-        },
-        count: 1,
-        interval_ms: 0,
-        timeout_ms: 100,
-    };
     let (output, mut events) = mpsc::channel(16);
-    let nettool_task = tokio::spawn(async move { native.nettool("proxy", request, output).await });
+    let diag_task = tokio::spawn(async move { native.diagnostics("proxy", vec![], output).await });
     assert!(timeout(Duration::from_millis(30), events.recv())
         .await
         .is_err());
-    assert!(!marker.exists(), "Legacy/header probe bypassed NAT");
+    assert!(!marker.exists(), "Diagnostic/header probe bypassed NAT");
     scheduler.cancel("nat").await.unwrap();
-    let nettool_events = timeout(Duration::from_secs(3), nettool_task)
+    let _report = timeout(Duration::from_secs(3), diag_task)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(!nettool_events.is_empty());
     let probe = timeout(Duration::from_secs(3), header)
         .await
         .unwrap()
@@ -142,20 +130,9 @@ async fn dropped_reader_keeps_legacy_permit_until_owned_child_is_reaped() {
         probes: Default::default(),
     };
     let (output, _events) = mpsc::channel(1);
-    let request = astra_model::nettool::Request {
-        config: String::new(),
-        egress: astra_model::nettool::Egress::System,
-        probe: astra_model::nettool::Probe::Tcp {
-            host: "127.0.0.1".into(),
-            port: 9,
-        },
-        count: 1,
-        interval_ms: 0,
-        timeout_ms: 100,
-    };
     assert!(timeout(
         Duration::from_secs(3),
-        native.nettool("proxy", request, output)
+        native.diagnostics("proxy", vec![], output)
     )
     .await
     .unwrap()

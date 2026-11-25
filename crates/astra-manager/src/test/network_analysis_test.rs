@@ -112,7 +112,7 @@ pub(super) fn context(interface: Option<&str>) -> DiagnosticContext {
         "sampled_at_ms":"1000","running_core":null,"config_digest":"fixture-config","config_observation":"matched_running",
         "actual_egress":if let Some(name)=interface {serde_json::json!({"kind":"interface","name":name})} else {serde_json::json!({"kind":"system"})},
         "egress_source":"requested","config_used":false,"selection_chain":[],"effective_interface":interface,"interface_source":null,
-        "probe_binary":{"name":"astra-proxy","version":"test","compiled_at":"test","target":"test","profile":"test","rustc":"test","git_revision":null,"capability_process_id":1,"executable":null,"capabilities":[]},"legacy_details":false
+        "probe_binary":{"name":"astra-proxy","version":"test","compiled_at":"test","target":"test","profile":"test","rustc":"test","git_revision":null,"capability_process_id":1,"executable":null,"capabilities":[]}
     })).unwrap()
 }
 fn dns_sample(

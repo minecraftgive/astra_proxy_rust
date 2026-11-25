@@ -80,8 +80,6 @@ pub enum Probe {
     Icmp {
         host: String,
     },
-    // Append only: the first three discriminants belong to the legacy bincode
-    // interface. New kinds are admitted exclusively by capability-gated jobs.
     TcpPorts {
         host: String,
         ports: Vec<u16>,
@@ -136,7 +134,7 @@ impl std::fmt::Display for Probe {
 }
 
 pub const MAX_COUNT: u32 = 50;
-/// Stdin payload for `--nettool-stream`; the manager fills `config`.
+/// Probe target and timing parameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     #[serde(default)]
@@ -148,8 +146,7 @@ pub struct Request {
     pub timeout_ms: u64,
 }
 
-/// Separate JSON envelope for the versioned diagnostic entry point. The legacy
-/// Request and its bincode layout remain unchanged.
+/// Diagnostic request payload for `--network-diagnostics-stream`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetailedRequest {
     #[serde(flatten)]
@@ -268,14 +265,14 @@ pub enum Event {
     Attempt(Attempt),
     Summary(Summary),
     Done,
-    /// Emitted only by the versioned detailed diagnostic entry point.
+    /// Detailed DNS query response and record evidence.
     Dns {
         seq: u32,
         detail: Box<DnsDetail>,
     },
-    /// Added only by the manager's versioned job runner, never the legacy stream.
+    /// Added by the manager's diagnostic job runner.
     Context(Box<DiagnosticContext>),
-    /// Versioned diagnostics only. A separate record for each resolver boundary.
+    /// A separate record for each resolver boundary.
     Resolution {
         seq: u32,
         purpose: String,
@@ -379,8 +376,6 @@ pub struct DiagnosticContext {
     pub effective_interface: Option<String>,
     pub interface_source: Option<String>,
     pub probe_binary: ProbeBinaryIdentity,
-    /// Older compatible streams contain attempts and summary, without DNS detail.
-    pub legacy_details: bool,
 }
 
 /// Executable identity sampled from its own `--program-info` subprocess.

@@ -494,7 +494,6 @@ async fn silent_start_rechecks_dependencies_and_never_falls_back_to_interactive_
     use astra_management::v2 as v;
     use std::sync::{Arc, Mutex};
     let fixture = crate::import::tests::Fixture::new();
-    fixture.write(settings::FILE, r#"{"auto_start_instances":false}"#);
     let socket = fixture.0.join("management.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
     let starts = Arc::new(Mutex::new(Vec::new()));

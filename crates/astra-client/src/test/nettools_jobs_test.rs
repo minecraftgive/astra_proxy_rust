@@ -31,13 +31,7 @@ fn hello() -> v::ResponseBody {
         version: v::VERSION,
         role: "agent".into(),
         epoch: "remote-boot".into(),
-        build_id: "fixture".into(),
-        capabilities: vec![
-            v::NETWORK_DIAGNOSTICS_CAPABILITY.into(),
-            "network_diagnostics_tools_v1".into(),
-            "network_diagnostics_resolution_v1".into(),
-            "network_diagnostics_pinned_v1".into(),
-        ],
+        build_id: env!("CARGO_PKG_VERSION").into(),
     })
 }
 fn report(id: &str, state: v::NetworkState) -> v::NetworkReport {
@@ -137,13 +131,7 @@ async fn single_and_batch_receipts_use_typed_codes_and_never_replay() {
             let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
             let server = tokio::spawn(async move {
                 let (stream, request) = next(&listener).await;
-                let v::ResponseBody::Hello(mut metadata) = hello() else {
-                    unreachable!()
-                };
-                metadata
-                    .capabilities
-                    .push(v::NETWORK_BATCH_CAPABILITY.into());
-                reply(stream, request, v::ResponseBody::Hello(metadata)).await;
+                reply(stream, request, hello()).await;
                 let (mut stream, request) = next(&listener).await;
                 let v::RequestBody::Execute {
                     operation_id,
@@ -192,12 +180,6 @@ async fn single_and_batch_receipts_use_typed_codes_and_never_replay() {
             });
             let mut view = connected_view(socket);
             if batch {
-                view.context.capabilities = vec![
-                    v::NETWORK_DIAGNOSTICS_CAPABILITY.into(),
-                    "network_diagnostics_tools_v1".into(),
-                    "network_diagnostics_resolution_v1".into(),
-                    v::NETWORK_BATCH_CAPABILITY.into(),
-                ];
                 view.start_batch(v::NetworkBatchRequest {
                     projects: vec![v::NetworkBatchProject {
                         id: "tcp".into(),
@@ -242,57 +224,6 @@ fn fake_ip_input_is_bounded_and_readonly_tabs_do_not_start_jobs() {
     assert!(view.export_json().is_err());
 }
 
-#[tokio::test]
-async fn fake_ip_missing_capability_does_not_send_lookup_or_probe() {
-    let directory = crate::import::tests::Fixture::new();
-    let socket = directory.0.join("fake.sock");
-    let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
-    let server = tokio::spawn(async move {
-        let (stream, request) = next(&listener).await;
-        let v::ResponseBody::Hello(mut h) = hello() else {
-            unreachable!()
-        };
-        h.capabilities.push("core_network_v1".into());
-        reply(stream, request, v::ResponseBody::Hello(h)).await;
-        let (stream, request) = next(&listener).await;
-        assert!(
-            matches!(&request.body, v::RequestBody::Query(v::Query::NetworkCore { instance }) if instance == "proxy")
-        );
-        reply(
-            stream,
-            request,
-            v::ResponseBody::NetworkCore(v::NetworkCoreReply {
-                schema_version: 1,
-                instance: "proxy".into(),
-                sampled_at_ms: "1".into(),
-                status: v::CoreQueryStatus::Ok,
-                message: None,
-                identity: Some(v::NetworkCoreIdentity {
-                    version: 1,
-                    boot_id: "boot".into(),
-                    pid: 1,
-                    applied_digest: None,
-                    capabilities: None,
-                }),
-            }),
-        )
-        .await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(80), listener.accept())
-                .await
-                .is_err()
-        );
-    });
-    let mut view = connected_view(socket);
-    view.kind = Kind::FakeIp;
-    view.target = "198.18.0.1".into();
-    view.start();
-    poll_until(&mut view, |view| !view.running()).await;
-    assert!(view.error.as_deref().unwrap().contains("能力无法确认"));
-    assert!(view.operation_id.is_none());
-    server.await.unwrap();
-}
-
 #[test]
 fn new_page_never_populates_egresses_with_client_local_interfaces() {
     let view = idle_view();
@@ -310,7 +241,6 @@ fn new_page_never_populates_egresses_with_client_local_interfaces() {
 async fn only_target_snapshot_supplies_interfaces_and_missing_selection_never_falls_back() {
     let mut view = idle_view();
     let context = jobs::Context {
-        capabilities: vec!["network_state_v1".into()],
         network: Some(json!({"agent_id":"remote-agent","interfaces":[
             {"id":"remote-42","name":"Remote Ethernet","connected":true,"kind":"physical"},
             {"id":"remote-down","connected":false,"kind":"physical"},
@@ -333,7 +263,6 @@ async fn only_target_snapshot_supplies_interfaces_and_missing_selection_never_fa
     let (tx, rx) = mpsc::channel(1);
     tx.send(jobs::Context {
         notice: Some("Target Agent unavailable".into()),
-        capabilities: vec!["network_state_v1".into()],
         ..Default::default()
     })
     .await

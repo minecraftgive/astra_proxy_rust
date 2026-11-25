@@ -19,11 +19,11 @@ def main():
         roots=list(directory.iterdir());assert len(roots)==1;root=roots[0]
         actual={p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()}
         assert root.name=='server'
-        expected={executable(n) for n in ('astra-server-core','astra-server-tui','astra-manager','astra-host')} | {'server.example.toml','manifest.json'}
+        expected={executable(n) for n in ('astra-server-core','astra-server-tui','astra-manager')} | {'server.example.toml','manifest.json'}
         assert actual==expected,actual
         assert {p.name for p in root.iterdir()}==actual
         verify_manifest(root, 'server')
-        for name in ('astra-server-core','astra-server-tui','astra-manager','astra-host'):
+        for name in ('astra-server-core','astra-server-tui','astra-manager'):
             subprocess.run([str(root/executable(name)),'--help'],check=True,capture_output=True,timeout=10)
         binary=str(root/executable('astra-server-core'))
         subprocess.run([binary,'--generate-cert',str(root/'tls'),'localhost'],check=True,capture_output=True,timeout=10)

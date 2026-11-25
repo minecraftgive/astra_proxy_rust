@@ -116,19 +116,6 @@ mod live {
             ..Default::default()
         };
         std::fs::create_dir_all(&config.bin_dir).unwrap();
-        let mut info = astra_platform::program_info::ProgramInfo::collect(
-            astra_platform::build_info!(),
-            vec![],
-        );
-        info.build.name = "astra-proxy".into();
-        info.features
-            .push(astra_platform::program_info::FeatureSupport::new(
-                astra_model::control::NETWORK_DIAGNOSTICS_STREAM_CAPABILITY,
-                "fixture",
-                true,
-                "fixture",
-            ));
-        let info = serde_json::to_string(&info).unwrap().replace('\'', "'\\''");
         let binary = config.bin_dir.join("astra-proxy");
         let pids = root.join("pids");
         let pids = pids.to_string_lossy().replace('\'', "'\\''");
@@ -136,7 +123,6 @@ mod live {
             r##"#!/bin/sh
 set -eu
 if [ "$1" = --check-stdin ]; then cat >/dev/null; exit 0; fi
-if [ "$1" = --program-info ]; then printf '%s\n' '{info}'; exit 0; fi
 [ "$1" = --network-diagnostics-stream ] || exit 2
 payload=$(cat)
 printf '%s\n' '{{"event":"attempt","seq":1,"rtt_ms":1.0,"detail":"retained local fixture","error":null}}'

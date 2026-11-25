@@ -95,7 +95,7 @@ def argument_parser():
 
 def build_command(roles, target, profile, *, timings=False):
     crates = [item for name in role_packages(roles, target=target) for item in ('-p', name)]
-    binaries = [item for name in role_binaries(roles, target=target) if name != 'astra-host' for item in ('--bin', name)]
+    binaries = [item for name in role_binaries(roles, target=target) for item in ('--bin', name)]
     return ['cargo', 'build', '--locked', *crates, *binaries, '--target', target,
             '--profile', cargo_profile(profile), *(['--timings'] if timings else [])]
 
@@ -145,8 +145,6 @@ def main():
         started = time.perf_counter()
         subprocess.run(build_command(roles, layout.target, profile, timings=args.timings),
                        check=True, cwd=ROOT, env=env)
-        if 'astra-host' in role_binaries(roles, target=layout.target):
-            shutil.copy2(bin_dir / executable('astra-manager'), bin_dir / executable('astra-host'))
         elapsed = time.perf_counter() - started
         if args.timings:
             report = layout.target_directory / 'cargo-timings' / 'cargo-timing.html'

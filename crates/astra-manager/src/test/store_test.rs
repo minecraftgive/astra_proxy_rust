@@ -151,18 +151,15 @@ fn progress_events_expose_objects_instead_of_nested_json_strings() {
     store
         .event(
             Some("operation"),
-            "nettool_event",
-            r#"{"Ping":{"sequence":"9007199254740993"}}"#,
+            "diagnostics_event",
+            r#"{"event":"started","total":1,"running_config":true}"#,
         )
         .unwrap();
     let events = store.events(None, 10).unwrap();
     let event = serde_json::to_value(&events.events[0]).unwrap();
-    assert_eq!(event["payload"]["type"], "net_tool");
-    assert_eq!(
-        event["payload"]["data"]["Ping"]["sequence"],
-        "9007199254740993"
-    );
-    assert_eq!(event["message"], "Network probe progress");
+    assert_eq!(event["payload"]["type"], "diagnostics");
+    assert_eq!(event["payload"]["data"]["event"], "started");
+    assert_eq!(event["payload"]["data"]["total"], 1);
 }
 #[test]
 fn installation_progress_events_carry_typed_steps_and_byte_counts() {
@@ -419,168 +416,4 @@ fn unified_instance_crud_bindings_and_cascade_cleanup() {
     store.remove_server("srv-1").unwrap();
     assert!(store.servers().unwrap().is_empty());
     assert_eq!(store.resolve(&srv_id).unwrap(), srv_id);
-}
-
-#[test]
-fn migrate_legacy_registry_is_idempotent_and_defers_when_empty() {
-    let dir = tempfile::tempdir().unwrap();
-    let config_dir = dir.path().join("config");
-    let state_dir = dir.path().join("state");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::create_dir_all(&state_dir).unwrap();
-    let store = Store::open(&state_dir.join("management.sqlite")).unwrap();
-
-    // Empty database with no legacy files does not mark migration completed yet.
-    assert!(!store
-        .migrate_legacy_registry(config_dir.clone(), state_dir.clone())
-        .unwrap());
-    let marked: bool = store
-        .db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM migrations WHERE name='legacy_instances_v1')",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(!marked);
-
-    // Writing instances.toml afterwards still migrates cleanly.
-    let toml_text = r#"
-[[instances]]
-name = "rule-main"
-kind = "rule"
-config = "/tmp/rule.toml"
-
-[[instances]]
-name = "proxy-us"
-kind = "proxy"
-config = "/tmp/us.toml"
-
-[log_levels]
-rule-main = "warn"
-proxy-us = "debug"
-
-[start_bindings]
-proxy-us = ["rule-main", "missing-target", "rule-main"]
-missing-source = ["rule-main"]
-"#;
-    let runtime_json = r#"{"log_levels":{"proxy-us":"trace"}}"#;
-    std::fs::write(config_dir.join("instances.toml"), toml_text).unwrap();
-    std::fs::write(state_dir.join("runtime.json"), runtime_json).unwrap();
-
-    assert!(store
-        .migrate_legacy_registry(config_dir.clone(), state_dir.clone())
-        .unwrap());
-    // Second run is an idempotent no-op.
-    assert!(!store
-        .migrate_legacy_registry(config_dir.clone(), state_dir.clone())
-        .unwrap());
-
-    assert_eq!(
-        store.instances().unwrap(),
-        vec![
-            StoredInstance {
-                name: "rule-main".into(),
-                kind: CoreKind::Rule,
-                config: PathBuf::from("/tmp/rule.toml"),
-                // runtime.json is present, so its log_levels map is authoritative.
-                log_level: LogLevel::Info,
-            },
-            StoredInstance {
-                name: "proxy-us".into(),
-                kind: CoreKind::Proxy,
-                config: PathBuf::from("/tmp/us.toml"),
-                log_level: LogLevel::Trace,
-            },
-        ]
-    );
-    let mut expected_bindings = BTreeMap::new();
-    expected_bindings.insert("proxy-us".into(), vec!["rule-main".into()]);
-    assert_eq!(store.start_bindings().unwrap(), expected_bindings);
-
-    // Identities were generated for migrated instances.
-    let id_count: i64 = store
-        .db
-        .query_row("SELECT COUNT(*) FROM identities", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(id_count, 2);
-
-    // Legacy files remain untouched on disk.
-    assert_eq!(
-        std::fs::read_to_string(config_dir.join("instances.toml")).unwrap(),
-        toml_text
-    );
-    assert_eq!(
-        std::fs::read_to_string(state_dir.join("runtime.json")).unwrap(),
-        runtime_json
-    );
-}
-
-#[test]
-fn migrate_legacy_registry_is_fail_closed_on_invalid_input_or_collision() {
-    for (toml_text, json_text, pre_seed_server) in [
-        // Unknown TOML field
-        ("unknown_key = true\n", None, false),
-        // Server entry in instances.toml
-        (
-            "[[instances]]\nname = 'srv'\nkind = 'server'\nconfig = '/tmp/s.toml'\n",
-            None,
-            false,
-        ),
-        // Reserved instance name
-        (
-            "[[instances]]\nname = 'server-1'\nkind = 'proxy'\nconfig = '/tmp/p.toml'\n",
-            None,
-            false,
-        ),
-        // Case-insensitive duplicate inside instances.toml
-        (
-            "[[instances]]\nname = 'ProxyA'\nkind = 'proxy'\nconfig = '/tmp/a.toml'\n\n[[instances]]\nname = 'proxya'\nkind = 'proxy'\nconfig = '/tmp/b.toml'\n",
-            None,
-            false,
-        ),
-        // Invalid runtime.json
-        (
-            "[[instances]]\nname = 'proxy-a'\nkind = 'proxy'\nconfig = '/tmp/a.toml'\n",
-            Some("{not json"),
-            false,
-        ),
-        // Collision with existing row in instances table
-        (
-            "[[instances]]\nname = 'Edge'\nkind = 'proxy'\nconfig = '/tmp/a.toml'\n",
-            None,
-            true,
-        ),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let config_dir = dir.path().join("config");
-        let state_dir = dir.path().join("state");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::create_dir_all(&state_dir).unwrap();
-        let store = Store::open(&state_dir.join("management.sqlite")).unwrap();
-        if pre_seed_server {
-            store.add_server("edge", Path::new("/tmp/edge.toml")).unwrap();
-        }
-        std::fs::write(config_dir.join("instances.toml"), toml_text).unwrap();
-        if let Some(json) = json_text {
-            std::fs::write(state_dir.join("runtime.json"), json).unwrap();
-        }
-
-        assert!(store
-            .migrate_legacy_registry(config_dir.clone(), state_dir.clone())
-            .is_err());
-
-        let expected_count = usize::from(pre_seed_server);
-        assert_eq!(store.instances().unwrap().len(), expected_count);
-        assert!(store.start_bindings().unwrap().is_empty());
-        let marked: bool = store
-            .db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM migrations WHERE name='legacy_instances_v1')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(!marked);
-    }
 }

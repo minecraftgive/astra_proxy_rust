@@ -264,12 +264,12 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
     let _ = native_console;
     if help {
         let program = if is_host_binary(&executable) {
-            "astra-host"
+            "astra-manager"
         } else {
             "astra-tui"
         };
         println!("{program} [--lang en|zh-CN|zh-TW] [--state-dir DIR] [--config-dir DIR] [--bin-dir DIR]\n{}", i18n::t("--manager: run manager · --shutdown: stop all\nq: close UI; instances keep running"));
-        println!("update PATH: stage a local update package\nastra-host runs the background manager by default; host updates take effect after an intentional restart");
+        println!("update PATH: stage a local update package\nastra-manager runs the background manager by default; host updates take effect after an intentional restart");
         #[cfg(not(windows))]
         println!("--here: run the TUI in the current terminal instead of opening a terminal window (automatic over SSH)");
         println!("--endpoint PATH: connect to a trusted local manager IPC endpoint");
@@ -296,6 +296,7 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
         .await?;
         if let astra_management::v2::ResponseBody::Hello(hello) = hello {
             anyhow::ensure!(hello.role == "agent", "Unsupported manager endpoint role");
+            astra_client::protocol::check_hello(&hello)?;
         }
         if shutdown {
             println!(
@@ -404,7 +405,7 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
         }
         anyhow::ensure!(
             manager_binary != executable,
-            "The separate astra-host executable is required; install a complete package"
+            "The separate astra-manager executable is required; install a complete package"
         );
         let status = tokio::process::Command::new(&manager_binary)
             .arg("--manager")

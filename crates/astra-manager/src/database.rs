@@ -264,14 +264,6 @@ impl Database {
         self.write(move |s| s.set_start_bindings(&instance_name, targets))
             .await
     }
-    pub async fn migrate_legacy_registry(
-        &self,
-        config_dir: PathBuf,
-        state_dir: PathBuf,
-    ) -> Result<bool> {
-        self.write(move |s| s.migrate_legacy_registry(config_dir, state_dir))
-            .await
-    }
 }
 
 #[cfg(test)]

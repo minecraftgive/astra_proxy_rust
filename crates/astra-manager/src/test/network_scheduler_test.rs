@@ -354,7 +354,7 @@ async fn overlapping_maintenance_waits_for_cleanup_and_prior_guard() {
 
 #[test]
 fn unsupported_paths_do_not_claim_resolver_or_tun_safety() {
-    let mut request: NetworkDiagnosticsRequest = NetToolRequest {
+    let mut request = NetworkDiagnosticsRequest {
         egress: astra_model::nettool::Egress::System,
         probe: astra_model::nettool::Probe::Tcp {
             host: "127.0.0.1".into(),
@@ -363,8 +363,9 @@ fn unsupported_paths_do_not_claim_resolver_or_tun_safety() {
         count: 1,
         timeout_ms: "100".into(),
         interval_ms: "0".into(),
-    }
-    .into();
+        resolver: None,
+        family: None,
+    };
     validate(&request).unwrap();
     request.egress = astra_model::nettool::Egress::Interface("eth0".into());
     validate(&request).unwrap();
@@ -385,7 +386,7 @@ fn unsupported_paths_do_not_claim_resolver_or_tun_safety() {
 
 #[test]
 fn diagnostic_endpoint_validation_rejects_url_credentials_without_echoing_them() {
-    let mut request: NetworkDiagnosticsRequest = NetToolRequest {
+    let mut request = NetworkDiagnosticsRequest {
         egress: astra_model::nettool::Egress::System,
         probe: astra_model::nettool::Probe::Dns {
             name: "example.test".into(),
@@ -395,8 +396,9 @@ fn diagnostic_endpoint_validation_rejects_url_credentials_without_echoing_them()
         count: 1,
         interval_ms: "0".into(),
         timeout_ms: "100".into(),
-    }
-    .into();
+        resolver: None,
+        family: None,
+    };
     // DoH query parameters remain usable, but are hidden by the new core's
     // report labels. The runner requires its new capability for DoH.
     validate(&request).unwrap();
@@ -679,7 +681,7 @@ async fn cancellation_terminal_write_failure_is_unknown_and_never_replayed() {
 
 #[test]
 fn validation_distinguishes_bad_parameters_from_unsupported_transport() {
-    let mut request: NetworkDiagnosticsRequest = NetToolRequest {
+    let mut request = NetworkDiagnosticsRequest {
         egress: astra_model::nettool::Egress::System,
         probe: astra_model::nettool::Probe::Dns {
             name: "example.test".into(),
@@ -689,8 +691,9 @@ fn validation_distinguishes_bad_parameters_from_unsupported_transport() {
         count: 1,
         interval_ms: "0".into(),
         timeout_ms: "invalid".into(),
-    }
-    .into();
+        resolver: None,
+        family: None,
+    };
     assert!(matches!(
         crate::error::code(&validate(&request).unwrap_err()),
         ErrorCode::InvalidRequest

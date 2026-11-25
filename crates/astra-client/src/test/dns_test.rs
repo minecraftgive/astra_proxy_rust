@@ -163,12 +163,7 @@ async fn query_dispatches_once_to_agent_and_retains_dns_answer() {
                     version: v::VERSION,
                     role: "agent".into(),
                     epoch: "boot".into(),
-                    build_id: "fixture".into(),
-                    capabilities: vec![
-                        v::NETWORK_DIAGNOSTICS_CAPABILITY.into(),
-                        "network_diagnostics_tools_v1".into(),
-                        "network_diagnostics_resolution_v1".into(),
-                    ],
+                    build_id: env!("CARGO_PKG_VERSION").into(),
                 }),
                 v::RequestBody::Query(v::Query::Runtime { .. }) => {
                     v::ResponseBody::Runtime(v::RuntimeSnapshot::Client(serde_json::json!({})))

@@ -35,14 +35,12 @@ impl Fixture {
             components: Default::default(),
             files: Vec::new(),
             profile: None,
-            mode: None,
             cargo_profile: None,
         };
         let mut components = vec![
             "astra-proxy",
             "astra-rule",
             "astra-tui",
-            "astra-host",
             "astra-manager",
             "astra-convert",
         ];
@@ -148,7 +146,7 @@ fn resolution_never_substitutes_another_frontend_or_restarts_the_host() {
     fixture
         .context
         .executable
-        .set_file_name(astra_platform::platform::executable("astra-host"));
+        .set_file_name(astra_platform::platform::executable("astra-manager"));
     assert!(resolve(&fixture.context, "new-release").is_err());
 }
 

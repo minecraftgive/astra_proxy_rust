@@ -221,7 +221,7 @@ class BuildCommandTests(unittest.TestCase):
             with self.subTest(roles=roles):
                 command = build.build_command(roles, 'host', 'release', timings=True)
                 binaries = [command[i + 1] for i, item in enumerate(command) if item == '--bin']
-                self.assertEqual(set(binaries), {binary for role in roles for binary in ROLES[role].binaries if binary != 'astra-host'})
+                self.assertEqual(set(binaries), {binary for role in roles for binary in ROLES[role].binaries})
                 self.assertEqual(len(binaries), len(set(binaries)))
                 self.assertNotIn('--bins', command)
                 self.assertIn('--timings', command)
@@ -276,24 +276,25 @@ class BuildCommandTests(unittest.TestCase):
             self.assertEqual(manifest['cargo_profile'], 'release')
             self.assertNotIn('mode', manifest)
 
-    def test_host_alias_is_copied_without_linking_twice(self):
+    def test_manager_is_built_and_staged_without_host_alias(self):
         with tempfile.TemporaryDirectory() as temporary:
             calls, index = self.run_build(Path(temporary), ['--role', 'all', '--profile', 'both'])
             for command in calls:
                 binaries = [command[i + 1] for i, value in enumerate(command) if value == '--bin']
                 self.assertIn('astra-manager', binaries)
-                self.assertNotIn('astra-host', binaries)
+                self.assertEqual(set(binaries), set(role_binaries(build.BUILD_ROLES, target='host')))
             for entry in index.entries:
                 if entry['role'] not in ('client', 'server'):
                     continue
                 bins = Path(entry['binary_dir'])
-                manager, host = bins / executable('astra-manager'), bins / executable('astra-host')
-                self.assertEqual(manager.read_bytes(), host.read_bytes())
-                self.assertFalse(os.path.samefile(manager, host), 'host must be a normal copy, not a hard link')
+                manager = bins / executable('astra-manager')
+                self.assertTrue(manager.is_file())
                 staged = index.directory / entry['staged']
-                self.assertEqual((staged / host.name).read_bytes(), (staged / manager.name).read_bytes())
+                self.assertEqual((staged / manager.name).read_bytes(), manager.read_bytes())
                 manifest = json.loads((staged / 'manifest.json').read_text())
-                self.assertIn('astra-host', manifest['components'])
+                expected_binaries = set(role_binaries((entry['role'],), target=manifest['target']))
+                self.assertTrue({executable(name) for name in expected_binaries} <= {p.name for p in bins.iterdir()})
+                self.assertEqual(set(manifest['components']), expected_binaries)
                 if entry['profile'] == 'release':
                     self.assertIn('symbols_archive', entry)
                     self.assertEqual(len(index.symbol_archives(role=entry['role'], profile='release')), 1)

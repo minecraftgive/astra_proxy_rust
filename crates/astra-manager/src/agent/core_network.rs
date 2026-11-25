@@ -25,8 +25,6 @@ fn lookup_failure(error: astra_ipc::control::FakeIpLookupError) -> Failure {
     use astra_ipc::control::FakeIpLookupErrorKind as E;
     (
         match error.kind {
-            E::Unsupported => CoreQueryStatus::Unsupported,
-            E::Unconfirmed => CoreQueryStatus::Unconfirmed,
             E::Communication => CoreQueryStatus::CommunicationError,
             E::Protocol => CoreQueryStatus::ProtocolError,
             E::Core => CoreQueryStatus::CoreError,
@@ -106,17 +104,10 @@ impl AgentService {
         .await;
         match result {
             Ok(identity) => {
-                if identity.capabilities.is_none() {
-                    reply.status = CoreQueryStatus::Unconfirmed;
-                    reply.message = Some(
-                        "Core capabilities cannot be confirmed; no feature query was sent".into(),
-                    );
-                }
                 reply.identity = Some(NetworkCoreIdentity {
                     version: identity.version,
                     boot_id: identity.boot_id,
                     pid: identity.process.pid,
-                    capabilities: identity.capabilities,
                     applied_digest: identity.applied.map(|applied| applied.digest.to_string()),
                 });
             }

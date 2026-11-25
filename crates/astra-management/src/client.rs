@@ -22,7 +22,7 @@ impl ManagerClient {
             let response: Response = receive(&mut stream).await?;
             anyhow::ensure!(
                 response.version == VERSION,
-                "management protocol v2 required"
+                "management protocol v3 required"
             );
             anyhow::ensure!(response.id == id, "management response identity mismatch");
             Ok(response)
@@ -55,7 +55,7 @@ pub async fn receive<R: AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
     stream.read_exact(&mut magic).await?;
     anyhow::ensure!(
         &magic == b"AMV2",
-        "management protocol v2 required; restart the outdated manager"
+        "management protocol v3 required; restart the outdated manager"
     );
     let length = stream.read_u32().await? as usize;
     anyhow::ensure!(length <= MAX_FRAME_BYTES, "management frame exceeds limit");

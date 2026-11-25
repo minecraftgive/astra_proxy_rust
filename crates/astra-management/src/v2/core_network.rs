@@ -7,7 +7,6 @@ pub enum CoreQueryStatus {
     Unsupported,
     CommunicationError,
     ProtocolError,
-    Unconfirmed,
     CoreError,
     InvalidRequest,
 }
@@ -16,7 +15,6 @@ pub struct NetworkCoreIdentity {
     pub version: u16,
     pub boot_id: String,
     pub pid: u32,
-    pub capabilities: Option<Vec<String>>,
     pub applied_digest: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

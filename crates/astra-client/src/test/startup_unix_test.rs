@@ -87,11 +87,6 @@ fn paths_use_only_absolute_xdg_config_and_keep_mac_files_in_user_library() {
         mac.file,
         temp.0.join("Library/LaunchAgents/com.astra.tui.abc.plist")
     );
-    assert_eq!(
-        mac.script.unwrap(),
-        temp.0
-            .join("Library/Application Support/Astra/startup/com.astra.tui.abc.command")
-    );
 }
 
 #[test]
@@ -349,7 +344,6 @@ fn managed_files_can_be_replaced_and_removed_without_touching_unrelated_files() 
     assert!(!managed_file(&paths.file, &paths.prefix()).unwrap());
     apply(&paths, &command(), true, false).unwrap();
     assert!(managed_file(&paths.file, &paths.prefix()).unwrap());
-    assert!(!paths.script.as_ref().unwrap().exists());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -358,26 +352,12 @@ fn managed_files_can_be_replaced_and_removed_without_touching_unrelated_files() 
             0o600
         );
     }
-    // Older releases generated a helper alongside the plist. Re-registering
-    // either mode preserves it; only an explicit disable cleans it up.
-    let legacy_script = format!("{}exec /old/astra-tui\n", paths.script_prefix());
-    write_managed(
-        paths.script.as_ref().unwrap(),
-        legacy_script.as_bytes(),
-        0o700,
-    )
-    .unwrap();
     let unrelated = paths.file.with_file_name("unrelated.plist");
     std::fs::write(&unrelated, b"keep me").unwrap();
     apply(&paths, &command(), true, false).unwrap();
     apply(&paths, &command(), true, true).unwrap();
-    assert_eq!(
-        std::fs::read_to_string(paths.script.as_ref().unwrap()).unwrap(),
-        legacy_script
-    );
     apply(&paths, &command(), false, true).unwrap();
     assert!(!paths.file.exists());
-    assert!(!paths.script.as_ref().unwrap().exists());
     assert_eq!(std::fs::read(unrelated).unwrap(), b"keep me");
     std::fs::write(&paths.file, b"user-owned unrelated file").unwrap();
     assert!(apply(&paths, &command(), true, true).is_err());
@@ -389,22 +369,12 @@ fn managed_files_can_be_replaced_and_removed_without_touching_unrelated_files() 
 }
 
 #[test]
-fn failed_mac_plist_commit_preserves_registration_and_legacy_helper() {
+fn failed_mac_plist_commit_preserves_registration() {
     for previously_silent in [false, true] {
         let temp = Temporary::new();
         let paths = Paths::new(Platform::Mac, &temp.0, None, "abc".into());
         apply(&paths, &command(), true, previously_silent).unwrap();
         let previous_plist = std::fs::read(&paths.file).unwrap();
-        let script = paths.script.as_ref().unwrap();
-        if !previously_silent {
-            write_managed(
-                script,
-                format!("{}exec /old/astra-tui\n", paths.script_prefix()).as_bytes(),
-                0o700,
-            )
-            .unwrap();
-        }
-        let previous_script = std::fs::read(script).ok();
         let mut changed = command();
         changed.executable = "/opt/updated/astra-tui".into();
         let error = apply_with_writer(&paths, &changed, true, false, |path, bytes, mode| {
@@ -414,7 +384,6 @@ fn failed_mac_plist_commit_preserves_registration_and_legacy_helper() {
         .unwrap_err();
         assert!(error.to_string().contains("simulated plist commit failure"));
         assert_eq!(std::fs::read(&paths.file).unwrap(), previous_plist);
-        assert_eq!(std::fs::read(script).ok(), previous_script);
     }
 }
 
@@ -431,7 +400,6 @@ fn linux_generates_only_the_unit_even_if_interactive_preference_is_selected() {
         .unwrap()
         .join("default.target.wants")
         .exists());
-    assert!(paths.script.is_none());
     apply(&paths, &command(), false, false).unwrap();
     assert!(!paths.file.exists());
 }

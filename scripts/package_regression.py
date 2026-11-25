@@ -37,14 +37,14 @@ def main():
                 assert member.isfile() or member.isdir()
             tar.extractall(directory, filter="data")
         root, = directory.iterdir()
-        expected_files = {executable(n) for n in ('astra-rule','astra-proxy','astra-tui','astra-host','astra-manager','astra-convert')} | {'client.example.toml', 'manifest.json'}
+        expected_files = {executable(n) for n in ('astra-rule','astra-proxy','astra-tui','astra-manager','astra-convert')} | {'client.example.toml', 'manifest.json'}
         if os.name == 'nt':expected_files.add('astra-service.exe')
         if os.name == 'nt' and (root/'wintun.dll').exists():expected_files.add('wintun.dll')
         actual = {p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()}
         assert root.name == 'client' and actual == expected_files and {p.name for p in root.iterdir()} == expected_files, actual
         manifest = json.loads((root/'manifest.json').read_text(encoding='utf-8'))
         assert manifest['schema_version'] == 1 and manifest['release_id']
-        assert {'astra-rule', 'astra-proxy', 'astra-tui', 'astra-host', 'astra-manager'} <= manifest['components'].keys()
+        assert {'astra-rule', 'astra-proxy', 'astra-tui', 'astra-manager'} <= manifest['components'].keys()
         if os.name == 'nt':assert 'astra-service' in manifest['components']
         listed = {entry['path'] for entry in manifest['files']}
         assert len(listed) == len(manifest['files']) and listed == actual - {'manifest.json'}
@@ -56,7 +56,6 @@ def main():
                 for block in iter(lambda: source.read(1024 * 1024), b''):digest.update(block)
             assert digest.hexdigest() == entry['sha256'], entry['path']
         subprocess.run([str(root/executable('astra-tui')), '--help'],check=True,capture_output=True,timeout=10)
-        subprocess.run([str(root/executable('astra-host')), '--help'],check=True,capture_output=True,timeout=10)
         subprocess.run([str(root/executable('astra-manager')), '--help'],check=True,capture_output=True,timeout=10)
         subprocess.run([str(root/executable('astra-proxy')), '--check', str(root/'client.example.toml')],check=True,timeout=15)
         # The single client example contains a commented complete Rule Core template.

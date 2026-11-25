@@ -167,7 +167,7 @@ async fn strict_bootstrap_uses_encrypted_literal_upstream_and_caches() {
         drop(socket);
     });
     let app = crate::dns::tests::app(&format!(
-        "nameserver=['https://dns.example/dns-query']\nfallback=['tls://{address}']\nbootstrap=['192.0.2.1']\nquery_timeout_ms=1000"
+        "proxy_nameserver=['https://dns.example/dns-query']\nfallback=['tls://{address}']\nbootstrap=['192.0.2.1']\nquery_timeout_ms=1000"
     ));
     let error = bootstrap(&app, "dns.example").await.unwrap_err();
     assert!(

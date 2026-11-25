@@ -12,14 +12,13 @@ struct Fixture {
     store: ReleaseStore,
 }
 #[test]
-fn package_roles_preserve_legacy_clients_and_reject_service_bundles() {
+fn package_roles_require_explicit_role_and_reject_service_bundles() {
     let fixture = Fixture::new("roles");
     let manifest = fixture.manifest();
-    let mut legacy = serde_json::to_value(&manifest).unwrap();
-    legacy.as_object_mut().unwrap().remove("role");
-    let decoded: ReleaseManifest = serde_json::from_value(legacy).unwrap();
-    assert_eq!(decoded.role, ReleaseRole::Client);
-    decoded.validate(&ImportOptions::default()).unwrap();
+    manifest.validate(&ImportOptions::default()).unwrap();
+    let mut missing_role = serde_json::to_value(&manifest).unwrap();
+    missing_role.as_object_mut().unwrap().remove("role");
+    assert!(serde_json::from_value::<ReleaseManifest>(missing_role).is_err());
     let mut candidate = manifest.clone();
     candidate.role = ReleaseRole::Server;
     assert!(candidate
@@ -35,11 +34,11 @@ fn package_roles_preserve_legacy_clients_and_reject_service_bundles() {
 }
 
 #[test]
-fn legacy_manifests_roundtrip_without_build_metadata() {
-    let fixture = Fixture::new("legacy-build");
+fn manifests_roundtrip_without_build_metadata() {
+    let fixture = Fixture::new("no-build-metadata");
     let manifest = fixture.manifest();
     let encoded = serde_json::to_value(&manifest).unwrap();
-    for field in ["profile", "mode", "cargo_profile"] {
+    for field in ["profile", "cargo_profile"] {
         assert!(encoded.get(field).is_none());
     }
     let decoded: ReleaseManifest = serde_json::from_value(encoded.clone()).unwrap();
@@ -63,7 +62,6 @@ fn imports_dev_and_release_packages_and_preserves_metadata() {
         let manifest = fixture.manifest();
         let encoded = serde_json::to_value(&manifest).unwrap();
         assert_eq!(encoded["profile"], profile);
-        assert!(encoded.get("mode").is_none());
         assert_eq!(encoded["cargo_profile"], cargo_profile);
         assert_eq!(fixture.import().unwrap().manifest, manifest);
         assert_eq!(fixture.import().unwrap().manifest, manifest);
@@ -71,43 +69,18 @@ fn imports_dev_and_release_packages_and_preserves_metadata() {
 }
 
 #[test]
-fn imports_legacy_build_mode_packages() {
-    for (profile, mode, cargo_profile) in [
-        ("debug", "fast", "dev"),
-        ("release", "fast", "release-fast"),
-        ("debug", "runtime", "dev-runtime"),
-        ("release", "runtime", "release-runtime"),
-    ] {
-        let fixture = Fixture::new("legacy-build-mode");
-        fixture.edit(|manifest| {
-            manifest.profile = Some(profile.into());
-            manifest.mode = Some(mode.into());
-            manifest.cargo_profile = Some(cargo_profile.into());
-        });
-        let manifest = fixture.manifest();
-        assert_eq!(fixture.import().unwrap().manifest, manifest);
-    }
-}
-
-#[test]
 fn rejects_incomplete_or_mismatched_build_metadata() {
     let fixture = Fixture::new("invalid-build-metadata");
-    for (profile, mode, cargo_profile) in [
-        (None, None, Some("dev")),
-        (Some("debug"), None, None),
-        (None, Some("fast"), Some("dev")),
-        (Some("debug"), Some("fast"), None),
-        (Some("debug"), None, Some("release")),
-        (Some("release"), None, Some("release-runtime")),
-        (Some("debug"), Some("fast"), Some("release-fast")),
-        (Some("release"), Some("runtime"), Some("dev-runtime")),
-        (Some("release"), Some("unknown"), Some("release")),
-        (Some("unknown"), None, Some("dev")),
-        (Some("debug"), None, Some("unknown")),
+    for (profile, cargo_profile) in [
+        (None, Some("dev")),
+        (Some("debug"), None),
+        (Some("debug"), Some("release")),
+        (Some("release"), Some("release-runtime")),
+        (Some("unknown"), Some("dev")),
+        (Some("debug"), Some("unknown")),
     ] {
         fixture.edit(|manifest| {
             manifest.profile = profile.map(str::to_owned);
-            manifest.mode = mode.map(str::to_owned);
             manifest.cargo_profile = cargo_profile.map(str::to_owned);
         });
         let error = fixture.import().unwrap_err();
@@ -136,10 +109,9 @@ impl Fixture {
             components: BTreeMap::new(),
             files: Vec::new(),
             profile: None,
-            mode: None,
             cargo_profile: None,
         };
-        for component in ["astra-proxy", "astra-rule", "astra-tui", "astra-host"] {
+        for component in ["astra-proxy", "astra-rule", "astra-tui", "astra-manager"] {
             let bytes = format!("test-only-{id}-{component}").into_bytes();
             let name = format!("{component}{suffix}");
             fs::write(source.join(&name), &bytes).unwrap();
@@ -245,19 +217,20 @@ fn rejects_corrupt_and_unlisted_files_and_missing_components() {
 }
 
 #[test]
-fn rejects_packages_without_the_resident_host() {
+fn rejects_packages_without_the_resident_manager() {
     for remove_version in [true, false] {
-        let f = Fixture::new("release-without-host");
+        let f = Fixture::new("release-without-manager");
         f.edit(|m| {
             if remove_version {
-                m.components.remove("astra-host");
+                m.components.remove("astra-manager");
             } else {
-                m.files
-                    .retain(|file| file.path != "astra-host" && file.path != "astra-host.exe");
+                m.files.retain(|file| {
+                    file.path != "astra-manager" && file.path != "astra-manager.exe"
+                });
             }
         });
         let error = f.import().unwrap_err().to_string();
-        assert!(error.contains("astra-host"), "{error}");
+        assert!(error.contains("astra-manager"), "{error}");
         f.assert_not_installed();
     }
 }

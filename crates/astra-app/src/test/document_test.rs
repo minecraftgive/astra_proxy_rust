@@ -393,9 +393,9 @@ fn chain_editor_preserves_order_and_protects_front_references() {
 }
 
 #[test]
-fn editing_legacy_dns_migrates_both_pools_and_keeps_fallback_optional() {
+fn editing_dns_keeps_fallback_optional() {
     let source =
-        "[dns]\nnameserver=['tls://192.0.2.1']\nproxy_server_nameserver=['tls://192.0.2.2']\nfallback=['tls://192.0.2.3']\n";
+        "[dns]\nproxy_nameserver=['tls://192.0.2.1']\ndirect_nameserver=['tls://192.0.2.2']\nfallback=['tls://192.0.2.3']\n";
     let mut doc = Document::parse(CoreKind::Proxy, source).unwrap();
     let path = vec![Part::Key("dns".into())];
     let schema = doc.schema(&path, Platform::current()).unwrap();
@@ -410,11 +410,7 @@ fn editing_legacy_dns_migrates_both_pools_and_keeps_fallback_optional() {
     .unwrap();
     let parsed: toml::Table = toml::from_str(doc.text()).unwrap();
     let dns = parsed["dns"].as_table().unwrap();
-    assert!(
-        dns.get("fallback").is_none()
-            && dns.get("nameserver").is_none()
-            && dns.get("proxy_server_nameserver").is_none()
-    );
+    assert!(dns.get("fallback").is_none());
     let config: astra_model::config::dns::Config = parsed["dns"].clone().try_into().unwrap();
     assert_eq!(config.proxy_nameserver, ["tls://192.0.2.1"]);
     assert_eq!(config.direct_nameserver, ["tls://192.0.2.2"]);

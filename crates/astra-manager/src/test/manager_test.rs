@@ -743,12 +743,13 @@ async fn each_core_start_gets_its_own_log_session() {
     let manager = Manager::load(temp.0.clone(), PathBuf::from("/unused"))
         .await
         .unwrap();
-    fs::write(temp.0.join("core.log"), b"before sessions\n").unwrap();
+    let initial = manager.new_log("core").unwrap();
+    fs::write(&initial, b"before sessions\n").unwrap();
     let first = manager.new_log("core").unwrap();
     let second = manager.new_log("core").unwrap();
+    assert_ne!(initial, first);
     assert_ne!(first, second);
     assert_eq!(manager.log("core").unwrap(), second);
-    assert!(!temp.0.join("core.log").exists());
     let sessions = astra_platform::log_sessions::list(&temp.0, "core");
     assert_eq!(sessions.len(), 3);
     // Empty new sessions do not hide the last output from startup errors.
@@ -1148,97 +1149,6 @@ fn default_creation_errors_can_be_fixed_and_retried_without_overwrite() {
     assert!(ensure_config(CoreKind::Rule, &path).unwrap());
     assert!(!ensure_config(CoreKind::Rule, &path).unwrap());
 }
-#[tokio::test]
-async fn legacy_registry_migrates_and_runtime_changes_leave_configuration_untouched() {
-    let temp = Temp::new();
-    let state = temp.0.join("state");
-    let config = temp.0.join("settings");
-    private_dir(&state).unwrap();
-    let legacy = "[[instances]]\nname='proxy'\nkind='proxy'\nconfig='external.toml'\n[log_levels]\nproxy='debug'\n";
-    fs::write(state.join("instances.toml"), legacy).unwrap();
-    let mut manager = Manager::load_with_config(state.clone(), config.clone(), PathBuf::new())
-        .await
-        .unwrap();
-    assert_eq!(manager.level("proxy"), LogLevel::Debug);
-    assert!(!config.join("instances.toml").exists());
-    assert!(!state.join("runtime.json").exists());
-    manager
-        .execute(SupervisorCommand::SetLogLevel {
-            name: "proxy".into(),
-            level: LogLevel::Trace,
-        })
-        .await
-        .unwrap();
-    assert!(!config.join("instances.toml").exists());
-    assert!(!state.join("runtime.json").exists());
-    assert_eq!(
-        fs::read_to_string(state.join("instances.toml")).unwrap(),
-        legacy
-    );
-    let restored = Manager::load_with_config(state.clone(), config.clone(), PathBuf::new())
-        .await
-        .unwrap();
-    assert_eq!(restored.level("proxy"), LogLevel::Trace);
-    assert!(!state.join("configs").exists());
-    assert!(config.join("configs").is_dir());
-}
-
-#[tokio::test]
-async fn invalid_legacy_registry_is_retained_without_import_or_runtime_reset() {
-    for text in [
-        "[[instances]]\nname='manager'\nkind='proxy'\nconfig='external.toml'\n",
-        "[[instances]]\nname='management'\nkind='proxy'\nconfig='external.toml'\n",
-        "[[instances]]\nname='server-node'\nkind='rule'\nconfig='external.toml'\n",
-        "[[instances]]\nname='node'\nkind='server'\nconfig='external.toml'\n",
-        "future_setting=true\n",
-        "[[instances]]\nname='node'\nkind='proxy'\nconfig='external.toml'\nfuture_setting=true\n",
-    ] {
-        let temp = Temp::new();
-        let state = temp.0.join("state");
-        let config = temp.0.join("settings");
-        private_dir(&state).unwrap();
-        fs::write(state.join("instances.toml"), text).unwrap();
-        assert!(
-            Manager::load_with_config(state.clone(), config.clone(), PathBuf::new())
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            fs::read_to_string(state.join("instances.toml")).unwrap(),
-            text
-        );
-        assert!(!config.join("instances.toml").exists());
-        assert!(!state.join("runtime.json").exists());
-        assert!(
-            crate::database::Database::open(state.join("management.sqlite"), 10000)
-                .unwrap()
-                .instances()
-                .await
-                .unwrap()
-                .is_empty()
-        );
-    }
-}
-
-#[tokio::test]
-async fn unknown_runtime_state_is_retained_without_reset() {
-    let temp = Temp::new();
-    let state = temp.0.join("state");
-    let config = temp.0.join("settings");
-    private_dir(&state).unwrap();
-    let original = "{\"log_levels\":{},\"future_setting\":true}";
-    fs::write(state.join("runtime.json"), original).unwrap();
-    assert!(
-        Manager::load_with_config(state.clone(), config.clone(), PathBuf::new())
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        fs::read_to_string(state.join("runtime.json")).unwrap(),
-        original
-    );
-    assert!(!config.join("instances.toml").exists());
-}
 
 #[test]
 fn atomic_save_and_private_permissions() {
@@ -1584,7 +1494,7 @@ async fn live_cores_and_config_lifecycle() {
 }
 
 #[tokio::test]
-async fn legacy_tui_log_source_streams_private_file() {
+async fn tui_log_source_streams_private_file() {
     use astra_management::config::ManagerConfig;
     use astra_management::v2::{LogChunk, Query, Request, RequestBody, ResponseBody};
     let temp = Temp::new();
@@ -1597,7 +1507,8 @@ async fn legacy_tui_log_source_streams_private_file() {
     .unwrap();
     let task = service.start_native().await.unwrap();
     let supervisor = service.supervisor().unwrap().clone();
-    crate::tui_log::Log::open(&temp.0.join("tui.log"))
+    let tui_session = astra_platform::log_sessions::new_session(&temp.0, "tui").unwrap();
+    crate::tui_log::Log::open(&tui_session)
         .unwrap()
         .write("tui", "terminal-window-ready");
     let response = timeout(

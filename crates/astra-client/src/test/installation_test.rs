@@ -160,7 +160,6 @@ async fn old_target_does_not_prompt_or_query_unsupported_installation() {
                 role: "agent".into(),
                 epoch: "test".into(),
                 build_id: "old-build".into(),
-                capabilities: vec![],
             }),
         )
         .await;
@@ -366,11 +365,10 @@ async fn opened_package_wins_over_a_resident_old_manager_and_uses_its_own_helper
             stream,
             request,
             v::ResponseBody::Hello(v::Hello {
-                version: 2,
+                version: v::VERSION,
                 role: "agent".into(),
                 epoch: "old".into(),
-                build_id: "old".into(),
-                capabilities: vec!["installation".into()],
+                build_id: env!("CARGO_PKG_VERSION").into(),
             }),
         )
         .await;
@@ -410,7 +408,7 @@ async fn opened_package_wins_over_a_resident_old_manager_and_uses_its_own_helper
         launch.program,
         local
             .directory
-            .join(astra_platform::platform::executable("astra-host"))
+            .join(astra_platform::platform::executable("astra-manager"))
     );
     assert_eq!(launch.arguments[2], local.release_id);
     assert_eq!(launch.arguments[3], local.manifest_sha256);
@@ -451,7 +449,6 @@ async fn local_package_remains_installable_when_old_manager_has_no_installation_
                 role: "agent".into(),
                 epoch: "old".into(),
                 build_id: "old".into(),
-                capabilities: vec![],
             }),
         )
         .await;

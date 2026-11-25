@@ -236,28 +236,6 @@ async fn network_job_survives_ipc_disconnect_and_reconnect_does_not_spawn_twice(
     }
     let source = config.config_dir.join("proxy.toml");
     std::fs::write(&source, "standalone=true\nauto_start=false\n").unwrap();
-    #[derive(serde::Serialize)]
-    struct LegacyInstanceFixture {
-        name: String,
-        kind: astra_model::CoreKind,
-        config: PathBuf,
-    }
-    #[derive(serde::Serialize)]
-    struct RegistryFixture {
-        instances: Vec<LegacyInstanceFixture>,
-    }
-    std::fs::write(
-        config.config_dir.join("instances.toml"),
-        toml::to_string(&RegistryFixture {
-            instances: vec![LegacyInstanceFixture {
-                name: "proxy".into(),
-                kind: astra_model::CoreKind::Proxy,
-                config: source.clone(),
-            }],
-        })
-        .unwrap(),
-    )
-    .unwrap();
     let gate_path = source.with_extension("toml.gate");
     let gate_name = std::ffi::CString::new(gate_path.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(gate_name.as_ptr(), 0o600) }, 0);
@@ -269,22 +247,9 @@ async fn network_job_survives_ipc_disconnect_and_reconnect_does_not_spawn_twice(
         .open(&gate_path)
         .unwrap();
     let binary = config.bin_dir.join("astra-proxy");
-    let mut info = astra_platform::program_info::ProgramInfo::collect(
-        astra_platform::build_info!(),
-        vec![astra_platform::program_info::FeatureSupport::new(
-            astra_model::control::NETWORK_DIAGNOSTICS_STREAM_CAPABILITY,
-            "diagnostic",
-            true,
-            "fixture",
-        )],
-    );
-    info.build.name = "astra-proxy".into();
-    let metadata = serde_json::to_string(&info).unwrap().replace('\'', "'\\''");
-    let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = --program-info ]; then printf '%s\\n' '{metadata}'; exit 0; fi\n"
-    );
-    std::fs::write(&binary, script + r#"
+    std::fs::write(&binary, r#"#!/bin/sh
 set -eu
+if [ "$1" = --check-stdin ]; then cat >/dev/null; exit 0; fi
 [ "$1" = "--network-diagnostics-stream" ]
 IFS= read -r payload || :
 case "$payload" in
@@ -317,11 +282,24 @@ printf '%s\n' '{"event":"done"}'
     let client = ManagerClient::new(endpoint.clone());
     // Ensure the actor initialized, not just the IPC listener.
     request(&client, "ready", RequestBody::Query(Query::Hello)).await;
+    request(
+        &client,
+        "add-proxy",
+        RequestBody::Execute {
+            operation_id: "add-proxy".into(),
+            command: Command::Add {
+                name: "proxy".into(),
+                kind: astra_management::v2::InstanceKind::Proxy,
+                config: source.clone(),
+            },
+        },
+    )
+    .await;
     let command = RequestBody::Execute {
         operation_id: "network-once".into(),
         command: Command::NetworkDiagnostics {
             instance: "proxy".into(),
-            request: NetToolRequest {
+            request: NetworkDiagnosticsRequest {
                 egress: astra_model::nettool::Egress::System,
                 probe: astra_model::nettool::Probe::Tcp {
                     host: "127.0.0.1".into(),
@@ -330,8 +308,9 @@ printf '%s\n' '{"event":"done"}'
                 count: 2,
                 interval_ms: "0".into(),
                 timeout_ms: "100".into(),
-            }
-            .into(),
+                resolver: None,
+                family: None,
+            },
         },
     };
     let mut connection = astra_platform::platform::connect_trusted(&endpoint)

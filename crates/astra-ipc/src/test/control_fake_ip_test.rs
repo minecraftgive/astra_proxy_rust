@@ -1,18 +1,8 @@
 use super::*;
-use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[derive(Debug, Serialize, Deserialize)]
-struct OldIdentity {
-    version: u16,
-    boot_id: String,
-    process: ProcessIdentity,
-    applied: Option<Applied>,
-}
-fn identity_value(capabilities: Option<Vec<String>>) -> Identity {
-    let mut value = astra_platform::lifecycle::identity(None).unwrap();
-    value.capabilities = capabilities;
-    value
+fn identity_value() -> Identity {
+    astra_platform::lifecycle::identity(None).unwrap()
 }
 fn path() -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -24,47 +14,18 @@ fn path() -> PathBuf {
 }
 
 #[test]
-fn identity_json_is_optional_but_binary_layout_is_frozen() {
-    let value = identity_value(Some(vec![FAKE_IP_LOOKUP_CAPABILITY.into()]));
-    let old = OldIdentity {
-        version: value.version,
-        boot_id: value.boot_id.clone(),
-        process: value.process.clone(),
-        applied: value.applied.clone(),
-    };
-    assert_eq!(
-        bincode::serialize(&value).unwrap(),
-        bincode::serialize(&old).unwrap()
-    );
-    let plain = bincode::serialize(&old).unwrap();
-    let decoded = identity_wire::decode(&plain).unwrap();
+fn identity_roundtrips_via_bincode_and_json_and_preserves_enum_tags() {
+    let value = identity_value();
+    let encoded = bincode::serialize(&value).unwrap();
+    let decoded: Identity = bincode::deserialize(&encoded).unwrap();
+    assert_eq!(decoded, value);
     assert_eq!(decoded.version, 1);
-    assert_eq!(decoded.capabilities, None);
-    let with_extension = identity_wire::encode(&value).unwrap();
-    // Exact old struct and old decoder tolerate the framed tail unchanged.
-    let legacy: OldIdentity = bincode::deserialize(&with_extension).unwrap();
-    assert_eq!(legacy.boot_id, value.boot_id);
-    assert_eq!(legacy.version, 1);
-    assert_eq!(
-        identity_wire::decode(&with_extension).unwrap().capabilities,
-        value.capabilities
-    );
-    let new_json = serde_json::to_vec(&value).unwrap();
-    let legacy: OldIdentity = serde_json::from_slice(&new_json).unwrap();
-    assert_eq!(legacy.version, 1);
-    assert_eq!(
-        serde_json::from_slice::<Identity>(&serde_json::to_vec(&old).unwrap())
-            .unwrap()
-            .capabilities,
-        None
-    );
-    assert_eq!(
-        serde_json::from_slice::<Identity>(&new_json)
-            .unwrap()
-            .capabilities,
-        value.capabilities
-    );
-    // Prior binary enum tags do not move when the query is appended.
+
+    let json = serde_json::to_vec(&value).unwrap();
+    let decoded_json: Identity = serde_json::from_slice(&json).unwrap();
+    assert_eq!(decoded_json, value);
+
+    // Prior binary enum tags do not move when variants remain stable.
     assert_eq!(
         &bincode::serialize(&Command::Identity).unwrap()[..4],
         &10u32.to_le_bytes()
@@ -79,95 +40,34 @@ fn identity_json_is_optional_but_binary_layout_is_frozen() {
     );
 }
 
-#[test]
-fn corrupted_or_unknown_identity_extensions_are_protocol_errors() {
-    let prefix = bincode::serialize(&identity_value(None)).unwrap();
-    for tail in [
-        b"unknown".as_slice(),
-        b"ASTRA-CAPS\0{",
-        b"ASTRA-CAPS\0{\"version\":2,\"capabilities\":[]}",
-        b"ASTRA-CAPS\0{\"version\":1,\"capabilities\":null}",
-    ] {
-        let mut bytes = prefix.clone();
-        bytes.extend_from_slice(tail);
-        assert_eq!(
-            identity_wire::decode(&bytes).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
-    let mut oversized = prefix;
-    oversized.extend_from_slice(b"ASTRA-CAPS\0");
-    oversized.extend(vec![b' '; 4097]);
-    assert_eq!(
-        identity_wire::decode(&oversized).unwrap_err().kind(),
-        io::ErrorKind::InvalidData
-    );
-}
-
 #[tokio::test]
-async fn legacy_binary_receiver_reads_live_identity_with_extension() {
+async fn identity_validates_api_version_and_serves_standard_bincode() {
     let endpoint = path();
-    let control = Control::bind(Some(endpoint.clone()))
-        .unwrap()
-        .with_capabilities(vec![FAKE_IP_LOOKUP_CAPABILITY.into()]);
+    let control = Control::bind(Some(endpoint.clone())).unwrap();
     let server = tokio::spawn(async move { control.shutdown().await.unwrap() });
+
+    let live = identity(&endpoint).await.unwrap();
+    assert_eq!(live.version, 1);
+    assert_eq!(live.process.pid, std::process::id());
+
     let mut stream = astra_platform::platform::connect_trusted(&endpoint)
         .await
         .unwrap();
     crate::send(
         &mut stream,
         &Request {
-            api_version: crate::API_VERSION,
+            api_version: crate::API_VERSION + 1,
             command: Command::Identity,
         },
     )
     .await
     .unwrap();
-    let old: OldIdentity = crate::receive_management(&mut stream).await.unwrap();
-    assert_eq!(old.version, 1);
-    assert_eq!(old.process.pid, std::process::id());
-    assert!(identity(&endpoint)
+    assert!(crate::receive_management::<Identity>(&mut stream)
         .await
-        .unwrap()
-        .capabilities
-        .unwrap()
-        .contains(&FAKE_IP_LOOKUP_CAPABILITY.into()));
+        .is_err());
+
     request(&endpoint, Command::Stop).await.unwrap();
     server.await.unwrap();
-}
-
-#[tokio::test]
-async fn missing_or_negative_capabilities_do_not_send_the_new_command() {
-    for (capabilities, kind) in [
-        (None, FakeIpLookupErrorKind::Unconfirmed),
-        (Some(vec![]), FakeIpLookupErrorKind::Unsupported),
-    ] {
-        let endpoint = path();
-        let listener = astra_platform::platform::bind_listener(&endpoint).unwrap();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            assert!(matches!(
-                crate::receive::<Request>(&mut stream)
-                    .await
-                    .unwrap()
-                    .command,
-                Command::Identity
-            ));
-            identity_wire::send(&mut stream, &identity_value(capabilities))
-                .await
-                .unwrap();
-            drop(stream);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(40), listener.accept())
-                    .await
-                    .is_err(),
-                "must not send a query without positive capability evidence"
-            );
-        });
-        let result = fake_ip_lookup(&endpoint, vec!["198.18.0.2".parse().unwrap()]).await;
-        assert_eq!(result.unwrap_err().kind, kind);
-        server.await.unwrap();
-    }
 }
 
 #[tokio::test]
@@ -244,7 +144,7 @@ async fn lookup_is_bounded_and_bound_to_the_discovered_boot() {
 }
 
 #[test]
-fn mismatched_responses_and_io_failures_are_not_unsupported() {
+fn mismatched_responses_and_io_failures_are_classified() {
     let response = Response::Monitor(Err("unexpected".into()));
     assert_eq!(
         validate(response, "boot", &[]).unwrap_err().kind,
@@ -267,11 +167,11 @@ fn mismatched_responses_and_io_failures_are_not_unsupported() {
     let response = Response::FakeIpLookup(FakeIpLookupResponse {
         version: 1,
         boot_id: "boot".into(),
-        outcome: FakeIpLookupOutcome::Unsupported,
+        outcome: FakeIpLookupOutcome::Failed("missing handler".into()),
     });
     assert_eq!(
         validate(response, "boot", &[]).unwrap_err().kind,
-        FakeIpLookupErrorKind::Unsupported
+        FakeIpLookupErrorKind::Core
     );
     let response = Response::FakeIpLookup(FakeIpLookupResponse {
         version: 1,
@@ -294,12 +194,9 @@ async fn malformed_or_mismatched_live_replies_remain_protocol_errors() {
             let (mut stream, _) = listener.accept().await.unwrap();
             let request: Request = crate::receive(&mut stream).await.unwrap();
             assert!(matches!(request.command, Command::Identity));
-            identity_wire::send(
-                &mut stream,
-                &identity_value(Some(vec![FAKE_IP_LOOKUP_CAPABILITY.into()])),
-            )
-            .await
-            .unwrap();
+            crate::send_management(&mut stream, &identity_value())
+                .await
+                .unwrap();
             drop(stream);
             let (mut stream, _) = listener.accept().await.unwrap();
             let request: Request = crate::receive(&mut stream).await.unwrap();
@@ -330,7 +227,6 @@ async fn malformed_or_mismatched_live_replies_remain_protocol_errors() {
         );
         server.await.unwrap();
     }
-    // A connect failure must remain communication failure, never capability absence.
     assert_eq!(
         fake_ip_lookup(&path(), vec![]).await.unwrap_err().kind,
         FakeIpLookupErrorKind::Communication

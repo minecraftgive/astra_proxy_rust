@@ -1381,7 +1381,7 @@ const CATALOG: &[(&str, &str, &str, &str)] = &[
     ("This action is planned for the next implementation phase", "This action is planned for the next implementation phase", "此操作将在下一阶段实现", "此操作將在下一階段實作"),
     ("Diagnostics is planned for the next implementation phase", "Diagnostics is planned for the next implementation phase", "诊断功能将在下一阶段实现", "診斷功能將在下一階段實作"),
     ("Unable to connect to the manager", "Unable to connect to the manager", "无法连接管理器", "無法連線至管理員程式"),
-    ("Check the manager path or start astra-host, then relaunch the GUI.", "Check the manager path or start astra-host, then relaunch the GUI.", "请检查管理器路径或启动 astra-host，然后重新打开 GUI。", "請檢查管理員程式路徑或啟動 astra-host，然後重新開啟 GUI。"),
+    ("Check the manager path or start astra-manager, then relaunch the GUI.", "Check the manager path or start astra-manager, then relaunch the GUI.", "请检查管理器路径或启动 astra-manager，然后重新打开 GUI。", "請檢查管理員程式路徑或啟動 astra-manager，然後重新開啟 GUI。"),
     ("Prompt dialogs and native file pickers", "Prompt dialogs and native file pickers", "输入对话框与原生文件选择器", "輸入對話框與原生檔案選擇器"),
     ("No background tasks", "No background tasks", "暂无后台任务", "目前沒有背景工作"),
     ("Server status and statistics", "Server status and statistics", "服务端状态与统计", "伺服器狀態與統計"),

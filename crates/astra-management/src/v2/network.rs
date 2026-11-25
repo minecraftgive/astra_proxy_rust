@@ -1,9 +1,6 @@
 //! Versioned diagnostic reports, deliberately independent of the strict v2 Task schema.
 use serde::{Deserialize, Serialize};
 
-pub const NETWORK_DIAGNOSTICS_CAPABILITY: &str = "network_diagnostics_jobs_v1";
-pub const NETWORK_BATCH_CAPABILITY: &str = "network_diagnostics_batch_v1";
-
 /// One accepted, cancellable batch. Its 180-second deadline includes admission
 /// and NAT scheduling. No comparison traffic is implicit.
 #[derive(Debug, Clone, Serialize, Deserialize)]

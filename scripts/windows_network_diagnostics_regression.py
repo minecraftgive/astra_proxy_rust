@@ -133,7 +133,7 @@ def run(args):
                 assert manager.poll() is None, "isolated Agent exited"
                 try:
                     hello = query(args, endpoint, "hello", agent=AGENT)
-                    assert "network_diagnostics_path_v1" in hello["capabilities"]
+                    assert hello["version"] == 3 and hello["role"] == "agent" and hello["build_id"]
                     break
                 except (subprocess.SubprocessError, RuntimeError):
                     if time.monotonic() >= deadline:

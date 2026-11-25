@@ -1,4 +1,4 @@
-//! Typed management v2. All counters and revisions crossing JSON are decimal strings.
+//! Typed management v3. All counters and revisions crossing JSON are decimal strings.
 use crate::update_json;
 pub use crate::updates;
 pub use astra_model::{logging::LogLevel, CoreKind, SubscriptionNodes};
@@ -13,7 +13,7 @@ pub use network::*;
 mod core_network;
 pub use core_network::*;
 
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,10 +243,6 @@ pub enum Command {
         instance: String,
         path: PathBuf,
     },
-    NetTool {
-        instance: String,
-        request: NetToolRequest,
-    },
     /// Accepted asynchronously; query NetworkReport for progress and the outcome.
     NetworkDiagnostics {
         instance: String,
@@ -285,41 +281,12 @@ pub enum RuntimeCommand {
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NetToolRequest {
+pub struct NetworkDiagnosticsRequest {
     pub egress: astra_model::nettool::Egress,
     pub probe: astra_model::nettool::Probe,
     pub count: u32,
     pub interval_ms: String,
     pub timeout_ms: String,
-}
-impl NetToolRequest {
-    pub fn into_core(self) -> anyhow::Result<astra_model::nettool::Request> {
-        Ok(astra_model::nettool::Request {
-            config: String::new(),
-            egress: self.egress,
-            probe: self.probe,
-            count: self.count,
-            interval_ms: self.interval_ms.parse()?,
-            timeout_ms: self.timeout_ms.parse()?,
-        })
-    }
-}
-impl From<astra_model::nettool::Request> for NetToolRequest {
-    fn from(value: astra_model::nettool::Request) -> Self {
-        Self {
-            egress: value.egress,
-            probe: value.probe,
-            count: value.count,
-            interval_ms: value.interval_ms.to_string(),
-            timeout_ms: value.timeout_ms.to_string(),
-        }
-    }
-}
-/// Versioned diagnostic envelope; legacy NetToolRequest stays wire-compatible.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NetworkDiagnosticsRequest {
-    #[serde(flatten)]
-    pub request: NetToolRequest,
     #[serde(default)]
     pub resolver: Option<String>,
     #[serde(default)]
@@ -327,35 +294,34 @@ pub struct NetworkDiagnosticsRequest {
 }
 impl NetworkDiagnosticsRequest {
     pub fn into_core(self) -> anyhow::Result<astra_model::nettool::DetailedRequest> {
-        let mut detailed: astra_model::nettool::DetailedRequest = self.request.into_core()?.into();
-        detailed.resolver = self.resolver;
-        detailed.family = self.family;
-        Ok(detailed)
-    }
-}
-impl From<NetToolRequest> for NetworkDiagnosticsRequest {
-    fn from(request: NetToolRequest) -> Self {
-        Self {
-            request,
-            resolver: None,
-            family: None,
-        }
+        Ok(astra_model::nettool::DetailedRequest {
+            request: astra_model::nettool::Request {
+                config: String::new(),
+                egress: self.egress,
+                probe: self.probe,
+                count: self.count,
+                interval_ms: self.interval_ms.parse()?,
+                timeout_ms: self.timeout_ms.parse()?,
+            },
+            pinned: None,
+            resolver: self.resolver,
+            family: self.family,
+            path_context: None,
+            interface_resolvers: Vec::new(),
+        })
     }
 }
 impl From<astra_model::nettool::Request> for NetworkDiagnosticsRequest {
-    fn from(request: astra_model::nettool::Request) -> Self {
-        NetToolRequest::from(request).into()
-    }
-}
-impl std::ops::Deref for NetworkDiagnosticsRequest {
-    type Target = NetToolRequest;
-    fn deref(&self) -> &Self::Target {
-        &self.request
-    }
-}
-impl std::ops::DerefMut for NetworkDiagnosticsRequest {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.request
+    fn from(value: astra_model::nettool::Request) -> Self {
+        Self {
+            egress: value.egress,
+            probe: value.probe,
+            count: value.count,
+            interval_ms: value.interval_ms.to_string(),
+            timeout_ms: value.timeout_ms.to_string(),
+            resolver: None,
+            family: None,
+        }
     }
 }
 impl RuntimeCommand {
@@ -490,7 +456,6 @@ pub enum ResponseBody {
     Diagnostics(serde_json::Value),
     ExitProbe(serde_json::Value),
     RouteExplanation(serde_json::Value),
-    NetTool(Vec<serde_json::Value>),
     NetworkReport(NetworkReport),
     NetworkState(astra_model::network_state::Snapshot),
     RunningProcesses {
@@ -573,7 +538,6 @@ pub struct Hello {
     pub role: String,
     pub epoch: String,
     pub build_id: String,
-    pub capabilities: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -817,7 +781,6 @@ pub struct Event {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum EventPayload {
     Diagnostics(serde_json::Value),
-    NetTool(serde_json::Value),
     Installation(InstallationProgress),
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

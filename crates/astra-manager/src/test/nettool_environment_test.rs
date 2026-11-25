@@ -100,12 +100,11 @@ fn variables(original: &Path, report: &Path) -> Vec<(OsString, OsString)> {
     values
 }
 
-fn environment(root: &Path, report: &Path, isolated: bool) -> Environment {
+fn environment(root: &Path, report: &Path) -> Environment {
     let runtime = root.join("runtime");
     std::fs::create_dir_all(&runtime).unwrap();
     std::fs::write(root.join("fixture.pem"), "fixture trust anchor").unwrap();
-    Environment::with_environment(&runtime, isolated, root.to_owned(), variables(root, report))
-        .unwrap()
+    Environment::with_environment(&runtime, root.to_owned(), variables(root, report)).unwrap()
 }
 
 fn child(environment: &mut Environment) -> Child {
@@ -146,8 +145,8 @@ async fn real_children_have_distinct_private_state_and_preserved_host_context() 
     let root = &parent.path().canonicalize().unwrap();
     let first_report = root.join("first.json");
     let second_report = root.join("second.json");
-    let mut first = environment(root, &first_report, true);
-    let mut second = environment(root, &second_report, true);
+    let mut first = environment(root, &first_report);
+    let mut second = environment(root, &second_report);
     let first_root = first.root.as_ref().unwrap().path().to_owned();
     let second_root = second.root.as_ref().unwrap().path().to_owned();
     assert_ne!(first_root, second_root);
@@ -213,7 +212,7 @@ async fn real_children_have_distinct_private_state_and_preserved_host_context() 
 async fn cancellation_reaps_before_private_state_is_removed() {
     let parent = tempfile::tempdir().unwrap();
     let report_path = parent.path().join("report.json");
-    let mut environment = environment(parent.path(), &report_path, true);
+    let mut environment = environment(parent.path(), &report_path);
     environment.set("NETTOOL_ENV_WAIT", "1".into());
     let root = environment.root.as_ref().unwrap().path().to_owned();
     let mut child = child(&mut environment);
@@ -229,7 +228,7 @@ async fn cancellation_reaps_before_private_state_is_removed() {
 async fn failed_child_exit_is_reaped_and_private_files_are_removed() {
     let parent = tempfile::tempdir().unwrap();
     let path = parent.path().join("report.json");
-    let mut environment = environment(parent.path(), &path, true);
+    let mut environment = environment(parent.path(), &path);
     environment.set("NETTOOL_ENV_FAIL", "1".into());
     let root = environment.root.as_ref().unwrap().path().to_owned();
     let mut child = child(&mut environment);
@@ -247,7 +246,7 @@ async fn failed_child_exit_is_reaped_and_private_files_are_removed() {
 fn unconfirmed_cleanup_or_dropped_owner_retains_state() {
     let parent = tempfile::tempdir().unwrap();
     for unexpected_drop in [false, true] {
-        let mut environment = environment(parent.path(), &parent.path().join("report"), true);
+        let mut environment = environment(parent.path(), &parent.path().join("report"));
         let root = environment.root.as_ref().unwrap().path().to_owned();
         environment.spawned = true;
         if unexpected_drop {
@@ -269,31 +268,6 @@ fn unconfirmed_cleanup_or_dropped_owner_retains_state() {
 }
 
 #[tokio::test]
-async fn legacy_outbound_preserves_original_cache_and_relative_assets() {
-    let parent = tempfile::tempdir().unwrap();
-    let root = parent.path().canonicalize().unwrap();
-    let path = root.join("report.json");
-    let mut environment = environment(&root, &path, false);
-    // Keep fixture temporary writes inside this test's directory for the
-    // deliberate legacy exception; production values remain inherited.
-    for key in ["TMPDIR", "TEMP", "TMP"] {
-        environment.set(key, parent.path().as_os_str().to_owned());
-    }
-    assert!(environment.root.is_none());
-    assert!(child(&mut environment).wait().await.unwrap().success());
-    let data = report(&path).await;
-    assert_eq!(data["cwd"], root.to_string_lossy().as_ref());
-    assert_eq!(
-        data["runtime"],
-        root.join("runtime").to_string_lossy().as_ref()
-    );
-    assert_eq!(data["variables"]["SSL_CERT_FILE"], "fixture.pem");
-    assert_eq!(data["ssl_contents"], "fixture trust anchor");
-    environment.finish(Ok(())).unwrap();
-    assert!(parent.path().join("runtime/child-state").is_file());
-}
-
-#[tokio::test]
 async fn dynamic_loader_override_keeps_cwd_but_isolates_runtime_and_temporary_files() {
     let parent = tempfile::tempdir().unwrap();
     let root = &parent.path().canonicalize().unwrap();
@@ -303,8 +277,7 @@ async fn dynamic_loader_override_keeps_cwd_but_isolates_runtime_and_temporary_fi
     let mut values = variables(root, &path);
     values.push(("LD_NETTOOL_TEST".into(), "relative/$ORIGIN".into()));
     let mut environment =
-        Environment::with_environment(&root.join("runtime"), true, root.to_owned(), values)
-            .unwrap();
+        Environment::with_environment(&root.join("runtime"), root.to_owned(), values).unwrap();
     let private = environment.root.as_ref().unwrap().path().to_owned();
     assert!(child(&mut environment).wait().await.unwrap().success());
     let data = report(&path).await;
@@ -323,7 +296,7 @@ async fn dynamic_loader_override_keeps_cwd_but_isolates_runtime_and_temporary_fi
 #[test]
 fn empty_trust_and_resolver_overrides_do_not_gain_working_directory_semantics() {
     let parent = tempfile::tempdir().unwrap();
-    let mut environment = environment(parent.path(), &parent.path().join("report"), true);
+    let mut environment = environment(parent.path(), &parent.path().join("report"));
     for key in [
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
@@ -350,85 +323,6 @@ fn empty_trust_and_resolver_overrides_do_not_gain_working_directory_semantics() 
         }
     }
     environment.finish(Ok(())).unwrap();
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn legacy_manager_launch_clears_only_non_outbound_profiles_and_marks_context_accurately() {
-    use astra_model::nettool::{Egress, Event, Probe, Request};
-    use std::os::unix::fs::PermissionsExt;
-    for egress in [
-        Egress::System,
-        Egress::Interface("fixture0".into()),
-        Egress::Outbound("selected".into()),
-    ] {
-        let outbound = matches!(egress, Egress::Outbound(_));
-        let parent = tempfile::tempdir().unwrap();
-        let root = parent.path();
-        let runtime = root.join("runtime");
-        std::fs::create_dir(&runtime).unwrap();
-        std::fs::write(runtime.join("production-sentinel"), "unchanged").unwrap();
-        let binary = root.join("fixture-core");
-        let started = serde_json::to_string(&Event::Started {
-            egress: egress.to_string(),
-            probe: "fixture".into(),
-            note: "fixture".into(),
-            running_config: true,
-        })
-        .unwrap();
-        let expected_config = if outbound { "profile sentinel" } else { "" };
-        let script = format!(
-            r##"#!/bin/sh
-set -eu
-[ "$1" = --nettool-stream ]
-case "$2" in /*) ;; *) exit 11;; esac
-payload=$(cat)
-case "$payload" in *'"config":"{expected_config}"'*) ;; *) exit 12;; esac
-printf child > "$ASTRA_RUNTIME_DIR/child-state"
-printf '%s\n' '{started}' '{{"event":"done"}}'
-"##
-        );
-        std::fs::write(&binary, script).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let plan = super::super::DiagnosticPlan {
-            runtime_dir: runtime.clone(),
-            log_path: root.join("unused.log"),
-            executable: binary,
-            config_path: "relative-profile.toml".into(),
-            text: "profile sentinel".into(),
-            running: true,
-            // Any accidental configuration refresh for system/interface paths
-            // fails against this intentionally nonexistent endpoint.
-            control: (!outbound).then(|| (root.join("unreachable.sock"), Some(u32::MAX))),
-        };
-        let request = Request {
-            config: "client supplied profile must be replaced".into(),
-            egress,
-            probe: Probe::Tcp {
-                host: "127.0.0.1".into(),
-                port: 9,
-            },
-            count: 1,
-            timeout_ms: 100,
-            interval_ms: 0,
-        };
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        plan.nettool(request, tx).await.unwrap();
-        let Event::Started { running_config, .. } = rx.recv().await.unwrap() else {
-            panic!("missing Started event");
-        };
-        assert_eq!(running_config, outbound);
-        assert_eq!(
-            std::fs::read_to_string(runtime.join("production-sentinel")).unwrap(),
-            "unchanged"
-        );
-        assert_eq!(runtime.join("child-state").exists(), outbound);
-        assert!(std::fs::read_dir(&runtime).unwrap().all(|entry| !entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with("nettool-")));
-    }
 }
 
 #[cfg(windows)]
@@ -482,8 +376,7 @@ async fn unrepresentable_rebased_path_lists_keep_original_cwd_and_variables_atom
             .cloned()
             .collect::<BTreeMap<_, _>>();
         let mut environment =
-            Environment::with_environment(&root.join("runtime"), true, root.clone(), values)
-                .unwrap();
+            Environment::with_environment(&root.join("runtime"), root.clone(), values).unwrap();
         let private = environment.root.as_ref().unwrap().path().to_owned();
         assert_eq!(environment.cwd, root);
         assert!(child(&mut environment).wait().await.unwrap().success());
@@ -530,7 +423,6 @@ fn unix_custom_lowercase_variables_are_not_rewritten_or_treated_as_loader_overri
         .collect();
     let environment = Environment::with_environment(
         &parent.path().join("runtime"),
-        true,
         parent.path().to_owned(),
         values,
     )

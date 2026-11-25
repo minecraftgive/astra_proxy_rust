@@ -86,21 +86,12 @@ fn report_pages_reject_stalls_duplicate_items_and_oversized_evidence() {
     );
 }
 
-fn hello(supported: bool) -> v::ResponseBody {
+fn hello(version: u16, build_id: &str) -> v::ResponseBody {
     v::ResponseBody::Hello(v::Hello {
-        version: v::VERSION,
+        version,
         role: "agent".into(),
         epoch: "boot-1".into(),
-        build_id: "test".into(),
-        capabilities: if supported {
-            vec![
-                v::NETWORK_DIAGNOSTICS_CAPABILITY.into(),
-                "network_diagnostics_tools_v1".into(),
-                "network_diagnostics_resolution_v1".into(),
-            ]
-        } else {
-            vec![]
-        },
+        build_id: build_id.into(),
     })
 }
 fn task(state: v::TaskState) -> v::Task {
@@ -128,8 +119,8 @@ fn report(state: v::NetworkState) -> v::NetworkReport {
         has_more: false,
     }
 }
-fn probe() -> v::NetToolRequest {
-    v::NetToolRequest {
+fn probe() -> v::NetworkDiagnosticsRequest {
+    v::NetworkDiagnosticsRequest {
         egress: astra_model::nettool::Egress::System,
         probe: astra_model::nettool::Probe::Tcp {
             host: "127.0.0.1".into(),
@@ -138,6 +129,8 @@ fn probe() -> v::NetToolRequest {
         count: 1,
         interval_ms: "0".into(),
         timeout_ms: "100".into(),
+        resolver: None,
+        family: None,
     }
 }
 async fn next(
@@ -160,7 +153,7 @@ async fn reply(
 }
 
 #[tokio::test]
-async fn legacy_capability_prevents_new_command_and_protocol_errors_are_distinct() {
+async fn version_or_build_mismatch_prevents_command_and_protocol_errors_are_distinct() {
     let fixture = crate::import::tests::Fixture::new();
     let socket = fixture.0.join("network.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
@@ -171,7 +164,7 @@ async fn legacy_capability_prevents_new_command_and_protocol_errors_are_distinct
             request.body,
             v::RequestBody::Query(v::Query::Hello)
         ));
-        reply(stream, request, hello(false)).await;
+        reply(stream, request, hello(2, "old-build")).await;
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
                 .await
@@ -182,12 +175,17 @@ async fn legacy_capability_prevents_new_command_and_protocol_errors_are_distinct
         .submit("job-1".into(), "proxy".into(), probe())
         .await
         .unwrap_err();
-    assert!(error.to_string().starts_with("Unsupported:"));
+    assert!(
+        error.to_string().contains("maintenance restart"),
+        "{error:#}"
+    );
     server.await.unwrap();
-    assert!(report_response(hello(true), "job-1")
-        .unwrap_err()
-        .to_string()
-        .starts_with("Protocol error:"));
+    assert!(
+        report_response(hello(v::VERSION, env!("CARGO_PKG_VERSION")), "job-1")
+            .unwrap_err()
+            .to_string()
+            .starts_with("Protocol error:")
+    );
 }
 
 #[tokio::test]
@@ -203,7 +201,12 @@ async fn acceptance_retains_operation_and_target_and_is_not_completion() {
                 request.body,
                 v::RequestBody::Query(v::Query::Hello)
             ));
-            reply(stream, request, hello(true)).await;
+            reply(
+                stream,
+                request,
+                hello(v::VERSION, env!("CARGO_PKG_VERSION")),
+            )
+            .await;
             let (stream, request) = next(&listener).await;
             assert!(matches!(&request.body, v::RequestBody::Execute {
                 operation_id, command: v::Command::NetworkDiagnostics { instance, .. }
@@ -245,7 +248,12 @@ async fn lost_submission_reply_can_be_queried_without_replaying_the_command() {
     let client = Client::for_target(socket);
     let server = tokio::spawn(async move {
         let (stream, request) = next(&listener).await;
-        reply(stream, request, hello(true)).await;
+        reply(
+            stream,
+            request,
+            hello(v::VERSION, env!("CARGO_PKG_VERSION")),
+        )
+        .await;
         let (stream, request) = next(&listener).await;
         assert!(
             matches!(&request.body, v::RequestBody::Execute { operation_id, .. } if operation_id == "job-1")

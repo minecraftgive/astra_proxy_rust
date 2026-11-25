@@ -176,39 +176,7 @@ impl Serialize for Config {
 
 impl<'de> Deserialize<'de> for Config {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Input {
-            nameserver: Option<Vec<String>>,
-            proxy_server_nameserver: Option<Vec<String>>,
-            direct_nameserver: Option<Vec<String>>,
-            proxy_nameserver: Option<Vec<String>>,
-            #[serde(flatten, deserialize_with = "Config::deserialize")]
-            settings: Config,
-        }
-        let input = Input::deserialize(deserializer)?;
-        let mut config = input.settings;
-        if input.nameserver.is_some() && input.proxy_nameserver.is_some()
-            || input.proxy_server_nameserver.is_some() && input.direct_nameserver.is_some()
-        {
-            return Err(serde::de::Error::custom(
-                "conflicting legacy and split DNS upstream fields",
-            ));
-        }
-        if let Some(direct) = input
-            .direct_nameserver
-            .or_else(|| {
-                input
-                    .proxy_server_nameserver
-                    .filter(|servers| !servers.is_empty())
-            })
-            .or_else(|| input.nameserver.clone())
-        {
-            config.direct_nameserver = direct;
-        }
-        if let Some(proxy) = input.proxy_nameserver.or(input.nameserver) {
-            config.proxy_nameserver = proxy;
-        }
+        let mut config = Config::deserialize(deserializer)?;
         config.fake_ip_range = config.fake_ip_range.trunc();
         config.fake_ip_range6 = config.fake_ip_range6.map(|net| net.trunc());
         Ok(config)

@@ -145,10 +145,7 @@ async fn ordinary_core_exposes_dns_telemetry_and_refreshes_it_after_reload() {
         false,
     )
     .await;
-    let sample = control::runtime_telemetry(&core.socket)
-        .await
-        .unwrap()
-        .unwrap();
+    let sample = control::runtime_telemetry(&core.socket).await.unwrap();
     let disabled: astra_model::runtime::RuntimeView = serde_json::from_value(sample).unwrap();
     assert!(!disabled.telemetry.unwrap().dns_resolver.unwrap().enabled);
 
@@ -158,7 +155,7 @@ async fn ordinary_core_exposes_dns_telemetry_and_refreshes_it_after_reload() {
         .local_addr()
         .unwrap()
         .port();
-    core.source.push_str(&format!("\n[dns]\nlisten=['127.0.0.1:{port}']\nfake_ip=true\nnameserver=['https://resolver.example/dns-query']\nfallback=['tls://1.1.1.1']\nplaintext_bypass=true\n"));
+    core.source.push_str(&format!("\n[dns]\nlisten=['127.0.0.1:{port}']\nfake_ip=true\nproxy_nameserver=['https://resolver.example/dns-query']\nfallback=['tls://1.1.1.1']\nplaintext_bypass=true\n"));
     std::fs::write(core.root.join("config/proxy.toml"), &core.source).unwrap();
     control::request(
         &core.socket,
@@ -177,13 +174,8 @@ async fn ordinary_core_exposes_dns_telemetry_and_refreshes_it_after_reload() {
     let mut answer = vec![0; size as usize];
     dns.read_exact(&mut answer).await.unwrap();
     drop(dns);
-    let sample: astra_model::runtime::RuntimeView = serde_json::from_value(
-        control::runtime_telemetry(&core.socket)
-            .await
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
+    let sample: astra_model::runtime::RuntimeView =
+        serde_json::from_value(control::runtime_telemetry(&core.socket).await.unwrap()).unwrap();
     let meta = sample.telemetry.as_ref().unwrap();
     assert_eq!(meta.coverage, astra_model::runtime::Coverage::Complete);
     assert_eq!(meta.sample_age_ms, 0);
@@ -211,13 +203,8 @@ async fn ordinary_core_exposes_dns_telemetry_and_refreshes_it_after_reload() {
     )
     .await
     .unwrap();
-    let next: astra_model::runtime::RuntimeView = serde_json::from_value(
-        control::runtime_telemetry(&core.socket)
-            .await
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
+    let next: astra_model::runtime::RuntimeView =
+        serde_json::from_value(control::runtime_telemetry(&core.socket).await.unwrap()).unwrap();
     let next = next.telemetry.unwrap();
     assert_eq!(next.host_boot_id, meta.host_boot_id);
     assert!(next.active_generation > meta.active_generation);

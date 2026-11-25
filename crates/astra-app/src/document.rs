@@ -79,12 +79,7 @@ impl Document {
         true
     }
     pub fn schema(&self, path: &[Part], platform: Platform) -> Result<Schema> {
-        let mut doc = self.editable()?;
-        if self.kind == CoreKind::Proxy
-            && matches!(path.first(), Some(Part::Key(key)) if key == "dns")
-        {
-            migrate_dns_upstreams(&mut doc);
-        }
+        let doc = self.editable()?;
         let rows = schema::rows_for(&doc, path, self.kind, platform, |s| s)
             .into_iter()
             .map(|row| match row {
@@ -149,11 +144,6 @@ impl Document {
         // their source representation, comments and unknown extension values.
         match &command {
             EditCommand::SetField { path, .. } | EditCommand::RemoveField { path, .. } => {
-                if self.kind == CoreKind::Proxy
-                    && matches!(path.first(), Some(Part::Key(key)) if key == "dns")
-                {
-                    migrate_dns_upstreams(&mut doc);
-                }
                 normalize_path(doc.as_table_mut(), path, false)?
             }
             EditCommand::AppendEntry { path }
@@ -446,26 +436,6 @@ impl Document {
         true
     }
 }
-fn migrate_dns_upstreams(doc: &mut DocumentMut) {
-    let Some(dns) = doc.get_mut("dns").and_then(Item::as_table_like_mut) else {
-        return;
-    };
-    let legacy = dns.remove("nameserver");
-    let endpoints = dns
-        .remove("proxy_server_nameserver")
-        .filter(|item| !item.as_array().is_some_and(|array| array.is_empty()));
-    if !dns.contains_key("direct_nameserver") {
-        if let Some(value) = endpoints.or_else(|| legacy.clone()) {
-            dns.insert("direct_nameserver", value);
-        }
-    }
-    if !dns.contains_key("proxy_nameserver") {
-        if let Some(value) = legacy {
-            dns.insert("proxy_nameserver", value);
-        }
-    }
-}
-
 fn parse(text: &str) -> Result<DocumentMut> {
     ensure!(text.len() <= DOCUMENT_LIMIT, "configuration exceeds 1 MiB");
     text.parse().context("invalid TOML configuration")

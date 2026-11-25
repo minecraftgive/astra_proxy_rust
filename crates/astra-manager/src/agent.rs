@@ -439,31 +439,6 @@ impl AgentService {
                 role: "agent".into(),
                 epoch: self.identity.boot_id.clone(),
                 build_id: env!("CARGO_PKG_VERSION").into(),
-                capabilities: vec![
-                    astra_management::maintenance::CAPABILITY.into(),
-                    "instances".into(),
-                    "client".into(),
-                    "server".into(),
-                    "documents".into(),
-                    "artifacts".into(),
-                    "tasks".into(),
-                    NETWORK_DIAGNOSTICS_CAPABILITY.into(),
-                    "running_processes_v1".into(),
-                    "network_state_v1".into(),
-                    "core_network_v1".into(),
-                    "network_diagnostics_system_tcp_dns_v1".into(),
-                    "network_diagnostics_dns_detail_v1".into(),
-                    "network_diagnostics_interface_ip_v1".into(),
-                    "network_diagnostics_resolution_v1".into(),
-                    "network_diagnostics_pinned_v1".into(),
-                    "network_diagnostics_tools_v1".into(),
-                    "network_diagnostics_nat_v1".into(),
-                    "network_diagnostics_path_v1".into(),
-                    NETWORK_BATCH_CAPABILITY.into(),
-                    "monitor".into(),
-                    "program_info".into(),
-                    "installation".into(),
-                ],
             }),
             Query::ProgramInfo => ResponseBody::ProgramInfo(program_info()),
             Query::InstallationStatus => {
@@ -716,11 +691,7 @@ impl AgentService {
                     capabilities.push("diagnostics".into());
                 }
                 if r.instance.kind == astra_model::CoreKind::Proxy {
-                    capabilities.extend([
-                        "subscriptions".into(),
-                        "bind_start".into(),
-                        "nettool".into(),
-                    ]);
+                    capabilities.extend(["subscriptions".into(), "bind_start".into()]);
                 }
                 if r.instance.kind == astra_model::CoreKind::Rule && r.details.explanation_supported
                 {
@@ -1007,8 +978,7 @@ impl AgentService {
             | Command::SetLogLevel { instance, .. }
             | Command::BindStart { instance, .. }
             | Command::CloneConfig { instance, .. }
-            | Command::SetConfig { instance, .. }
-            | Command::NetTool { instance, .. } => {
+            | Command::SetConfig { instance, .. } => {
                 *instance = self.store.resolve(instance).await?;
             }
             _ => {}
@@ -1252,51 +1222,6 @@ impl AgentService {
                 name: instance,
                 path,
             },
-            Command::NetTool { instance, request } => {
-                let request = request.into_core()?;
-                anyhow::ensure!(
-                    matches!(
-                        request.probe,
-                        astra_model::nettool::Probe::Tcp { .. }
-                            | astra_model::nettool::Probe::Dns { .. }
-                            | astra_model::nettool::Probe::Icmp { .. }
-                    ),
-                    "Extended tools require NetworkDiagnostics"
-                );
-                anyhow::ensure!(
-                    request.count <= 100
-                        && request.timeout_ms <= 30000
-                        && request.interval_ms <= 30000,
-                    "Network probe limits exceeded"
-                );
-                let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-                let future = self.supervisor()?.nettool(&instance, request, tx);
-                tokio::pin!(future);
-                let events = loop {
-                    tokio::select! {
-                        result = &mut future => break result?,
-                        Some(event) = rx.recv() => {
-                            if let Err(error) = self.store.event(Some(operation_id), "nettool_event", &serde_json::to_string(&event)?).await {
-                                eprintln!("Network tool progress persistence failed; operation continues: {error:#}");
-                            }
-                        }
-                    }
-                };
-                while let Ok(event) = rx.try_recv() {
-                    self.store
-                        .event(
-                            Some(operation_id),
-                            "nettool_event",
-                            &serde_json::to_string(&event)?,
-                        )
-                        .await?;
-                }
-                let events = events
-                    .into_iter()
-                    .map(|event| Ok(serde_json::to_value(event)?))
-                    .collect::<Result<Vec<_>>>()?;
-                return Ok(ResponseBody::NetTool(events));
-            }
             Command::Update { request } => SupervisorCommand::UpdateTransaction(request),
             Command::UpdateArtifact { artifact_id } => {
                 let root = self.config.state_dir.join("artifacts");

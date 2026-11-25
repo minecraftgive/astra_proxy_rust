@@ -4,12 +4,7 @@ fn package(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
     let mut components = std::collections::BTreeMap::new();
     let mut files = Vec::new();
-    for component in [
-        "astra-server-core",
-        "astra-server-tui",
-        "astra-manager",
-        "astra-host",
-    ] {
+    for component in ["astra-server-core", "astra-server-tui", "astra-manager"] {
         let name = astra_platform::platform::executable(component);
         let bytes = format!("test {component} executable").into_bytes();
         std::fs::write(path.join(&name), &bytes).unwrap();

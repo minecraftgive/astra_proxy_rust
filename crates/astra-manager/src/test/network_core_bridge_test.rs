@@ -4,8 +4,6 @@ use super::*;
 fn bridge_preserves_capability_protocol_and_transport_failures() {
     use astra_ipc::control::FakeIpLookupErrorKind as E;
     for (kind, expected) in [
-        (E::Unsupported, CoreQueryStatus::Unsupported),
-        (E::Unconfirmed, CoreQueryStatus::Unconfirmed),
         (E::Communication, CoreQueryStatus::CommunicationError),
         (E::Protocol, CoreQueryStatus::ProtocolError),
         (E::Core, CoreQueryStatus::CoreError),

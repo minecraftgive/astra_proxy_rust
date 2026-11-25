@@ -397,12 +397,7 @@ impl InstanceSupervisor {
             route.instance.kind == CoreKind::Proxy && route.pid.is_some(),
             "Select a running proxy"
         );
-        let value = match control::runtime_telemetry(&route.socket).await? {
-            Some(value) => value,
-            None => serde_json::to_value(
-                control::runtime(&route.socket, astra_model::runtime::Command::Snapshot).await?,
-            )?,
-        };
+        let value = control::runtime_telemetry(&route.socket).await?;
         anyhow::ensure!(
             value.get("pid").and_then(|v| v.as_u64()) == route.pid.map(u64::from)
                 && self.hub.route(name)?.pid == route.pid,
@@ -684,42 +679,6 @@ impl InstanceSupervisor {
             let _ = self.stopped.send(()).await;
         }
         result
-    }
-
-    pub(crate) async fn nettool(
-        &self,
-        name: &str,
-        request: astra_model::nettool::Request,
-        output: mpsc::Sender<astra_model::nettool::Event>,
-    ) -> Result<Vec<astra_model::nettool::Event>> {
-        let _permit = self
-            .diagnostics
-            .try_acquire()
-            .context("Diagnostics are busy; retry shortly")?;
-        let plan = self.hub.plan(name)?;
-        let (tx, mut rx) = mpsc::channel(64);
-        let producer = self
-            .hub
-            .spawn_legacy(async move { plan.nettool(request, tx).await });
-        let _guard = AbortTasks(vec![producer.abort_handle()]);
-        let mut events = Vec::new();
-        let received = async {
-            while let Some(event) = rx.recv().await {
-                let done = matches!(event, astra_model::nettool::Event::Done);
-                anyhow::ensure!(events.len() < 256, "Network event limit exceeded");
-                let _ = output.send(event.clone()).await;
-                events.push(event);
-                if done {
-                    break;
-                }
-            }
-            Ok::<_, anyhow::Error>(events)
-        }
-        .await;
-        drop(rx);
-        let produced = producer.await.context("Legacy network tool owner failed")?;
-        produced?;
-        received
     }
 
     pub(crate) async fn diagnostics(

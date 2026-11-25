@@ -12,20 +12,6 @@ fn every_field_round_trips_each_choice() {
 }
 
 #[test]
-fn legacy_instance_startup_preference_is_ignored_and_not_saved() {
-    let old: Preferences = serde_json::from_str(
-        r#"{"auto_start_instances":true,"startup_frontend":"gui","mouse":false}"#,
-    )
-    .unwrap();
-    assert!(!old.mouse);
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-    assert!(!old.startup_enabled);
-    let value = serde_json::to_value(old).unwrap();
-    assert!(value.get("auto_start_instances").is_none());
-    assert!(value.get("startup_frontend").is_none());
-}
-
-#[test]
 fn information_tokens_preserve_frontend_identity_and_strip_control_characters() {
     crate::i18n::with_language(crate::i18n::Language::English, || {
         let mut client = Client::new(crate::protocol::Kind::Proxy);

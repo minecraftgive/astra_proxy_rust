@@ -22,7 +22,6 @@ impl Fixture {
                         "astra-proxy",
                         "astra-rule",
                         "astra-tui",
-                        "astra-host",
                         "astra-manager",
                         "astra-convert",
                         "astra-service",
@@ -32,18 +31,12 @@ impl Fixture {
                         "astra-proxy",
                         "astra-rule",
                         "astra-tui",
-                        "astra-host",
                         "astra-manager",
                         "astra-convert",
                     ]
                 }
             }
-            ReleaseRole::Server => &[
-                "astra-server-core",
-                "astra-server-tui",
-                "astra-manager",
-                "astra-host",
-            ],
+            ReleaseRole::Server => &["astra-server-core", "astra-server-tui", "astra-manager"],
         };
         let mut manifest = ReleaseManifest {
             schema_version: 1,
@@ -53,7 +46,6 @@ impl Fixture {
             components: BTreeMap::new(),
             files: Vec::new(),
             profile: None,
-            mode: None,
             cargo_profile: None,
         };
         for component in components {

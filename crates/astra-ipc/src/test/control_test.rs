@@ -1,11 +1,15 @@
 use super::*;
 
 #[tokio::test]
-async fn telemetry_negotiates_capability_and_rejects_changed_boot() {
+async fn telemetry_requires_handler_and_rejects_changed_boot() {
     let path = std::env::temp_dir().join(format!("art-{}.sock", std::process::id()));
     let control = Control::bind(Some(path.clone())).unwrap();
     let task = tokio::spawn(async move { control.shutdown().await.unwrap() });
-    assert!(runtime_telemetry(&path).await.unwrap().is_none());
+    assert!(runtime_telemetry(&path)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("not supported"));
     request(&path, Command::Stop).await.unwrap();
     task.await.unwrap();
     let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -31,36 +31,21 @@ struct Paths {
     platform: Platform,
     id: String,
     file: PathBuf,
-    // Legacy macOS registrations used this Terminal helper. Preserve existing
-    // copies while replacing the plist, and clean them up on explicit disable.
-    script: Option<PathBuf>,
 }
 impl Paths {
     fn new(platform: Platform, home: &Path, xdg: Option<&Path>, id: String) -> Self {
-        let (file, script) = match platform {
-            Platform::Mac => (
-                home.join("Library/LaunchAgents")
-                    .join(format!("com.astra.tui.{id}.plist")),
-                Some(
-                    home.join("Library/Application Support/Astra/startup")
-                        .join(format!("com.astra.tui.{id}.command")),
-                ),
-            ),
-            Platform::Linux => (
-                xdg.filter(|path| path.is_absolute())
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| home.join(".config"))
-                    .join("systemd/user")
-                    .join(format!("astra-tui-{id}.service")),
-                None,
-            ),
+        let file = match platform {
+            Platform::Mac => home
+                .join("Library/LaunchAgents")
+                .join(format!("com.astra.tui.{id}.plist")),
+            Platform::Linux => xdg
+                .filter(|path| path.is_absolute())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| home.join(".config"))
+                .join("systemd/user")
+                .join(format!("astra-tui-{id}.service")),
         };
-        Self {
-            platform,
-            id,
-            file,
-            script,
-        }
+        Self { platform, id, file }
     }
     fn marker(&self) -> String {
         format!("Astra managed startup: {}", self.id)
@@ -73,9 +58,6 @@ impl Paths {
             ),
             Platform::Linux => format!("# {}\n", self.marker()),
         }
-    }
-    fn script_prefix(&self) -> String {
-        format!("#!/bin/sh\n# {}\n", self.marker())
     }
 }
 
@@ -310,26 +292,15 @@ fn apply_with_writer(
     // Check every existing destination before any write/remove. Managed markers
     // prevent coincidentally named files from being replaced or deleted.
     let had_file = managed_file(&paths.file, &paths.prefix())?;
-    let had_script = match &paths.script {
-        Some(path) => managed_file(path, &paths.script_prefix())?,
-        None => false,
-    };
     if !enabled {
         if had_file {
             std::fs::remove_file(&paths.file)?;
-        }
-        if had_script {
-            // Removing the registration is the commit. A leftover unused
-            // helper is harmless; cleanup must not report a failed disable.
-            let _ = std::fs::remove_file(paths.script.as_ref().unwrap());
         }
         return Ok(());
     }
     match paths.platform {
         Platform::Mac => {
             let plist = mac_plist(paths, command, silent)?;
-            // Keep legacy helpers until disable. Both modes publish only the
-            // plist, with no fallible helper mutation after that commit.
             write(&paths.file, plist.as_bytes(), 0o600)?;
         }
         Platform::Linux => write(&paths.file, linux_unit(paths, command)?.as_bytes(), 0o600)?,

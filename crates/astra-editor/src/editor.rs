@@ -718,10 +718,7 @@ impl Editor {
             Mode::Browse => {}
             _ => bail!(t("请先确认或取消当前条目窗口，再保存配置")),
         }
-        let mut doc = self.document()?;
-        if self.is_proxy(&doc) && doc.remove("allow_lan").is_some() {
-            self.update(doc);
-        }
+        self.document()?;
         Ok(self.text())
     }
     /// Return the tag for the selected outbound row.

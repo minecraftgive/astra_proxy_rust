@@ -168,11 +168,10 @@ async fn read_status(socket: PathBuf) -> Result<v::InstallationStatus, String> {
     let result = async {
         let hello =
             crate::protocol::request(&socket, v::RequestBody::Query(v::Query::Hello)).await?;
-        anyhow::ensure!(
-            matches!(hello, v::ResponseBody::Hello(info) if info.capabilities.iter().any(|c| c == "installation")),
-            "{}",
-            t("This target does not support installation yet.")
-        );
+        let v::ResponseBody::Hello(info) = hello else {
+            anyhow::bail!("Protocol error: expected Agent Hello");
+        };
+        crate::protocol::check_hello(&info)?;
         match crate::protocol::request(&socket, v::RequestBody::Query(v::Query::InstallationStatus))
             .await?
         {

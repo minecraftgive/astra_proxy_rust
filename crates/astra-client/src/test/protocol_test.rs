@@ -378,3 +378,24 @@ async fn save_document_uses_drafts_open_edit_save_directly() {
     assert_eq!(message, "Saved directly");
     server.await.unwrap();
 }
+
+#[test]
+fn check_hello_rejects_version_or_build_id_mismatch_and_advises_restart() {
+    let valid = v::Hello {
+        version: v::VERSION,
+        role: "agent".into(),
+        epoch: "boot-1".into(),
+        build_id: env!("CARGO_PKG_VERSION").into(),
+    };
+    check_hello(&valid).unwrap();
+
+    let mut bad_version = valid.clone();
+    bad_version.version = v::VERSION + 1;
+    let err = check_hello(&bad_version).unwrap_err();
+    assert!(err.to_string().contains("maintenance restart"), "{err:#}");
+
+    let mut bad_build = valid;
+    bad_build.build_id = "0.0.0-mismatch".into();
+    let err = check_hello(&bad_build).unwrap_err();
+    assert!(err.to_string().contains("maintenance restart"), "{err:#}");
+}

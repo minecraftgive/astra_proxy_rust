@@ -22,7 +22,7 @@ impl Fixture {
         fs::create_dir_all(&directory).unwrap();
         let mut files = Vec::new();
         let mut components = std::collections::BTreeMap::new();
-        for name in ["astra-host", "astra-tui", "astra-proxy", "astra-rule"] {
+        for name in ["astra-manager", "astra-tui", "astra-proxy", "astra-rule"] {
             let file = astra_platform::platform::executable(name);
             fs::write(directory.join(&file), name.as_bytes()).unwrap();
             files.push(astra_update::ReleaseFile {
@@ -40,7 +40,6 @@ impl Fixture {
             components,
             files,
             profile: None,
-            mode: None,
             cargo_profile: None,
         };
         fs::write(

@@ -263,50 +263,6 @@ pub async fn run() -> Result<()> {
         .await?;
         return Ok(());
     }
-    if first.as_deref() == Some("--nettool-stream") {
-        use std::io::{Read, Write};
-        let path = std::path::absolute(args.next().context("expected config path")?)?;
-        let mut input = String::new();
-        std::io::stdin()
-            .take(512 * 1024 + 1)
-            .read_to_string(&mut input)?;
-        anyhow::ensure!(
-            input.len() <= 512 * 1024,
-            "Network tool request exceeds limit"
-        );
-        let request: astra_model::nettool::Request = serde_json::from_str(&input)?;
-        // Host-path probes must not initialize unrelated profile state, even
-        // when an older caller still supplies a complete configuration.
-        let app = if !matches!(request.egress, astra_model::nettool::Egress::Outbound(_))
-            || request.config.is_empty()
-        {
-            None
-        } else {
-            anyhow::ensure!(
-                request.config.len() <= 480 * 1024,
-                "Configuration exceeds 480 KiB"
-            );
-            Some(subscription::cached_app(
-                &path,
-                App::from_text(&path, request.config.clone())?,
-            ))
-        };
-        astra_nettool::run(
-            app.as_ref()
-                .map(|app| app as &dyn astra_nettool::OutboundConnector),
-            &request,
-            false,
-            |event| {
-                let mut stdout = std::io::stdout().lock();
-                serde_json::to_writer(&mut stdout, &event)?;
-                writeln!(stdout)?;
-                stdout.flush()?;
-                Ok(())
-            },
-        )
-        .await?;
-        return Ok(());
-    }
     if first.as_deref() == Some("--probe-serve") {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt};
         let path = std::path::absolute(args.next().context("expected config path")?)?;

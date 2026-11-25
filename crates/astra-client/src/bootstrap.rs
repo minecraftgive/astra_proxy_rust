@@ -13,14 +13,14 @@ pub const UI_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 pub fn is_host_binary(executable: &Path) -> bool {
     executable
         .file_stem()
-        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("astra-host"))
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("astra-manager"))
 }
 
 pub fn manager_executable(executable: &Path) -> PathBuf {
     let host = executable.with_file_name(if cfg!(windows) {
-        "astra-host.exe"
+        "astra-manager.exe"
     } else {
-        "astra-host"
+        "astra-manager"
     });
     if host.is_file() {
         host
@@ -42,7 +42,7 @@ pub fn selected_startup_release(
     if let Some(directory) = crate::maintenance::selected(home)? {
         return Ok(Some((
             directory.clone(),
-            directory.join(astra_platform::platform::executable("astra-host")),
+            directory.join(astra_platform::platform::executable("astra-manager")),
         )));
     }
     let Some(release) = astra_update::ReleaseStore::new(home).resolve_current()? else {
@@ -50,9 +50,9 @@ pub fn selected_startup_release(
     };
     let host = release
         .directory
-        .join(astra_platform::platform::executable("astra-host"));
-    anyhow::ensure!(release.manifest.components.contains_key("astra-host") && host.is_file(),
-        "The selected release has no versioned astra-host; choose a complete client package or use an explicit --bin-dir for maintenance");
+        .join(astra_platform::platform::executable("astra-manager"));
+    anyhow::ensure!(release.manifest.components.contains_key("astra-manager") && host.is_file(),
+        "The selected release has no versioned astra-manager; choose a complete client package or use an explicit --bin-dir for maintenance");
     Ok(Some((release.directory, host)))
 }
 
@@ -387,7 +387,7 @@ pub async fn ensure_manager(
     if protocol::instances(socket).await.is_err() {
         anyhow::ensure!(
             manager_binary != context.executable,
-            "The separate astra-host executable is required; install a complete package"
+            "The separate astra-manager executable is required; install a complete package"
         );
         if socket.exists() {
             astra_platform::platform::recover_stale_manager_endpoint(socket)
@@ -486,6 +486,7 @@ pub async fn prepare(options: &Options) -> Result<Prepared> {
         .await?;
         if let astra_management::v2::ResponseBody::Hello(hello) = hello {
             anyhow::ensure!(hello.role == "agent", "Unsupported manager endpoint role");
+            protocol::check_hello(&hello)?;
         }
         endpoint
     } else {
@@ -510,7 +511,7 @@ pub async fn prepare(options: &Options) -> Result<Prepared> {
         // when the UI and manager were built into different target folders.
         let supplied_host = context
             .bin
-            .join(astra_platform::platform::executable("astra-host"));
+            .join(astra_platform::platform::executable("astra-manager"));
         if options.explicit_bin && supplied_host.is_file() {
             manager = supplied_host;
         }
