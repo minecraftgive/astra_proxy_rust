@@ -56,7 +56,6 @@ def private_resolver(args):
 def exercise(args, root):
     scenario = args.scenario
     protected = not scenario.startswith('off-')
-    hosted = 'hosted' in scenario
     dns = 'dns' in scenario
     run('ip', 'link', 'set', 'lo', 'up')
     run('ip', 'link', 'add', 'egress0', 'type', 'dummy')
@@ -105,8 +104,6 @@ network_recovery={str(protected).lower()}
     control = root / 'core.sock'
     runtime = root / 'runtime'
     env = dict(os.environ, ASTRA_CONTROL_SOCKET=str(control), ASTRA_RUNTIME_DIR=str(runtime))
-    if hosted:
-        env['ASTRA_HOSTED_EXPERIMENTAL'] = '1'
     if 'partial' in scenario:
         # Suspend the caller after resolved changes its first property and
         # before it can acknowledge the write to the journal.
@@ -265,7 +262,7 @@ def main():
             exercise(args, Path(tmp))
         return
     cases = ['off-stop', 'off-term', 'off-kill', 'on-stop', 'on-term', 'on-kill',
-             'on-double-kill', 'off-reload-stop', 'on-hosted-reload-stop']
+             'on-double-kill', 'off-reload-stop']
     if args.resolved:
         cases += ['on-dns-stop', 'on-dns-kill', 'on-dns-partial-kill', 'on-dns-compete-stop',
                   'on-dns-conflict', 'off-dns-conflict']

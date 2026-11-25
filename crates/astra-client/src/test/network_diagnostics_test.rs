@@ -7,12 +7,10 @@ fn only_structured_existing_rejection_codes_are_definitive() {
         (v::ErrorCode::InvalidRequest, true),
         (v::ErrorCode::Conflict, true),
         (v::ErrorCode::OutcomeUnknown, false),
-        (v::ErrorCode::Offline, false),
         (v::ErrorCode::Internal, false),
         (v::ErrorCode::VersionMismatch, false),
         (v::ErrorCode::NotFound, false),
         (v::ErrorCode::RequiresLocalAction, false),
-        (v::ErrorCode::Unauthorized, false),
     ] {
         let error = anyhow::Error::new(ApiFailure(v::ApiError {
             code,
@@ -32,7 +30,7 @@ async fn request_preserves_the_typed_api_error() {
     let fixture = crate::import::tests::Fixture::new();
     let socket = fixture.0.join("typed-error.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
-    let client = Client::for_target(socket, None);
+    let client = Client::for_target(socket);
     let server = tokio::spawn(async move {
         let (mut stream, request) = next(&listener).await;
         astra_management::client::send(
@@ -166,10 +164,9 @@ async fn legacy_capability_prevents_new_command_and_protocol_errors_are_distinct
     let fixture = crate::import::tests::Fixture::new();
     let socket = fixture.0.join("network.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
-    let client = Client::for_target(socket, Some("remote-agent".into()));
+    let client = Client::for_target(socket);
     let server = tokio::spawn(async move {
         let (stream, request) = next(&listener).await;
-        assert_eq!(request.agent_id.as_deref(), Some("remote-agent"));
         assert!(matches!(
             request.body,
             v::RequestBody::Query(v::Query::Hello)
@@ -198,18 +195,16 @@ async fn acceptance_retains_operation_and_target_and_is_not_completion() {
     let fixture = crate::import::tests::Fixture::new();
     let socket = fixture.0.join("network.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
-    let client = Client::for_target(socket, Some("remote-agent".into()));
+    let client = Client::for_target(socket);
     let server = tokio::spawn(async move {
         for _ in 0..2 {
             let (stream, request) = next(&listener).await;
-            assert_eq!(request.agent_id.as_deref(), Some("remote-agent"));
             assert!(matches!(
                 request.body,
                 v::RequestBody::Query(v::Query::Hello)
             ));
             reply(stream, request, hello(true)).await;
             let (stream, request) = next(&listener).await;
-            assert_eq!(request.agent_id.as_deref(), Some("remote-agent"));
             assert!(matches!(&request.body, v::RequestBody::Execute {
                 operation_id, command: v::Command::NetworkDiagnostics { instance, .. }
             } if operation_id == "job-1" && instance == "proxy"));
@@ -247,7 +242,7 @@ async fn lost_submission_reply_can_be_queried_without_replaying_the_command() {
     let fixture = crate::import::tests::Fixture::new();
     let socket = fixture.0.join("network.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
-    let client = Client::for_target(socket, Some("remote-agent".into()));
+    let client = Client::for_target(socket);
     let server = tokio::spawn(async move {
         let (stream, request) = next(&listener).await;
         reply(stream, request, hello(true)).await;
@@ -284,7 +279,7 @@ async fn unexpected_hello_is_protocol_error_and_never_triggers_legacy_fallback()
     let fixture = crate::import::tests::Fixture::new();
     let socket = fixture.0.join("network.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
-    let client = Client::for_target(socket, Some("remote-agent".into()));
+    let client = Client::for_target(socket);
     let server = tokio::spawn(async move {
         let (stream, request) = next(&listener).await;
         reply(
@@ -317,10 +312,9 @@ async fn cancellation_requires_terminal_report_and_keeps_completion_race_outcome
         let fixture = crate::import::tests::Fixture::new();
         let socket = fixture.0.join("network.sock");
         let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
-        let client = Client::for_target(socket, Some("remote-agent".into()));
+        let client = Client::for_target(socket);
         let server = tokio::spawn(async move {
             let (stream, request) = next(&listener).await;
-            assert_eq!(request.agent_id.as_deref(), Some("remote-agent"));
             assert!(matches!(&request.body, v::RequestBody::Execute {
                 operation_id, command: v::Command::CancelTask { operation_id: target }
             } if operation_id == "cancel-1" && target == "job-1"));

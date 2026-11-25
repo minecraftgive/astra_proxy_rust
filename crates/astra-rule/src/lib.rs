@@ -293,32 +293,13 @@ pub async fn run() -> Result<()> {
         return Ok(());
     }
     let check = first.as_deref() == Some("--check");
-    let hosted_worker = first.as_deref() == Some("--host-worker");
-    let path = if check || hosted_worker {
-        args.next()
-    } else {
-        first
-    }
-    .unwrap_or_else(|| "configs/rule.toml".into());
+    let path =
+        if check { args.next() } else { first }.unwrap_or_else(|| "configs/rule.toml".into());
     let path = std::fs::canonicalize(path)?;
     // Cold start serves expired caches immediately; the watcher refreshes
     // them in the background right after the core is listening.
-    let loader = crate::resource::ResourceLoader::new(if hosted_worker {
-        crate::resource::LoadPolicy::ReadOnly
-    } else {
-        crate::resource::LoadPolicy::PreferCache
-    });
-    let (text, config, rules) = if hosted_worker {
-        use std::io::Read;
-        let mut text = String::new();
-        std::io::stdin()
-            .take(480 * 1024 + 1)
-            .read_to_string(&mut text)?;
-        anyhow::ensure!(text.len() <= 480 * 1024, "Configuration exceeds 480 KiB");
-        load_text_with(&path, text, &loader)?
-    } else {
-        load_text_with(&path, std::fs::read_to_string(&path)?, &loader)?
-    };
+    let loader = crate::resource::ResourceLoader::new(crate::resource::LoadPolicy::PreferCache);
+    let (text, config, rules) = load_text_with(&path, std::fs::read_to_string(&path)?, &loader)?;
     if check {
         return Ok(());
     }
@@ -350,9 +331,6 @@ pub async fn run() -> Result<()> {
         |path| {
             let state = state.clone();
             async move {
-                if hosted_worker {
-                    return Err("generation configuration is immutable".into());
-                }
                 state
                     .lock()
                     .await
@@ -410,9 +388,6 @@ pub async fn run() -> Result<()> {
                 let mut failure = String::new();
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    if hosted_worker {
-                        continue;
-                    }
                     let mut state = state.lock().await;
                     let resource_due = state.resources.due(state.watch_file);
                     if !state.watch_file && !resource_due {

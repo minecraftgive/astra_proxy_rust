@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-type Target = Option<(PathBuf, Option<String>)>;
+type Target = Option<PathBuf>;
 
 /// Cheap enough for opening Settings: never creates a COM object or files.
 pub fn enabled(context: &Context) -> Result<bool> {
@@ -67,9 +67,8 @@ fn shortcut_name(context: &Context, target: &Target) -> String {
     // New release directories replace the existing entry, rather than adding a
     // second login window. The client and server frontends remain independent.
     add(context.executable.file_name().unwrap_or_default());
-    if let Some((endpoint, agent)) = target {
+    if let Some(endpoint) = target {
         add(&shortcut::shell_path(endpoint));
-        add(OsStr::new(agent.as_deref().unwrap_or_default()));
     }
     let digest = format!("{:x}", hash.finalize());
     format!("Astra TUI {}.lnk", &digest[..32])
@@ -89,14 +88,11 @@ fn arguments(context: &Context, target: &Target, silent: bool) -> Result<OsStrin
     } else {
         args.push(OsString::from("--native-console"));
     }
-    if let Some((endpoint, agent)) = target {
+    if let Some(endpoint) = target {
         args.extend([
             OsString::from("--endpoint"),
             shortcut::shell_path(&std::path::absolute(endpoint)?),
         ]);
-        if let Some(agent) = agent {
-            args.extend([OsString::from("--agent"), agent.into()]);
-        }
     }
     // No --lang, --view or --window-id: use saved preferences and the primary
     // window's session, not the page/language of the window toggling this option.

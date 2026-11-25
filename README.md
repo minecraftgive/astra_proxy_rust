@@ -2,9 +2,9 @@
 
 原生 Rust 代理与规则核心项目，当前版本为 0.1.0。在本重构分支（`refactor/slim-tui-gui`）中，客户端与管理界面聚焦于原生 **`astra-tui`** 与 GPUI **`astra-gui`**；以下旧实验/外围组件已标记为 **Abandoned** 并从默认构建/运行路径解耦：
 
-- **Web 前端与网关**（`astra-web`、`apps/web`、`prototype/gui`）
-- **远程多主机 Controller/WSS 拓扑**（`astra-manager` `controller` 模式，需 `--features abandoned-controller`）
-- **实验性多代 Worker 无缝热切**（`astra-proxy::hosted` 与多代在线升级事务，需 `--features abandoned-hosted`）
+- **Web 前端与网关**（原 `astra-web`、`apps/web`、`prototype/gui`，已移除）
+- **远程多主机 Controller/WSS 拓扑**（原 `astra-manager` `controller` 模式，已移除）
+- **实验性多代 Worker 无缝热切**（原 `astra-proxy::hosted` 与多代在线升级事务，已移除）
 
 流量处理由 `astra-proxy` 与 `astra-rule` 承担；协议在代理进程内实现，不依赖 Xray/sing-box 等外部协议核心。Rust 协议库与 Quinn 直接链接；TLS 的 AWS-LC/BoringSSL 属于加密依赖，并非代理核心。
 

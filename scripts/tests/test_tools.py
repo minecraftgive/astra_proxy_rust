@@ -179,7 +179,7 @@ class LayoutTests(unittest.TestCase):
     def test_binary_ownership_and_roles(self):
         self.assertEqual(set(ROLES['client'].binaries), {'astra-rule','astra-proxy','astra-tui','astra-host','astra-manager','astra-convert'})
         self.assertEqual(set(ROLES['server'].binaries), {'astra-server-core','astra-server-tui','astra-host','astra-manager'})
-        self.assertEqual(ROLES['controller'].binaries, ('astra-manager',))
+        self.assertEqual(set(ROLES), {'client', 'server'})
         self.assertEqual(role_packages(['server']), ['astra-manager','astra-server-core','astra-tui'])
 
 
@@ -193,20 +193,22 @@ class ArtifactTests(unittest.TestCase):
             root = root / 'alias' / '..'
             binaries = root / 'target/host/debug'
             binaries.mkdir(parents=True)
-            (binaries / executable('astra-manager')).write_bytes(b'controller executable fixture')
+            for binary in ROLES['server'].binaries:
+                (binaries / executable(binary)).write_bytes(b'server executable fixture')
+            versions = {pkg: '7.8.9' for pkg in role_packages(('server',))}
             run = root / 'dist/run-1'
-            staged = stage('controller', binaries, run / 'debug/controller', target='test-target',
-                           versions={'astra-manager':'7.8.9'}, label='7.8.9')
-            manifest = verify_manifest(staged, 'controller')
-            self.assertEqual(manifest['components'], {'astra-manager':'7.8.9'})
-            archive = package('controller', staged, run / 'debug', '7.8.9', target='test-target')
+            staged = stage('server', binaries, run / 'debug/server', target='test-target',
+                           versions=versions, label='7.8.9')
+            manifest = verify_manifest(staged, 'server')
+            self.assertEqual(set(manifest['components']), set(ROLES['server'].binaries))
+            archive = package('server', staged, run / 'debug', '7.8.9', target='test-target')
             index = ArtifactIndex(run, 'test-target', 'abc123')
-            index.add(role='controller', profile='debug', binary_dir=binaries, staged=staged, archive=archive)
+            index.add(role='server', profile='debug', binary_dir=binaries, staged=staged, archive=archive)
             index.save()
             loaded = discover_index(root / 'dist')
             self.assertNotEqual(archive, archive.resolve())
             self.assertEqual(loaded.directory, run.resolve())
-            self.assertEqual(loaded.archives(profile='debug'), [('controller', archive.resolve())])
+            self.assertEqual(loaded.archives(profile='debug'), [('server', archive.resolve())])
             self.assertEqual(resolve_binary_dir(artifact_dir=run, profile='debug'), binaries.resolve())
             with self.assertRaises(ValueError):
                 loaded.select(profile='release')
@@ -226,11 +228,11 @@ class ArtifactTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             index = ArtifactIndex(root, 'test-target')
-            index.entries = [{'role':'web','profile':'release','staged':'../outside','archive':None}]
+            index.entries = [{'role':'server','profile':'release','staged':'../outside','archive':None}]
             index.save()
             with self.assertRaisesRegex(ValueError, 'escapes'):
                 ArtifactIndex.load(root)
-            index.entries = [{'role':'web','profile':'release','staged':'web','archive':None}] * 2
+            index.entries = [{'role':'server','profile':'release','staged':'server','archive':None}] * 2
             index.save()
             with self.assertRaisesRegex(ValueError, 'duplicate'):
                 ArtifactIndex.load(root)

@@ -1,12 +1,10 @@
-//! Rule and management IPC carry metadata only. The separate `host` module
-//! provides authenticated-by-caller data channels for resident ingress workers.
+//! Rule and management IPC carry metadata only.
 use astra_platform::platform::LocalStream as UnixStream;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub mod control;
-pub mod host;
 pub mod progress;
 pub mod session;
 

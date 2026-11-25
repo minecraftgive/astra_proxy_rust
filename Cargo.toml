@@ -1,7 +1,7 @@
 [workspace]
 members = ["crates/astra-process-routing", "crates/astra-i18n", "crates/astra-editor", "crates/astra-client", "crates/astra-model", "crates/astra-platform", "crates/astra-management", "crates/astra-manager", "crates/astra-tui-kit", "crates/astra-app", "crates/astra-update", "crates/astra-dns", "crates/astra-nettool", "crates/astra-protocols", "crates/astra-ipc", "crates/astra-rule", "crates/astra-proxy", "crates/astra-tui", "crates/astra-convert", "crates/astra-server-core"]
 resolver = "2"
-exclude = ["crates/astra-web", "vendor/meow-proxy", "vendor/netstack-smoltcp", "vendor/meow-common"]
+exclude = ["vendor/meow-proxy", "vendor/netstack-smoltcp", "vendor/meow-common"]
 
 [workspace.package]
 version = "0.1.0"

@@ -204,17 +204,11 @@ impl Ui {
             return Some(tr!("Update status unavailable: {}", error));
         }
         let operation = self.updates.status.as_ref()?.operation.as_ref()?;
-        if !matches!(
-            operation.phase,
-            UpdatePhase::Failed | UpdatePhase::NeedsRecovery | UpdatePhase::Uncertain
-        ) {
+        if operation.phase != UpdatePhase::Failed {
             return None;
         }
-        // NeedsRecovery/Uncertain need action and stay; a plain failure changed
-        // nothing, so an old or acknowledged one stays in F6 details only.
-        if operation.phase == UpdatePhase::Failed
-            && (operation.updated_at_ms < self.update_alert_since_ms
-                || self.acknowledged_update.as_ref() == Some(&operation.request.operation_id))
+        if operation.updated_at_ms < self.update_alert_since_ms
+            || self.acknowledged_update.as_ref() == Some(&operation.request.operation_id)
         {
             return None;
         }

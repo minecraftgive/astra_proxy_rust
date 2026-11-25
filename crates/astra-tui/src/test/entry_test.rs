@@ -95,7 +95,6 @@ fn headless_flags_are_known_before_errors_but_option_values_are_not_flags() {
     assert_eq!(flags(&["--silent", "--manager"]), (true, true));
     for option in [
         "--endpoint",
-        "--agent",
         "--lang",
         "--state-dir",
         "--config-dir",
@@ -158,10 +157,7 @@ fn silent_manager_gets_an_independent_session_without_process_group_conflicts() 
     assert_eq!(group, pid);
     assert_ne!(session, parent_session);
 }
-use astra_update::{
-    ImportOptions, ProtocolRange, ReleaseFile, ReleaseManifest, ReleaseStore,
-    HOST_PROTOCOL_VERSION, TARGET,
-};
+use astra_update::{ImportOptions, ReleaseFile, ReleaseManifest, ReleaseStore, TARGET};
 use sha2::{Digest, Sha256};
 
 #[test]
@@ -246,10 +242,6 @@ impl Directory {
             role: Default::default(),
             release_id: "selected".into(),
             target: TARGET.into(),
-            host_protocol: ProtocolRange {
-                min: HOST_PROTOCOL_VERSION,
-                max: HOST_PROTOCOL_VERSION,
-            },
             components: Default::default(),
             files: Vec::new(),
             profile: None,

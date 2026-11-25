@@ -20,22 +20,18 @@ fn package_roles_preserve_legacy_clients_and_reject_service_bundles() {
     let decoded: ReleaseManifest = serde_json::from_value(legacy).unwrap();
     assert_eq!(decoded.role, ReleaseRole::Client);
     decoded.validate(&ImportOptions::default()).unwrap();
-    for role in [
-        ReleaseRole::Server,
-        ReleaseRole::Controller,
-        ReleaseRole::Web,
-    ] {
-        let mut candidate = manifest.clone();
-        candidate.role = role;
-        assert!(candidate
-            .validate(&ImportOptions::default())
-            .unwrap_err()
-            .to_string()
-            .contains("service maintenance"));
+    let mut candidate = manifest.clone();
+    candidate.role = ReleaseRole::Server;
+    assert!(candidate
+        .validate(&ImportOptions::default())
+        .unwrap_err()
+        .to_string()
+        .contains("service maintenance"));
+    for abandoned in ["controller", "web", "unknown"] {
+        let mut unknown = serde_json::to_value(&manifest).unwrap();
+        unknown["role"] = abandoned.into();
+        assert!(serde_json::from_value::<ReleaseManifest>(unknown).is_err());
     }
-    let mut unknown = serde_json::to_value(manifest).unwrap();
-    unknown["role"] = "unknown".into();
-    assert!(serde_json::from_value::<ReleaseManifest>(unknown).is_err());
 }
 
 #[test]
@@ -137,7 +133,6 @@ impl Fixture {
             role: Default::default(),
             release_id: id.into(),
             target: TARGET.into(),
-            host_protocol: ProtocolRange { min: 1, max: 1 },
             components: BTreeMap::new(),
             files: Vec::new(),
             profile: None,
@@ -217,37 +212,11 @@ fn imports_without_activation_and_deduplicates_verified_content() {
 }
 
 #[test]
-fn rejects_wrong_target_and_can_stage_a_future_host_release() {
+fn rejects_wrong_target() {
     let f = Fixture::new("release-a");
     f.edit(|m| m.target = "other-platform".into());
     assert!(f.import().unwrap_err().to_string().contains("target"));
-    f.edit(|m| {
-        m.target = TARGET.into();
-        m.host_protocol.min = 2;
-        m.host_protocol.max = 3;
-    });
-    assert!(f
-        .store
-        .import(
-            &f.source,
-            &ImportOptions {
-                enforce_host_protocol: true,
-                ..Default::default()
-            }
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("protocol"));
     f.assert_not_installed();
-    let staged = f.import().unwrap();
-    assert!(!staged.compatible_host);
-    assert!(f
-        .store
-        .commit_current("release-a")
-        .unwrap_err()
-        .to_string()
-        .contains("protocol"));
-    assert!(f.store.current().unwrap().is_none());
 }
 
 #[test]
@@ -676,7 +645,7 @@ fn clear_current_recovers_before_and_after_publishing_null() {
 }
 
 #[test]
-fn startup_resolution_rechecks_compatibility_and_content() {
+fn startup_resolution_rechecks_content() {
     let f = Fixture::new("a");
     let installed = f.import().unwrap();
     f.store.commit_current("a").unwrap();
@@ -684,26 +653,7 @@ fn startup_resolution_rechecks_compatibility_and_content() {
         f.store.resolve_current().unwrap().unwrap().directory,
         installed.directory
     );
-    let mut manifest = installed.manifest.clone();
-    manifest.host_protocol.min = HOST_PROTOCOL_VERSION + 1;
-    manifest.host_protocol.max = HOST_PROTOCOL_VERSION + 1;
-    fs::write(
-        installed.directory.join(MANIFEST_FILE),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
-    assert!(f
-        .store
-        .resolve_current()
-        .unwrap_err()
-        .to_string()
-        .contains("protocol"));
-    fs::write(
-        installed.directory.join(MANIFEST_FILE),
-        serde_json::to_vec(&installed.manifest).unwrap(),
-    )
-    .unwrap();
-    let executable = installed.directory.join(&manifest.files[0].path);
+    let executable = installed.directory.join(&installed.manifest.files[0].path);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

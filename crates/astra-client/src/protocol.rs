@@ -1,5 +1,5 @@
 //! Typed management v2 client transport and lightweight frontend UI actions.
-use anyhow::{Context, Result};
+use anyhow::Result;
 pub use astra_management::v2::{
     self, updates, InstanceDetails, LogChunk, LogCursor, LogLevel, LogSession, StoragePaths,
     SubscriptionNodes,
@@ -92,10 +92,6 @@ pub enum Action {
         request: updates::UpdateRequest,
     },
     UpdatePackage(PathBuf),
-    Rollback,
-    RecoverUpdate {
-        operation_id: String,
-    },
     PrepareElevation {
         name: String,
         expected_pid: Option<u32>,
@@ -138,8 +134,6 @@ impl Action {
             Self::UpdateStatus | Self::UpdateOperationStatus { .. } => "Update status",
             Self::UpdateTransaction { .. } => "Apply update",
             Self::UpdatePackage(_) => "Import update package",
-            Self::Rollback => "Roll back release",
-            Self::RecoverUpdate { .. } => "Recover update",
             Self::PrepareElevation { .. } => "Prepare TUN elevation",
             Self::WaitElevation { .. } => "Wait for elevated core",
             Self::CancelElevation { .. } => "Cancel TUN elevation",
@@ -147,30 +141,24 @@ impl Action {
     }
 }
 
-type Target = (PathBuf, Option<String>);
-static TARGET: OnceLock<Mutex<Option<Target>>> = OnceLock::new();
+static TARGET: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
-pub fn configure(path: PathBuf, agent: Option<String>) {
-    *TARGET.get_or_init(Default::default).lock().unwrap() = Some((path, agent));
+pub fn configure(path: PathBuf) {
+    *TARGET.get_or_init(Default::default).lock().unwrap() = Some(path);
 }
 
-pub fn target() -> Option<(PathBuf, Option<String>)> {
+pub fn target() -> Option<PathBuf> {
     TARGET.get_or_init(Default::default).lock().unwrap().clone()
 }
 
 pub fn is_local_target() -> bool {
-    TARGET
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_none_or(|(_, agent)| agent.is_none())
+    true
 }
 
 pub fn session_home(home: &Path) -> Result<PathBuf> {
-    if let Some((endpoint, agent)) = target() {
+    if let Some(endpoint) = target() {
         use sha2::Digest;
-        let identity = format!("{}\0{}", endpoint.display(), agent.unwrap_or_default());
+        let identity = format!("{}\0", endpoint.display());
         let key = format!("{:x}", sha2::Sha256::digest(identity.as_bytes()));
         let path = home.join("remote-sessions").join(key);
         astra_platform::storage::private_dir(&path)?;
@@ -241,23 +229,19 @@ pub fn rows_from_v2(items: Vec<v::Instance>) -> RowsSnapshot {
 }
 
 pub async fn request(socket: &Path, body: v::RequestBody) -> Result<v::ResponseBody> {
-    let (endpoint, agent_id) = TARGET
+    let endpoint = TARGET
         .get_or_init(Default::default)
         .lock()
         .unwrap()
         .clone()
         .unwrap_or_else(|| {
-            (
-                if socket.file_name().is_some_and(|n| n == "manager.sock") {
-                    socket.with_file_name("management.sock")
-                } else {
-                    socket.into()
-                },
-                None,
-            )
+            if socket.file_name().is_some_and(|n| n == "manager.sock") {
+                socket.with_file_name("management.sock")
+            } else {
+                socket.into()
+            }
         });
-    let mut request = v::Request::new(id(), body);
-    request.agent_id = agent_id;
+    let request = v::Request::new(id(), body);
     ManagerClient::new(endpoint)
         .request_v2(request)
         .await?
@@ -558,29 +542,6 @@ pub async fn update_package(socket: &Path, package: PathBuf) -> Result<updates::
     )
 }
 
-pub async fn recover_update(socket: &Path, operation_id: String) -> Result<updates::UpdateStatus> {
-    decode_update_status(execute(socket, v::Command::RecoverUpdate { operation_id }).await?)
-}
-
-pub async fn rollback_update(socket: &Path) -> Result<updates::UpdateStatus> {
-    let status = update_status(socket).await?;
-    let target_directory = status
-        .capabilities
-        .rollback_target
-        .context("No rollback target")?;
-    decode_update_status(
-        execute(
-            socket,
-            v::Command::Update {
-                request: updates::UpdateRequest::new(updates::UpdateIntent::Rollback {
-                    target_directory,
-                }),
-            },
-        )
-        .await?,
-    )
-}
-
 fn decode_update_status(body: v::ResponseBody) -> Result<updates::UpdateStatus> {
     match body {
         v::ResponseBody::UpdateStatus(status) => {
@@ -697,12 +658,8 @@ pub fn run_cli(
             Action::UpdatePackage(package) => Ok(serde_json::to_string(
                 &update_package(socket, package).await?,
             )?),
-            Action::Rollback => Ok(serde_json::to_string(&rollback_update(socket).await?)?),
             Action::UpdateTransaction { request } => Ok(serde_json::to_string(
                 &update_transaction(socket, request).await?,
-            )?),
-            Action::RecoverUpdate { operation_id } => Ok(serde_json::to_string(
-                &recover_update(socket, operation_id).await?,
             )?),
             other => anyhow::bail!("Unsupported CLI action: {other:?}"),
         }

@@ -157,14 +157,10 @@ pub fn notice_key(executable: &std::path::Path, socket: &std::path::Path) -> Str
     } else {
         "client"
     };
-    let (endpoint, agent) = crate::protocol::target().unwrap_or_else(|| (socket.into(), None));
+    let endpoint = crate::protocol::target().unwrap_or_else(|| socket.into());
     format!(
         "{kind}:{:x}",
-        sha2::Sha256::digest(format!(
-            "{}\0{}",
-            endpoint.display(),
-            agent.unwrap_or_default()
-        ))
+        sha2::Sha256::digest(format!("{}\0", endpoint.display()))
     )
 }
 
@@ -539,9 +535,7 @@ impl Client {
             self.installation.error = Some(reason.clone());
             return Input::Idle;
         }
-        if destination.requires_elevation
-            && crate::protocol::target().is_some_and(|(_, agent)| agent.is_some())
-        {
+        if destination.requires_elevation && !crate::protocol::is_local_target() {
             self.installation.error = Some(t("Administrator permission is required. Run installation on the target machine; remote requests cannot open a permission prompt.").into());
             return Input::Idle;
         }
@@ -696,7 +690,7 @@ impl State {
                     },
                 });
             }
-            for role in ["client", "server", "controller", "web"] {
+            for role in ["client", "server"] {
                 if !status.packages.iter().any(|package| package.role == role) {
                     let reason = status
                         .unavailable_roles

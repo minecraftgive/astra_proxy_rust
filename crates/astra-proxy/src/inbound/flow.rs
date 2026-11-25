@@ -56,10 +56,6 @@ impl<'a> Flow<'a> {
     }
 
     async fn owner(&self, app: &App) -> Option<ProcessInfo> {
-        #[cfg(feature = "abandoned-hosted")]
-        if let Ok(owner) = crate::hosted::INGRESS_PROCESS.try_with(Clone::clone) {
-            return owner;
-        }
         if app.rules.standalone_action.is_none() || self.inbound == Inbound::Tun {
             if let (Some(source), Some(local)) = (self.source, self.local) {
                 return crate::platform::process::lookup(self.network, source, local).await;

@@ -46,7 +46,6 @@ pub struct RouteRequest {
 }
 
 /// Observed socket owner, supplied by the local proxy, never by client headers.
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, Hash, PartialEq, Eq)]
 pub struct ProcessInfo {
     pub pid: u32,
@@ -70,13 +69,10 @@ pub struct RouteResponse {
 }
 
 pub mod update;
-/// Resident host/worker compatibility, shared with release metadata.
-pub const HOST_PROTOCOL_VERSION: u16 = 1;
 
 pub mod document;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 pub enum CoreKind {
     Proxy,
     Rule,
@@ -98,7 +94,6 @@ impl CoreKind {
 pub mod server;
 
 pub mod control;
-pub mod host_control;
 pub mod logging;
 pub mod nettool;
 pub mod runtime;
@@ -110,7 +105,6 @@ pub mod monitor;
 pub mod observe;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 pub struct SubscriptionNodes {
     pub url: String,
     pub tags: Vec<String>,

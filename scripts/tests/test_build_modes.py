@@ -85,20 +85,20 @@ class ProfileResolutionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             index, bins = artifact_fixture(root)
-            archive = index.directory / 'release/symbols/controller.tar.gz'
+            archive = index.directory / 'release/symbols/server.tar.gz'
             archive.parent.mkdir(parents=True)
             archive.write_bytes(b'symbol archive')
-            index.add(role='controller', profile='release', binary_dir=bins,
-                      staged=index.directory / 'release/controller', symbols_archive=archive)
+            index.add(role='server', profile='release', binary_dir=bins,
+                      staged=index.directory / 'release/server', symbols_archive=archive)
             index.save()
             loaded = ArtifactIndex.load(index.directory)
-            self.assertEqual(loaded.symbol_archives(role='controller'), [('controller', archive.resolve())])
+            self.assertEqual(loaded.symbol_archives(role='server'), [('server', archive.resolve())])
             self.assertEqual(loaded.entries[-1]['symbols_archive_sha256'], hashlib.sha256(archive.read_bytes()).hexdigest())
             # Debugging archives never become install/update archives.
             self.assertEqual(len(loaded.archives()), 1)
             archive.write_bytes(b'changed archive')
             with self.assertRaisesRegex(ValueError, 'Symbol archive checksum changed'):
-                loaded.symbol_archives(role='controller')
+                loaded.symbol_archives(role='server')
 
     def test_symbol_archive_metadata_rejects_escape_and_incomplete_pairs(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -127,13 +127,14 @@ class ProfileResolutionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             with self.assertRaisesRegex(ValueError, 'only supported for release'):
-                stage('controller', root / 'bins', root / 'staged', target='host',
-                      versions={'astra-manager': '0.1.0'}, label='0.1.0', profile='debug',
+                stage('server', root / 'bins', root / 'staged', target='host',
+                      versions={pkg: '0.1.0' for pkg in role_packages(('server',))},
+                      label='0.1.0', profile='debug',
                       symbols_archive=root / 'symbols.tar.gz')
             self.assertFalse((root / 'staged').exists())
             index = ArtifactIndex(root, 'host')
             with self.assertRaisesRegex(ValueError, 'only supported for release'):
-                index.add(role='controller', profile='debug', binary_dir=root,
+                index.add(role='server', profile='debug', binary_dir=root,
                           staged=root / 'staged', symbols_archive=root / 'symbols.tar.gz')
             self.assertFalse(index.entries)
 
@@ -154,12 +155,13 @@ class ProfileResolutionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / 'payload.bin').write_bytes(b'x')
-            manifest = write_release_manifest(root, '0.1.0', 'host', {'astra-manager': '0.1.0'},
-                                              role='controller', profile='debug')
+            versions = {pkg: '0.1.0' for pkg in role_packages(('server',))}
+            manifest = write_release_manifest(root, '0.1.0', 'host', versions,
+                                              role='server', profile='debug')
             self.assertEqual((manifest['profile'], manifest['cargo_profile']), ('debug', 'dev'))
             with self.assertRaises(ValueError):
-                stage('controller', root / 'bins', root / 'staged', target='host',
-                      versions={'astra-manager': '0.1.0'}, label='0.1.0', profile='invalid')
+                stage('server', root / 'bins', root / 'staged', target='host',
+                      versions=versions, label='0.1.0', profile='invalid')
             self.assertFalse((root / 'staged').exists())
 
 
@@ -368,17 +370,6 @@ class ConsumerCommandTests(unittest.TestCase):
                  contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
                 module.main()
             self.assertEqual(error.exception.code, 2)
-
-    def test_web_contract_check_stays_in_dev_profile(self):
-        with patch.object(sys, 'argv', ['test.py', 'web']), \
-             patch.object(test_cli, 'host_target', return_value='host'), \
-             patch.object(test_cli, 'run_steps', return_value=[]) as runner, \
-             contextlib.redirect_stdout(io.StringIO()):
-            test_cli.main()
-        command = runner.call_args.args[0][0].command
-        self.assertEqual(command[command.index('--profile') + 1], 'dev')
-        self.assertEqual(command[command.index('--features') + 1], 'bindings')
-        self.assertEqual([step.command[-1] for step in runner.call_args.args[0][1:]], ['test', 'build'])
 
     def test_launcher_uses_index_path(self):
         with tempfile.TemporaryDirectory() as temporary:

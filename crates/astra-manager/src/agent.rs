@@ -59,12 +59,6 @@ fn program_info() -> ProgramInfo {
                 true,
                 "Update planning and status; execution depends on update policy and installation.",
             ),
-            Feature::new(
-                "remote_management",
-                "Remote management",
-                true,
-                "Controller/agent transport; requires configured credentials and connectivity.",
-            ),
         ],
     )
 }
@@ -227,13 +221,6 @@ impl AgentService {
         let id = request.id.clone();
         if request.version != VERSION {
             return Response::error(id, ErrorCode::VersionMismatch, "Management v2 is required");
-        }
-        if request
-            .agent_id
-            .as_ref()
-            .is_some_and(|v| v != &self.identity.id)
-        {
-            return Response::error(id, ErrorCode::NotFound, "Request targets another agent");
         }
         let result = match request.body {
             RequestBody::Local(command) => self.local(command).await,
@@ -996,7 +983,6 @@ impl AgentService {
             &command,
             Command::Update { .. }
                 | Command::UpdateArtifact { .. }
-                | Command::RecoverUpdate { .. }
                 | Command::InstallCurrentPackage { .. }
                 | Command::Shutdown
         ) {
@@ -1323,9 +1309,6 @@ impl AgentService {
                         package: package.path.clone(),
                     },
                 ))
-            }
-            Command::RecoverUpdate { operation_id } => {
-                SupervisorCommand::RecoverUpdate { operation_id }
             }
             Command::Shutdown => {
                 let mut failures = Vec::new();

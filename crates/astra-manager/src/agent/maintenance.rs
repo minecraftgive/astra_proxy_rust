@@ -68,9 +68,8 @@ impl AgentService {
                 let manifest = verify_target(&target, &expected_manifest_sha256)?;
                 let status = self.supervisor()?.update_status();
                 anyhow::ensure!(
-                    !status.capabilities.operation_running
-                        && status.capabilities.recovery_operation_id.is_none(),
-                    "Finish or recover the online update before maintenance"
+                    !status.capabilities.operation_running,
+                    "Finish the staged package update before maintenance"
                 );
                 let mut instances = Vec::new();
                 for instance in self.instances().await? {
@@ -156,7 +155,7 @@ impl AgentService {
                     config: self.config.clone(),
                     instances,
                     frontends: m::frontends(&self.config.state_dir)?,
-                    managed_processes: managed_processes(&self.config)?,
+                    managed_processes: Vec::new(),
                     helper: None,
                     new_process: None,
                     new_epoch: None,
@@ -196,8 +195,8 @@ impl AgentService {
                 verify_target(&record.target, &record.manifest_sha256)?;
                 self.check_maintenance_snapshot(&record)?;
                 anyhow::ensure!(
-                    managed_processes(&self.config)? == record.managed_processes,
-                    "Managed components changed during maintenance preparation"
+                    record.managed_processes.is_empty(),
+                    "Unsupported managed process entry in maintenance record"
                 );
                 let actual: std::collections::BTreeSet<_> = self
                     .instances()
@@ -431,27 +430,6 @@ impl AgentService {
         }
         m::write(&record)
     }
-}
-
-pub(crate) fn managed_processes(
-    config: &astra_management::config::ManagerConfig,
-) -> Result<Vec<astra_platform::lifecycle::ProcessIdentity>> {
-    if !config.web.enabled {
-        return Ok(Vec::new());
-    }
-    let state = config
-        .web
-        .state_dir
-        .clone()
-        .unwrap_or_else(|| config.state_dir.join("web"));
-    let bytes = astra_platform::storage::read_bounded(&state.join("process.json"), 4096)
-        .context("The managed web gateway has no process identity; wait for readiness or maintain it manually")?;
-    let identity = serde_json::from_slice(&bytes)?;
-    anyhow::ensure!(
-        astra_platform::lifecycle::matches_live(&identity)?,
-        "Managed web gateway is not running"
-    );
-    Ok(vec![identity])
 }
 
 /// Only `select` groups accept manual selection overrides during maintenance restore.

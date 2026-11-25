@@ -107,54 +107,43 @@ fn header_preflight_accepts_new_empty_memory_and_active_wal_databases() {
     assert_eq!(value, "in active WAL");
 }
 #[test]
-fn failed_or_uncertain_updates_never_become_successful_tasks() {
+fn failed_updates_never_become_successful_tasks() {
     use astra_management::updates::{
         UpdateIntent, UpdateOperation, UpdatePhase, UpdateRequest, UpdateStatus,
     };
-    for (phase, expected) in [
-        (UpdatePhase::Failed, "failed"),
-        (UpdatePhase::NeedsRecovery, "needs_recovery"),
-        (UpdatePhase::Uncertain, "outcome_unknown"),
-    ] {
-        let store = memory();
-        store.begin("update", "fingerprint").unwrap();
-        let status = UpdateStatus {
-            operation: Some(UpdateOperation {
-                request: UpdateRequest {
-                    operation_id: "update".into(),
-                    intent: UpdateIntent::Stage {
-                        package: "package.tar.gz".into(),
-                    },
+    let store = memory();
+    store.begin("update", "fingerprint").unwrap();
+    let status = UpdateStatus {
+        operation: Some(UpdateOperation {
+            request: UpdateRequest {
+                operation_id: "update".into(),
+                intent: UpdateIntent::Stage {
+                    package: "package.tar.gz".into(),
                 },
-                phase,
-                before_directory: "before".into(),
-                target_directory: None,
-                release_id: None,
-                runtime_committed: false,
-                next_launch_saved: false,
-                pending_record_saved: false,
-                participants: vec![],
-                uncertain_preparations: vec![],
-                error: Some("verification failed".into()),
-                updated_at_ms: 1,
-            }),
-            ..Default::default()
-        };
-        store
-            .finish(
-                "update",
-                Some(&ResponseBody::UpdateStatus(Box::new(status))),
-                FinishOutcome::Complete,
-            )
-            .unwrap();
-        let task = serde_json::to_value(store.task("update").unwrap()).unwrap();
-        assert_eq!(task["state"], expected);
-        assert_eq!(task["message"], "verification failed");
-        assert_eq!(
-            store.events(None, 10).unwrap().events.last().unwrap().kind,
-            "operation_failed"
-        );
-    }
+            },
+            phase: UpdatePhase::Failed,
+            target_directory: None,
+            release_id: None,
+            pending_record_saved: false,
+            error: Some("verification failed".into()),
+            updated_at_ms: 1,
+        }),
+        ..Default::default()
+    };
+    store
+        .finish(
+            "update",
+            Some(&ResponseBody::UpdateStatus(Box::new(status))),
+            FinishOutcome::Complete,
+        )
+        .unwrap();
+    let task = serde_json::to_value(store.task("update").unwrap()).unwrap();
+    assert_eq!(task["state"], "failed");
+    assert_eq!(task["message"], "verification failed");
+    assert_eq!(
+        store.events(None, 10).unwrap().events.last().unwrap().kind,
+        "operation_failed"
+    );
 }
 #[test]
 fn progress_events_expose_objects_instead_of_nested_json_strings() {
@@ -199,29 +188,6 @@ fn installation_progress_events_carry_typed_steps_and_byte_counts() {
     assert_eq!(event["payload"]["data"]["current"], "512");
     assert_eq!(event["payload"]["data"]["total"], "2048");
     assert_eq!(event["message"], "Installation progress");
-}
-#[test]
-fn operation_route_cannot_change_agents() {
-    let store = memory();
-    store.route("op", "a", "request1", "forwarding").unwrap();
-    assert!(matches!(
-        crate::error::code(
-            &store
-                .route("op", "b", "request2", "forwarding")
-                .unwrap_err()
-        ),
-        ErrorCode::Conflict
-    ));
-    let agent: String = store
-        .db
-        .query_row(
-            "SELECT agent_id FROM controller_routes WHERE operation_id='op'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(agent, "a");
-    store.route("op", "a", "request3", "responded").unwrap();
 }
 #[test]
 fn operations_never_reexecute_and_reject_changed_identity() {
@@ -320,9 +286,6 @@ fn schema_v3_migrates_legacy_servers_table_and_removes_it() {
          CREATE TABLE events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT, kind TEXT NOT NULL, message TEXT NOT NULL, timestamp_ms TEXT NOT NULL);
          CREATE TABLE servers(name TEXT PRIMARY KEY, config TEXT NOT NULL);
          CREATE TABLE identities(name TEXT PRIMARY KEY,id TEXT NOT NULL UNIQUE);
-         CREATE TABLE controller_agents(id TEXT PRIMARY KEY,body TEXT NOT NULL);
-         CREATE TABLE controller_snapshots(id TEXT PRIMARY KEY,body TEXT NOT NULL);
-         CREATE TABLE controller_routes(operation_id TEXT PRIMARY KEY,agent_id TEXT NOT NULL,request_id TEXT NOT NULL,state TEXT NOT NULL,updated_ms TEXT NOT NULL);
          INSERT INTO servers(name, config) VALUES('z-srv', '/tmp/z.toml'), ('a-srv', '/tmp/a.toml');
          INSERT INTO identities(name, id) VALUES('a-srv', 'uuid-a');
          PRAGMA user_version=2;",

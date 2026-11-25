@@ -1,18 +1,17 @@
 use crate::{i18n, protocol, ui, windows};
 use anyhow::{Context, Result};
+#[cfg(all(unix, test))]
+use astra_client::bootstrap::configure_manager_background;
 #[cfg(test)]
-use astra_client::bootstrap::{
-    configure_manager_background, finish_launch, validate_silent_launch,
-};
+use astra_client::bootstrap::{finish_launch, validate_silent_launch};
 use astra_client::bootstrap::{
     headless_options, is_host_binary, manager_executable, redirect_host, selected_frontend,
     selected_startup_release, validate_restart_ready,
 };
 #[cfg(test)]
-use std::{
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::path::Path;
+#[cfg(all(unix, test))]
+use std::process::{Command, Stdio};
 use std::{path::PathBuf, time::Duration};
 
 // Shared cadence for passive UI data, core subscriptions and log tailing.
@@ -250,7 +249,6 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
         daemon,
         shutdown,
         endpoint,
-        agent_id,
         operation,
         launch,
         native_console,
@@ -271,10 +269,10 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
             "astra-tui"
         };
         println!("{program} [--lang en|zh-CN|zh-TW] [--state-dir DIR] [--config-dir DIR] [--bin-dir DIR]\n{}", i18n::t("--manager: run manager · --shutdown: stop all\nq: close UI; instances keep running"));
-        println!("update PATH: apply a local update package\nupdate-status: show release and drain status\nrollback: return new sessions to the previous release\nastra-host runs the background manager by default; host updates take effect after an intentional restart");
+        println!("update PATH: stage a local update package\nastra-host runs the background manager by default; host updates take effect after an intentional restart");
         #[cfg(not(windows))]
         println!("--here: run the TUI in the current terminal instead of opening a terminal window (automatic over SSH)");
-        println!("--endpoint PATH [--agent ID]: connect to a trusted local manager/controller IPC endpoint; remote nodes are selected by ID");
+        println!("--endpoint PATH: connect to a trusted local manager IPC endpoint");
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         println!("--silent: start the manager and configured auto-start instances without opening the TUI; errors are saved to STATE_DIR/startup.log");
         println!("--view overview|proxies|connections|rules|logs|profiles|settings|dns|tui-log|diagnostics [--instance NAME] [--core proxy|rule] [--window-id ID]\nF8: current page in a new window · Alt+1–8: page in a new window");
@@ -286,26 +284,18 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
     if let Some(path) = &restart_ready {
         validate_restart_ready(&home, path)?;
     }
-    anyhow::ensure!(
-        agent_id.is_none() || endpoint.is_some(),
-        "--agent requires --endpoint"
-    );
     if let Some(endpoint) = endpoint {
         anyhow::ensure!(!daemon, "--endpoint cannot start a manager");
-        let endpoint = std::fs::canonicalize(endpoint).context(
-            "Manager/controller endpoint does not exist; start its independent service first",
-        )?;
-        protocol::configure(endpoint.clone(), agent_id);
+        let endpoint = std::fs::canonicalize(endpoint)
+            .context("Manager endpoint does not exist; start its independent service first")?;
+        protocol::configure(endpoint.clone());
         let hello = protocol::request(
             &endpoint,
             astra_management::v2::RequestBody::Query(astra_management::v2::Query::Hello),
         )
         .await?;
         if let astra_management::v2::ResponseBody::Hello(hello) = hello {
-            anyhow::ensure!(
-                hello.role == "agent",
-                "Select a registered node with --agent ID when connecting to a controller"
-            );
+            anyhow::ensure!(hello.role == "agent", "Unsupported manager endpoint role");
         }
         if shutdown {
             println!(

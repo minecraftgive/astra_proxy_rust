@@ -1,15 +1,14 @@
 use super::*;
 #[test]
-fn remote_update_failure_is_visible_without_a_local_job() {
+fn update_failure_is_visible_without_a_local_job() {
     use crate::protocol::updates::UpdatePhase;
     crate::i18n::with_language(crate::i18n::Language::English, || {
         let mut ui = Ui::new(Session::default());
+        let updated_at_ms = ui.update_alert_since_ms + 1;
         let status = serde_json::from_value(serde_json::json!({
             "operation": {
-                "request": {"operation_id":"remote-op", "intent":{"kind":"activate", "release_id":"v2"}},
-                "phase":"needs_recovery", "before_directory":"old", "target_directory":"new",
-                "release_id":"v2", "runtime_committed":true, "next_launch_saved":false,
-                "pending_record_saved":true, "participants":[], "error":"save failed", "updated_at_ms":1
+                "request": {"operation_id":"remote-op", "intent":{"kind":"stage", "package":"client.zip"}},
+                "phase":"failed", "pending_record_saved":false, "error":"save failed", "updated_at_ms": updated_at_ms
             }
         })).unwrap();
         ui.updates.status = Some(status);
@@ -23,7 +22,7 @@ fn remote_update_failure_is_visible_without_a_local_job() {
             .operation
             .as_mut()
             .unwrap()
-            .phase = UpdatePhase::Complete;
+            .phase = UpdatePhase::Staged;
         assert!(ui.update_alert().is_none());
         ui.tasks.update_error = Some("disconnected".into());
         assert!(ui.status_line(180).to_string().contains("disconnected"));
@@ -38,9 +37,8 @@ fn not_applied_update_failure_alerts_once_per_session_until_acknowledged() {
             serde_json::from_value(serde_json::json!({
                 "operation": {
                     "request": {"operation_id":id, "intent":{"kind":"stage", "package":"client.zip"}},
-                    "phase":"failed", "before_directory":"old", "target_directory":null,
-                    "release_id":null, "runtime_committed":false, "next_launch_saved":false,
-                    "pending_record_saved":false, "participants":[],
+                    "phase":"failed",
+                    "pending_record_saved":false,
                     "error":"Missing root manifest.json", "updated_at_ms":at
                 }
             }))
@@ -100,24 +98,18 @@ fn unchanged_update_heartbeat_does_not_request_another_frame() {
             "schema_version": 1,
             "observed_at_ms": observed_at_ms,
             "operation": {
-                "request": {"operation_id": "op-1", "intent": {"kind": "activate", "release_id": "v2"}},
+                "request": {"operation_id": "op-1", "intent": {"kind": "stage", "package": "client.zip"}},
                 "phase": phase,
-                "before_directory": "old",
-                "target_directory": "new",
-                "release_id": "v2",
-                "runtime_committed": false,
-                "next_launch_saved": false,
-                "pending_record_saved": true,
-                "participants": [],
+                "pending_record_saved": false,
                 "error": null,
                 "updated_at_ms": 1
             }
         }))
         .unwrap()
     };
-    let a = status(10, "preparing");
-    let b = status(20, "preparing");
-    let c = status(20, "complete");
+    let a = status(10, "validating");
+    let b = status(20, "validating");
+    let c = status(20, "staged");
     assert_eq!(
         update_status_signature(&a).unwrap(),
         update_status_signature(&b).unwrap()

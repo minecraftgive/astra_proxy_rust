@@ -48,6 +48,7 @@ impl Metrics {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn node_totals(&self) -> BTreeMap<String, u64> {
         self.nodes
             .lock()

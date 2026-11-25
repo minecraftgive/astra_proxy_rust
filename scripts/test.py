@@ -29,7 +29,7 @@ CLIENT = ['subscription_diagnostics_regression', 'dns_regression', 'route_loggin
 # This fixture specifically covers Windows IPC and long/Unicode state paths.
 CLIENT_WINDOWS = ['windows_regression']
 SERVER = ['server_regression', 'server_lifecycle']
-SUITES = ('tools', 'architecture', 'check', 'unit', 'live', 'client', 'server', 'management', 'web', 'package', 'release')
+SUITES = ('tools', 'architecture', 'check', 'unit', 'live', 'client', 'server', 'management', 'package', 'release')
 
 
 def main():
@@ -41,12 +41,9 @@ def main():
     parser.add_argument('--role', choices=tuple(ROLES), help='restrict artifact/package selection')
     parser.add_argument('--report', type=pathlib.Path, help='write suite results as JSON')
     parser.add_argument('--keep-going', action='store_true', help='run every step and report all failures')
-    parser.add_argument('--browser', action='store_true', help='include Playwright in the management suite')
     args = parser.parse_args()
     suites = args.suites or ['unit', 'live', 'client']
-    if args.browser and 'management' not in suites:
-        parser.error('--browser requires the management suite')
-    env = dict(os.environ) if set(suites) <= {'tools', 'architecture', 'package', 'web'} else build_environment()
+    env = dict(os.environ) if set(suites) <= {'tools', 'architecture', 'package'} else build_environment()
     profile = 'debug' if args.debug else 'release'
     needs_bins = any(s in suites for s in ('unit', 'live', 'client', 'server', 'release')) or ('management' in suites and not args.artifact_dir)
     try:
@@ -61,7 +58,7 @@ def main():
         parser.error(str(error))
     if any(suite in suites for suite in ('unit', 'live')):
         env['ASTRA_UPDATE_TEST_BIN'] = str(bin_dir)
-    host = host_target(env) if any(s in suites for s in ('check', 'unit', 'live', 'web')) else None
+    host = host_target(env) if any(s in suites for s in ('check', 'unit', 'live')) else None
     cargo = ['--locked', '--target', host, '--profile', cargo_profile(profile)]
     python = [sys.executable]
 
@@ -86,8 +83,7 @@ def main():
     if 'management' in suites:
         source = ['--artifact-dir', artifact_dir] if artifact_dir else ['--bin-dir', bin_dir]
         steps.append(Step('management', python + [SCRIPTS/'management_regression.py', *source,
-                          '--profile', profile, '--require-cores', '--report', ROOT/'.test-tools/management-scenario.json',
-                          *(['--browser'] if args.browser else [])], timeout=600))
+                          '--profile', profile, '--require-cores', '--report', ROOT/'.test-tools/management-scenario.json'], timeout=600))
     if 'package' in suites:
         try:
             archives = index.archives(profile=profile, role=args.role)
@@ -99,15 +95,6 @@ def main():
                 steps.append((archive.name, python + [SCRIPTS/'package_regression.py', archive, '--report', report]))
             elif role == 'server':
                 steps.append((archive.name, python + [SCRIPTS/'server_package_regression.py', archive]))
-            else:
-                steps.append((archive.name, python + [SCRIPTS/'service_package_regression.py', archive, '--role', role]))
-    if 'web' in suites:
-        # A codegen tool: always the fast-compiling dev profile.
-        contract_flags = ['--locked', '--target', host, '--profile', 'dev']
-        steps.append(('contracts', ['cargo', 'run', *contract_flags, '-p', 'astra-management', '--features', 'bindings', '--bin', 'export-contracts', '--', '--check']))
-        npm = 'npm.cmd' if os.name == 'nt' else 'npm'
-        for script in ('test', 'build'):
-            steps.append(Step(f'web {script}', [npm, 'run', script], cwd=ROOT/'apps/web'))
     if 'release' in suites:
         steps.append(('release', python + [SCRIPTS/'release_check.py', '--bin-dir', bin_dir, '--output', timestamped_report('release')]))
     if needs_bins and not bin_dir.is_dir():

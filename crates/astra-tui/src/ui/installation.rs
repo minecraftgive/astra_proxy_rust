@@ -380,7 +380,7 @@ pub(super) async fn elevate(
     screen: &mut TerminalSession,
 ) -> Result<()> {
     anyhow::ensure!(
-        crate::protocol::target().is_none_or(|(_, agent)| agent.is_none()),
+        crate::protocol::is_local_target(),
         "{}",
         t("Run installation on the target machine.")
     );

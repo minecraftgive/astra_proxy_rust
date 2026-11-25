@@ -144,7 +144,6 @@ impl Manager {
                 self.blocked.insert(name, reason);
             }
         }
-        self.recover_rule_generations().await?;
         Ok(())
     }
     async fn recover_process(&mut self, instance: &SupervisedInstance) -> Result<()> {

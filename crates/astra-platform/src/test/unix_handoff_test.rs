@@ -110,27 +110,24 @@ fn tickets_compare_without_length_leaks() {
 }
 
 #[test]
-fn handoff_preserves_explicit_resident_mode() {
-    for hosted in [false, true] {
-        let handoff = Handoff {
-            service_owner: crate::lifecycle::capture(std::process::id()).unwrap(),
-            version: PROTOCOL_VERSION,
-            config: "/private/config.toml".into(),
-            control: "/private/control.sock".into(),
-            log: "/private/core.log".into(),
-            log_level: "info".into(),
-            runtime_dir: "/private/runtime".into(),
-            cwd: "/private".into(),
-            digest: 7,
-            uid: 1000,
-            gid: 1000,
-            hosted,
-        };
-        let bytes = frame(&handoff).unwrap();
-        let decoded: Handoff = decode(&bytes[4..]).unwrap();
-        assert_eq!(decoded.version, PROTOCOL_VERSION);
-        assert_eq!(decoded.hosted, hosted);
-    }
+fn handoff_round_trips_preserving_version_and_digest() {
+    let handoff = Handoff {
+        service_owner: crate::lifecycle::capture(std::process::id()).unwrap(),
+        version: PROTOCOL_VERSION,
+        config: "/private/config.toml".into(),
+        control: "/private/control.sock".into(),
+        log: "/private/core.log".into(),
+        log_level: "info".into(),
+        runtime_dir: "/private/runtime".into(),
+        cwd: "/private".into(),
+        digest: 7,
+        uid: 1000,
+        gid: 1000,
+    };
+    let bytes = frame(&handoff).unwrap();
+    let decoded: Handoff = decode(&bytes[4..]).unwrap();
+    assert_eq!(decoded.version, PROTOCOL_VERSION);
+    assert_eq!(decoded.digest, 7);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

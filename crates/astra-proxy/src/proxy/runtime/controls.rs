@@ -80,10 +80,6 @@ pub(super) fn app_snapshot(app: &App) -> Snapshot {
     snapshot.tun = app.config.tun.is_some();
     snapshot.allow_lan = app.lan_enabled();
     snapshot.groups = app.groups.snapshot(&app);
-    #[cfg(feature = "abandoned-hosted")]
-    if let Some(host) = &app.hosted {
-        host.merge_snapshot(&mut snapshot);
-    }
     snapshot.truncated |= snapshot.groups.len() < app.config.proxy_groups.len()
         || snapshot
             .groups
@@ -101,12 +97,6 @@ impl App {
         if chains.is_empty() {
             return Ok(());
         }
-        #[cfg(feature = "abandoned-hosted")]
-        let mut worker_source = self
-            .effective_text
-            .as_deref()
-            .map(toml::from_str::<toml::Table>)
-            .transpose()?;
         for (name, members) in &chains {
             let group = self
                 .config
@@ -124,14 +114,6 @@ impl App {
             group.include_all_groups = false;
             group.filter = None;
             group.exclude_filter = None;
-            #[cfg(feature = "abandoned-hosted")]
-            if let Some(doc) = &mut worker_source {
-                doc.entry("proxy_groups")
-                    .or_insert_with(|| toml::Value::Table(Default::default()))
-                    .as_table_mut()
-                    .context("invalid proxy_groups")?
-                    .insert(name.clone(), toml::Value::try_from(&*group)?);
-            }
         }
         astra_model::groups::validate(
             &self.config.proxy_groups,
@@ -139,10 +121,6 @@ impl App {
         )
         .map_err(anyhow::Error::msg)?;
         self.groups = crate::proxy::groups::Groups::new(&self.config)?;
-        #[cfg(feature = "abandoned-hosted")]
-        {
-            self.effective_text = worker_source.map(|doc| toml::to_string(&doc)).transpose()?;
-        }
         self.runtime_chains = chains;
         Ok(())
     }
@@ -172,23 +150,6 @@ impl State {
         if let Some(error) = self.consistency.get() {
             anyhow::bail!("{error}");
         }
-        #[cfg(feature = "abandoned-hosted")]
-        {
-            if let Some(host) = &self.hosted {
-                host.ensure_consistent()?;
-            }
-            if !matches!(
-                command,
-                Command::Snapshot | Command::Disconnect(_) | Command::TestGroup(_)
-            ) {
-                if let Some(host) = &self.hosted {
-                    anyhow::ensure!(
-                        !host.busy().await,
-                        "an update is prepared; retry changes after activation"
-                    );
-                }
-            }
-        }
         let app = self.current.load_full();
         let previous = (*app.overrides.load_full()).clone();
         let mut next = previous.clone();
@@ -199,20 +160,10 @@ impl State {
         match command {
             Command::Snapshot => return Ok(self.runtime_snapshot()),
             Command::Disconnect(id) => {
-                #[cfg(feature = "abandoned-hosted")]
-                if let Some(host) = &app.hosted {
-                    anyhow::ensure!(host.disconnect(id).await?, "connection no longer exists");
-                    return Ok(self.runtime_snapshot());
-                }
                 anyhow::ensure!(app.metrics.disconnect(id), "connection no longer exists");
                 return Ok(self.runtime_snapshot());
             }
             Command::TestGroup(name) => {
-                #[cfg(feature = "abandoned-hosted")]
-                if let Some(host) = &app.hosted {
-                    host.test_group(name).await?;
-                    return Ok(self.runtime_snapshot());
-                }
                 crate::proxy::groups::Groups::request_test(app, name)?;
                 return Ok(self.runtime_snapshot());
             }
@@ -309,20 +260,6 @@ impl State {
             )
             .await?;
         } else {
-            #[cfg(feature = "abandoned-hosted")]
-            if let Some(host) = &app.hosted {
-                // A lost worker reply may follow a successful worker-side commit.
-                // Never claim a rollback by restoring only the host's copy.
-                host.overrides(next.clone(), disconnect.clone(), || {
-                    let mut checkpoint = self.begin_override_checkpoint(&self.path, &next)?;
-                    app.groups
-                        .commit_overrides(&app, next, disconnect.as_deref());
-                    checkpoint.commit();
-                    Ok(())
-                })
-                .await?;
-                return Ok(self.runtime_snapshot());
-            }
             let mut checkpoint = self.begin_override_checkpoint(&self.path, &next)?;
             app.groups
                 .commit_overrides(&app, next, disconnect.as_deref());

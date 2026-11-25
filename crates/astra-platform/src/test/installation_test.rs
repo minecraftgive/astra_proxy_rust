@@ -14,6 +14,20 @@ fn paths(directory: &Path) -> InstallPaths {
 }
 
 #[test]
+fn layout_rejects_abandoned_roles_and_accepts_client_and_server() {
+    for abandoned in ["controller", "web", "other"] {
+        assert_eq!(
+            layout(InstallScope::User, abandoned).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    for supported in ["client", "server"] {
+        let paths = layout(InstallScope::System, supported).unwrap();
+        assert_eq!(paths.role, supported);
+    }
+}
+
+#[test]
 fn entry_probe_is_read_only_and_unrelated_entries_are_preserved() {
     let directory = tempfile::tempdir().unwrap();
     let paths = paths(directory.path());

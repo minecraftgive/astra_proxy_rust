@@ -82,7 +82,9 @@ impl Ui {
         lines.push(Line::from(
             "c Start / stop · r Reload · e Edit listeners and users · v Validate · L Logs",
         ));
-        lines.push(Line::from("Lifecycle, document conflicts and background tasks use the same Agent service as the web."));
+        lines.push(Line::from(
+            "Lifecycle, document conflicts and background tasks use the same local manager service.",
+        ));
         f.render_widget(
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })

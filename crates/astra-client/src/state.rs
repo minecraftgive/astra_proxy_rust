@@ -15,7 +15,6 @@ pub enum Prompt {
     Discard,
     Import,
     UpdatePackage,
-    UpdateConfirm(crate::protocol::updates::UpdateRequest),
     ImportNode(crate::import::MergeMode),
     ImportRule(crate::import::MergeMode),
     ExportConfig {
@@ -78,7 +77,6 @@ impl Prompt {
                 | Self::ImportConfirm { .. }
                 | Self::CloseAll { .. }
                 | Self::ElevateTun { .. }
-                | Self::UpdateConfirm(_)
         )
     }
     pub fn title(&self) -> &str {
@@ -94,7 +92,6 @@ impl Prompt {
             Self::Discard => t("Discard changes?"),
             Self::Import => t("Import config or proxy share links"),
             Self::UpdatePackage => t("Local update package path (.zip, .tar.gz or directory)"),
-            Self::UpdateConfirm(_) => t("Apply this exact update target?"),
             Self::ImportNode(_) => t("Import node files, TOML or share links"),
             Self::ImportNodeSelection { .. } => t("Select nodes to import"),
             Self::ImportRule(_) => t("Import rules TOML"),

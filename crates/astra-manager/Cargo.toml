@@ -4,11 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-abandoned-web = []
-abandoned-controller = []
-abandoned-hosted = []
-
 [[bin]]
 name = "astra-manager"
 path = "src/main.rs"
@@ -40,6 +35,3 @@ base64 = "0.22"
 tempfile = "3"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[dev-dependencies]
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }

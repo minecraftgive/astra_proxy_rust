@@ -38,8 +38,8 @@ fn windows_arguments_round_trip_spaces_quotes_backslashes_and_unicode() {
 #[test]
 fn startup_preserves_storage_and_target_without_detached_window_overrides() {
     let context = context();
-    let endpoint = PathBuf::from(r"C:\controller space\management.sock");
-    let target = Some((endpoint.clone(), Some("agent \"one\" & two".into())));
+    let endpoint = PathBuf::from(r"C:\manager space\management.sock");
+    let target = Some(endpoint.clone());
     let arguments = parse_arguments(&arguments(&context, &target, false).unwrap());
     for (name, path) in [
         ("--state-dir", &context.home),
@@ -51,12 +51,6 @@ fn startup_preserves_storage_and_target_without_detached_window_overrides() {
             .windows(2)
             .any(|pair| { pair == [OsString::from(name), path.as_os_str().to_owned()] }));
     }
-    assert!(arguments.windows(2).any(|pair| {
-        pair == [
-            OsString::from("--agent"),
-            OsString::from("agent \"one\" & two"),
-        ]
-    }));
     assert!(arguments.contains(&OsString::from("--native-console")));
     for forbidden in ["--view", "--window-id", "--instance", "--lang", "--manager"] {
         assert!(!arguments.contains(&OsString::from(forbidden)));
@@ -91,8 +85,8 @@ fn shortcut_identity_survives_updates_and_isolates_frontends_and_targets() {
     updated = original.clone();
     updated.executable.set_file_name("astra-server-tui.exe");
     assert_ne!(shortcut_name(&updated, &None), name);
-    let first = Some((r"C:\remote\management.sock".into(), Some("one".into())));
-    let second = Some((r"C:\remote\management.sock".into(), Some("two".into())));
+    let first = Some(PathBuf::from(r"C:\remote\one.sock"));
+    let second = Some(PathBuf::from(r"C:\remote\two.sock"));
     assert_ne!(shortcut_name(&original, &first), name);
     assert_ne!(
         shortcut_name(&original, &first),
@@ -110,10 +104,7 @@ fn shortcut_com_round_trip_in_temporary_directory_only() {
     };
     // Only target-path metadata is needed: these files are never executed.
     std::fs::write(&context.executable, b"shortcut target placeholder").unwrap();
-    let target = Some((
-        r"C:\remote space\management.sock".into(),
-        Some("node & one".into()),
-    ));
+    let target = Some(PathBuf::from(r"C:\remote space\management.sock"));
     assert!(!shortcut_exists(&temporary.path()).unwrap());
     for silent in [false, true] {
         let args = arguments(&context, &target, silent).unwrap();

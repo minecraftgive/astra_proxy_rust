@@ -1,5 +1,5 @@
 use super::*;
-use astra_management::updates::{UpdateInstance, UpdateIntent, UpdateRequest, UpdateStatus};
+use astra_management::updates::{UpdateIntent, UpdateRequest};
 
 #[tokio::test]
 async fn read_and_watch_update_status_do_not_enter_the_mutation_queue() {
@@ -65,30 +65,4 @@ async fn read_and_watch_update_status_do_not_enter_the_mutation_queue() {
     if let Some(err) = last_err {
         panic!("failed to remove {}: {err}", root.display());
     }
-}
-
-#[test]
-fn gate_requires_observed_identity_and_idle_host() {
-    let mut status = UpdateStatus::default();
-    status.capabilities.experimental_enabled = true;
-    status.capabilities.ordinary_user = true;
-    status.instances.insert(
-        "legacy".into(),
-        UpdateInstance {
-            reachable: true,
-            status: Some(serde_json::json!({"active":1})),
-            error: None,
-            ..Default::default()
-        },
-    );
-    apply_instance_gate(&mut status);
-    assert!(!status.capabilities.activation_allowed);
-    status.instances.get_mut("legacy").unwrap().status =
-        Some(serde_json::json!({"boot_id":"one","paused":true}));
-    apply_instance_gate(&mut status);
-    assert!(!status.capabilities.activation_allowed);
-    status.instances.get_mut("legacy").unwrap().status =
-        Some(serde_json::json!({"boot_id":"one","paused":false,"busy":false}));
-    apply_instance_gate(&mut status);
-    assert!(status.capabilities.activation_allowed);
 }

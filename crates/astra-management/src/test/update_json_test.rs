@@ -1,18 +1,26 @@
 #[test]
-fn v2_preserves_large_revisions_and_normal_version_numbers() {
-    let mut status = crate::updates::UpdateStatus {
+fn v2_preserves_large_timestamps_and_normal_version_numbers() {
+    let status = crate::updates::UpdateStatus {
         observed_at_ms: u64::MAX,
+        operation: Some(crate::updates::UpdateOperation {
+            request: crate::updates::UpdateRequest::new(crate::updates::UpdateIntent::Stage {
+                package: std::path::PathBuf::from("package.zip"),
+            }),
+            phase: crate::updates::UpdatePhase::Staged,
+            target_directory: None,
+            release_id: Some("rel-1".into()),
+            pending_record_saved: true,
+            error: None,
+            updated_at_ms: u64::MAX - 1,
+        }),
         ..Default::default()
     };
-    status
-        .source_rule_revisions
-        .insert("rules".into(), u64::MAX);
     let response = crate::v2::ResponseBody::UpdateStatus(Box::new(status));
     let json = serde_json::to_value(&response).unwrap();
     assert_eq!(json["data"]["observed_at_ms"], u64::MAX.to_string());
     assert_eq!(
-        json["data"]["source_rule_revisions"]["rules"],
-        u64::MAX.to_string()
+        json["data"]["operation"]["updated_at_ms"],
+        (u64::MAX - 1).to_string()
     );
     assert_eq!(json["data"]["schema_version"], 1);
     let crate::v2::ResponseBody::UpdateStatus(decoded) = serde_json::from_value(json).unwrap()
@@ -20,5 +28,5 @@ fn v2_preserves_large_revisions_and_normal_version_numbers() {
         panic!()
     };
     assert_eq!(decoded.observed_at_ms, u64::MAX);
-    assert_eq!(decoded.source_rule_revisions["rules"], u64::MAX);
+    assert_eq!(decoded.operation.unwrap().updated_at_ms, u64::MAX - 1);
 }

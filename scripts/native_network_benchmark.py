@@ -48,9 +48,9 @@ def trial(directory, driver, scenario, connections, seconds):
         rule_config.write_text(rule_text)
         config.write_text(proxy_text)
         with contextlib.ExitStack() as stack:
-            rule, rule_log = stack.enter_context(proxy_process(directory / executable('astra-rule'), rule_config, rule_root, False))
+            rule, rule_log = stack.enter_context(proxy_process(directory / executable('astra-rule'), rule_config, rule_root))
             wait_socket(route, rule, rule_log)
-            proxy, proxy_log = stack.enter_context(proxy_process(directory / executable('astra-proxy'), config, root, mode == 'hosted'))
+            proxy, proxy_log = stack.enter_context(proxy_process(directory / executable('astra-proxy'), config, root))
             wait_port(port, proxy, proxy_log)
             resources = Resources(proxy.pid, rule.pid)
             start_cpu = resources.sample()
@@ -97,7 +97,7 @@ def main():
     if destination.exists():
         parser.error('preserve the existing report; choose a new output directory')
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    scenarios = [(mode, route, 0, 60, 10) for mode in ('ordinary', 'hosted') for route in ('direct', 'group')]
+    scenarios = [('ordinary', route, 0, 60, 10) for route in ('direct', 'group')]
     scenarios += [('ordinary', 'direct', rules, cache, concurrency) for rules in (1000, 10000) for cache in (0, 60) for concurrency in (1, 32)]
     report = {'status': 'running', 'started_at_utc': datetime.now(timezone.utc).isoformat(),
               'platform': platform.platform(), 'logical_cpus': os.cpu_count(),

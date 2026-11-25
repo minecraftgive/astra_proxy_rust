@@ -151,16 +151,12 @@ pub fn role_name(role: ReleaseRole) -> &'static str {
     match role {
         ReleaseRole::Client => "client",
         ReleaseRole::Server => "server",
-        ReleaseRole::Controller => "controller",
-        ReleaseRole::Web => "web",
     }
 }
 fn entry_binary(manifest: &ReleaseManifest) -> &'static str {
     match manifest.role {
         ReleaseRole::Client => "astra-tui",
         ReleaseRole::Server => "astra-server-tui",
-        ReleaseRole::Controller => "astra-manager",
-        ReleaseRole::Web => "astra-web",
     }
 }
 fn executable(directory: &Path, manifest: &ReleaseManifest) -> PathBuf {

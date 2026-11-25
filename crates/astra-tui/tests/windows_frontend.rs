@@ -87,7 +87,7 @@ fn silent_launch_logs_early_and_connection_errors_without_starting_a_manager() {
                 log.contains(if early_error {
                     "Unknown argument: --unknown-startup-option"
                 } else {
-                    "Manager/controller endpoint does not exist"
+                    "Manager endpoint does not exist"
                 }),
                 "{log}"
             );
@@ -119,7 +119,7 @@ fn internal_terminal_flags_reject_headless_and_conflicting_modes() {
             vec!["--terminal-child", "--terminal-native"],
             vec!["--terminal-child", "--manager"],
             vec!["--terminal-native", "--shutdown"],
-            vec!["--terminal-child", "update-status"],
+            vec!["--terminal-child", "update", "pkg.zip"],
         ] {
             let output = Command::new(executable).args(args).output().unwrap();
             assert!(!output.status.success());

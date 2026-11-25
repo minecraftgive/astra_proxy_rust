@@ -7,7 +7,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum InstallScope {
@@ -52,7 +51,7 @@ pub fn has_permission(scope: InstallScope) -> io::Result<bool> {
 }
 
 pub fn layout(scope: InstallScope, role: &str) -> io::Result<InstallPaths> {
-    if !matches!(role, "client" | "server" | "controller" | "web") {
+    if !matches!(role, "client" | "server") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Unknown installation role",
@@ -110,9 +109,7 @@ pub fn layout(scope: InstallScope, role: &str) -> io::Result<InstallPaths> {
         "Astra {}.lnk",
         match role {
             "client" => "Client",
-            "server" => "Server",
-            "controller" => "Controller",
-            _ => "Web",
+            _ => "Server",
         }
     );
     #[cfg(unix)]

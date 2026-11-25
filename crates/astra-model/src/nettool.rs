@@ -2,7 +2,6 @@
 use serde::{Deserialize, Serialize};
 
 /// Where probe traffic leaves the machine.
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "name", rename_all = "snake_case")]
 pub enum Egress {
@@ -50,7 +49,6 @@ fn non_empty(text: &str) -> Result<String, String> {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum AddressFamily {
     #[default]
@@ -66,7 +64,6 @@ impl AddressFamily {
     }
 }
 
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Probe {

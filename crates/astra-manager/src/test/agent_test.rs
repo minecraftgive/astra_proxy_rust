@@ -10,15 +10,14 @@ async fn remote_process_picker_reads_target_agent_and_filters_before_limiting() 
     })
     .unwrap();
     let exe = std::env::current_exe().unwrap();
-    let mut request = Request::new(
+    let request = Request::new(
         "picker",
         RequestBody::Query(Query::RunningProcesses {
             filter: exe.file_name().unwrap().to_string_lossy().into_owned(),
         }),
     );
-    request.agent_id = Some(agent.identity.id.clone());
     let Ok(ResponseBody::RunningProcesses { programs, .. }) =
-        agent.handle_remote(request.clone()).await.result
+        agent.handle_remote(request).await.result
     else {
         panic!("expected executable identities from the selected Agent");
     };
@@ -31,14 +30,6 @@ async fn remote_process_picker_reads_target_agent_and_filters_before_limiting() 
         Path::new(&own.path).canonicalize().unwrap(),
         exe.canonicalize().unwrap()
     );
-    request.agent_id = Some("different-host".into());
-    assert!(matches!(
-        agent.handle_remote(request).await.result,
-        Err(ApiError {
-            code: ErrorCode::NotFound,
-            ..
-        })
-    ));
 }
 
 #[tokio::test]

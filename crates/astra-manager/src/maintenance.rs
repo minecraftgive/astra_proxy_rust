@@ -44,10 +44,6 @@ async fn preflight(record: &Record) -> Result<()> {
         "Maintenance release changed"
     );
     target_config(record)?;
-    ensure!(
-        !record.config.web.enabled || manifest.components.contains_key("astra-web"),
-        "Managed web gateway must be part of the verified target package"
-    );
     for frontend in &record.frontends {
         let name = frontend
             .executable
@@ -119,13 +115,6 @@ async fn preflight(record: &Record) -> Result<()> {
 fn target_config(record: &Record) -> Result<astra_management::config::ManagerConfig> {
     let mut config = record.config.clone();
     config.bin_dir = record.target.clone();
-    if config.web.enabled {
-        let binary = record
-            .target
-            .join(astra_platform::platform::executable("astra-web"));
-        ensure!(binary.is_file(), "New package is missing the managed web gateway; use a complete package containing astra-web");
-        config.web.binary = Some(binary);
-    }
     config.validate()?;
     Ok(config)
 }
@@ -218,22 +207,12 @@ async fn cleanup(record: &mut Record, child: &mut Option<std::process::Child>) -
         }
     }
     if let Some(mut spawned) = child.take() {
-        if spawned.try_wait()?.is_none() && record.config.web.enabled {
-            errors.push(format!(
-                "backend PID {} still supervises a gateway; inspect web/process.json",
-                spawned.id()
-            ));
-            std::thread::spawn(move || {
-                let _ = spawned.wait();
-            });
-        } else {
-            if spawned.try_wait()?.is_none() {
-                // Retained OS handle identifies our own child; killing an arbitrary
-                // PID from a recovery record is intentionally unsupported.
-                spawned.kill()?;
-            }
-            spawned.wait()?;
+        if spawned.try_wait()?.is_none() {
+            // Retained OS handle identifies our own child; killing an arbitrary
+            // PID from a recovery record is intentionally unsupported.
+            spawned.kill()?;
         }
+        spawned.wait()?;
     }
     ensure!(errors.is_empty(), "{}", errors.join("; "));
     Ok(())
@@ -487,36 +466,6 @@ async fn execute(record: &mut Record, spawned: &mut Option<std::process::Child>)
     record.candidates = m::read(&record.config.state_dir)?
         .context("Missing maintenance record")?
         .candidates;
-    if config.web.enabled {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let mut address = config.web.listen;
-            if address.ip().is_unspecified() {
-                address.set_ip(if address.is_ipv4() {
-                    std::net::Ipv4Addr::LOCALHOST.into()
-                } else {
-                    std::net::Ipv6Addr::LOCALHOST.into()
-                });
-            }
-            if crate::agent::maintenance::managed_processes(&config).is_ok()
-                && matches!(
-                    tokio::time::timeout(
-                        Duration::from_secs(1),
-                        tokio::net::TcpStream::connect(address)
-                    )
-                    .await,
-                    Ok(Ok(_))
-                )
-            {
-                break;
-            }
-            ensure!(
-                tokio::time::Instant::now() < deadline,
-                "Updated managed web gateway did not become ready"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
     record.restored = record.instances.iter().map(|i| i.name.clone()).collect();
     phase(record, Phase::Ready)?;
     local(

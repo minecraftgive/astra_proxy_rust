@@ -1,88 +1,8 @@
 use super::*;
-use astra_update::{
-    CurrentRelease, ImportOptions, ProtocolRange, ReleaseFile, ReleaseManifest, ReleaseStore,
-    HOST_PROTOCOL_VERSION, TARGET,
-};
+use crate::protocol::updates;
+use astra_update::{ImportOptions, ReleaseFile, ReleaseManifest, ReleaseStore, TARGET};
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf};
-
-fn completed() -> updates::UpdateStatus {
-    updates::UpdateStatus {
-        next_launch: Some(CurrentRelease {
-            release_id: "new-release".into(),
-            previous_release_id: None,
-        }),
-        operation: Some(updates::UpdateOperation {
-            request: updates::UpdateRequest::new(updates::UpdateIntent::Activate {
-                release_id: "new-release".into(),
-            }),
-            phase: updates::UpdatePhase::Complete,
-            before_directory: "bundle".into(),
-            target_directory: Some("updated".into()),
-            release_id: Some("new-release".into()),
-            runtime_committed: true,
-            next_launch_saved: true,
-            pending_record_saved: true,
-            participants: Vec::new(),
-            uncertain_preparations: Vec::new(),
-            error: None,
-            updated_at_ms: 1,
-        }),
-        ..Default::default()
-    }
-}
-
-#[test]
-fn only_a_completed_selected_transaction_can_restart_the_interface() {
-    assert_eq!(completed_release(&completed()), Some("new-release"));
-    assert!(completed_release(&updates::UpdateStatus::default()).is_none());
-    for phase in [
-        updates::UpdatePhase::Validating,
-        updates::UpdatePhase::Staged,
-        updates::UpdatePhase::Preparing,
-        updates::UpdatePhase::Activating,
-        updates::UpdatePhase::Resuming,
-        updates::UpdatePhase::SavingSelection,
-        updates::UpdatePhase::Failed,
-        updates::UpdatePhase::NeedsRecovery,
-        updates::UpdatePhase::Uncertain,
-        updates::UpdatePhase::RestoringPrevious,
-    ] {
-        let mut status = completed();
-        status.operation.as_mut().unwrap().phase = phase;
-        assert!(completed_release(&status).is_none(), "{phase:?}");
-    }
-    for change in [
-        |s: &mut updates::UpdateStatus| s.operation.as_mut().unwrap().runtime_committed = false,
-        |s: &mut updates::UpdateStatus| s.operation.as_mut().unwrap().next_launch_saved = false,
-        |s: &mut updates::UpdateStatus| {
-            s.operation.as_mut().unwrap().error = Some("save failed".into())
-        },
-        |s: &mut updates::UpdateStatus| s.capabilities.operation_running = true,
-        |s: &mut updates::UpdateStatus| {
-            s.capabilities.recovery_operation_id = Some("unfinished".into())
-        },
-        |s: &mut updates::UpdateStatus| s.operation.as_mut().unwrap().release_id = None,
-        |s: &mut updates::UpdateStatus| s.next_launch = None,
-        |s: &mut updates::UpdateStatus| {
-            s.next_launch.as_mut().unwrap().release_id = "another-release".into()
-        },
-        |s: &mut updates::UpdateStatus| {
-            s.operation.as_mut().unwrap().request.intent = updates::UpdateIntent::Stage {
-                package: "package.zip".into(),
-            }
-        },
-    ] {
-        let mut status = completed();
-        change(&mut status);
-        assert!(completed_release(&status).is_none());
-    }
-    let mut rollback = completed();
-    rollback.operation.as_mut().unwrap().request.intent = updates::UpdateIntent::Rollback {
-        target_directory: "previous".into(),
-    };
-    assert_eq!(completed_release(&rollback), Some("new-release"));
-}
 
 struct Fixture {
     directory: PathBuf,
@@ -112,17 +32,23 @@ impl Fixture {
             role: Default::default(),
             release_id: "new-release".into(),
             target: TARGET.into(),
-            host_protocol: ProtocolRange {
-                min: HOST_PROTOCOL_VERSION,
-                max: HOST_PROTOCOL_VERSION,
-            },
             components: Default::default(),
             files: Vec::new(),
             profile: None,
             mode: None,
             cargo_profile: None,
         };
-        let mut components = vec!["astra-proxy", "astra-rule", "astra-tui", "astra-host"];
+        let mut components = vec![
+            "astra-proxy",
+            "astra-rule",
+            "astra-tui",
+            "astra-host",
+            "astra-manager",
+            "astra-convert",
+        ];
+        if cfg!(windows) {
+            components.push("astra-service");
+        }
         if server_frontend {
             components.push("astra-server-tui");
         }
@@ -379,115 +305,47 @@ fn readiness_signal_does_not_overwrite_an_existing_file() {
     assert_eq!(fs::read(&path).unwrap(), b"existing file");
 }
 
-async fn wait_for_launch_candidate(
-    restart: &mut crate::update::Restart,
-    client: &mut crate::state::Client,
-    context: &windows::Context,
-) {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while !client.updates.launch.pending() {
-            assert!(restart
-                .poll_client(client, context, true)
-                .unwrap()
-                .is_none());
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn verified_update_waits_for_manual_launch_and_delivers_once() {
+#[test]
+fn maintenance_staged_verifies_release_and_rejects_corruption() {
     let fixture = Fixture::new(false);
     let mut client = crate::state::Client::new(crate::protocol::Kind::Proxy);
-    client.updates.status = Some(completed());
-    crate::update::Command::ToggleAutoLaunch.run(&mut client);
+    client.updates.status = Some(updates::UpdateStatus {
+        staged_release_id: Some("new-release".into()),
+        ..Default::default()
+    });
+    crate::update::Command::MaintenanceStaged.run(&mut client);
+    assert_eq!(
+        client.updates.maintenance.staged.as_deref(),
+        Some("new-release")
+    );
     let mut restart = crate::update::Restart::new(true);
-    wait_for_launch_candidate(&mut restart, &mut client, &fixture.context).await;
-    assert!(restart
-        .poll_client(&mut client, &fixture.context, true)
-        .unwrap()
-        .is_none());
-    crate::update::Command::LaunchNow.run(&mut client);
     assert!(restart
         .poll_client(&mut client, &fixture.context, false)
         .unwrap()
         .is_none());
-    let target = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if let Some(target) = restart
-                .poll_client(&mut client, &fixture.context, true)
-                .unwrap()
-            {
-                break target;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let target = restart
+        .poll_client(&mut client, &fixture.context, true)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         target.bin,
-        fixture.store.resolve_current().unwrap().unwrap().directory
+        fs::canonicalize(fixture.store.release_dir("new-release").unwrap()).unwrap()
     );
     assert!(restart
         .poll_client(&mut client, &fixture.context, true)
         .unwrap()
         .is_none());
-}
 
-#[tokio::test]
-async fn launch_rechecks_all_files_after_countdown_and_clears_failed_candidate() {
-    let fixture = Fixture::new(false);
-    let mut client = crate::state::Client::new(crate::protocol::Kind::Proxy);
-    client.updates.status = Some(completed());
-    let mut restart = crate::update::Restart::new(true);
-    wait_for_launch_candidate(&mut restart, &mut client, &fixture.context).await;
-    let release = fixture.store.resolve_current().unwrap().unwrap();
+    crate::update::Command::MaintenanceStaged.run(&mut client);
+    let release = fixture.store.release_dir("new-release").unwrap();
     corrupt_payload(
-        release
-            .directory
-            .join(astra_platform::platform::executable("astra-rule")),
+        release.join(astra_platform::platform::executable("astra-rule")),
         b"corrupt",
     )
     .unwrap();
-    crate::update::Command::LaunchNow.run(&mut client);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            match restart.poll_client(&mut client, &fixture.context, true) {
-                Err(_) => break,
-                Ok(target) => assert!(target.is_none()),
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(!client.updates.launch.pending());
-}
-
-#[tokio::test]
-async fn a_new_incomplete_transaction_cancels_the_launch_countdown() {
-    let fixture = Fixture::new(false);
-    let mut client = crate::state::Client::new(crate::protocol::Kind::Proxy);
-    client.updates.status = Some(completed());
-    let mut restart = crate::update::Restart::new(true);
-    wait_for_launch_candidate(&mut restart, &mut client, &fixture.context).await;
-    client
-        .updates
-        .status
-        .as_mut()
-        .unwrap()
-        .operation
-        .as_mut()
-        .unwrap()
-        .phase = updates::UpdatePhase::Preparing;
     assert!(restart
         .poll_client(&mut client, &fixture.context, true)
-        .unwrap()
-        .is_none());
-    assert!(!client.updates.launch.pending());
+        .is_err());
 }
 
 fn corrupt_payload(path: PathBuf, bytes: &[u8]) -> std::io::Result<()> {

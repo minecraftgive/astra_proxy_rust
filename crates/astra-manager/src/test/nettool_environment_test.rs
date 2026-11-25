@@ -70,7 +70,7 @@ fn variables(original: &Path, report: &Path) -> Vec<(OsString, OsString)> {
             "ASTRA_RUNTIME_DIR",
             original.join("production-runtime").into_os_string(),
         ),
-        ("ASTRA_HOSTED_EXPERIMENTAL", "1".into()),
+        ("ASTRA_TEST_VAR", "1".into()),
         ("ASTRA_LOG_LEVEL", "trace".into()),
         (
             "ASTRA_ELEVATED_OWNER",

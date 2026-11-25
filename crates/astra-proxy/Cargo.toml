@@ -4,9 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-abandoned-hosted = []
-
 [dependencies]
 astra-process-routing = { path = "../astra-process-routing" }
 mimalloc = "0.1"
@@ -67,10 +64,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 [[test]]
 name = "nettool_environment"
 path = "src/test/nettool_environment_test.rs"
-
-[[test]]
-name = "hosted_lifecycle"
-path = "src/test/hosted_lifecycle_test.rs"
 
 [[test]]
 name = "outbound_binding"

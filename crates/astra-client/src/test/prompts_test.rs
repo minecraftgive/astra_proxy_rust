@@ -96,23 +96,3 @@ fn picker_submit_validates_before_dismissing_and_retains_the_draft_on_error() {
     assert!(client.prompt.is_none());
     assert!(client.editor.as_ref().unwrap().text().contains("edge"));
 }
-
-#[test]
-fn update_confirmation_requires_explicit_acceptance_of_the_captured_target() {
-    let request = crate::protocol::updates::UpdateRequest {
-        operation_id: "confirm-original".into(),
-        intent: crate::protocol::updates::UpdateIntent::Activate {
-            release_id: "original".into(),
-        },
-    };
-    let mut client = Client::new(Kind::Proxy);
-    client.prompt(Prompt::UpdateConfirm(request.clone()));
-    assert!(matches!(
-        client.submit_prompt(String::new()),
-        Ok(Input::Idle)
-    ));
-    client.prompt(Prompt::UpdateConfirm(request));
-    assert!(
-        matches!(client.submit_prompt("yes".into()), Ok(Input::Run(Action::UpdateTransaction { request }, _)) if request.operation_id == "confirm-original" && matches!(&request.intent, crate::protocol::updates::UpdateIntent::Activate { release_id } if release_id == "original"))
-    );
-}

@@ -145,16 +145,6 @@ async fn ordinary_core_exposes_dns_telemetry_and_refreshes_it_after_reload() {
         false,
     )
     .await;
-    let endpoint = astra_model::host_control::endpoint(&core.socket);
-    assert!(
-        astra_ipc::host::request_json_control(
-            &endpoint,
-            astra_model::host_control::Command::Telemetry
-        )
-        .await
-        .is_err(),
-        "ordinary mode must not depend on a resident host"
-    );
     let sample = control::runtime_telemetry(&core.socket)
         .await
         .unwrap()

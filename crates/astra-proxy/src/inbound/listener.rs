@@ -48,36 +48,6 @@ pub(crate) async fn accept(
             let _permit = permit;
             let cancellation = app.egress_signal.clone();
             let session = async move {
-                #[cfg(feature = "abandoned-hosted")]
-                if let Some(host) = app.hosted.clone() {
-                    drop(app);
-                    let local = stream.local_addr()?;
-                    let destination = match inbound {
-                        Inbound::Tproxy | Inbound::Redirect => {
-                            Some(transparent::destination(&stream, inbound)?)
-                        }
-                        _ => None,
-                    };
-                    let process = crate::platform::process::lookup(
-                        astra_model::Network::Tcp,
-                        peer,
-                        destination.unwrap_or(local),
-                    )
-                    .await;
-                    return host
-                        .relay(
-                            stream,
-                            crate::hosted::Metadata {
-                                flow_id: None,
-                                inbound,
-                                source: peer,
-                                local,
-                                destination,
-                                process,
-                            },
-                        )
-                        .await;
-                }
                 match inbound {
                     Inbound::Socks5 => inbound::handle_socks5(stream, app).await,
                     Inbound::HttpConnect => inbound::handle_http(stream, app).await,

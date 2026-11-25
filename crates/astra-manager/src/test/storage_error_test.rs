@@ -22,9 +22,6 @@ fn malformed_request_ids_cursors_and_revisions_have_explicit_invalid_request_cod
             store.begin(&id, "input").unwrap_err(),
             store.begin_network(&id, "input").unwrap_err(),
             store.network_existing(&id, "input").unwrap_err(),
-            store
-                .route(&id, "agent", "request", "forwarding")
-                .unwrap_err(),
             store.open_draft(id, document()).unwrap_err(),
         ] {
             assert!(matches!(

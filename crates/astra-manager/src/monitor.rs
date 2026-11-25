@@ -47,52 +47,11 @@ fn apply_process(
         Err(e) => error(snapshot, format!("Process metrics: {e:#}")),
     }
 }
-fn network_view(
-    value: serde_json::Value,
-    pid: u32,
-) -> anyhow::Result<astra_model::runtime::Snapshot> {
-    let view: astra_model::runtime::RuntimeView = serde_json::from_value(value)?;
-    anyhow::ensure!(view.snapshot.pid == pid, "Core PID changed");
-    if let Some(telemetry) = view.telemetry {
-        anyhow::ensure!(telemetry.coverage == astra_model::runtime::Coverage::Complete,
-            "Host network telemetry is {:?}; traffic rates are unavailable until all workers report", telemetry.coverage);
-    }
-    Ok(view.snapshot)
-}
-async fn network(
-    socket: &Path,
-    host: Option<&Path>,
-    pid: u32,
-) -> anyhow::Result<astra_model::runtime::Snapshot> {
-    if let Some(host) = host {
-        let value = astra_management::host_control::request(
-            host,
-            astra_management::host_control::Command::Telemetry,
-        )
-        .await?;
-        network_view(value, pid)
-    } else {
-        let snapshot =
-            astra_ipc::control::runtime(socket, astra_model::runtime::Command::Snapshot).await?;
-        anyhow::ensure!(snapshot.pid == pid, "Core PID changed");
-        Ok(snapshot)
-    }
-}
-async fn internal(
-    socket: &Path,
-    host: Option<&Path>,
-) -> anyhow::Result<astra_model::monitor::InternalSnapshot> {
-    if let Some(host) = host {
-        Ok(serde_json::from_value(
-            astra_management::host_control::request(
-                host,
-                astra_management::host_control::Command::Monitor,
-            )
-            .await?,
-        )?)
-    } else {
-        Ok(astra_ipc::control::monitor(socket).await?)
-    }
+async fn network(socket: &Path, pid: u32) -> anyhow::Result<astra_model::runtime::Snapshot> {
+    let snapshot =
+        astra_ipc::control::runtime(socket, astra_model::runtime::Command::Snapshot).await?;
+    anyhow::ensure!(snapshot.pid == pid, "Core PID changed");
+    Ok(snapshot)
 }
 pub(crate) async fn core(
     name: &str,
@@ -105,10 +64,6 @@ pub(crate) async fn core(
         return Ok(snapshot);
     };
     snapshot.pid = Some(pid);
-    let host_path = astra_management::host_control::endpoint(socket);
-    let host = (kind == CoreKind::Proxy
-        && astra_platform::platform::endpoint_path(&host_path).exists())
-    .then_some(host_path.as_path());
     let (sample, status, runtime, internal) = tokio::join!(
         process(pid),
         tokio::time::timeout(
@@ -120,11 +75,11 @@ pub(crate) async fn core(
                 return Ok(None);
             }
             let result =
-                tokio::time::timeout(Duration::from_secs(2), network(socket, host, pid)).await??;
+                tokio::time::timeout(Duration::from_secs(2), network(socket, pid)).await??;
             anyhow::ensure!(result.pid == pid, "Core PID changed");
             Ok::<_, anyhow::Error>(Some((result, crate::store::now())))
         },
-        tokio::time::timeout(Duration::from_secs(3), internal(socket, host)),
+        tokio::time::timeout(Duration::from_secs(3), astra_ipc::control::monitor(socket)),
     );
     apply_process(&mut snapshot, sample);
     match status {

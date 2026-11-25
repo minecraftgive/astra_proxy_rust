@@ -15,17 +15,9 @@ pub use store::{
     TransactionPhase,
 };
 
-pub const HOST_PROTOCOL_VERSION: u32 = astra_model::HOST_PROTOCOL_VERSION as u32;
 pub const TARGET: &str = env!("ASTRA_UPDATE_TARGET");
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const MANIFEST_LIMIT: u64 = 1024 * 1024;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ProtocolRange {
-    pub min: u32,
-    pub max: u32,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -44,7 +36,6 @@ pub struct ReleaseManifest {
     pub role: ReleaseRole,
     pub release_id: String,
     pub target: String,
-    pub host_protocol: ProtocolRange,
     pub components: BTreeMap<String, String>,
     pub files: Vec<ReleaseFile>,
     /// Build metadata is absent from legacy release manifests.
@@ -62,17 +53,11 @@ pub enum ReleaseRole {
     #[default]
     Client,
     Server,
-    Controller,
-    Web,
 }
 
 #[derive(Debug, Clone)]
 pub struct ImportOptions {
     pub target: String,
-    pub host_protocol: u32,
-    /// False permits storing a package for a future host maintenance update.
-    /// Activation always enforces compatibility regardless of this setting.
-    pub enforce_host_protocol: bool,
     pub max_archive_bytes: u64,
     pub max_file_bytes: u64,
     pub max_total_bytes: u64,
@@ -82,8 +67,6 @@ impl Default for ImportOptions {
     fn default() -> Self {
         Self {
             target: TARGET.into(),
-            host_protocol: HOST_PROTOCOL_VERSION,
-            enforce_host_protocol: false,
             max_archive_bytes: 2 * 1024 * 1024 * 1024,
             max_file_bytes: 512 * 1024 * 1024,
             max_total_bytes: 2 * 1024 * 1024 * 1024,
@@ -167,8 +150,6 @@ impl ReleaseManifest {
                 "astra-manager",
                 "astra-host",
             ],
-            ReleaseRole::Controller => vec!["astra-manager"],
-            ReleaseRole::Web => vec!["astra-web"],
         };
         if self.role == ReleaseRole::Client && options.target.contains("windows") {
             required.push("astra-service");
@@ -212,16 +193,6 @@ impl ReleaseManifest {
             self.target,
             options.target
         );
-        ensure!(
-            self.host_protocol.min <= self.host_protocol.max,
-            "Invalid host protocol range"
-        );
-        if options.enforce_host_protocol {
-            ensure!(
-                self.compatible_host(options.host_protocol),
-                "Incompatible host protocol range"
-            );
-        }
         ensure!(
             !self.files.is_empty() && self.files.len() <= options.max_entries,
             "Too many or no release files"
@@ -290,10 +261,6 @@ impl ReleaseManifest {
             );
         }
         Ok(())
-    }
-
-    pub fn compatible_host(&self, protocol: u32) -> bool {
-        self.host_protocol.min <= protocol && protocol <= self.host_protocol.max
     }
 }
 

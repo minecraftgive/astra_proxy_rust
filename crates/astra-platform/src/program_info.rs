@@ -2,7 +2,6 @@
 //! enabled, a required driver is installed, or a core is currently running.
 use serde::{Deserialize, Serialize};
 
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildInfo {
     pub name: String,
@@ -45,7 +44,6 @@ pub fn format_build_time(timestamp: &str) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemInfo {
     pub os: String,
@@ -59,7 +57,6 @@ pub struct SystemInfo {
     pub ipc_transport: String,
 }
 
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeatureSupport {
     pub id: String,
@@ -78,7 +75,6 @@ impl FeatureSupport {
     }
 }
 
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProgramInfo {
     pub build: BuildInfo,

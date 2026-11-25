@@ -52,29 +52,6 @@ async fn monitor_combines_live_process_internal_and_network_observations() {
         .unwrap();
     task.await.unwrap();
 }
-#[test]
-fn monitor_rejects_partial_worker_totals_instead_of_showing_false_rates() {
-    let mut view = astra_model::runtime::RuntimeView {
-        snapshot: astra_model::runtime::Snapshot {
-            pid: 42,
-            upload: 9_007_199_254_740_993,
-            ..Default::default()
-        },
-        telemetry: Some(astra_model::runtime::RuntimeTelemetry {
-            coverage: astra_model::runtime::Coverage::Partial,
-            ..Default::default()
-        }),
-    };
-    assert!(network_view(serde_json::to_value(&view).unwrap(), 42).is_err());
-    view.telemetry.as_mut().unwrap().coverage = astra_model::runtime::Coverage::Complete;
-    assert_eq!(
-        network_view(serde_json::to_value(&view).unwrap(), 42)
-            .unwrap()
-            .upload,
-        9_007_199_254_740_993
-    );
-    assert!(network_view(serde_json::to_value(&view).unwrap(), 43).is_err());
-}
 #[tokio::test]
 async fn monitor_stopped_core_has_unknown_metrics_without_opening_endpoint() {
     let sample = core(

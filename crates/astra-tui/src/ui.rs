@@ -973,7 +973,6 @@ impl Ui {
         self.render_import_confirmation(f);
         self.render_force_start_confirmation(f);
         self.render_node_transfer(f);
-        self.render_update_confirmation(f);
         if let Some(view) = &self.overlays.diagnostics {
             view.render(f, f.area());
         }
@@ -1108,27 +1107,6 @@ impl Ui {
                                 t("[Cancel]   Confirm · Tab select · Enter apply · Esc cancel")
                             }),
                     ),
-                popup,
-            );
-        }
-    }
-
-    fn render_update_confirmation(&self, f: &mut Frame<'_>) {
-        if let Some(Prompt::UpdateConfirm(request)) = &self.prompt {
-            let text = Prompt::UpdateConfirm(request.clone()).body().unwrap();
-            let popup = crate::help::popup(f.area(), &text);
-            f.render_widget(Clear, popup);
-            f.render_widget(
-                Paragraph::new(text).wrap(Wrap { trim: false }).block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(t("Confirm update"))
-                        .title_bottom(if self.overlays.confirmation_accept {
-                            t("Cancel   [Confirm] · Tab select · Enter apply · Esc cancel")
-                        } else {
-                            t("[Cancel]   Confirm · Tab select · Enter apply · Esc cancel")
-                        }),
-                ),
                 popup,
             );
         }

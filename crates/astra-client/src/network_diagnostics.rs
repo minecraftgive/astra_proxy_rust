@@ -41,39 +41,32 @@ pub enum Availability {
     Legacy { epoch: String },
 }
 
-/// The target is captured when the page starts observing a task. Switching the
-/// UI to another Agent must not redirect an outstanding report or cancellation.
 #[derive(Debug, Clone)]
 pub struct Client {
     manager: ManagerClient,
-    agent_id: Option<String>,
 }
 
 impl Client {
     pub fn new(socket: &Path) -> Self {
-        let (endpoint, agent_id) = crate::protocol::target().unwrap_or_else(|| {
-            (
-                if socket.file_name().is_some_and(|n| n == "manager.sock") {
-                    socket.with_file_name("management.sock")
-                } else {
-                    socket.into()
-                },
-                None,
-            )
+        let endpoint = crate::protocol::target().unwrap_or_else(|| {
+            if socket.file_name().is_some_and(|n| n == "manager.sock") {
+                socket.with_file_name("management.sock")
+            } else {
+                socket.into()
+            }
         });
-        Self::for_target(endpoint, agent_id)
+        Self::for_target(endpoint)
     }
 
-    pub fn for_target(endpoint: PathBuf, agent_id: Option<String>) -> Self {
+    pub fn for_target(endpoint: PathBuf) -> Self {
         Self {
             manager: ManagerClient::new(endpoint),
-            agent_id,
         }
     }
 
     pub(crate) async fn request(&self, body: v::RequestBody) -> Result<v::ResponseBody> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let mut request = v::Request::new(
+        let request = v::Request::new(
             format!(
                 "network-{}-{}-{}",
                 std::process::id(),
@@ -82,7 +75,6 @@ impl Client {
             ),
             body,
         );
-        request.agent_id = self.agent_id.clone();
         self.manager
             .request_v2(request)
             .await?
@@ -90,8 +82,8 @@ impl Client {
             .map_err(|error| ApiFailure(error).into())
     }
 
-    /// Check the selected Agent, not the Controller's own capabilities. Do not
-    /// treat malformed replies or transport errors as a legacy Agent.
+    /// Check manager capabilities. Do not treat malformed replies or transport
+    /// errors as legacy.
     pub async fn availability(&self) -> Result<Availability> {
         match self.request(v::RequestBody::Query(v::Query::Hello)).await? {
             v::ResponseBody::Hello(hello) => {
@@ -99,10 +91,7 @@ impl Client {
                     hello.version == v::VERSION,
                     "Protocol error: unsupported Hello version"
                 );
-                ensure!(
-                    hello.role == "agent",
-                    "Select an Agent before running diagnostics"
-                );
+                ensure!(hello.role == "agent", "Target does not support diagnostics");
                 Ok(
                     if hello
                         .capabilities

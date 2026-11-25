@@ -13,7 +13,6 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-// v2 explicitly carries resident-host mode across sudo's environment cleanup.
 pub const PROTOCOL_VERSION: u16 = 3;
 const MAX_FRAME_BYTES: u32 = 64 * 1024;
 
@@ -47,8 +46,6 @@ pub struct Handoff {
     pub digest: u64,
     pub uid: u32,
     pub gid: u32,
-    #[serde(default)]
-    pub hosted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

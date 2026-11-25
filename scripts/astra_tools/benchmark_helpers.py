@@ -63,14 +63,12 @@ def trial_config(route, port, route_kind, max_connections):
 
 
 @contextlib.contextmanager
-def proxy_process(binary, config, directory, hosted):
+def proxy_process(binary, config, directory):
     environment = dict(os.environ)
-    for key in ('ASTRA_HOSTED_EXPERIMENTAL', 'ASTRA_HOSTED', 'ASTRA_CONTROL_SOCKET'):
+    for key in ('ASTRA_HOSTED', 'ASTRA_CONTROL_SOCKET'):
         environment.pop(key, None)
     environment['ASTRA_CONTROL_SOCKET'] = str(directory / 'control.sock')
     environment['RUST_LOG'] = 'warn'
-    if hosted:
-        environment['ASTRA_HOSTED_EXPERIMENTAL'] = '1'
     options = process_flags()
     if os.name == 'nt':
         startup = subprocess.STARTUPINFO()

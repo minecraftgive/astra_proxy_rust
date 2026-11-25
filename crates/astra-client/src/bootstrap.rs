@@ -128,8 +128,8 @@ pub fn headless_options(args: &[std::ffi::OsString]) -> (bool, bool) {
             // Values that happen to look like flags are still values, matching
             // the real parser. In particular a directory can be "--silent".
             Some(
-                "--endpoint" | "--agent" | "--lang" | "--state-dir" | "--config-dir" | "--bin-dir"
-                | "--view" | "--instance" | "--core" | "--window-id" | "--restart-ready" | "update",
+                "--endpoint" | "--lang" | "--state-dir" | "--config-dir" | "--bin-dir" | "--view"
+                | "--instance" | "--core" | "--window-id" | "--restart-ready" | "update",
             ) => {
                 args.next();
             }
@@ -186,7 +186,6 @@ pub struct Options {
     pub daemon: bool,
     pub shutdown: bool,
     pub endpoint: Option<PathBuf>,
-    pub agent_id: Option<String>,
     pub operation: Option<protocol::Action>,
     pub launch: windows::Launch,
     pub native_console: bool,
@@ -215,7 +214,6 @@ impl Options {
         let mut daemon = is_host_binary(&executable);
         let mut shutdown = false;
         let mut endpoint = None;
-        let mut agent_id = None;
         let mut operation = None;
         let mut launch = windows::Launch {
             kind: default_kind,
@@ -237,12 +235,6 @@ impl Options {
                         args.next()
                             .context("--endpoint requires a trusted local IPC path")?,
                     ))
-                }
-                "--agent" => {
-                    agent_id = Some(
-                        args.next()
-                            .context("--agent requires a registered agent ID")?,
-                    )
                 }
                 "--lang" => {
                     args.next().context("--lang requires en, zh-CN or zh-TW")?;
@@ -305,8 +297,6 @@ impl Options {
                         protocol::Action::UpdatePackage(PathBuf::from(package)),
                     )?;
                 }
-                "update-status" => set_operation(&mut operation, protocol::Action::UpdateStatus)?,
-                "rollback" => set_operation(&mut operation, protocol::Action::Rollback)?,
                 "--help" | "-h" => {
                     help = true;
                     break;
@@ -371,7 +361,6 @@ impl Options {
             daemon,
             shutdown,
             endpoint,
-            agent_id,
             operation,
             launch,
             native_console,
@@ -478,10 +467,6 @@ pub async fn prepare(options: &Options) -> Result<Prepared> {
     if let Some(path) = &options.restart_ready {
         validate_restart_ready(&home, path)?;
     }
-    anyhow::ensure!(
-        options.agent_id.is_none() || options.endpoint.is_some(),
-        "--agent requires --endpoint"
-    );
     let mut context = windows::Context {
         executable: options.executable.clone(),
         home,
@@ -491,20 +476,16 @@ pub async fn prepare(options: &Options) -> Result<Prepared> {
     };
     let socket = if let Some(endpoint) = &options.endpoint {
         anyhow::ensure!(!options.daemon, "--endpoint cannot start a manager");
-        let endpoint = std::fs::canonicalize(endpoint).context(
-            "Manager/controller endpoint does not exist; start its independent service first",
-        )?;
-        protocol::configure(endpoint.clone(), options.agent_id.clone());
+        let endpoint = std::fs::canonicalize(endpoint)
+            .context("Manager endpoint does not exist; start its independent service first")?;
+        protocol::configure(endpoint.clone());
         let hello = protocol::request(
             &endpoint,
             astra_management::v2::RequestBody::Query(astra_management::v2::Query::Hello),
         )
         .await?;
         if let astra_management::v2::ResponseBody::Hello(hello) = hello {
-            anyhow::ensure!(
-                hello.role == "agent",
-                "Select a registered node with --agent ID when connecting to a controller"
-            );
+            anyhow::ensure!(hello.role == "agent", "Unsupported manager endpoint role");
         }
         endpoint
     } else {

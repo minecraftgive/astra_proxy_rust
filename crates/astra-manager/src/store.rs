@@ -246,9 +246,6 @@ impl Store {
              CREATE TABLE IF NOT EXISTS drafts(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, body TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT, kind TEXT NOT NULL, message TEXT NOT NULL, timestamp_ms TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS identities(name TEXT PRIMARY KEY,id TEXT NOT NULL UNIQUE);
-             CREATE TABLE IF NOT EXISTS controller_agents(id TEXT PRIMARY KEY,body TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS controller_snapshots(id TEXT PRIMARY KEY,body TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS controller_routes(operation_id TEXT PRIMARY KEY,agent_id TEXT NOT NULL,request_id TEXT NOT NULL,state TEXT NOT NULL,updated_ms TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS instances (
                  name       TEXT PRIMARY KEY,
                  kind       TEXT NOT NULL CHECK (kind IN ('proxy', 'rule', 'server')),
@@ -393,8 +390,6 @@ impl Store {
                 use astra_management::updates::UpdatePhase;
                 task.state = match operation.phase {
                     UpdatePhase::Failed => TaskState::Failed,
-                    UpdatePhase::NeedsRecovery => TaskState::NeedsRecovery,
-                    UpdatePhase::Uncertain => TaskState::OutcomeUnknown,
                     _ => task.state,
                 };
                 task.message = operation
@@ -1052,46 +1047,6 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(true)
-    }
-    pub fn remember_agent(&self, agent: Agent) -> Result<()> {
-        self.db.execute("INSERT INTO controller_agents(id,body) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![agent.id,serde_json::to_string(&agent)?])?;
-        Ok(())
-    }
-    pub fn snapshot(&self, id: &str, body: &str) -> Result<()> {
-        self.db.execute("INSERT INTO controller_snapshots(id,body) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![id,body])?;
-        Ok(())
-    }
-    pub fn remembered_agents(&self) -> Result<Vec<Agent>> {
-        let mut statement = self
-            .db
-            .prepare("SELECT body FROM controller_agents ORDER BY id")?;
-        let texts = statement
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        texts
-            .into_iter()
-            .map(|s| Ok(serde_json::from_str(&s)?))
-            .collect()
-    }
-    pub fn route(&self, operation: &str, agent: &str, request: &str, state: &str) -> Result<()> {
-        operation_id(operation)?;
-        let prior: Option<String> = self
-            .db
-            .query_row(
-                "SELECT agent_id FROM controller_routes WHERE operation_id=?1",
-                [operation],
-                |row| row.get(0),
-            )
-            .optional()?;
-        anyhow::ensure!(
-            prior.as_deref().is_none_or(|owner| owner == agent),
-            crate::error::message(
-                ErrorCode::Conflict,
-                "operation ID already belongs to another agent"
-            )
-        );
-        self.db.execute("INSERT INTO controller_routes(operation_id,agent_id,request_id,state,updated_ms) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(operation_id) DO UPDATE SET request_id=excluded.request_id,state=excluded.state,updated_ms=excluded.updated_ms",params![operation,agent,request,state,now()])?;
-        Ok(())
     }
 }
 pub fn now() -> String {

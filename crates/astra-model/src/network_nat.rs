@@ -2,7 +2,6 @@
 pub use crate::nettool::AddressFamily;
 use serde::{Deserialize, Serialize};
 
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS), ts(rename = "NatRequest"))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {

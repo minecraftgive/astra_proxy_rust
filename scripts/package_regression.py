@@ -44,7 +44,6 @@ def main():
         assert root.name == 'client' and actual == expected_files and {p.name for p in root.iterdir()} == expected_files, actual
         manifest = json.loads((root/'manifest.json').read_text(encoding='utf-8'))
         assert manifest['schema_version'] == 1 and manifest['release_id']
-        assert manifest['host_protocol']['min'] <= 1 <= manifest['host_protocol']['max']
         assert {'astra-rule', 'astra-proxy', 'astra-tui', 'astra-host', 'astra-manager'} <= manifest['components'].keys()
         if os.name == 'nt':assert 'astra-service' in manifest['components']
         listed = {entry['path'] for entry in manifest['files']}

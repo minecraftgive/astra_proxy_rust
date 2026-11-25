@@ -22,8 +22,6 @@ use proxy::limit;
 use proxy::runtime;
 mod diagnostics;
 mod dns;
-#[cfg(feature = "abandoned-hosted")]
-pub mod hosted;
 mod nettool_bridge;
 mod subscription;
 pub use astra_protocols::xhttp;
@@ -55,8 +53,6 @@ pub struct App {
     // Documents and decision caches belong to the active App, not to an
     // admitted UDP association which may need to route additional targets.
     source_text: String,
-    #[cfg(feature = "abandoned-hosted")]
-    effective_text: Option<String>,
     runtime_chains: std::collections::BTreeMap<String, Vec<String>>,
     cache: Option<rules::DecisionCache>,
     routing: Arc<RoutingContext>,
@@ -67,10 +63,6 @@ pub struct App {
 /// without retaining old documents or the generation's decision cache.
 #[doc(hidden)]
 pub struct RoutingContext {
-    #[cfg(feature = "abandoned-hosted")]
-    hosted: Option<Arc<hosted::Host>>,
-    #[cfg(feature = "abandoned-hosted")]
-    worker_host: Option<hosted::WorkerHost>,
     metrics: Arc<proxy::traffic::Metrics>,
     overrides: Arc<arc_swap::ArcSwap<astra_model::runtime::Overrides>>,
     egress_signal: EgressSignal,
@@ -113,8 +105,6 @@ impl App {
     fn routing_view(routing: Arc<RoutingContext>) -> Self {
         Self {
             source_text: String::new(),
-            #[cfg(feature = "abandoned-hosted")]
-            effective_text: None,
             runtime_chains: Default::default(),
             cache: None,
             routing,
@@ -207,16 +197,9 @@ impl App {
         }
         Ok(Self {
             runtime_chains: Default::default(),
-            #[cfg(feature = "abandoned-hosted")]
-            effective_text: std::env::var_os("ASTRA_HOSTED_EXPERIMENTAL")
-                .map(|_| source_text.clone()),
             source_text,
             cache: rules::decision_cache(config.decision_cache_ttl_secs),
             routing: Arc::new(RoutingContext {
-                #[cfg(feature = "abandoned-hosted")]
-                hosted: None,
-                #[cfg(feature = "abandoned-hosted")]
-                worker_host: None,
                 metrics: Arc::default(),
                 overrides: Arc::default(),
                 egress_signal: EgressSignal::default(),
@@ -246,15 +229,6 @@ impl App {
 }
 
 pub async fn run() -> Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("--host-worker") {
-        #[cfg(feature = "abandoned-hosted")]
-        {
-            let _log = astra_platform::logging::init()?;
-            return hosted::worker().await;
-        }
-        #[cfg(not(feature = "abandoned-hosted"))]
-        anyhow::bail!("Experimental hosted worker mode is abandoned");
-    }
     let elevated_config = platform::privilege::bootstrap()?;
     let mut args = std::env::args().skip(1);
     let first = args.next();

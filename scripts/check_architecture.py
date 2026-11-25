@@ -42,14 +42,14 @@ def reachable(name, visiting=()):
 
 
 frontends = {'astra-tui', 'astra-tui-kit', 'ratatui', 'crossterm'}
-ui_crates = {'astra-tui', 'astra-tui-kit', 'astra-web'}
+ui_crates = {'astra-tui', 'astra-tui-kit'}
 libraries = ('astra-i18n', 'astra-editor')
 application_cores = {'astra-proxy', 'astra-server-core', 'astra-rule', 'astra-manager'}
 for name in graph:
     all_deps = reachable(name)
     if name not in ('astra-tui', 'astra-tui-kit') and all_deps & frontends:
         errors.append(f'Non-TUI package depends on terminal rendering: {name}: {sorted(all_deps & frontends)}')
-    if name in ('astra-model', 'astra-platform', 'astra-resource', 'astra-protocols', 'astra-nettool', 'astra-management', 'astra-app', 'astra-client', 'astra-tui', 'astra-web', 'astra-tui-kit', *libraries):
+    if name in ('astra-model', 'astra-platform', 'astra-resource', 'astra-protocols', 'astra-nettool', 'astra-management', 'astra-app', 'astra-client', 'astra-tui', 'astra-tui-kit', *libraries):
         forbidden = all_deps & application_cores
         if forbidden:
             errors.append(f'Library/frontend depends on application core: {name}: {sorted(forbidden)}')
@@ -73,13 +73,6 @@ for path in scripts.rglob('*.py'):
             if module.split('.')[0] in entrypoints:
                 errors.append(f'Script imports executable scenario: {path.relative_to(ROOT)} -> {module}')
 
-web = ROOT / 'apps/web/src'
-for path in web.rglob('*') if web.exists() else []:
-    if path.suffix not in ('.ts', '.tsx', '.js', '.jsx') or any(part in ('__tests__', 'fixtures') for part in path.parts):
-        continue
-    text = path.read_text(encoding='utf-8')
-    if re.search(r'from\s+[\"\x27][^\"\x27]*(?:/sim(?:\.|[\"\x27])|/model/data(?:\.|[\"\x27]))', text):
-        errors.append(f'Production web imports simulated state: {path.relative_to(ROOT)}')
 protocols = ROOT / "crates/astra-protocols"
 manifest = tomllib.loads((protocols / "Cargo.toml").read_text(encoding="utf-8"))
 for forbidden in ("astra-proxy", "astra-server-core", "astra-server-api"):

@@ -265,8 +265,6 @@ pub fn perform(
             | Action::UpdateOperationStatus { .. }
             | Action::UpdateTransaction { .. }
             | Action::UpdatePackage(_)
-            | Action::Rollback
-            | Action::RecoverUpdate { .. }
     ) {
         return Box::pin(perform_update(socket, action));
     }
@@ -295,10 +293,6 @@ async fn perform_update(socket: &std::path::Path, action: Action) -> JobResult {
         }
         Action::UpdateTransaction { request } => update_transaction(socket, request.clone()).await,
         Action::UpdatePackage(package) => update_package(socket, package.clone()).await,
-        Action::Rollback => rollback_update(socket).await,
-        Action::RecoverUpdate { operation_id } => {
-            recover_update(socket, operation_id.clone()).await
-        }
         _ => unreachable!(),
     };
     match result {
@@ -306,8 +300,7 @@ async fn perform_update(socket: &std::path::Path, action: Action) -> JobResult {
         Err(error) => {
             let operation_id = match &action {
                 Action::UpdateTransaction { request } => Some(request.operation_id.clone()),
-                Action::RecoverUpdate { operation_id }
-                | Action::UpdateOperationStatus { operation_id } => Some(operation_id.clone()),
+                Action::UpdateOperationStatus { operation_id } => Some(operation_id.clone()),
                 _ => None,
             };
             failure(
@@ -971,7 +964,6 @@ pub fn action_description(action: &Action) -> String {
         Action::UpdateSubscriptions(name) => ("Update subscriptions", name.as_str()),
         Action::UpdatePackage(_) => ("Import local update package", ""),
         Action::UpdateStatus => ("Update status", ""),
-        Action::Rollback => ("Roll back release", ""),
         Action::BindStart { name, .. } => ("Startup bindings", name.as_str()),
         Action::Remove(name) => ("Remove", name.as_str()),
         Action::SetConfig(name, _) => ("Config path", name.as_str()),

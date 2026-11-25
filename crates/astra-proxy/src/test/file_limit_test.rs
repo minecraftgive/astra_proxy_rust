@@ -31,7 +31,6 @@ async fn mixed_listener_serves_beyond_inherited_file_limit() -> Result<()> {
         .env("ASTRA_CONTROL_SOCKET", &control)
         .env("ASTRA_RUNTIME_DIR", root.join("runtime"))
         .env("ASTRA_LOG_LEVEL", "info")
-        .env_remove("ASTRA_HOSTED_EXPERIMENTAL")
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)

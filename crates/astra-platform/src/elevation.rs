@@ -721,12 +721,7 @@ pub fn core_arguments_in(
             .map(|pid| pid.to_string())
             .unwrap_or_default()
             .into(),
-        if std::env::var_os("ASTRA_HOSTED_EXPERIMENTAL").is_some() {
-            "1"
-        } else {
-            "0"
-        }
-        .into(),
+        "0".into(),
     ])
 }
 /// Created here, unelevated, so the elevated core never creates folders on a
@@ -925,7 +920,7 @@ pub fn bootstrap() -> io::Result<Option<OsString>> {
             "TUN elevation requires the original Windows account and an elevated token",
         ));
     }
-    let hosted = hosted_argument(args.get(10))?;
+    let _ = hosted_argument(args.get(10))?;
     if let Some(owner) = args.get(11) {
         let text = owner
             .to_str()
@@ -960,11 +955,6 @@ pub fn bootstrap() -> io::Result<Option<OsString>> {
         std::env::remove_var("ASTRA_CONTROL_SOCKET");
     }
     std::env::set_var("ASTRA_LOG_LEVEL", &args[4]);
-    if hosted {
-        std::env::set_var("ASTRA_HOSTED_EXPERIMENTAL", "1");
-    } else {
-        std::env::remove_var("ASTRA_HOSTED_EXPERIMENTAL");
-    }
     if !args[5].is_empty() {
         std::env::set_var("ASTRA_WINTUN_DLL", &args[5]);
     } else {

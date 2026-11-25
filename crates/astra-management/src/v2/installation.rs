@@ -1,9 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
-#[cfg(feature = "bindings")]
-use ts_rs::TS;
 
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstallationScope {
@@ -12,7 +9,6 @@ pub enum InstallationScope {
     System,
 }
 
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallationDestination {
     pub directory: Option<PathBuf>,
@@ -22,7 +18,6 @@ pub struct InstallationDestination {
     pub unavailable_reason: Option<String>,
 }
 
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallationPackage {
     pub id: String,
@@ -33,7 +28,6 @@ pub struct InstallationPackage {
     pub system: InstallationDestination,
 }
 
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallationStatus {
     pub target: String,
@@ -43,7 +37,6 @@ pub struct InstallationStatus {
     pub warnings: Vec<String>,
 }
 
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallationResult {
     pub role: String,
@@ -55,7 +48,6 @@ pub struct InstallationResult {
 }
 
 /// Ordered installation steps carried by `EventPayload::Installation`.
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstallationStep {
@@ -68,7 +60,6 @@ pub enum InstallationStep {
 
 /// Structured progress for one `install_current_package` operation. Byte
 /// counts are decimal strings and are non-zero only while copying.
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallationProgress {
     pub step: InstallationStep,
@@ -80,7 +71,6 @@ pub struct InstallationProgress {
 
 /// Only returned through the target machine's private local IPC. No browser
 /// or remote controller may request a local interactive elevation launch.
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallationLaunch {
     pub program: PathBuf,

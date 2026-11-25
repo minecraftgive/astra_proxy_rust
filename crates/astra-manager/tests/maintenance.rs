@@ -71,7 +71,7 @@ impl Fixture {
                 directory.join("manifest.json"),
                 serde_json::to_vec(&serde_json::json!({
                     "schema_version":1,"role":if server {"server"}else{"client"},"release_id":release,"target":astra_update::TARGET,
-                    "host_protocol":{"min":1,"max":1},"components":components.into_iter().map(|n|(n,"0.1.0")).collect::<std::collections::BTreeMap<_,_>>(),"files":files
+                    "components":components.into_iter().map(|n|(n,"0.1.0")).collect::<std::collections::BTreeMap<_,_>>(),"files":files
                 }))?,
             )?;
         }

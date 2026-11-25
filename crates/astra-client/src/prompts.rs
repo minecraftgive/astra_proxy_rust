@@ -6,9 +6,6 @@ impl Client {
     pub fn submit(&mut self, prompt: Prompt, input: String) -> Result<Option<Action>> {
         Ok(match prompt {
             Prompt::UpdatePackage => Some(update::package_action(&input, &self.working_dir)?),
-            Prompt::UpdateConfirm(request) => {
-                (input == "yes").then_some(Action::UpdateTransaction { request })
-            }
             Prompt::AddName => {
                 anyhow::ensure!(
                     !input.is_empty()
@@ -307,14 +304,6 @@ impl Prompt {
             Self::ForceStart(name) => Some(format!("{}\n\n{}\n\n{}", name,
                 t("Replace previous session records for this instance and its stopped startup bindings. An unreachable previous process may still be running."),
                 t("Active or inaccessible control endpoints still prevent replacement."))),
-            Self::UpdateConfirm(request) => {
-                let target = match &request.intent {
-                    crate::protocol::updates::UpdateIntent::Stage { package } => package.display().to_string(),
-                    crate::protocol::updates::UpdateIntent::Activate { release_id } => release_id.clone(),
-                    crate::protocol::updates::UpdateIntent::Rollback { target_directory } => target_directory.display().to_string(),
-                };
-                Some(format!("{}\n\n{}\n\n{}: {}", t("Apply this exact update target?"), target, t("Operation"), request.operation_id))
-            }
             _ => None,
         }
     }

@@ -24,12 +24,7 @@ fn fixture() -> Client {
                 ..destination
             },
         }],
-        unavailable_roles: [
-            ("server".into(), "No server bundle".into()),
-            ("controller".into(), "No controller bundle".into()),
-            ("web".into(), "No web bundle".into()),
-        ]
-        .into(),
+        unavailable_roles: [("server".into(), "No server bundle".into())].into(),
         warnings: vec![],
     });
     ui

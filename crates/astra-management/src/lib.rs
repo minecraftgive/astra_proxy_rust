@@ -10,6 +10,4 @@ pub use v2::{InstanceDetails, StoragePaths};
 
 pub mod server;
 
-pub mod host_control;
-
 pub mod subscription_view;

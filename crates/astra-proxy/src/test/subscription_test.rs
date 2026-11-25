@@ -230,12 +230,7 @@ fn cache_survives_replacement_and_is_ignored_after_config_changes_or_corruption(
     save(&config, &cache).unwrap();
     save(&config, &cache).unwrap();
     assert_eq!(read(&config, base).unwrap().effective, effective);
-    #[allow(unused_mut)]
-    let mut original = App::from_text(&config, base.into()).unwrap();
-    #[cfg(feature = "abandoned-hosted")]
-    {
-        original.effective_text = Some(base.into());
-    }
+    let original = App::from_text(&config, base.into()).unwrap();
     let app = cached_app(&config, original);
     assert!(app.outbounds.contains_key("cached-node"));
     assert_eq!(
@@ -245,14 +240,6 @@ fn cache_survives_replacement_and_is_ignored_after_config_changes_or_corruption(
     assert_eq!(app.config.proxy_groups["feed"].members, ["cached-node"]);
     assert_eq!(app.config.proxy_groups["PROXY"].members, ["feed"]);
     assert_eq!(app.source_text, base);
-    // This is the immutable document handed to a worker, even if the
-    // shared cache changes or disappears after candidate preparation.
-    #[cfg(feature = "abandoned-hosted")]
-    {
-        let worker = App::from_text(&config, app.effective_text.clone().unwrap()).unwrap();
-        assert!(worker.outbounds.contains_key("cached-node"));
-        assert_eq!(worker.config.proxy_groups["feed"].members, ["cached-node"]);
-    }
     assert!(read(&config, &format!("{base}\n# changed")).is_none());
     std::fs::write(path(&config).unwrap(), b"invalid").unwrap();
     let app = cached_app(&config, App::from_text(&config, base.into()).unwrap());

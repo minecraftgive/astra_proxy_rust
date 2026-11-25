@@ -243,19 +243,3 @@ async fn cancel_task_waits_for_cleanup_and_durable_terminal_report_outside_mutat
     ));
     drop(serial);
 }
-
-#[tokio::test]
-async fn remote_diagnostic_rejects_a_different_agent_before_admission() {
-    let root = tempfile::tempdir().unwrap();
-    let agent = test_agent(root.path());
-    let mut request = execute("wrong-agent", diagnostic());
-    request.agent_id = Some("another-agent".into());
-    assert!(matches!(
-        agent.handle_remote(request).await.result,
-        Err(ApiError {
-            code: ErrorCode::NotFound,
-            ..
-        })
-    ));
-    assert!(agent.store.task("wrong-agent").await.is_err());
-}

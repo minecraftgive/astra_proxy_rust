@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ProtocolRange, ReleaseFile};
+use crate::ReleaseFile;
 use std::collections::BTreeMap;
 
 struct Fixture {
@@ -44,15 +44,12 @@ impl Fixture {
                 "astra-manager",
                 "astra-host",
             ],
-            ReleaseRole::Controller => &["astra-manager"],
-            ReleaseRole::Web => &["astra-web"],
         };
         let mut manifest = ReleaseManifest {
             schema_version: 1,
             role,
             release_id: "fixture-1".into(),
             target: crate::TARGET.into(),
-            host_protocol: ProtocolRange { min: 1, max: 1 },
             components: BTreeMap::new(),
             files: Vec::new(),
             profile: None,
@@ -106,12 +103,7 @@ impl Fixture {
 
 #[test]
 fn complete_roles_install_without_expanding_the_client_update_policy() {
-    for role in [
-        ReleaseRole::Client,
-        ReleaseRole::Server,
-        ReleaseRole::Controller,
-        ReleaseRole::Web,
-    ] {
+    for role in [ReleaseRole::Client, ReleaseRole::Server] {
         let fixture = Fixture::new(role);
         let verified =
             verify_installation_directory(&fixture.source, &ImportOptions::default()).unwrap();
@@ -157,23 +149,23 @@ fn install_ignores_private_neighbours_and_is_idempotent() {
 
 #[test]
 fn repair_publishes_a_new_directory_without_overwriting_the_old_program() {
-    let fixture = Fixture::new(ReleaseRole::Web);
+    let fixture = Fixture::new(ReleaseRole::Server);
     let old = fixture.install().unwrap().directory.unwrap();
-    let binary = old.join(astra_platform::platform::executable("astra-web"));
+    let binary = old.join(astra_platform::platform::executable("astra-server-tui"));
     fs::write(&binary, "damaged").unwrap();
     let new = fixture.install().unwrap().directory.unwrap();
     assert_ne!(old, new);
     assert_eq!(fs::read_to_string(binary).unwrap(), "damaged");
     assert!(platform::entry_matches(
         &fixture.paths,
-        &new.join(astra_platform::platform::executable("astra-web"))
+        &new.join(astra_platform::platform::executable("astra-server-tui"))
     )
     .unwrap());
 }
 
 #[test]
 fn unrelated_entry_and_changed_preview_never_publish_an_installation() {
-    let fixture = Fixture::new(ReleaseRole::Web);
+    let fixture = Fixture::new(ReleaseRole::Server);
     let source = source(&fixture.source).unwrap();
     assert!(install_at(source, "stale", "stale", fixture.paths.clone(), |_| {}).is_err());
     assert!(!fixture.paths.root.exists());
@@ -189,7 +181,7 @@ fn unrelated_entry_and_changed_preview_never_publish_an_installation() {
 
 #[test]
 fn copy_verification_failure_preserves_the_previous_installation() {
-    let fixture = Fixture::new(ReleaseRole::Web);
+    let fixture = Fixture::new(ReleaseRole::Server);
     let first = fixture.install().unwrap();
     let record = fs::read(fixture.paths.root.join("current.json")).unwrap();
     let entry = fs::read(&fixture.paths.entry).unwrap();
@@ -205,7 +197,7 @@ fn copy_verification_failure_preserves_the_previous_installation() {
             fs::write(
                 fixture
                     .source
-                    .join(astra_platform::platform::executable("astra-web")),
+                    .join(astra_platform::platform::executable("astra-server-tui")),
                 "changed while copying",
             )
             .unwrap();
@@ -236,10 +228,10 @@ fn incomplete_role_and_linked_payloads_are_rejected() {
     )
     .unwrap();
     assert!(fixture.install().is_err());
-    let fixture = Fixture::new(ReleaseRole::Web);
+    let fixture = Fixture::new(ReleaseRole::Server);
     let binary = fixture
         .source
-        .join(astra_platform::platform::executable("astra-web"));
+        .join(astra_platform::platform::executable("astra-server-tui"));
     fs::hard_link(&binary, fixture.temporary.path().join("alias")).unwrap();
     assert!(fixture.install().is_err());
     assert!(!fixture.paths.root.exists());
@@ -248,7 +240,7 @@ fn incomplete_role_and_linked_payloads_are_rejected() {
 #[cfg(unix)]
 #[test]
 fn destination_symlinks_cannot_redirect_the_installation() {
-    let fixture = Fixture::new(ReleaseRole::Web);
+    let fixture = Fixture::new(ReleaseRole::Server);
     let outside = fixture.temporary.path().join("outside");
     fs::create_dir(&outside).unwrap();
     std::os::unix::fs::symlink(&outside, fixture.temporary.path().join("installed")).unwrap();
@@ -260,7 +252,7 @@ fn destination_symlinks_cannot_redirect_the_installation() {
 #[test]
 fn missing_execute_permissions_are_repaired_instead_of_treated_as_installed() {
     use std::os::unix::fs::PermissionsExt;
-    let fixture = Fixture::new(ReleaseRole::Web);
+    let fixture = Fixture::new(ReleaseRole::Server);
     let first = fixture.install().unwrap().directory.unwrap();
     fs::set_permissions(&fixture.paths.entry, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(
@@ -271,7 +263,7 @@ fn missing_execute_permissions_are_repaired_instead_of_treated_as_installed() {
     assert_eq!(fixture.install().unwrap().directory.as_ref(), Some(&first));
     assert!(platform::executable_ready(&fixture.paths.entry, InstallScope::User).unwrap());
     fs::set_permissions(
-        first.join(astra_platform::platform::executable("astra-web")),
+        first.join(astra_platform::platform::executable("astra-server-tui")),
         fs::Permissions::from_mode(0o600),
     )
     .unwrap();
@@ -283,7 +275,7 @@ fn missing_execute_permissions_are_repaired_instead_of_treated_as_installed() {
     let second = fixture.install().unwrap().directory.unwrap();
     assert_ne!(first, second);
     assert!(platform::executable_ready(
-        &second.join(astra_platform::platform::executable("astra-web")),
+        &second.join(astra_platform::platform::executable("astra-server-tui")),
         InstallScope::User
     )
     .unwrap());

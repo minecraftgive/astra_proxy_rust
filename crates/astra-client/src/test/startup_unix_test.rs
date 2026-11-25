@@ -32,9 +32,7 @@ fn command() -> Command {
             "--bin-dir".into(),
             "/opt/core\\bin".into(),
             "--endpoint".into(),
-            "/home/test/controller.sock".into(),
-            "--agent".into(),
-            "node;$HOME%h".into(),
+            "/home/test/node;$HOME%h/management.sock".into(),
         ],
     }
 }
@@ -62,8 +60,8 @@ fn startup_identity_is_stable_across_releases_but_separates_users_and_targets() 
     updated = original.clone();
     updated.home = temp.0.join("second-state");
     assert_ne!(identity(&updated, &None), id);
-    let first = Some((temp.0.join("controller.sock"), Some("first".into())));
-    let second = Some((temp.0.join("controller.sock"), Some("second".into())));
+    let first = Some(temp.0.join("one.sock"));
+    let second = Some(temp.0.join("two.sock"));
     assert_ne!(identity(&original, &first), id);
     assert_ne!(identity(&original, &first), identity(&original, &second));
 }
@@ -276,7 +274,7 @@ fn mac_startup_runs_the_frontend_directly_and_escapes_xml_in_both_modes() {
     let interactive = mac_plist(&paths, &command(), false).unwrap();
     assert!(interactive.contains("<string>/opt/Astra $build%/astra-tui</string>"));
     assert!(interactive.contains("<string>/home/test/状态 &amp; &apos;state&apos;</string>"));
-    assert!(interactive.contains("<string>node;$HOME%h</string>"));
+    assert!(interactive.contains("<string>/home/test/node;$HOME%h/management.sock</string>"));
     assert!(!interactive.contains("<string>/usr/bin/open</string>"));
     assert!(!interactive.contains("<string>Terminal</string>"));
     assert!(!interactive.contains("--silent"));
@@ -294,7 +292,7 @@ fn systemd_unit_disables_environment_expansion_and_preserves_specifier_literals(
     assert!(unit.contains(
         "ExecStart=\":/bin/sh\" \"-c\" \"exec \\\"$@\\\"\" \"astra-startup\" \"/opt/Astra $build%%/astra-tui\""
     ));
-    assert!(unit.contains("\"node;$HOME%%h\""));
+    assert!(unit.contains("\"/home/test/node;$HOME%%h/management.sock\""));
     assert!(unit.contains("\"/opt/core\\\\bin\""));
     assert!(unit.contains("<config>\\\""));
     assert!(unit.contains("\"--silent\""));
@@ -324,8 +322,8 @@ fn systemd_unit_disables_environment_expansion_and_preserves_specifier_literals(
 fn command_keeps_storage_and_remote_target_without_window_overrides() {
     let temp = Temporary::new();
     let context = context(&temp.0);
-    let endpoint = temp.0.join("controller.sock");
-    let target = Some((endpoint.clone(), Some("node with spaces".into())));
+    let endpoint = temp.0.join("management.sock");
+    let target = Some(endpoint.clone());
     let command = Command::from_context(&context, &target).unwrap();
     let arguments = command.argv(true);
     for (flag, value) in [
@@ -338,9 +336,6 @@ fn command_keeps_storage_and_remote_target_without_window_overrides() {
             .windows(2)
             .any(|pair| pair == [flag, value.to_str().unwrap()]));
     }
-    assert!(arguments
-        .windows(2)
-        .any(|pair| pair == ["--agent", "node with spaces"]));
     assert!(arguments.contains(&"--silent".into()));
     for absent in ["--lang", "--view", "--window-id", "--native-console"] {
         assert!(!arguments.iter().any(|arg| arg == absent));

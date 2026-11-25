@@ -1,5 +1,5 @@
 > [!WARNING]
-> **ABANDONED（已弃用）**：本分支（`refactor/slim-tui-gui`）已将实验性 `hosted.rs` 多代 Worker 热切换机制标记为 **Abandoned** 并移出默认构建（需 `--features abandoned-hosted` 才会编译）。维护升级请使用常规版本包暂存与重启恢复流程。
+> **ABANDONED（已弃用）**：本分支（`refactor/slim-tui-gui`）已移除实验性 `hosted.rs` 多代 Worker 热切换机制。维护升级请使用常规版本包暂存与重启恢复流程。
 
 # 客户端无缝更新：实验实现与验收边界
 
@@ -96,29 +96,9 @@ cargo test -p astra-manager --test maintenance -- --ignored --test-threads=1
 
 2026-11-09 在 macOS ARM64 本机通过了上述 6 项独立进程回归（含实际强制结束维护助手），以及 client / management / manager / TUI / GUI / update 的 657 项单元测试。相关 crate 的 Clippy、格式、生成协议一致性检查通过；Windows 平台层和共享管理协议交叉编译通过。完整 Windows 客户端交叉编译受本机缺少 Windows C SDK 限制；Windows / Linux / macOS x86_64 原生回归及上表真实权限验收尚未执行。仓库现有架构检查仍报告未改动的 `scripts/tests/test_gui_package.py -> package_gui` 导入规则问题。
 
-## 实验启用与首次迁移
+## 历史记录与边界说明
 
-环境变量 `ASTRA_HOSTED_EXPERIMENTAL` 必须在启动管理器和代理实例之前设置。当前检查的是变量是否存在，设置为 `0` 也会开启；关闭时应删除变量。它不会开启 TUN、系统代理或 LAN，但仍需使用独立测试配置，避免继承日常配置已经保存的运行开关。
-
-下面示例使用独立状态及配置目录，适合先测试普通 SOCKS/HTTP 流量：
-
-```powershell
-$env:ASTRA_HOSTED_EXPERIMENTAL = '1'
-.\astra-tui.exe --state-dir .\Local\update-test-state --config-dir .\Local\update-test-config
-
-# 在界面中配置、启动测试实例后，在另一终端对同一个管理器提交本地包。
-.\astra-tui.exe --state-dir .\Local\update-test-state --config-dir .\Local\update-test-config update C:\Downloads\astra-client-example.tar.gz
-.\astra-tui.exe --state-dir .\Local\update-test-state --config-dir .\Local\update-test-config update-status
-.\astra-tui.exe --state-dir .\Local\update-test-state --config-dir .\Local\update-test-config rollback
-```
-
-Unix 的启动方式相应为 `ASTRA_HOSTED_EXPERIMENTAL=1 ./astra-tui --state-dir ... --config-dir ...`。已经运行的管理器不会因为新终端设置变量而改变模式；仅重开界面也不会替换它。旧架构首次迁入需要一次主动停止、重启，已有连接会在这次维护中结束。
-
-在线期间，`astra-host` 本体、每个实例的常驻网络宿主以及其 TUN 栈继续使用启动时的版本。它们在下一次主动维护重启时更新；关闭界面 `q` 不构成维护重启。`--shutdown` 会停止管理器及其管理的实例，随后重新启动才使用选定的新宿主。不兼容当前宿主 ABI 的包仅暂存，不能绕过兼容检查在线激活。
-
-Windows 已加入使用 filtered UAC token 启动普通权限 worker 的代码：只继承指定标准句柄，配置经私有 stdin 传入，在执行包代码前检查子进程令牌。Unix worker 会下降到调用用户，Linux 同时清除 ambient、permitted 和 inheritable capabilities。权限降低失败会拒绝候选，不退回高权限执行。提权启动路径显式传递实验开关，worker 端点检查私有目录和对端身份；这些检查的实现与普通用户测试不等于完整提权生命周期已验收。
-
-在线激活要求管理器本身以普通用户运行；直接以管理员或 root 启动管理器会拒绝在线激活。需要管理网络设置时，由独立的网络宿主提权。
+实验性多代 Worker 热切换与在线激活入口已在本重构分支移除；以下历史验证与维护流程说明仅作背景参考。维护升级请使用常规版本包暂存与维护重启流程。
 
 ## 已验证与仍待验收
 

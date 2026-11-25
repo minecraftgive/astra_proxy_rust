@@ -26,12 +26,7 @@ fn fixture() -> Ui {
                 ..destination
             },
         }],
-        unavailable_roles: [
-            ("server".into(), "No server bundle".into()),
-            ("controller".into(), "No controller bundle".into()),
-            ("web".into(), "No web bundle".into()),
-        ]
-        .into(),
+        unavailable_roles: [("server".into(), "No server bundle".into())].into(),
         warnings: vec![],
     });
     ui
@@ -108,8 +103,6 @@ fn installation_panel_renders_all_roles_target_and_result_on_small_terminals() {
             "selected-user",
             "client",
             "server",
-            "controller",
-            "web",
             "/remote/current-client",
             "Current user",
             "Installation completed",

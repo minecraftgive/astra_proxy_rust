@@ -28,8 +28,6 @@ impl Drop for Listener {
 }
 pub struct State {
     consistency: Arc<std::sync::OnceLock<String>>,
-    #[cfg(feature = "abandoned-hosted")]
-    hosted: Option<Arc<crate::hosted::Host>>,
     generation: u64,
     path: PathBuf,
     text: String,
@@ -60,12 +58,6 @@ impl State {
         }
         if let Some(dns) = &mut self.dns {
             if let Some(error) = dns.failure().await {
-                return Some(error);
-            }
-        }
-        #[cfg(feature = "abandoned-hosted")]
-        if let Some(host) = &self.hosted {
-            if let Some(error) = host.task_failure().await {
                 return Some(error);
             }
         }
@@ -131,14 +123,6 @@ impl State {
             anyhow::bail!("{error}");
         }
         let override_checkpoint = overrides.clone();
-        #[cfg(feature = "abandoned-hosted")]
-        if let Some(host) = &self.hosted {
-            host.ensure_consistent()?;
-            anyhow::ensure!(
-                !host.busy().await,
-                "an update is prepared; retry configuration changes after activation"
-            );
-        }
         astra_ipc::progress::report("Prepare runtime", path.display().to_string());
         let old = self.current.load_full();
         let old_bindings = &old.config.process_bindings;
@@ -204,17 +188,6 @@ impl State {
             crate::egress::prepare_interface(tun)?;
         }
         crate::mode_config::validate(&candidate.config)?;
-        #[cfg(feature = "abandoned-hosted")]
-        let worker_generation = if let Some(host) = &self.hosted {
-            candidate.hosted = Some(host.clone());
-            candidate.route_leases = old.route_leases.clone();
-            if let Some(dns) = &mut candidate.dns {
-                dns.set_mapping_store(host.mappings.clone())?;
-            }
-            Some(host.prepare_runtime(&candidate).await?)
-        } else {
-            None
-        };
         let mut keys = vec![];
         if let Some(addr) = &candidate.config.socks5_listen {
             keys.push(Key(Inbound::Socks5, addr.clone()));
@@ -283,18 +256,7 @@ impl State {
                 && (self.listeners.is_empty() || system_listener_changed));
         let text = candidate.source_text.clone();
         candidate.route_leases = takeover.route_leases(&old);
-        // This is the last await before publishing live state. In particular,
-        // system settings, limits, session cancellation and group workers must
-        // remain unchanged while admission is held by another host operation.
-        #[cfg(feature = "abandoned-hosted")]
-        let worker_commit = match worker_generation {
-            Some(generation) => Some(
-                generation
-                    .lock_commit(candidate.route_leases.clone())
-                    .await?,
-            ),
-            None => None,
-        };
+        // This is the last await before publishing live state.
         let mut override_checkpoint = override_checkpoint
             .as_ref()
             .map(|next| self.begin_override_checkpoint(&path, next))
@@ -345,13 +307,6 @@ impl State {
             old.egress_signal.send_replace(true);
         }
         let candidate = Arc::new(candidate);
-        #[cfg(feature = "abandoned-hosted")]
-        if let Some(generation) = worker_commit {
-            generation.commit(|| self.current.store(candidate));
-        } else {
-            self.current.store(candidate);
-        }
-        #[cfg(not(feature = "abandoned-hosted"))]
         self.current.store(candidate);
         if replace_dns {
             self.dns = dns_prepared.map(|prepared| prepared.start(self.current.clone()));
@@ -476,11 +431,6 @@ async fn run_inner(
     let mut wfp_sessions = tokio::task::JoinSet::new();
     let wfp_ingress = {
         let bindings = current.load().config.process_bindings.clone();
-        #[cfg(feature = "abandoned-hosted")]
-        anyhow::ensure!(
-            bindings.is_empty() || std::env::var_os("ASTRA_HOSTED_EXPERIMENTAL").is_none(),
-            "process_bindings require an in-process forwarding core"
-        );
         crate::platform::ProcessCapture::open(&bindings)
             .await?
             .serve(current.clone(), &mut wfp_sessions)
@@ -493,16 +443,8 @@ async fn run_inner(
     let _resolver = crate::dns::HostResolverGuard::install(move || {
         hook_current.upgrade().map(|current| current.load_full())
     });
-    #[cfg(feature = "abandoned-hosted")]
-    let hosted = if std::env::var_os("ASTRA_HOSTED_EXPERIMENTAL").is_some() {
-        Some(crate::hosted::Host::start(path.clone(), &current).await?)
-    } else {
-        None
-    };
     let mut state = State {
         consistency: Default::default(),
-        #[cfg(feature = "abandoned-hosted")]
-        hosted,
         generation: 0,
         system_journal,
         text: String::new(),
@@ -795,11 +737,7 @@ async fn run_inner(
                     .collect()
             }
         });
-    #[cfg(feature = "abandoned-hosted")]
-    let show_telemetry = state.lock().await.hosted.is_none();
-    #[cfg(not(feature = "abandoned-hosted"))]
-    let show_telemetry = true;
-    let control = if show_telemetry {
+    let control = {
         let state = state.clone();
         let started = std::time::Instant::now();
         let sequence = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -838,8 +776,6 @@ async fn run_inner(
                 serde_json::to_string(&view).map_err(|error| error.to_string())
             }
         })
-    } else {
-        control
     };
     let service = control.run_with_runtime(
         |path| {

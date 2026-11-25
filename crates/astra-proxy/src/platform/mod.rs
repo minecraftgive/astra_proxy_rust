@@ -21,7 +21,6 @@ mod unix_network;
 pub(crate) mod windows_capture;
 #[cfg(windows)]
 pub mod windows_network;
-pub(crate) mod worker;
 
 pub(crate) const PROCESS_BINDINGS_SUPPORTED: bool = cfg!(windows);
 
@@ -138,11 +137,6 @@ pub fn entry() -> anyhow::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(result) = unix_elevated::entry() {
         return result;
-    }
-    // SAFETY: this entrypoint is called before constructing any runtime threads.
-    #[cfg(unix)]
-    unsafe {
-        worker::initialize_owner()?;
     }
     let result = {
         let runtime = tokio::runtime::Builder::new_multi_thread()

@@ -1,14 +1,11 @@
 //! Versioned diagnostic reports, deliberately independent of the strict v2 Task schema.
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "bindings")]
-use ts_rs::TS;
 
 pub const NETWORK_DIAGNOSTICS_CAPABILITY: &str = "network_diagnostics_jobs_v1";
 pub const NETWORK_BATCH_CAPABILITY: &str = "network_diagnostics_batch_v1";
 
 /// One accepted, cancellable batch. Its 180-second deadline includes admission
 /// and NAT scheduling. No comparison traffic is implicit.
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkBatchRequest {
@@ -16,7 +13,6 @@ pub struct NetworkBatchRequest {
     #[serde(default)]
     pub comparison: bool,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkBatchProject {
@@ -32,7 +28,6 @@ pub const NETWORK_RETENTION_BYTES: usize = 64 * 1024 * 1024;
 pub const NETWORK_RETENTION_COUNT: usize = 32;
 pub const NETWORK_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkState {
@@ -50,7 +45,6 @@ impl NetworkState {
     }
 }
 
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkResult {
     pub id: String,
@@ -59,7 +53,6 @@ pub struct NetworkResult {
     pub data: serde_json::Value,
 }
 
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkReport {
     pub operation_id: String,

@@ -5,8 +5,6 @@ pub use astra_model::{logging::LogLevel, CoreKind, SubscriptionNodes};
 pub use astra_platform::program_info::ProgramInfo;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-#[cfg(feature = "bindings")]
-use ts_rs::TS;
 
 mod installation;
 pub use installation::*;
@@ -18,12 +16,10 @@ pub use core_network::*;
 pub const VERSION: u16 = 2;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     pub version: u16,
     pub id: String,
-    pub agent_id: Option<String>,
     pub body: RequestBody,
 }
 impl Request {
@@ -31,12 +27,10 @@ impl Request {
         Self {
             version: VERSION,
             id: id.into(),
-            agent_id: None,
             body,
         }
     }
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum RequestBody {
@@ -49,7 +43,6 @@ pub enum RequestBody {
     Drafts(DraftCommand),
     Artifacts(ArtifactCommand),
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Query {
@@ -58,7 +51,6 @@ pub enum Query {
     },
     FakeIpLookup {
         instance: String,
-        #[cfg_attr(feature = "bindings", ts(type = "string[]"))]
         addresses: Vec<std::net::IpAddr>,
     },
     MaintenanceStatus,
@@ -117,7 +109,6 @@ pub enum Query {
         cursor: Option<LogCursor>,
         /// A session id from `LogSessions`; absent follows the current session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "bindings", ts(optional))]
         session: Option<String>,
     },
     /// Per-process log sessions of an instance, newest first.
@@ -146,7 +137,6 @@ pub enum Query {
         limit: Option<u16>,
     },
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum InstanceKind {
@@ -172,7 +162,6 @@ impl From<InstanceKind> for CoreKind {
         }
     }
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Command {
@@ -240,10 +229,6 @@ pub enum Command {
     },
     SetLogLevel {
         instance: String,
-        #[cfg_attr(
-            feature = "bindings",
-            ts(type = r#""error" | "warn" | "info" | "debug" | "trace" | "route""#)
-        )]
         level: LogLevel,
     },
     BindStart {
@@ -272,25 +257,17 @@ pub enum Command {
         request: NetworkBatchRequest,
     },
     Update {
-        #[cfg_attr(feature = "bindings", ts(type = "unknown"))]
         request: crate::updates::UpdateRequest,
-    },
-    RecoverUpdate {
-        operation_id: String,
     },
     UpdateArtifact {
         artifact_id: String,
     },
     Shutdown,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RuntimeCommand {
     Snapshot,
-    SetMode(
-        #[cfg_attr(feature = "bindings", ts(type = r#""rule" | "global" | "direct""#))]
-        astra_model::runtime::Mode,
-    ),
+    SetMode(astra_model::runtime::Mode),
     Select {
         group: String,
         member: String,
@@ -307,7 +284,6 @@ pub enum RuntimeCommand {
         members: Option<Vec<String>>,
     },
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetToolRequest {
     pub egress: astra_model::nettool::Egress,
@@ -340,7 +316,6 @@ impl From<astra_model::nettool::Request> for NetToolRequest {
     }
 }
 /// Versioned diagnostic envelope; legacy NetToolRequest stays wire-compatible.
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkDiagnosticsRequest {
     #[serde(flatten)]
@@ -400,26 +375,15 @@ impl RuntimeCommand {
         })
     }
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteQuery {
     pub host: String,
     pub port: u16,
-    #[cfg_attr(feature = "bindings", ts(type = r#""Tcp" | "Udp""#))]
     pub network: astra_model::Network,
-    #[cfg_attr(
-        feature = "bindings",
-        ts(type = r#""Socks5" | "HttpConnect" | "Tun" | "Tproxy" | "Redirect" | "Mixed""#)
-    )]
     pub inbound: astra_model::Inbound,
     pub destination_ip: Option<std::net::IpAddr>,
-    #[cfg_attr(
-        feature = "bindings",
-        ts(type = "{ pid: number; name: string; path: string } | null")
-    )]
     pub process: Option<astra_model::ProcessInfo>,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum DraftCommand {
@@ -455,7 +419,6 @@ pub enum DraftCommand {
         expected_revision: String,
     },
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response {
     pub version: u16,
@@ -482,7 +445,6 @@ impl Response {
         }
     }
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
@@ -490,32 +452,24 @@ pub enum ErrorCode {
     InvalidRequest,
     NotFound,
     Conflict,
-    Offline,
     OutcomeUnknown,
     Unsupported,
     RequiresLocalAction,
-    Unauthorized,
     Internal,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiError {
     pub code: ErrorCode,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "bindings", ts(optional))]
     pub details: Option<SaveOutcome>,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ResponseBody {
     NetworkCore(NetworkCoreReply),
     FakeIpLookup(FakeIpLookupReply),
-    MaintenanceStatus(
-        #[cfg_attr(feature = "bindings", ts(type = "unknown"))]
-        Option<Box<crate::maintenance::Record>>,
-    ),
+    MaintenanceStatus(Option<Box<crate::maintenance::Record>>),
     InstallationStatus(InstallationStatus),
     InstallationResult(InstallationResult),
     InstallationLaunch(InstallationLaunch),
@@ -531,10 +485,7 @@ pub enum ResponseBody {
     Schema(astra_model::document::Schema),
     Capabilities(Vec<String>),
     NodeTags(Vec<String>),
-    SubscriptionNodes(
-        #[cfg_attr(feature = "bindings", ts(type = "Record<string, unknown>"))]
-        std::collections::BTreeMap<String, SubscriptionNodes>,
-    ),
+    SubscriptionNodes(std::collections::BTreeMap<String, SubscriptionNodes>),
     DiagnosticTargets(serde_json::Value),
     Diagnostics(serde_json::Value),
     ExitProbe(serde_json::Value),
@@ -546,17 +497,8 @@ pub enum ResponseBody {
         programs: Vec<astra_model::ProcessInfo>,
         truncated: bool,
     },
-    LogLevel(
-        #[cfg_attr(
-            feature = "bindings",
-            ts(type = r#""error" | "warn" | "info" | "debug" | "trace" | "route""#)
-        )]
-        LogLevel,
-    ),
-    StoragePaths(
-        #[cfg_attr(feature = "bindings", ts(type = "{ config: string; state: string }"))]
-        StoragePaths,
-    ),
+    LogLevel(LogLevel),
+    StoragePaths(StoragePaths),
     Draft(Draft),
     Artifact(Artifact),
     ArtifactChunk(ArtifactChunk),
@@ -568,16 +510,11 @@ pub enum ResponseBody {
     },
     LogChunk(LogChunk),
     LogSessions(Vec<LogSession>),
-    UpdateStatus(
-        #[cfg_attr(feature = "bindings", ts(type = "unknown"))]
-        #[serde(with = "update_json")]
-        Box<crate::updates::UpdateStatus>,
-    ),
+    UpdateStatus(#[serde(with = "update_json")] Box<crate::updates::UpdateStatus>),
     Done {
         message: String,
     },
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ArtifactCommand {
@@ -605,7 +542,6 @@ pub enum ArtifactCommand {
         id: String,
     },
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Artifact {
     pub id: String,
@@ -615,7 +551,6 @@ pub struct Artifact {
     pub sha256: String,
     pub complete: bool,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtifactChunk {
     pub id: String,
@@ -624,7 +559,6 @@ pub struct ArtifactChunk {
     pub base64: String,
     pub eof: bool,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Agent {
     pub id: String,
@@ -633,7 +567,6 @@ pub struct Agent {
     pub online: bool,
     pub last_seen_ms: String,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hello {
     pub version: u16,
@@ -642,7 +575,6 @@ pub struct Hello {
     pub build_id: String,
     pub capabilities: Vec<String>,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum LocalCommand {
@@ -695,14 +627,12 @@ pub enum LocalCommand {
         expected_pid: Option<u32>,
     },
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", content = "message", rename_all = "snake_case")]
 pub enum Cancellation {
     AlreadyFinished(String),
     UnsafeToCancel(String),
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
@@ -716,7 +646,6 @@ pub struct Instance {
     #[serde(default)]
     pub changed: bool,
     #[serde(default)]
-    #[cfg_attr(feature = "bindings", ts(type = "unknown"))]
     pub details: Option<InstanceDetails>,
 }
 /// Optional JSON data in List replies keeps the existing bincode row layout
@@ -749,14 +678,12 @@ pub struct StoragePaths {
     pub config: PathBuf,
     pub state: PathBuf,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogCursor {
     pub device: String,
     pub inode: String,
     pub offset: String,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum LogChunk {
@@ -773,7 +700,6 @@ pub enum LogChunk {
     Error(String),
 }
 /// One per-process log file. `current` marks the session viewers show by default.
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogSession {
     pub id: String,
@@ -781,14 +707,12 @@ pub struct LogSession {
     pub size: String,
     pub current: bool,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "snapshot", rename_all = "snake_case")]
 pub enum RuntimeSnapshot {
     Client(serde_json::Value),
     Server(ServerSnapshot),
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerSnapshot {
     pub pid: u32,
@@ -802,7 +726,6 @@ pub struct ServerSnapshot {
 }
 /// Process metrics cover only the managed PID, not child workers or the host OS.
 /// Network counters cover instance relay traffic, not physical network adapters.
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MonitorSnapshot {
     #[serde(default)]
@@ -821,7 +744,6 @@ pub struct MonitorSnapshot {
     pub total_connections: Option<String>,
     pub error: Option<String>,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Document {
     pub instance: String,
@@ -830,7 +752,6 @@ pub struct Document {
     pub revision: String,
     pub kind: InstanceKind,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Draft {
@@ -843,10 +764,8 @@ pub struct Draft {
     pub source_revision: String,
     pub kind: InstanceKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "bindings", ts(optional))]
     pub last_save: Option<SaveOutcome>,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SaveState {
@@ -857,7 +776,6 @@ pub enum SaveState {
     RecoveryFailed,
     OutcomeUnknown,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SaveOutcome {
     pub state: SaveState,
@@ -867,7 +785,6 @@ pub struct SaveOutcome {
     pub operation_id: String,
     pub message: String,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {
@@ -877,7 +794,6 @@ pub enum TaskState {
     OutcomeUnknown,
     NeedsRecovery,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Task {
@@ -887,7 +803,6 @@ pub struct Task {
     pub started_ms: String,
     pub finished_ms: Option<String>,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
     pub sequence: String,
@@ -895,11 +810,9 @@ pub struct Event {
     pub kind: String,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "bindings", ts(optional))]
     pub payload: Option<EventPayload>,
     pub timestamp_ms: String,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum EventPayload {
@@ -907,7 +820,6 @@ pub enum EventPayload {
     NetTool(serde_json::Value),
     Installation(InstallationProgress),
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventBatch {
     pub events: Vec<Event>,

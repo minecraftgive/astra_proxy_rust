@@ -7,7 +7,7 @@ use tokio::{
 
 fn app(settings: &str) -> Arc<crate::App> {
     Arc::new(crate::App::from_text(
-        &std::env::temp_dir().join("astra-hosted-inbound.toml"),
+        &std::env::temp_dir().join("astra-inbound-test.toml"),
         format!("standalone=true\nstandalone_outbound='direct'\nmixed_listen='127.0.0.1:7890'\n{settings}\n[proxy_groups.direct]\nmembers=['DIRECT']\n"),
     ).unwrap())
 }
@@ -56,7 +56,7 @@ async fn trailer_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test]
-async fn hosted_connect_replays_fragmented_auth_and_tail_and_preserves_half_close() {
+async fn connect_replays_fragmented_auth_and_tail_and_preserves_half_close() {
     let (target, remote) = trailer_server().await;
     let (mut client, worker) = serve(
         app("authentication=['alice:correct']"),
@@ -79,7 +79,7 @@ async fn hosted_connect_replays_fragmented_auth_and_tail_and_preserves_half_clos
 }
 
 #[tokio::test]
-async fn hosted_mixed_socks_keeps_upload_eof_separate_from_download() {
+async fn mixed_socks_keeps_upload_eof_separate_from_download() {
     let (target, remote) = trailer_server().await;
     let (mut client, worker) = serve(app(""), Inbound::Mixed, "127.0.0.1:45000".parse().unwrap());
     client.write_all(&[5, 1, 0]).await.unwrap();
@@ -105,7 +105,7 @@ async fn hosted_mixed_socks_keeps_upload_eof_separate_from_download() {
 }
 
 #[tokio::test]
-async fn hosted_http_forward_uses_stream_and_strips_proxy_credentials() {
+async fn http_forward_uses_stream_and_strips_proxy_credentials() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = listener.local_addr().unwrap();
     let remote = tokio::spawn(async move {
@@ -140,7 +140,7 @@ async fn hosted_http_forward_uses_stream_and_strips_proxy_credentials() {
 }
 
 #[tokio::test]
-async fn hosted_stream_uses_original_source_for_acl_auth_and_loopback_protection() {
+async fn stream_uses_original_source_for_acl_auth_and_loopback_protection() {
     let source = "192.0.2.20:45000".parse().unwrap();
     let (client, worker) = serve(app(""), Inbound::Mixed, source);
     assert!(worker
@@ -170,7 +170,7 @@ async fn hosted_stream_uses_original_source_for_acl_auth_and_loopback_protection
 }
 
 #[tokio::test]
-async fn hosted_socks_udp_keeps_original_binding_source_and_control_lifetime() {
+async fn socks_udp_keeps_original_binding_source_and_control_lifetime() {
     let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let target = echo.local_addr().unwrap();
     let remote = tokio::spawn(async move {
@@ -216,6 +216,6 @@ async fn hosted_socks_udp_keeps_original_binding_source_and_control_lifetime() {
         .unwrap()
         .unwrap();
     remote.await.unwrap();
-    // Closing the hosted TCP stream releases the association's UDP socket too.
+    // Closing the control TCP stream releases the association's UDP socket too.
     UdpSocket::bind(relay).await.unwrap();
 }

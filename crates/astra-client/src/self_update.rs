@@ -1,5 +1,5 @@
 //! Switch only the frontend after a completed local release transaction.
-use crate::{protocol::updates, windows};
+use crate::windows;
 use anyhow::{Context as _, Result};
 use std::{path::Path, process::Command};
 #[cfg(any(windows, test))]
@@ -90,27 +90,6 @@ fn wait_for_ready(child: &mut Child, path: &Path, timeout: Duration) -> Result<(
         let _ = std::fs::remove_file(path);
     }
     outcome
-}
-
-/// Importing or partially applying a release must never restart the interface.
-pub fn completed_release(status: &updates::UpdateStatus) -> Option<&str> {
-    let operation = status.operation.as_ref()?;
-    if operation.phase != updates::UpdatePhase::Complete
-        || !operation.runtime_committed
-        || !operation.next_launch_saved
-        || operation.error.is_some()
-        || matches!(
-            operation.request.intent,
-            updates::UpdateIntent::Stage { .. }
-        )
-        || status.capabilities.operation_running
-        || status.capabilities.recovery_operation_id.is_some()
-    {
-        return None;
-    }
-    let release_id = operation.release_id.as_deref()?;
-    let selected = status.next_launch.as_ref()?;
-    (selected.release_id == release_id).then_some(release_id)
 }
 
 /// Resolve from the local store, never from a path supplied by a status reply.

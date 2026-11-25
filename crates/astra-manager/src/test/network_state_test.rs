@@ -31,13 +31,4 @@ async fn network_state_is_sampled_at_target_agent_without_mutation_lock_or_nativ
     assert_eq!(snapshot.agent_id, agent.identity.id);
     assert_eq!(snapshot.schema_version, 1);
     assert!(!snapshot.interfaces.is_empty(), "{:?}", snapshot.issues);
-    let mut request = Request::new("wrong-agent", RequestBody::Query(Query::NetworkState));
-    request.agent_id = Some("another-agent".into());
-    assert!(matches!(
-        agent.handle(request).await.result,
-        Err(ApiError {
-            code: ErrorCode::NotFound,
-            ..
-        })
-    ));
 }

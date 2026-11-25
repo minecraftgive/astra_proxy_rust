@@ -1,12 +1,10 @@
 use serde::{Deserialize, Serialize};
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PathPart {
     Key(String),
     Index(usize),
 }
 pub type DocumentPath = Vec<PathPart>;
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Platform {
@@ -37,24 +35,15 @@ impl Platform {
         }
     }
 }
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FieldType {
     Text,
-    Number {
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        min: i64,
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        max: i64,
-    },
-    Choice {
-        values: Vec<String>,
-    },
+    Number { min: i64, max: i64 },
+    Choice { values: Vec<String> },
     Boolean,
     StringList,
 }
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Field {
@@ -67,7 +56,6 @@ pub struct Field {
     pub secret: bool,
     pub help: String,
 }
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SchemaRow {
@@ -75,7 +63,6 @@ pub enum SchemaRow {
     Group { key: String, label: String },
     Entry { index: usize },
 }
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schema {
@@ -84,7 +71,6 @@ pub struct Schema {
     pub collection: bool,
     pub rows: Vec<SchemaRow>,
 }
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditCommand {

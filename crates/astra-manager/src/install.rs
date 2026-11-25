@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const ROLES: [&str; 4] = ["client", "server", "controller", "web"];
+const ROLES: [&str; 2] = ["client", "server"];
 
 struct Source {
     path: PathBuf,
@@ -32,11 +32,6 @@ fn candidates(config: &ManagerConfig) -> Vec<PathBuf> {
     let mut paths = vec![config.bin_dir.clone()];
     if let Ok(executable) = std::env::current_exe() {
         if let Some(parent) = executable.parent() {
-            paths.push(parent.to_owned());
-        }
-    }
-    if let Some(binary) = &config.web.binary {
-        if let Some(parent) = binary.parent() {
             paths.push(parent.to_owned());
         }
     }
@@ -221,8 +216,6 @@ pub(crate) fn execute(
     let executable = match role.as_str() {
         "client" => "astra-tui",
         "server" => "astra-server-tui",
-        "controller" => "astra-manager",
-        "web" => "astra-web",
         _ => unreachable!("validated package role"),
     };
     Ok(InstallationResult {
@@ -319,24 +312,12 @@ fn launch_command(config: &ManagerConfig, entry: &Path, role: &str) -> String {
     {
         command.insert_str(0, "& ");
     }
-    match role {
-        "client" | "server" => command.push_str(&format!(
+    if matches!(role, "client" | "server") {
+        command.push_str(&format!(
             " --state-dir {} --config-dir {}",
             quote(&config.state_dir.to_string_lossy()),
             quote(&config.config_dir.to_string_lossy())
-        )),
-        "controller" => {
-            if let Some(file) = &config.config_file {
-                command.push_str(&format!(" --config {}", quote(&file.to_string_lossy())));
-            }
-        }
-        "web" => {
-            let file = config.state_dir.join("web-gateway.toml");
-            if file.is_file() {
-                command.push_str(&format!(" --config {}", quote(&file.to_string_lossy())));
-            }
-        }
-        _ => {}
+        ));
     }
     if let Some(runtime) = &config.runtime_dir {
         #[cfg(windows)]

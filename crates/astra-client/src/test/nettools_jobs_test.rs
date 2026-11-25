@@ -84,7 +84,6 @@ async fn accept_job(listener: &astra_platform::platform::LocalListener, lost: bo
             request.body,
             v::RequestBody::Query(v::Query::Hello)
         ));
-        assert_eq!(request.agent_id.as_deref(), Some("remote-agent"));
         reply(stream, request, hello()).await;
     }
     let (stream, request) = next(listener).await;
@@ -115,8 +114,7 @@ async fn accept_job(listener: &astra_platform::platform::LocalListener, lost: bo
 }
 fn connected_view(socket: PathBuf) -> View {
     let mut view = idle_view();
-    view.client =
-        crate::network_diagnostics::Client::for_target(socket, Some("remote-agent".into()));
+    view.client = crate::network_diagnostics::Client::for_target(socket);
     view.kind = Kind::Tcp;
     view.target = "127.0.0.1:8080".into();
     view.count = 1;
@@ -131,7 +129,6 @@ async fn single_and_batch_receipts_use_typed_codes_and_never_replay() {
             (Some(v::ErrorCode::InvalidRequest), true),
             (Some(v::ErrorCode::Conflict), true),
             (Some(v::ErrorCode::OutcomeUnknown), false),
-            (Some(v::ErrorCode::Offline), false),
             (Some(v::ErrorCode::Internal), false),
             (None, false),
         ] {

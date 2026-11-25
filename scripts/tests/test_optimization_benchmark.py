@@ -15,23 +15,11 @@ spec.loader.exec_module(benchmark)
 
 def child_report(family, hashes=None, throughput=100):
     quantiles = {'p50': 1, 'p95': 2, 'p99': 3}
-    if family == 'hosted':
-        rows = [
-            {'mode': mode, 'route': route, 'setup_ms': dict(quantiles),
-             'idle_memory': {'rss_bytes_per_connection': 2048, 'collection_errors': []},
-             'throughput': {'echo_payload_mib_per_second': throughput,
-                            'resources': {'collector': 'psutil proxy tree plus rule process',
-                                          'cpu_seconds_during_throughput': .2,
-                                          'cpu_percent_one_core_100': 10,
-                                          'sampled_peak_aggregate_rss_bytes': 1048576,
-                                          'peak_process_count': 2, 'collection_errors': []}}}
-            for mode in ('ordinary', 'hosted') for route in ('direct', 'group')]
-    else:
-        rows = [
-            {'rules': count, 'cache': cache, 'concurrency': concurrency,
-             'setup_ms': dict(quantiles), 'echo_ms': dict(quantiles),
-             'completed_per_second_median': throughput}
-            for count in (1000, 10000) for cache in ('disabled', 'warm') for concurrency in (1, 32)]
+    rows = [
+        {'rules': count, 'cache': cache, 'concurrency': concurrency,
+         'setup_ms': dict(quantiles), 'echo_ms': dict(quantiles),
+         'completed_per_second_median': throughput}
+        for count in (1000, 10000) for cache in ('disabled', 'warm') for concurrency in (1, 32)]
     return {'results': rows, 'binary_sha256': hashes or {}}
 
 
@@ -67,15 +55,14 @@ class AggregateTests(unittest.TestCase):
         self.assertEqual({row['metric'] for row in result['regressions']}, {
             'throughput_mib_per_second', 'setup_p95_ms', 'setup_p99_ms', 'echo_p99_ms'})
 
-    def test_normalize_reads_hosted_resources_and_rejects_incomplete_scenarios(self):
-        report = child_report('hosted')
-        rows = benchmark.normalize('hosted', report)
-        self.assertEqual(len(rows), 4)
-        self.assertEqual(rows['hosted/ordinary/direct']['metrics']['cpu_seconds_during_throughput'], .2)
-        self.assertEqual(rows['hosted/hosted/group']['metrics']['rss_bytes_per_connection'], 2048)
+    def test_normalize_reads_rule_results_and_rejects_incomplete_scenarios(self):
+        report = child_report('rule')
+        rows = benchmark.normalize('rule', report)
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(rows['rule/1000/disabled/concurrency-1']['metrics']['throughput_connections_per_second'], 100)
         report['results'].pop()
-        with self.assertRaisesRegex(ValueError, 'Incomplete hosted scenario set'):
-            benchmark.normalize('hosted', report)
+        with self.assertRaisesRegex(ValueError, 'Incomplete rule scenario set'):
+            benchmark.normalize('rule', report)
 
 
 class DriverTests(unittest.TestCase):
@@ -93,24 +80,17 @@ class DriverTests(unittest.TestCase):
             observed = []
 
             def child(command, **kwargs):
-                family = 'hosted' if Path(command[1]).name == 'hosted_benchmark.py' else 'rule'
+                family = 'rule'
                 directory = Path(command[command.index('--bin-dir') + 1])
                 side = directory.name
                 observed.append((family, side))
                 self.assertEqual(command[command.index('--rounds') + 1], '1')
                 self.assertEqual(command[command.index('--connections') + 1], '1000')
-                if family == 'hosted':
-                    self.assertEqual(command[command.index('--idle-connections') + 1], '100')
-                    self.assertEqual(command[command.index('--streams') + 1], '4')
-                    self.assertEqual(command[command.index('--seconds') + 1], '3')
-                    self.assertEqual(command[command.index('--settle-seconds') + 1], '0.5')
-                else:
-                    self.assertEqual(command[command.index('--rules') + 1:command.index('--concurrency')],
-                                     ['1000', '10000'])
-                    self.assertEqual(command[command.index('--concurrency') + 1:command.index('--connections')],
-                                     ['1', '32'])
+                self.assertEqual(command[command.index('--rules') + 1:command.index('--concurrency')],
+                                 ['1000', '10000'])
+                self.assertEqual(command[command.index('--concurrency') + 1:command.index('--connections')],
+                                 ['1', '32'])
                 self.assertEqual(kwargs['env']['TMPDIR'], '/tmp')
-                self.assertNotIn('ASTRA_HOSTED', kwargs['env'])
                 output = Path(command[command.index('--output') + 1])
                 report = child_report(family, benchmark.binary_hashes(directory),
                                       throughput=90 if side == 'after' else 100)
@@ -120,18 +100,16 @@ class DriverTests(unittest.TestCase):
             with patch.object(benchmark.subprocess, 'run', side_effect=child), \
                  patch.object(benchmark.shutil, 'which', return_value='/usr/bin/python3'), \
                  patch.object(benchmark.platform, 'platform', return_value='test-platform'), \
-                 patch.object(benchmark.time, 'sleep'), patch('builtins.print'), \
-                 patch.dict(benchmark.os.environ, {'ASTRA_HOSTED': '1'}):
+                 patch.object(benchmark.time, 'sleep'), patch('builtins.print'):
                 benchmark.run(args)
             report = json.loads((args.output_dir / 'comparison.json').read_text(encoding='utf-8'))
-            self.assertEqual(observed[:8], [
-                ('hosted', 'before'), ('hosted', 'after'), ('rule', 'before'), ('rule', 'after'),
-                ('rule', 'after'), ('rule', 'before'), ('hosted', 'after'), ('hosted', 'before')])
-            self.assertEqual(len(observed), 40)
+            self.assertEqual(observed[:4], [
+                ('rule', 'before'), ('rule', 'after'), ('rule', 'after'), ('rule', 'before')])
+            self.assertEqual(len(observed), 20)
             self.assertEqual(report['completed_pairs'], 10)
             self.assertEqual(report['status'], 'complete')
             self.assertFalse(report['performance_gate_passed'])
-            self.assertEqual(len(report['aggregate']['scenarios']), 12)
+            self.assertEqual(len(report['aggregate']['scenarios']), 8)
             for scenario in report['aggregate']['scenarios'].values():
                 self.assertEqual(scenario['rounds'], {'before': 10, 'after': 10})
 

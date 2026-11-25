@@ -79,11 +79,6 @@ async fn session(mut stream: LocalStream, app: Arc<App>) -> Result<()> {
             && header.target.host.len() <= 253,
         "invalid process ingress target or version"
     );
-    #[cfg(feature = "abandoned-hosted")]
-    ensure!(
-        app.hosted.is_none(),
-        "process capture requires an in-process forwarding core"
-    );
     ensure!(
         header.source_pid > 0 && !astra_process_routing::owner::own_process(header.source_pid),
         "recaptured Astra forwarder"

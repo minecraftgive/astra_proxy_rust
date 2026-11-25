@@ -21,7 +21,7 @@ pub(crate) fn package(directory: &Path, content: &[u8]) -> Package {
     }
     std::fs::write(directory.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
         "schema_version":1,"role":"client","release_id":"0.1.0","target":astra_update::TARGET,
-        "host_protocol":{"min":1,"max":1}, "files": files,
+        "files": files,
         "components": names.into_iter().map(|n|(n,"0.1.0")).collect::<std::collections::BTreeMap<_,_>>()
     })).unwrap()).unwrap();
     Package::inspect(directory).unwrap()

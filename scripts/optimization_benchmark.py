@@ -18,7 +18,7 @@ import subprocess
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-SCENARIOS = {'hosted': 'hosted_benchmark.py', 'rule': 'benchmark.py'}
+SCENARIOS = {'rule': 'benchmark.py'}
 
 
 def digest(path):
@@ -38,10 +38,6 @@ def binary_hashes(directory):
 def trial_command(args, family, directory, output):
     common = [args.python, str(ROOT / 'scripts' / SCENARIOS[family]),
               '--bin-dir', str(directory), '--rounds', '1', '--output', str(output)]
-    if family == 'hosted':
-        return common + ['--routes', 'direct', 'group', '--seconds', str(args.seconds),
-                         '--streams', '4', '--idle-connections', '100', '--connections', '1000',
-                         '--concurrency', '10', '--settle-seconds', '0.5']
     return common + ['--rules', '1000', '10000', '--concurrency', '1', '32', '--connections', '1000']
 
 
@@ -51,33 +47,17 @@ def normalize(family, report):
     for row in report['results']:
         metrics = {f'setup_{name}_ms': row['setup_ms'][name] for name in ('p50', 'p95', 'p99')}
         issues = []
-        if family == 'hosted':
-            key = f'hosted/{row["mode"]}/{row["route"]}'
-            metrics['throughput_mib_per_second'] = row['throughput']['echo_payload_mib_per_second']
-            resources = row['throughput']['resources']
-            for name in ('cpu_seconds_during_throughput', 'cpu_percent_one_core_100',
-                         'sampled_peak_aggregate_rss_bytes', 'peak_process_count'):
-                metrics[name] = resources.get(name)
-            for name in ('baseline_aggregate_rss_bytes', 'idle_aggregate_rss_bytes',
-                         'aggregate_rss_delta_bytes', 'rss_bytes_per_connection'):
-                metrics[name] = row['idle_memory'].get(name)
-            issues = resources.get('collection_errors', []) + row['idle_memory'].get('collection_errors', [])
-            if resources.get('collector', '').startswith('unavailable'):
-                issues.append('resource collector unavailable')
-        else:
-            key = f'rule/{row["rules"]}/{row["cache"]}/concurrency-{row["concurrency"]}'
-            metrics['throughput_connections_per_second'] = row['completed_per_second_median']
-            metrics.update({f'echo_{name}_ms': row['echo_ms'][name] for name in ('p50', 'p95', 'p99')})
+        key = f'rule/{row["rules"]}/{row["cache"]}/concurrency-{row["concurrency"]}'
+        metrics['throughput_connections_per_second'] = row['completed_per_second_median']
+        metrics.update({f'echo_{name}_ms': row['echo_ms'][name] for name in ('p50', 'p95', 'p99')})
         if key in rows:
             raise ValueError(f'Duplicate scenario in single-round report: {key}')
         for name, value in metrics.items():
             if value is not None and (not isinstance(value, (int, float)) or not math.isfinite(value)):
                 raise ValueError(f'Invalid metric {key}/{name}: {value!r}')
         rows[key] = {'metrics': metrics, 'resource_issues': sorted(set(issues))}
-    expected = ({f'hosted/{mode}/{route}' for mode in ('ordinary', 'hosted') for route in ('direct', 'group')}
-                if family == 'hosted' else
-                {f'rule/{count}/{cache}/concurrency-{concurrency}' for count in (1000, 10000)
-                 for cache in ('disabled', 'warm') for concurrency in (1, 32)})
+    expected = {f'rule/{count}/{cache}/concurrency-{concurrency}' for count in (1000, 10000)
+                for cache in ('disabled', 'warm') for concurrency in (1, 32)}
     if set(rows) != expected:
         raise ValueError(f'Incomplete {family} scenario set: {sorted(rows)}')
     return rows
@@ -144,14 +124,14 @@ def run(args):
         'binary_sha256': identity, 'scenario_script_sha256': scripts,
         'requested_pairs': args.rounds, 'maximum_pairs': args.max_rounds,
         'thresholds': {'throughput_decrease_percent': 3, 'p95_p99_increase_percent': 5},
-        'method': 'Alternating paired trials; flip before/after and scenario-family order each pair. Each child runs one round. Aggregate medians of round metrics, not pooled latency quantiles. Local Python loopback load only; no TUN, external encrypted peers or production-capacity claim. Resource metrics come from hosted trials only.',
-        'fixture_correction': 'benchmark.py explicitly disables direct_local for both builds, matching the hosted fixture. This selects the default-action fallback; direct_local was evaluated inside Rule Core after matching and did not bypass IPC. Cache misses call Rule Core, and warm cache hits bypass that call. The rule echo fixture actively closes after exactly 1024 bytes, and the client waits for remote EOF outside the latency timestamps; completed connections/second includes this close wait. This prevents macOS client ephemeral-port exhaustion at 1000 samples without changing OS settings or dropping samples.',
+        'method': 'Alternating paired trials; flip before/after order each pair. Each child runs one round. Aggregate medians of round metrics, not pooled latency quantiles. Local Python loopback load only; no TUN, external encrypted peers or production-capacity claim.',
+        'fixture_correction': 'benchmark.py explicitly disables direct_local for both builds. This selects the default-action fallback; direct_local was evaluated inside Rule Core after matching and did not bypass IPC. Cache misses call Rule Core, and warm cache hits bypass that call. The rule echo fixture actively closes after exactly 1024 bytes, and the client waits for remote EOF outside the latency timestamps; completed connections/second includes this close wait. This prevents macOS client ephemeral-port exhaustion at 1000 samples without changing OS settings or dropping samples.',
         'trials': [],
     }
     destination = args.output_dir / 'comparison.json'
     save(destination, report)
     env = dict(os.environ, TMPDIR='/tmp', RUST_LOG='warn')
-    for key in ('ASTRA_HOSTED_EXPERIMENTAL', 'ASTRA_HOSTED', 'ASTRA_CONTROL_SOCKET'):
+    for key in ('ASTRA_CONTROL_SOCKET',):
         env.pop(key, None)
     target_pairs = args.rounds
     pair = 0
@@ -159,7 +139,7 @@ def run(args):
         while pair < target_pairs:
             pair += 1
             sides = ('before', 'after') if pair % 2 else ('after', 'before')
-            families = ('hosted', 'rule') if pair % 2 else ('rule', 'hosted')
+            families = ('rule',)
             for family in families:
                 for side in sides:
                     stem = f'pair-{pair:02d}-{family}-{side}'

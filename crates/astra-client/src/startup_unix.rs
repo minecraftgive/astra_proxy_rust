@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-type Target = Option<(PathBuf, Option<String>)>;
+type Target = Option<PathBuf>;
 const MAX_FILE: u64 = 128 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,9 +87,8 @@ fn identity(context: &Context, target: &Target) -> String {
     };
     add(context.home.as_os_str());
     add(context.executable.file_name().unwrap_or_default());
-    if let Some((endpoint, agent)) = target {
+    if let Some(endpoint) = target {
         add(endpoint.as_os_str());
-        add(std::ffi::OsStr::new(agent.as_deref().unwrap_or_default()));
     }
     format!("{:x}", hash.finalize())[..32].to_owned()
 }
@@ -211,11 +210,8 @@ impl Command {
             "--bin-dir".into(),
             absolute(&context.bin)?,
         ];
-        if let Some((endpoint, agent)) = target {
+        if let Some(endpoint) = target {
             arguments.extend(["--endpoint".into(), absolute(endpoint)?]);
-            if let Some(agent) = agent {
-                arguments.extend(["--agent".into(), valid_text(agent)?.into()]);
-            }
         }
         Ok(Self {
             executable: absolute(&context.executable)?,

@@ -2,7 +2,7 @@
 use super::*;
 mod group_diagnostic;
 use astra_ipc::progress;
-use astra_management::updates::{UpdateInstance, UpdateStatus};
+use astra_management::updates::UpdateStatus;
 use futures_util::{stream, StreamExt};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -150,30 +150,10 @@ impl Hub {
         self.publish_updates(manager.cached_update_status());
     }
     pub(super) fn publish_updates(&self, mut status: UpdateStatus) {
-        // Runtime observations are published independently of the mutation actor.
-        let routes = self.base.borrow().routes.clone();
         self.updates.send_modify(|current| {
-            status.instances = routes
-                .iter()
-                .filter(|(_, route)| route.instance.kind == CoreKind::Proxy && route.pid.is_some())
-                .map(|(name, route)| {
-                    (
-                        name.clone(),
-                        current
-                            .instances
-                            .get(name)
-                            .filter(|instance| instance.pid == route.pid)
-                            .cloned()
-                            .unwrap_or_else(|| UpdateInstance {
-                                pid: route.pid,
-                                error: Some("Waiting for network host status".into()),
-                                ..Default::default()
-                            }),
-                    )
-                })
-                .collect();
-            status.observed_at_ms = current.observed_at_ms;
-            apply_instance_gate(&mut status);
+            if status.observed_at_ms == 0 {
+                status.observed_at_ms = current.observed_at_ms;
+            }
             *current = status.clone();
         });
     }
@@ -290,49 +270,6 @@ struct Work {
     allow_runtime_uac: bool,
     reply: oneshot::Sender<Result<SupervisorResult>>,
     progress: progress::Sender,
-}
-
-fn apply_instance_gate(status: &mut UpdateStatus) {
-    let capabilities = &mut status.capabilities;
-    let reason = if !capabilities.experimental_enabled {
-        Some("Online activation is disabled in this host session")
-    } else if !capabilities.ordinary_user {
-        Some("Online activation requires an ordinary-user manager")
-    } else if capabilities.operation_running || capabilities.recovery_operation_id.is_some() {
-        Some("An update is running or requires recovery")
-    } else if status
-        .instances
-        .values()
-        .any(|instance| !instance.reachable)
-    {
-        Some("A running instance is legacy or unavailable")
-    } else if status.instances.values().any(|instance| {
-        instance.status.as_ref().is_none_or(|s| {
-            s.get("boot_id")
-                .and_then(|v| v.as_str())
-                .is_none_or(str::is_empty)
-        })
-    }) {
-        Some("A network host does not support recoverable update identities")
-    } else if status.instances.values().any(|instance| {
-        instance.status.as_ref().is_some_and(|s| {
-            s.get("paused").and_then(|v| v.as_bool()) == Some(true)
-                || s.get("busy").and_then(|v| v.as_bool()) == Some(true)
-                || s.get("generations")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|items| {
-                        items
-                            .iter()
-                            .any(|g| g.get("prepared").and_then(|v| v.as_bool()) == Some(true))
-                    })
-        })
-    }) {
-        Some("A network host is paused or preparing a generation")
-    } else {
-        None
-    };
-    capabilities.activation_allowed = reason.is_none();
-    capabilities.activation_blocked_reason = reason.map(str::to_owned);
 }
 
 #[derive(Clone)]
@@ -460,40 +397,11 @@ impl InstanceSupervisor {
             route.instance.kind == CoreKind::Proxy && route.pid.is_some(),
             "Select a running proxy"
         );
-        let endpoint = astra_management::host_control::endpoint(&route.socket);
-        let telemetry = timeout(
-            Duration::from_secs(2),
-            astra_management::host_control::request(
-                &endpoint,
-                astra_management::host_control::Command::Telemetry,
-            ),
-        )
-        .await;
-        let value = match telemetry {
-            Ok(Ok(value)) => value,
-            _ => {
-                let enhanced = self
-                    .hub
-                    .updates
-                    .borrow()
-                    .instances
-                    .get(name)
-                    .and_then(|instance| instance.status.as_ref())
-                    .and_then(|status| status.get("capabilities"))
-                    .and_then(|value| value.as_array())
-                    .is_some_and(|caps| {
-                        caps.iter()
-                            .any(|v| v.as_str() == Some("runtime_telemetry_v1"))
-                    });
-                anyhow::ensure!(!enhanced, "Host telemetry is temporarily unavailable; refresh before changing runtime state");
-                match control::runtime_telemetry(&route.socket).await? {
-                    Some(value) => value,
-                    None => serde_json::to_value(
-                        control::runtime(&route.socket, astra_model::runtime::Command::Snapshot)
-                            .await?,
-                    )?,
-                }
-            }
+        let value = match control::runtime_telemetry(&route.socket).await? {
+            Some(value) => value,
+            None => serde_json::to_value(
+                control::runtime(&route.socket, astra_model::runtime::Command::Snapshot).await?,
+            )?,
         };
         anyhow::ensure!(
             value.get("pid").and_then(|v| v.as_u64()) == route.pid.map(u64::from)
@@ -928,16 +836,6 @@ pub(super) async fn run(
                 }
                 _ = tick.tick() => {
                     let _ = manager.reap();
-                    if manager.updates.status.operation.as_ref().is_none_or(|operation| operation.phase.terminal()) {
-                        manager.updates.status.rule_sync_error = match manager.refresh_rule_generations().await {
-                            Ok(()) => None,
-                            Err(error) => {
-                                let message = format!("rule generation refresh deferred: {error:#}");
-                                actor_hub.log.write("manager", &message);
-                                Some(message)
-                            }
-                        };
-                    }
                     actor_hub.publish(&manager);
                 }
             }
@@ -978,70 +876,7 @@ pub(super) async fn run(
         }
     });
     owned_tasks.0.push(polling.abort_handle());
-    let update_hub = hub.clone();
-    let mut update_polling = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(2));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tick.tick().await;
-            let routes: Vec<_> = update_hub
-                .base
-                .borrow()
-                .routes
-                .iter()
-                .filter(|(_, route)| route.instance.kind == CoreKind::Proxy && route.pid.is_some())
-                .map(|(name, route)| (name.clone(), route.clone()))
-                .collect();
-            let observed: Vec<_> = stream::iter(routes)
-                .map(|(name, route)| async move {
-                    let endpoint = astra_management::host_control::endpoint(&route.socket);
-                    let result = timeout(
-                        Duration::from_millis(750),
-                        astra_management::host_control::request(
-                            &endpoint,
-                            astra_management::host_control::Command::Status,
-                        ),
-                    )
-                    .await;
-                    let instance = match result {
-                        Ok(Ok(value)) => UpdateInstance {
-                            pid: route.pid,
-                            reachable: true,
-                            status: Some(value),
-                            error: None,
-                        },
-                        Ok(Err(error)) => UpdateInstance {
-                            pid: route.pid,
-                            error: Some(format!("Legacy host or unavailable: {error:#}")),
-                            ..Default::default()
-                        },
-                        Err(_) => UpdateInstance {
-                            pid: route.pid,
-                            error: Some("Host status timed out".into()),
-                            ..Default::default()
-                        },
-                    };
-                    (name, route.pid, instance)
-                })
-                .buffer_unordered(4)
-                .collect()
-                .await;
-            let instances = observed
-                .into_iter()
-                .filter(|(name, pid, _)| {
-                    update_hub.route(name).is_ok_and(|route| route.pid == *pid)
-                })
-                .map(|(name, _, instance)| (name, instance))
-                .collect();
-            update_hub.updates.send_modify(|status| {
-                status.instances = instances;
-                status.observed_at_ms = progress::now_ms();
-                apply_instance_gate(status);
-            });
-        }
-    });
     let diagnostics = Arc::new(Semaphore::new(2));
-    owned_tasks.0.push(update_polling.abort_handle());
     if let Some(ready) = ready {
         let _ = ready.send(InstanceSupervisor {
             hub: hub.clone(),
@@ -1066,12 +901,10 @@ pub(super) async fn run(
             result
         }
         result = &mut polling => Err(anyhow::anyhow!("manager status observer stopped unexpectedly: {result:?}")),
-        result = &mut update_polling => Err(anyhow::anyhow!("manager update observer stopped unexpectedly: {result:?}")),
         result = &mut signal => result.map_err(Into::into),
         _ = stop.recv() => Ok(()),
     };
     polling.abort();
-    update_polling.abort();
     if outcome.is_err() {
         // Aborting management detaches committed services; candidates retain RAII cleanup.
         actor.abort();

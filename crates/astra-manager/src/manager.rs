@@ -107,9 +107,6 @@ pub(crate) enum SupervisorCommand {
     },
     MaintenanceRestore(Vec<String>),
     UpdateTransaction(astra_management::updates::UpdateRequest),
-    RecoverUpdate {
-        operation_id: String,
-    },
     Shutdown,
 }
 
@@ -141,7 +138,6 @@ impl SupervisorCommand {
             Self::Save { name, .. } => format!("Save configuration for {name}"),
             Self::MaintenanceRestore(_) => "Restore maintenance instances".into(),
             Self::UpdateTransaction(_) => "Update transaction".into(),
-            Self::RecoverUpdate { .. } => "Recover update".into(),
             Self::Shutdown => "Shutdown manager".into(),
         }
     }
@@ -1226,6 +1222,7 @@ impl Manager {
         }
         Ok(ManagedChild::Elevated(spawned?))
     }
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     async fn start_one(&mut self, name: &str) -> Result<()> {
         self.start_with(name, None).await
     }
@@ -1620,9 +1617,6 @@ impl Manager {
             }
             self.notify();
         }
-        if let Err(error) = self.stop_rule_generations().await {
-            failures.push(format!("rule generations: {error:#}"));
-        }
         anyhow::ensure!(
             failures.is_empty(),
             "Shutdown incomplete: {}",
@@ -1800,9 +1794,6 @@ impl Manager {
             SupervisorCommand::UpdateTransaction(request) => Ok(SupervisorResult::UpdateStatus(
                 Box::new(self.update_transaction(request).await?),
             )),
-            SupervisorCommand::RecoverUpdate { operation_id } => Ok(
-                SupervisorResult::UpdateStatus(Box::new(self.recover_update(&operation_id).await?)),
-            ),
             SupervisorCommand::Runtime {
                 name,
                 command,

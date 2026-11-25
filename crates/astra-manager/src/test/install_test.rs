@@ -2,14 +2,31 @@ use super::*;
 
 fn package(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
-    let name = astra_platform::platform::executable("astra-manager");
-    let bytes = b"test manager executable";
-    std::fs::write(path.join(&name), bytes).unwrap();
+    let mut components = std::collections::BTreeMap::new();
+    let mut files = Vec::new();
+    for component in [
+        "astra-server-core",
+        "astra-server-tui",
+        "astra-manager",
+        "astra-host",
+    ] {
+        let name = astra_platform::platform::executable(component);
+        let bytes = format!("test {component} executable").into_bytes();
+        std::fs::write(path.join(&name), &bytes).unwrap();
+        components.insert(component.to_owned(), "0.1.0".to_owned());
+        files.push(serde_json::json!({
+            "path": name,
+            "size": bytes.len(),
+            "sha256": format!("{:x}", Sha256::digest(&bytes)),
+        }));
+    }
     let manifest = serde_json::json!({
-        "schema_version": 1, "role": "controller", "release_id": "fixture-controller",
-        "target": astra_update::TARGET, "host_protocol": {"min": 1, "max": 1},
-        "components": {"astra-manager": "0.1.0"},
-        "files": [{"path": name, "size": bytes.len(), "sha256": format!("{:x}", Sha256::digest(bytes))}]
+        "schema_version": 1,
+        "role": "server",
+        "release_id": "fixture-server",
+        "target": astra_update::TARGET,
+        "components": components,
+        "files": files,
     });
     std::fs::write(
         path.join("manifest.json"),
@@ -26,16 +43,12 @@ fn discovery_only_uses_target_context_and_deduplicates_complete_packages() {
     std::fs::write(source.join("private-config.toml"), "do not install").unwrap();
     let config = ManagerConfig {
         bin_dir: source.clone(),
-        web: astra_management::config::WebConfig {
-            binary: Some(source.join("astra-web")),
-            ..Default::default()
-        },
         ..Default::default()
     };
     let (sources, _) = discover(&config);
     assert_eq!(sources.len(), 1);
     assert_eq!(sources[0].path, std::fs::canonicalize(&source).unwrap());
-    assert_eq!(role_name(&sources[0].manifest), "controller");
+    assert_eq!(role_name(&sources[0].manifest), "server");
     assert_eq!(
         std::fs::read_to_string(source.join("private-config.toml")).unwrap(),
         "do not install"
@@ -75,7 +88,7 @@ fn development_directory_is_unavailable_without_creating_installation_state() {
     };
     let status = status(&config, "selected target".into()).unwrap();
     assert!(status.packages.is_empty());
-    assert_eq!(status.unavailable_roles.len(), 4);
+    assert_eq!(status.unavailable_roles.len(), 2);
     assert_eq!(status.target, "selected target");
     assert!(!status.warnings.is_empty());
     assert!(!config.state_dir.exists());

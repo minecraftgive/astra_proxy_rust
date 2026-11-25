@@ -3,8 +3,8 @@ use super::*;
 #[test]
 fn replacement_rejects_unreadable_session_without_overwriting_the_draft() {
     let id = crate::protocol::updates::UpdateRequest::new(
-        crate::protocol::updates::UpdateIntent::Activate {
-            release_id: "next".into(),
+        crate::protocol::updates::UpdateIntent::Stage {
+            package: "next.zip".into(),
         },
     )
     .operation_id;
@@ -28,13 +28,7 @@ fn restart_waits_for_recovery_and_never_treats_paused_persistence_as_saved() {
     ui.fail("disk full", Resume::Session);
     assert!(!ui.restart_ready());
     ui.recovery = None;
-    ui.prompt = Some(Prompt::UpdateConfirm(
-        crate::protocol::updates::UpdateRequest::new(
-            crate::protocol::updates::UpdateIntent::Activate {
-                release_id: "next".into(),
-            },
-        ),
-    ));
+    ui.prompt = Some(Prompt::Shutdown);
     assert!(!ui.restart_ready());
     ui.prompt = None;
     assert!(ui.restart_ready());
@@ -50,8 +44,8 @@ fn restart_checkpoint_retains_draft_input_page_and_window_identity() {
     ui.input = "unfinished package path".into();
     ui.input_cursor = 8;
     let id = crate::protocol::updates::UpdateRequest::new(
-        crate::protocol::updates::UpdateIntent::Activate {
-            release_id: "next".into(),
+        crate::protocol::updates::UpdateIntent::Stage {
+            package: "next.zip".into(),
         },
     )
     .operation_id;

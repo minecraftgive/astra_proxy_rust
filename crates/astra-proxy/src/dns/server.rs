@@ -133,11 +133,6 @@ pub(crate) async fn serve_tcp<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     app: Arc<App>,
 ) -> Result<()> {
-    #[cfg(feature = "abandoned-hosted")]
-    if let Some(host) = app.hosted.clone() {
-        drop(app);
-        return host.dns_tcp(stream).await;
-    }
     let routing = app.routing.clone();
     drop(app);
     let app = App::routing_view(routing);

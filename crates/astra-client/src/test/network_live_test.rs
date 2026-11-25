@@ -202,7 +202,7 @@ async fn real_agent_and_core_batch_pages_all_tools_and_cancels_without_more_pack
         },
     ));
     let mut fixtures = Fixtures { tasks: vec![] };
-    let client = Client::for_target(endpoint.clone(), None);
+    let client = Client::for_target(endpoint.clone());
     let result: anyhow::Result<()> =
         async {
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -425,166 +425,6 @@ async fn real_agent_and_core_batch_pages_all_tools_and_cancels_without_more_pack
     result.unwrap();
 }
 
-/// A private, pre-provisioned remote fixture is required; this test creates no
-/// listener, credentials, instance, route or TUN on either machine.
-#[tokio::test]
-#[ignore = "requires ASTRA_REMOTE_FIXTURE manifest for an isolated Controller and remote test Agent"]
-async fn remote_controller_routes_shared_client_tools_pages_and_cancel_to_target_agent() {
-    let file = std::env::var("ASTRA_REMOTE_FIXTURE").expect("private remote fixture manifest");
-    let fixture: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
-    let value = |key: &str| {
-        fixture[key]
-            .as_str()
-            .unwrap_or_else(|| panic!("missing {key}"))
-            .to_owned()
-    };
-    let agent = value("agent_id");
-    let instance = value("instance");
-    let client = Client::for_target(value("endpoint").into(), Some(agent.clone()));
-    let Availability::Available { capabilities, .. } = client.availability().await.unwrap() else {
-        panic!("remote Agent must advertise new tools")
-    };
-    assert!(capabilities
-        .iter()
-        .any(|capability| capability == v::NETWORK_BATCH_CAPABILITY));
-    let v::ResponseBody::NetworkState(snapshot) = client
-        .request(v::RequestBody::Query(v::Query::NetworkState))
-        .await
-        .unwrap()
-    else {
-        panic!("target network snapshot")
-    };
-    assert_eq!(snapshot.agent_id, agent);
-    assert!(!snapshot.interfaces.is_empty());
-    assert!(snapshot
-        .interfaces
-        .iter()
-        .all(|interface| !interface.source.is_empty()));
-    let dns = value("dns");
-    let tcp: SocketAddr = value("tcp").parse().unwrap();
-    let ipv6: SocketAddr = value("ipv6").parse().unwrap();
-    let http = value("http");
-    let stun = value("stun");
-    let query = || Probe::Dns {
-        name: "fixture.invalid".into(),
-        record: "A".into(),
-        server: format!("udp://{dns}"),
-    };
-    let mut projects = vec![
-        project("dns", "remote", query()),
-        project(
-            "tcp",
-            "remote",
-            Probe::Tcp {
-                host: tcp.ip().to_string(),
-                port: tcp.port(),
-            },
-        ),
-        project(
-            "v6",
-            "remote",
-            Probe::Tcp {
-                host: ipv6.ip().to_string(),
-                port: ipv6.port(),
-            },
-        ),
-        project(
-            "http",
-            "remote",
-            Probe::Http {
-                url: format!("http://{http}/private?token=REMOTE_URL_SECRET"),
-                method: "GET".into(),
-                compare_bundled: false,
-            },
-        ),
-        project("stun", "remote", Probe::Stun { server: stun }),
-    ];
-    projects[2].request.family = Some(AddressFamily::Ipv6);
-    let suffix = astra_ipc::progress::now_ms();
-    let id = format!("remote-live-{suffix}");
-    client
-        .submit_batch(
-            id.clone(),
-            instance.clone(),
-            v::NetworkBatchRequest {
-                projects,
-                comparison: false,
-            },
-        )
-        .await
-        .unwrap();
-    let (report, events, pages) = collect(&client, &id).await.unwrap();
-    assert_eq!(report.state, v::NetworkState::Complete, "{report:?}");
-    assert!(!report.truncated && !report.expired);
-    let serialized = serde_json::to_string(&events).unwrap();
-    assert!(
-        serialized.len() > 64 * 1024 && pages > 1,
-        "remote fixture must exercise paging"
-    );
-    assert!(!serialized.contains("REMOTE_URL_SECRET") && !serialized.contains("/private"));
-    for name in ["dns", "tcp", "v6", "http", "stun"] {
-        assert!(
-            events.iter().any(|event| event["event"] == "project_status"
-                && event["project_id"] == name
-                && event["state"] == "complete"),
-            "project {name} did not complete"
-        );
-    }
-    let (_, restored, _) = collect(&client, &id).await.unwrap();
-    assert_eq!(events, restored);
-    assert!(matches!(
-        client.task(&id).await.unwrap().state,
-        v::TaskState::Complete
-    ));
-    let cancel_id = format!("remote-cancel-{suffix}");
-    let request: v::NetworkDiagnosticsRequest = Request {
-        config: String::new(),
-        egress: Egress::System,
-        probe: query(),
-        count: 50,
-        interval_ms: 500,
-        timeout_ms: 1000,
-    }
-    .into();
-    client
-        .submit(cancel_id.clone(), instance, request)
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let report = client.report(&cancel_id, None).await.unwrap();
-            if report
-                .items
-                .iter()
-                .any(|item| item.data["event"] == "attempt")
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let cancelled = client
-        .cancel(&cancel_id, format!("remote-cancel-receipt-{suffix}"))
-        .await
-        .unwrap();
-    assert_eq!(cancelled.state, v::NetworkState::Cancelled);
-    let (before, partial, _) = collect(&client, &cancel_id).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    let (after, again, _) = collect(&client, &cancel_id).await.unwrap();
-    assert_eq!(before.cursor, after.cursor);
-    assert_eq!(partial, again);
-    assert!(
-        partial
-            .iter()
-            .filter(|event| event["event"] == "attempt")
-            .count()
-            < 50
-    );
-    println!("remote accepted: agent={} sampled_at={} interfaces={} batch={} pages={} evidence_bytes={} cancelled={}",snapshot.agent_id,snapshot.sampled_at_ms,snapshot.interfaces.len(),id,pages,serialized.len(),cancel_id);
-}
-
 /// This relay forwards every request to the real old service. Counting Execute
 /// frames proves that capability rejection happens before a new command is sent.
 async fn counted_relay(
@@ -672,7 +512,7 @@ async fn real_mixed_versions_keep_legacy_tools_and_reject_unsupported_probes() {
         } else {
             Some(tokio::spawn(astra_manager::run_config(config)))
         };
-        let direct = Client::for_target(endpoint.clone(), None);
+        let direct = Client::for_target(endpoint.clone());
         let mut fixtures = Fixtures { tasks: vec![] };
         let result = check_mixed(&directory, &endpoint, &mut fixtures, old_agent, old_core).await;
         let shutdown = tokio::time::timeout(
@@ -714,7 +554,7 @@ async fn check_mixed(
     .await?;
     let relay = directory.0.join("relay.sock");
     let executes = counted_relay(relay.clone(), endpoint.to_owned(), fixtures).await;
-    let client = Client::for_target(relay.clone(), None);
+    let client = Client::for_target(relay.clone());
     anyhow::ensure!(
         matches!(client.availability().await?, Availability::Legacy { .. }) == old_agent,
         "actual Agent capability class"

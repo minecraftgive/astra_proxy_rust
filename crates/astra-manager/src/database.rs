@@ -231,16 +231,6 @@ impl Database {
     pub async fn instances(&self) -> Result<Vec<StoredInstance>> {
         self.call(|s| s.instances()).await
     }
-    pub async fn instances_by_kind(
-        &self,
-        kind: astra_model::CoreKind,
-    ) -> Result<Vec<StoredInstance>> {
-        self.call(move |s| s.instances_by_kind(kind)).await
-    }
-    pub async fn instance(&self, name: &str) -> Result<StoredInstance> {
-        let name = name.to_owned();
-        self.call(move |s| s.instance(&name)).await
-    }
     pub async fn add_instance(&self, instance: StoredInstance) -> Result<()> {
         self.write(move |s| s.add_instance(instance)).await
     }
@@ -280,31 +270,6 @@ impl Database {
         state_dir: PathBuf,
     ) -> Result<bool> {
         self.write(move |s| s.migrate_legacy_registry(config_dir, state_dir))
-            .await
-    }
-    pub async fn remember_agent(&self, agent: Agent) -> Result<()> {
-        self.write(move |s| s.remember_agent(agent)).await
-    }
-    pub async fn snapshot(&self, id: &str, body: &str) -> Result<()> {
-        let id = id.to_owned();
-        let body = body.to_owned();
-        self.write(move |s| s.snapshot(&id, &body)).await
-    }
-    pub async fn remembered_agents(&self) -> Result<Vec<Agent>> {
-        self.call(|s| s.remembered_agents()).await
-    }
-    pub async fn route(
-        &self,
-        operation: &str,
-        agent: &str,
-        request: &str,
-        state: &str,
-    ) -> Result<()> {
-        let operation = operation.to_owned();
-        let agent = agent.to_owned();
-        let request = request.to_owned();
-        let state = state.to_owned();
-        self.write(move |s| s.route(&operation, &agent, &request, &state))
             .await
     }
 }

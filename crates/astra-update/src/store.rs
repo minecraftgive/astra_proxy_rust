@@ -13,7 +13,6 @@ pub struct ImportResult {
     pub directory: PathBuf,
     pub manifest: ReleaseManifest,
     pub already_installed: bool,
-    pub compatible_host: bool,
 }
 
 pub use astra_model::update::CurrentRelease;
@@ -111,7 +110,6 @@ impl ReleaseStore {
         fs::create_dir(&content)?;
         let extracted = package::extract(source.as_ref(), &content, options)?;
         let manifest = package::verify(&extracted, options)?;
-        let compatible_host = manifest.compatible_host(options.host_protocol);
         let directory = self.release_dir(&manifest.release_id)?;
         if fs::symlink_metadata(&directory).is_ok() {
             let existing = package::verify(&directory, options)?;
@@ -123,7 +121,6 @@ impl ReleaseStore {
                 directory,
                 manifest,
                 already_installed: true,
-                compatible_host,
             });
         }
         package::finish_files(&extracted, &manifest)?;
@@ -135,7 +132,6 @@ impl ReleaseStore {
             directory,
             manifest,
             already_installed: false,
-            compatible_host,
         })
     }
 
@@ -184,9 +180,7 @@ impl ReleaseStore {
     ) -> Result<CurrentRelease> {
         let _lock = self.lock()?;
         self.recover_locked()?;
-        let mut activation_options = options.clone();
-        activation_options.enforce_host_protocol = true;
-        let manifest = package::verify(&self.release_dir(release_id)?, &activation_options)?;
+        let manifest = package::verify(&self.release_dir(release_id)?, options)?;
         ensure!(
             manifest.release_id == release_id,
             "Installed manifest ID does not match directory"
@@ -238,8 +232,8 @@ impl ReleaseStore {
         Ok(())
     }
 
-    /// Resolve the default startup choice only after rechecking every file and
-    /// host compatibility. Explicit --bin-dir callers can bypass this choice.
+    /// Resolve the default startup choice only after rechecking every file.
+    /// Explicit --bin-dir callers can bypass this choice.
     pub fn resolve_current(&self) -> Result<Option<ImportResult>> {
         let _lock = self.lock()?;
         self.recover_locked()?;
@@ -247,11 +241,7 @@ impl ReleaseStore {
             return Ok(None);
         };
         let directory = self.release_dir(&current.release_id)?;
-        let options = ImportOptions {
-            enforce_host_protocol: true,
-            ..Default::default()
-        };
-        let manifest = package::verify(&directory, &options)?;
+        let manifest = package::verify(&directory, &ImportOptions::default())?;
         ensure!(
             manifest.release_id == current.release_id,
             "Installed manifest ID does not match selected directory"
@@ -260,7 +250,6 @@ impl ReleaseStore {
             directory,
             manifest,
             already_installed: true,
-            compatible_host: true,
         }))
     }
 
