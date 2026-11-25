@@ -253,8 +253,11 @@ impl Resolver {
             .clone()
             .try_acquire_owned()
             .inspect_err(|_| {
-                astra_model::observe::counter!("dns.request_limit_rejections", "DNS 请求并发上限拒绝")
-                    .add(1);
+                astra_model::observe::counter!(
+                    "dns.request_limit_rejections",
+                    "DNS 请求并发上限拒绝"
+                )
+                .add(1);
             })
             .context("DNS concurrent request limit reached")?;
         let query = query?;
@@ -458,8 +461,11 @@ impl Resolver {
             .clone()
             .try_acquire_owned()
             .inspect_err(|_| {
-                astra_model::observe::counter!("dns.query_limit_rejections", "DNS 上游查询并发上限拒绝")
-                    .add(1);
+                astra_model::observe::counter!(
+                    "dns.query_limit_rejections",
+                    "DNS 上游查询并发上限拒绝"
+                )
+                .add(1);
             })
             .context("DNS concurrent query limit reached")?;
         let domain = query.queries[0]
@@ -520,7 +526,8 @@ impl Resolver {
                         Ok(message)
                     }),
                     Err(_) => {
-                        astra_model::observe::counter!("dns.upstream.timeouts", "DNS 上游超时").add(1);
+                        astra_model::observe::counter!("dns.upstream.timeouts", "DNS 上游超时")
+                            .add(1);
                         Err(anyhow::anyhow!("DNS upstream timed out"))
                     }
                 };
@@ -538,7 +545,8 @@ impl Resolver {
         )
         .await
         .inspect_err(|_| {
-            astra_model::observe::counter!("dns.query_deadline_exceeded", "DNS 解析总截止时间超时").add(1);
+            astra_model::observe::counter!("dns.query_deadline_exceeded", "DNS 解析总截止时间超时")
+                .add(1);
         })
         .context("DNS query deadline exceeded")??;
         if message.metadata.truncation {

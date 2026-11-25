@@ -94,7 +94,8 @@ impl Cache {
             self.underused = Underused::default();
         }
         self.bytes += bytes;
-        astra_model::observe::gauge!("dns.cache.bytes", "DNS 缓存报文字节", "bytes").add(bytes as u64);
+        astra_model::observe::gauge!("dns.cache.bytes", "DNS 缓存报文字节", "bytes")
+            .add(bytes as u64);
         astra_model::observe::gauge!("dns.cache.entries", "DNS 缓存条目", "count").add(1);
     }
 }

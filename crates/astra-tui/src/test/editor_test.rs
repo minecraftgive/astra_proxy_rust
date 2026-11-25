@@ -598,7 +598,8 @@ mod runtime_profile_tests {
     use super::*;
     #[test]
     fn saving_keeps_network_parameters_and_conflict_base() {
-        let source = "standalone=true\nhttp_listen='127.0.0.1:8080'\n[system_proxy]\n[tun]\nmtu=1400\n";
+        let source =
+            "standalone=true\nhttp_listen='127.0.0.1:8080'\n[system_proxy]\n[tun]\nmtu=1400\n";
         let mut editor = Editor::new("proxy".into(), source.into()).with_kind(CoreKind::Proxy);
         let doc = editor.document().unwrap();
         assert!(!editor

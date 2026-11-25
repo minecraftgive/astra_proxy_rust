@@ -41,15 +41,14 @@ impl InstanceSupervisor {
 #[tokio::test]
 async fn in_process_actor_preserves_typed_errors_and_context() {
     let home = tempfile::tempdir().unwrap();
-    let (client, actor) =
-        InstanceSupervisor::with_test_actor(home.path().to_path_buf(), |_, _| {
-            Err(
-                crate::error::message(astra_management::v2::ErrorCode::Conflict, "名称已被使用")
-                    .context("native action"),
-            )
-        })
-        .await
-        .unwrap();
+    let (client, actor) = InstanceSupervisor::with_test_actor(home.path().to_path_buf(), |_, _| {
+        Err(
+            crate::error::message(astra_management::v2::ErrorCode::Conflict, "名称已被使用")
+                .context("native action"),
+        )
+    })
+    .await
+    .unwrap();
     let error = client
         .execute(SupervisorCommand::Start("proxy".into()))
         .await
@@ -68,12 +67,11 @@ async fn ordinary_dns_telemetry_survives_runtime_query_and_live_subscription() {
         Coverage, DnsQuery, DnsQueryLog, DnsResolverStatus, RuntimeTelemetry, RuntimeView, Snapshot,
     };
     let home = tempfile::tempdir().unwrap();
-    let (client, actor) =
-        InstanceSupervisor::with_test_actor(home.path().to_path_buf(), |_, _| {
-            panic!("read must not reach mutation actor")
-        })
-        .await
-        .unwrap();
+    let (client, actor) = InstanceSupervisor::with_test_actor(home.path().to_path_buf(), |_, _| {
+        panic!("read must not reach mutation actor")
+    })
+    .await
+    .unwrap();
     let core_socket = home.path().join("c.sock");
     let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failure = fail.clone();

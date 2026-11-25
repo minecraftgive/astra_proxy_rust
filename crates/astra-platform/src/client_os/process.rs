@@ -1,9 +1,6 @@
 //! OS-specific process, signal, and filesystem helpers used by frontends.
 use anyhow::{Context, Result};
-use std::{
-    path::Path,
-    process::Command,
-};
+use std::{path::Path, process::Command};
 
 pub fn configure_manager_background(command: &mut Command, silent: bool) {
     #[cfg(unix)]

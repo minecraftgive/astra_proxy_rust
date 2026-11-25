@@ -232,9 +232,7 @@ impl Viewer {
                 };
                 let backlog = match &chunk {
                     LogChunk::Data {
-                        cursor: next,
-                        more,
-                        ..
+                        cursor: next, more, ..
                     } => {
                         cursor = Some(next.clone());
                         *more
@@ -993,7 +991,7 @@ mod tests;
 impl crate::state::Client {
     pub fn log_sources(&self) -> Vec<String> {
         let mut names: Vec<_> = self.rows.iter().map(|r| r.instance.name.clone()).collect();
-        names.extend(["@tui".into(), "@gui".into()]);
+        names.push("@tui".into());
         names
     }
     pub fn log_viewer(&self, frontend: bool) -> Option<&Viewer> {

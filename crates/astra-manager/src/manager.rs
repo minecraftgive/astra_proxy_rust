@@ -10,16 +10,16 @@ mod server;
 mod updates;
 use anyhow::{bail, Context, Result};
 use astra_ipc::control;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use astra_platform::platform::LocalListener as UnixListener;
-use serde::{Deserialize, Serialize};
 use astra_management::v2::{InstanceDetails, LogLevel, MonitorSnapshot, SaveOutcome};
 use astra_model::{control::Command, CoreKind};
 use astra_platform::platform::set_private;
 use astra_platform::platform::DirBuilderExt;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use astra_platform::platform::LocalListener as UnixListener;
 #[cfg(all(test, windows))]
 use astra_platform::platform::LocalListener as UnixListener;
 use astra_platform::platform::OpenOptionsExt;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
@@ -462,12 +462,14 @@ impl DiagnosticPlan {
         .await;
         environment.finish(result)
     }
-    async fn run_diagnostics(self, targets: Option<Vec<String>>) -> Result<astra_model::diagnostics::Report> {
+    async fn run_diagnostics(
+        self,
+        targets: Option<Vec<String>>,
+    ) -> Result<astra_model::diagnostics::Report> {
         let running = self.running;
         let output = self.run_job(targets, false, false).await?;
         let mut report: astra_model::diagnostics::Report =
-            serde_json::from_slice(&output)
-                .context("Update the proxy core to use diagnostics")?;
+            serde_json::from_slice(&output).context("Update the proxy core to use diagnostics")?;
         report.running_config = running;
         Ok(report)
     }
@@ -1683,7 +1685,12 @@ impl Manager {
         if ensure_config(kind, &config)? {
             let mut document: toml_edit::DocumentMut = read_config(&config)?.parse()?;
             let socket = if kind == CoreKind::Rule {
-                if self.registry.instances.iter().any(|i| i.kind == CoreKind::Rule) {
+                if self
+                    .registry
+                    .instances
+                    .iter()
+                    .any(|i| i.kind == CoreKind::Rule)
+                {
                     self.home.join(format!("{name}.r"))
                 } else {
                     self.home.join("rule.r")
@@ -1803,9 +1810,11 @@ impl Manager {
             } => Ok(SupervisorResult::Runtime(
                 self.execute_runtime(name, command, expected_pid).await?,
             )),
-            SupervisorCommand::PrepareElevation { name, expected_pid } => Ok(
-                SupervisorResult::ElevationOffer(self.execute_prepare_elevation(name, expected_pid).await?),
-            ),
+            SupervisorCommand::PrepareElevation { name, expected_pid } => {
+                Ok(SupervisorResult::ElevationOffer(
+                    self.execute_prepare_elevation(name, expected_pid).await?,
+                ))
+            }
             SupervisorCommand::CancelElevation { name, ticket } => Ok(SupervisorResult::Done(
                 self.execute_cancel_elevation(name, ticket).await?,
             )),
@@ -1813,9 +1822,11 @@ impl Manager {
             SupervisorCommand::Create { name, kind } => {
                 Ok(SupervisorResult::Done(self.create(name, kind).await?))
             }
-            SupervisorCommand::ExplainRoute { name, request } => Ok(
-                SupervisorResult::RouteExplanation(self.execute_explain_route(name, request).await?),
-            ),
+            SupervisorCommand::ExplainRoute { name, request } => {
+                Ok(SupervisorResult::RouteExplanation(
+                    self.execute_explain_route(name, request).await?,
+                ))
+            }
             SupervisorCommand::SetLogLevel { name, level } => Ok(SupervisorResult::Done(
                 self.execute_set_log_level(name, level).await?,
             )),
@@ -1897,15 +1908,17 @@ impl Manager {
                         self.start_with_options(&name, None, false, false).await?;
                     }
                 }
-                Ok(SupervisorResult::Done("Maintenance instances restored".into()))
+                Ok(SupervisorResult::Done(
+                    "Maintenance instances restored".into(),
+                ))
             }
             SupervisorCommand::StartSilent(name) => {
                 self.start_with_policy(&name, false, false).await?;
                 Ok(SupervisorResult::Done("Started".into()))
             }
-            SupervisorCommand::ForceStart(name) => {
-                Ok(SupervisorResult::Done(self.execute_force_start(name).await?))
-            }
+            SupervisorCommand::ForceStart(name) => Ok(SupervisorResult::Done(
+                self.execute_force_start(name).await?,
+            )),
             SupervisorCommand::Stop(name) => {
                 Ok(SupervisorResult::Done(self.execute_stop(name).await?))
             }

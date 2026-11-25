@@ -212,7 +212,9 @@ impl App {
                 host: domain,
                 port: 443,
             };
-            let action = self.policy_action(&target, Inbound::Tun, astra_model::Network::Tcp).await?;
+            let action = self
+                .policy_action(&target, Inbound::Tun, astra_model::Network::Tcp)
+                .await?;
             let route = self.resolve_session(&action).await?;
             let scope = match route.0 {
                 RouteAction::Block => anyhow::bail!("DNS query blocked by route"),

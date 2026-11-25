@@ -250,7 +250,10 @@ impl AgentService {
                 );
                 let local = match ticket {
                     Some(ticket) => {
-                        let snapshot = self.supervisor()?.wait_elevation(&instance, &ticket).await?;
+                        let snapshot = self
+                            .supervisor()?
+                            .wait_elevation(&instance, &ticket)
+                            .await?;
                         serde_json::to_value(snapshot)?
                     }
                     None => match self

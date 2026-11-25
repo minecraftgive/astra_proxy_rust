@@ -1,9 +1,9 @@
 //! Entry-oriented configuration forms. TOML stays an implementation detail of saving.
 use crate::input::{KeyCode, KeyEvent, KeyModifiers};
-use astra_model::CoreKind;
-use astra_i18n::{t, tr};
 use anyhow::{bail, Context, Result};
 use astra_app::edit::*;
+use astra_i18n::{t, tr};
+use astra_model::CoreKind;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use toml_edit::ArrayOfTables;
@@ -922,7 +922,8 @@ impl Editor {
                                 item.push(Part::Index(index));
                                 let entry_label = if key == "listeners" {
                                     let tag = table.get("tag").map(scalar).unwrap_or_default();
-                                    let listen = table.get("listen").map(scalar).unwrap_or_default();
+                                    let listen =
+                                        table.get("listen").map(scalar).unwrap_or_default();
                                     let protocol =
                                         table.get("protocol").map(scalar).unwrap_or_default();
                                     format!("#{} {} · {} [{}]", index + 1, tag, listen, protocol)
@@ -983,7 +984,8 @@ impl Editor {
                 Row::Entry { .. } => {}
             }
         }
-        let source = if path.len() == 2 && path.first() == Some(&Part::Key("subscriptions".into())) {
+        let source = if path.len() == 2 && path.first() == Some(&Part::Key("subscriptions".into()))
+        {
             last_key(path)
         } else {
             None

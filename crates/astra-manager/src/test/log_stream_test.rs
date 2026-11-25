@@ -198,7 +198,10 @@ fn read_chunk_handles_missing_append_rotation_truncation_and_window() {
 
     // Incremental append reads only appended bytes.
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
     f.write_all("DEBUG 中文\n".as_bytes()).unwrap();
     drop(f);
     let V2LogChunk::Data {
@@ -235,10 +238,7 @@ fn read_chunk_handles_missing_append_rotation_truncation_and_window() {
     // Truncation resets cursor to 0.
     std::fs::write(&path, b"E\n").unwrap();
     let V2LogChunk::Data {
-        bytes,
-        reset,
-        more,
-        ..
+        bytes, reset, more, ..
     } = read_chunk(&path, &cursor3).unwrap()
     else {
         panic!("expected Data chunk");

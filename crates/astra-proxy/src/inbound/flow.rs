@@ -100,7 +100,8 @@ impl<'a> Flow<'a> {
     }
 
     pub(crate) async fn plan(self, app: &App, policy: FlowPolicy) -> Result<Session> {
-        let operation = astra_model::observe::operation!("routing.ingress", "入站路由请求（含进程查找）");
+        let operation =
+            astra_model::observe::operation!("routing.ingress", "入站路由请求（含进程查找）");
         let result = self.plan_inner(app, policy).await;
         operation.finish(result.is_ok());
         result

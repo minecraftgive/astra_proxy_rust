@@ -111,9 +111,7 @@ pub enum OutboundConfig {
 impl OutboundConfig {
     pub fn tag(&self) -> &str {
         match self {
-            Self::Native { tag, .. }
-            | Self::Http { tag, .. }
-            | Self::Socks5 { tag, .. } => tag,
+            Self::Native { tag, .. } | Self::Http { tag, .. } | Self::Socks5 { tag, .. } => tag,
         }
     }
 }

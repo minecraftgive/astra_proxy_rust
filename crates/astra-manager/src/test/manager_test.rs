@@ -250,7 +250,9 @@ async fn node_suggestions_use_full_tags_from_bound_proxies_and_never_include_cre
     manager.bind_start("p1", vec!["r1".into()]).await.unwrap();
     manager.bind_start("p2", vec!["r2".into()]).await.unwrap();
     let tags = manager.node_tags("r1").unwrap();
-    assert!(!tags.iter().any(|tag| tag.contains("secret-should-not-leak")));
+    assert!(!tags
+        .iter()
+        .any(|tag| tag.contains("secret-should-not-leak")));
     assert_eq!(tags.len(), 10);
     assert!(tags.contains(&"节点-8".into()));
     assert!(!tags.contains(&"other".into()));
@@ -772,7 +774,11 @@ async fn proxy_without_binding_starts_the_rule_core_its_config_uses() {
             CoreKind::Rule,
             format!("socket = {socket}\ndefault_action = 'direct'\n"),
         ),
-        ("proxy", CoreKind::Proxy, format!("rule_socket = {socket}\n")),
+        (
+            "proxy",
+            CoreKind::Proxy,
+            format!("rule_socket = {socket}\n"),
+        ),
         (
             "solo",
             CoreKind::Proxy,
@@ -794,7 +800,10 @@ async fn proxy_without_binding_starts_the_rule_core_its_config_uses() {
     assert_eq!(manager.start_plan("proxy").unwrap(), ["rules", "proxy"]);
     assert_eq!(manager.start_plan("solo").unwrap(), ["solo"]);
     // An explicit binding still wins over the inferred one.
-    manager.bind_start("proxy", vec!["other".into()]).await.unwrap();
+    manager
+        .bind_start("proxy", vec!["other".into()])
+        .await
+        .unwrap();
     assert_eq!(manager.start_plan("proxy").unwrap(), ["other", "proxy"]);
 }
 #[tokio::test]
@@ -1147,10 +1156,9 @@ async fn legacy_registry_migrates_and_runtime_changes_leave_configuration_untouc
     private_dir(&state).unwrap();
     let legacy = "[[instances]]\nname='proxy'\nkind='proxy'\nconfig='external.toml'\n[log_levels]\nproxy='debug'\n";
     fs::write(state.join("instances.toml"), legacy).unwrap();
-    let mut manager =
-        Manager::load_with_config(state.clone(), config.clone(), PathBuf::new())
-            .await
-            .unwrap();
+    let mut manager = Manager::load_with_config(state.clone(), config.clone(), PathBuf::new())
+        .await
+        .unwrap();
     assert_eq!(manager.level("proxy"), LogLevel::Debug);
     assert!(!config.join("instances.toml").exists());
     assert!(!state.join("runtime.json").exists());
@@ -1167,10 +1175,9 @@ async fn legacy_registry_migrates_and_runtime_changes_leave_configuration_untouc
         fs::read_to_string(state.join("instances.toml")).unwrap(),
         legacy
     );
-    let restored =
-        Manager::load_with_config(state.clone(), config.clone(), PathBuf::new())
-            .await
-            .unwrap();
+    let restored = Manager::load_with_config(state.clone(), config.clone(), PathBuf::new())
+        .await
+        .unwrap();
     assert_eq!(restored.level("proxy"), LogLevel::Trace);
     assert!(!state.join("configs").exists());
     assert!(config.join("configs").is_dir());
@@ -1202,12 +1209,14 @@ async fn invalid_legacy_registry_is_retained_without_import_or_runtime_reset() {
         );
         assert!(!config.join("instances.toml").exists());
         assert!(!state.join("runtime.json").exists());
-        assert!(crate::database::Database::open(state.join("management.sqlite"), 10000)
-            .unwrap()
-            .instances()
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            crate::database::Database::open(state.join("management.sqlite"), 10000)
+                .unwrap()
+                .instances()
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
@@ -1367,7 +1376,10 @@ async fn live_bound_configs_streaming_and_runtime_log_level() {
         })
         .await
         .unwrap();
-    assert_eq!(supervisor.log_level("rules").await.unwrap(), LogLevel::Route);
+    assert_eq!(
+        supervisor.log_level("rules").await.unwrap(),
+        LogLevel::Route
+    );
     assert_eq!(pid, supervisor.list().await.unwrap()[0].pid);
     supervisor
         .execute(SupervisorCommand::SetLogLevel {
@@ -1572,7 +1584,7 @@ async fn live_cores_and_config_lifecycle() {
 }
 
 #[tokio::test]
-async fn gui_and_legacy_tui_log_sources_stream_distinct_private_files() {
+async fn legacy_tui_log_source_streams_private_file() {
     use astra_management::config::ManagerConfig;
     use astra_management::v2::{LogChunk, Query, Request, RequestBody, ResponseBody};
     let temp = Temp::new();
@@ -1585,38 +1597,41 @@ async fn gui_and_legacy_tui_log_sources_stream_distinct_private_files() {
     .unwrap();
     let task = service.start_native().await.unwrap();
     let supervisor = service.supervisor().unwrap().clone();
-    crate::tui_log::Log::open(&temp.0.join("gui.log"))
-        .unwrap()
-        .write("gui", "native-window-ready");
     crate::tui_log::Log::open(&temp.0.join("tui.log"))
         .unwrap()
         .write("tui", "terminal-window-ready");
-    for (source, expected) in [
-        ("@gui", "native-window-ready"),
-        ("@tui", "terminal-window-ready"),
-    ] {
-        let response = timeout(
-            Duration::from_secs(1),
-            service.handle(Request::new(
-                "log",
-                RequestBody::Query(Query::LogChunk {
-                    instance: source.into(),
-                    cursor: None,
-                    session: None,
-                }),
-            )),
-        )
-        .await
-        .unwrap();
-        assert!(
-            matches!(
-                response.result,
-                Ok(ResponseBody::LogChunk(LogChunk::Data { bytes, .. }))
-                    if String::from_utf8_lossy(&bytes).contains(expected)
-            ),
-            "source {source}"
-        );
-    }
+    let response = timeout(
+        Duration::from_secs(1),
+        service.handle(Request::new(
+            "log",
+            RequestBody::Query(Query::LogChunk {
+                instance: "@tui".into(),
+                cursor: None,
+                session: None,
+            }),
+        )),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        response.result,
+        Ok(ResponseBody::LogChunk(LogChunk::Data { bytes, .. }))
+            if String::from_utf8_lossy(&bytes).contains("terminal-window-ready")
+    ));
+    let removed = timeout(
+        Duration::from_secs(1),
+        service.handle(Request::new(
+            "log",
+            RequestBody::Query(Query::LogChunk {
+                instance: "@gui".into(),
+                cursor: None,
+                session: None,
+            }),
+        )),
+    )
+    .await
+    .unwrap();
+    assert!(removed.result.is_err());
     supervisor.shutdown().await.unwrap();
     task.await.unwrap().unwrap();
 }

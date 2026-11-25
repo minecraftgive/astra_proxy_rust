@@ -853,7 +853,9 @@ impl Ui {
         if !self.runtime_rates_available() {
             return;
         }
-        let len = self.runtime.history[0].len().min(self.runtime.history[1].len());
+        let len = self.runtime.history[0]
+            .len()
+            .min(self.runtime.history[1].len());
         let data: Vec<u64> = (0..len)
             .map(|index| {
                 self.runtime.history[0][index].saturating_add(self.runtime.history[1][index])

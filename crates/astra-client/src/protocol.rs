@@ -558,10 +558,7 @@ pub async fn update_package(socket: &Path, package: PathBuf) -> Result<updates::
     )
 }
 
-pub async fn recover_update(
-    socket: &Path,
-    operation_id: String,
-) -> Result<updates::UpdateStatus> {
+pub async fn recover_update(socket: &Path, operation_id: String) -> Result<updates::UpdateStatus> {
     decode_update_status(execute(socket, v::Command::RecoverUpdate { operation_id }).await?)
 }
 
@@ -697,9 +694,9 @@ pub fn run_cli(
                 .await?,
             ),
             Action::UpdateStatus => Ok(serde_json::to_string(&update_status(socket).await?)?),
-            Action::UpdatePackage(package) => {
-                Ok(serde_json::to_string(&update_package(socket, package).await?)?)
-            }
+            Action::UpdatePackage(package) => Ok(serde_json::to_string(
+                &update_package(socket, package).await?,
+            )?),
             Action::Rollback => Ok(serde_json::to_string(&rollback_update(socket).await?)?),
             Action::UpdateTransaction { request } => Ok(serde_json::to_string(
                 &update_transaction(socket, request).await?,

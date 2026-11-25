@@ -2,11 +2,11 @@
 mod client;
 use crate::{config::ProxyConfig, App};
 use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
 use astra_ipc::API_VERSION;
 use astra_model::runtime::Mode;
 use astra_model::{Inbound, Network, ProcessInfo, RouteAction, RouteRequest, Target};
 use moka::sync::Cache;
-use arc_swap::ArcSwap;
 use std::{path::Path, sync::Arc, time::Duration};
 
 pub(crate) struct EmbeddedState {
@@ -123,7 +123,10 @@ impl Rules {
         request: RouteRequest,
     ) -> std::result::Result<astra_model::control::RouteExplanation, String> {
         let Some(embedded) = &self.embedded else {
-            return Err("Route explanation is not supported without rule_file (query Rule Core directly)".into());
+            return Err(
+                "Route explanation is not supported without rule_file (query Rule Core directly)"
+                    .into(),
+            );
         };
         let state = embedded.load();
         state.rules.explain(state.revision, request)

@@ -40,7 +40,7 @@ pub async fn run() -> Result<()> {
         #[cfg(not(feature = "abandoned-controller"))]
         {
             let _ = command;
-            anyhow::bail!("Remote Controller/WSS mode is abandoned; use local Agent mode with TUI/GUI");
+            anyhow::bail!("Remote Controller/WSS mode is abandoned; use local Agent mode with TUI");
         }
     }
     let mut args = std::env::args().skip(1);
@@ -199,7 +199,7 @@ pub async fn run_config(mut config: ManagerConfig) -> Result<()> {
     {
         anyhow::ensure!(
             config.mode != Mode::Controller && config.agent.controller_url.is_none(),
-            "Remote Controller/WSS mode is abandoned; use local Agent mode with TUI/GUI"
+            "Remote Controller/WSS mode is abandoned; use local Agent mode with TUI"
         );
     }
     crate::private_dir(&config.state_dir)?;
@@ -247,7 +247,7 @@ pub async fn run_config(mut config: ManagerConfig) -> Result<()> {
     #[cfg(not(feature = "abandoned-web"))]
     anyhow::ensure!(
         !config.web.enabled,
-        "Web UI/gateway is abandoned; use TUI (astra-tui) or GUI (astra-gui)"
+        "Web UI/gateway is abandoned; use TUI (astra-tui)"
     );
     let ipc_connections = config.limits.ipc_connections;
     match config.mode {
@@ -264,7 +264,7 @@ pub async fn run_config(mut config: ManagerConfig) -> Result<()> {
         }
         #[cfg(not(feature = "abandoned-controller"))]
         Mode::Controller => {
-            anyhow::bail!("Remote Controller/WSS mode is abandoned; use local Agent mode with TUI/GUI")
+            anyhow::bail!("Remote Controller/WSS mode is abandoned; use local Agent mode with TUI")
         }
         Mode::Agent => {
             let agent = crate::agent::AgentService::new(config.clone())?;

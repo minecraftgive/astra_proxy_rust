@@ -28,7 +28,7 @@ impl Origin {
                 Action::Add(instance) => current.selected.as_ref() == Some(&instance.name),
                 _ => false,
             };
-        let tui_log = matches!(action, Action::Logs(name) if name == "@tui" || name == "@gui");
+        let tui_log = matches!(action, Action::Logs(name) if name == "@tui");
         operations::ApplyContext {
             same,
             log_target_current: !tui_log

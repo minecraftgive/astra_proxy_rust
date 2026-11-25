@@ -87,7 +87,8 @@ impl RuleClient {
     }
 
     pub async fn decide(&self, req: RouteRequest) -> Result<RouteResponse> {
-        let operation = astra_model::observe::operation!("rule_ipc", "规则 IPC 决策（含排队与重试）");
+        let operation =
+            astra_model::observe::operation!("rule_ipc", "规则 IPC 决策（含排队与重试）");
         let result = self.decide_inner(req).await;
         operation.finish(result.is_ok());
         result
@@ -150,7 +151,8 @@ impl RuleClient {
                     }
                     Ok(_) => bail!("Rule Core response ID or protocol version mismatch"),
                     Err(err) => {
-                        astra_model::observe::counter!("rule_ipc.io_errors", "规则 IPC：读写错误").add(1);
+                        astra_model::observe::counter!("rule_ipc.io_errors", "规则 IPC：读写错误")
+                            .add(1);
                         tracing::debug!(error = %err, "IPC error; reconnecting");
                     }
                 }
@@ -159,7 +161,8 @@ impl RuleClient {
         })
         .await;
         if result.is_err() {
-            astra_model::observe::counter!("rule_ipc.timeouts", "规则 IPC：决策超时（含排队）").add(1);
+            astra_model::observe::counter!("rule_ipc.timeouts", "规则 IPC：决策超时（含排队）")
+                .add(1);
         }
         result.context("IPC decision deadline exceeded")?
     }

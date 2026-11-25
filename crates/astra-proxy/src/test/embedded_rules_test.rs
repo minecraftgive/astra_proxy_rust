@@ -29,16 +29,12 @@ impl Drop for TempDir {
 
 #[test]
 fn proxy_config_validation_accepts_rule_file_without_rule_socket_and_rejects_blank() {
-    let valid: ProxyConfig = toml::from_str(
-        "rule_file = 'rule.toml'\nsocks5_listen = '127.0.0.1:1080'\n",
-    )
-    .unwrap();
+    let valid: ProxyConfig =
+        toml::from_str("rule_file = 'rule.toml'\nsocks5_listen = '127.0.0.1:1080'\n").unwrap();
     assert!(valid.validate().is_ok());
 
-    let blank: ProxyConfig = toml::from_str(
-        "rule_file = '   '\nsocks5_listen = '127.0.0.1:1080'\n",
-    )
-    .unwrap();
+    let blank: ProxyConfig =
+        toml::from_str("rule_file = '   '\nsocks5_listen = '127.0.0.1:1080'\n").unwrap();
     assert!(blank.validate().is_err());
 
     let neither: ProxyConfig = toml::from_str("socks5_listen = '127.0.0.1:1080'\n").unwrap();

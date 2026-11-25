@@ -225,13 +225,10 @@ impl Feeds {
         let notify = waker.clone();
         let probe_socket = socket.to_owned();
         let update_probe = tokio::spawn(async move {
-            let status = tokio::time::timeout(
-                Duration::from_secs(3),
-                update_status(&probe_socket),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok);
+            let status = tokio::time::timeout(Duration::from_secs(3), update_status(&probe_socket))
+                .await
+                .ok()
+                .and_then(Result::ok);
             notify.wake();
             status
         });
@@ -424,11 +421,10 @@ impl Feeds {
             let notify = self.waker.clone();
             let build = self.local_build.clone();
             self.local_info = Some(tokio::spawn(async move {
-                let result = tokio::task::spawn_blocking(move || {
-                    v2::ProgramInfo::collect(build, vec![])
-                })
-                .await
-                .map_err(|error| error.to_string());
+                let result =
+                    tokio::task::spawn_blocking(move || v2::ProgramInfo::collect(build, vec![]))
+                        .await
+                        .map_err(|error| error.to_string());
                 notify.wake();
                 result
             }));

@@ -395,7 +395,9 @@ fn unified_instance_crud_bindings_and_cascade_cleanup() {
     };
     store.add_instance(proxy.clone()).unwrap();
     store.add_instance(rule.clone()).unwrap();
-    store.add_server("srv-1", Path::new("/etc/astra/srv.toml")).unwrap();
+    store
+        .add_server("srv-1", Path::new("/etc/astra/srv.toml"))
+        .unwrap();
 
     assert_eq!(
         store.instances().unwrap(),
@@ -410,8 +412,14 @@ fn unified_instance_crud_bindings_and_cascade_cleanup() {
             },
         ]
     );
-    assert_eq!(store.instances_by_kind(CoreKind::Proxy).unwrap(), vec![proxy.clone()]);
-    assert_eq!(store.instances_by_kind(CoreKind::Rule).unwrap(), vec![rule.clone()]);
+    assert_eq!(
+        store.instances_by_kind(CoreKind::Proxy).unwrap(),
+        vec![proxy.clone()]
+    );
+    assert_eq!(
+        store.instances_by_kind(CoreKind::Rule).unwrap(),
+        vec![rule.clone()]
+    );
     assert_eq!(store.instance("hk-proxy").unwrap(), proxy);
 
     store
@@ -425,10 +433,7 @@ fn unified_instance_crud_bindings_and_cascade_cleanup() {
     assert_eq!(updated.log_level, LogLevel::Trace);
 
     store
-        .set_start_bindings(
-            "hk-proxy",
-            vec!["main-rule".into(), "main-rule".into()],
-        )
+        .set_start_bindings("hk-proxy", vec!["main-rule".into(), "main-rule".into()])
         .unwrap();
     let mut expected_bindings = BTreeMap::new();
     expected_bindings.insert("hk-proxy".into(), vec!["main-rule".into()]);

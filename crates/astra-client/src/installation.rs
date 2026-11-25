@@ -151,7 +151,7 @@ pub fn notice_key(executable: &std::path::Path, socket: &std::path::Path) -> Str
     use sha2::Digest;
     let kind = if executable
         .file_stem()
-        .is_some_and(|name| name == "astra-server-tui" || name == "astra-server-gui")
+        .is_some_and(|name| name == "astra-server-tui")
     {
         "server"
     } else {

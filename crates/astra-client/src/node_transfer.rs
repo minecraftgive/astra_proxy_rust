@@ -1,10 +1,10 @@
 //! Configuration-node import and export intent, shared by every frontend.
-pub use astra_editor::node_transfer::*;
 use crate::{
     protocol::Kind,
     state::{Client, Input, Prompt, Resume},
 };
 use anyhow::{Context, Result};
+pub use astra_editor::node_transfer::*;
 
 impl Client {
     pub fn start_node_export(&mut self, share: bool) -> Input {

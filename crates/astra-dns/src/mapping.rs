@@ -184,8 +184,12 @@ impl Mappings {
             self.fake_expiry.pop_first();
             if let Some(entry) = self.fake.remove(&ip) {
                 self.domains[usize::from(ip.is_ipv6())].remove(&entry.domain);
-                astra_model::observe::gauge!("dns.mapping.fake.entries", "Fake-IP 映射条目", "count")
-                    .subtract(1);
+                astra_model::observe::gauge!(
+                    "dns.mapping.fake.entries",
+                    "Fake-IP 映射条目",
+                    "count"
+                )
+                .subtract(1);
             }
         }
         while let Some(&(expires, ip)) = self.real_expiry.first() {
@@ -194,8 +198,12 @@ impl Mappings {
             }
             self.real_expiry.pop_first();
             if self.real.remove(&ip).is_some() {
-                astra_model::observe::gauge!("dns.mapping.real.entries", "真实地址映射条目", "count")
-                    .subtract(1);
+                astra_model::observe::gauge!(
+                    "dns.mapping.real.entries",
+                    "真实地址映射条目",
+                    "count"
+                )
+                .subtract(1);
             }
         }
     }
@@ -263,8 +271,12 @@ impl Mappings {
                 if self.fake.len().saturating_mul(4) >= self.fake.capacity() {
                     self.fake_underused = Default::default();
                 }
-                astra_model::observe::gauge!("dns.mapping.fake.entries", "Fake-IP 映射条目", "count")
-                    .add(1);
+                astra_model::observe::gauge!(
+                    "dns.mapping.fake.entries",
+                    "Fake-IP 映射条目",
+                    "count"
+                )
+                .add(1);
                 return Ok(Some(ip));
             }
         }
@@ -317,7 +329,8 @@ impl Mappings {
             if self.real.len().saturating_mul(4) >= self.real.capacity() {
                 self.real_underused = Default::default();
             }
-            astra_model::observe::gauge!("dns.mapping.real.entries", "真实地址映射条目", "count").add(1);
+            astra_model::observe::gauge!("dns.mapping.real.entries", "真实地址映射条目", "count")
+                .add(1);
         }
     }
 }

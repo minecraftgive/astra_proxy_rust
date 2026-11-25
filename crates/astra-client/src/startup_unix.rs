@@ -413,7 +413,8 @@ fn check_directories(path: &Path, create: bool) -> Result<bool> {
             Err(error) if error.kind() == io::ErrorKind::NotFound && !create => return Ok(false),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 #[cfg(unix)]
-                let created = astra_platform::client_os::process::create_private_dir_0700(directory);
+                let created =
+                    astra_platform::client_os::process::create_private_dir_0700(directory);
                 #[cfg(not(unix))]
                 let created = std::fs::DirBuilder::new().create(directory);
                 match created {

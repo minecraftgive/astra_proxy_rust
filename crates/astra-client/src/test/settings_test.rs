@@ -13,15 +13,16 @@ fn every_field_round_trips_each_choice() {
 
 #[test]
 fn legacy_instance_startup_preference_is_ignored_and_not_saved() {
-    let old: Preferences =
-        serde_json::from_str(r#"{"auto_start_instances":true,"mouse":false}"#).unwrap();
+    let old: Preferences = serde_json::from_str(
+        r#"{"auto_start_instances":true,"startup_frontend":"gui","mouse":false}"#,
+    )
+    .unwrap();
     assert!(!old.mouse);
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     assert!(!old.startup_enabled);
-    assert!(serde_json::to_value(old)
-        .unwrap()
-        .get("auto_start_instances")
-        .is_none());
+    let value = serde_json::to_value(old).unwrap();
+    assert!(value.get("auto_start_instances").is_none());
+    assert!(value.get("startup_frontend").is_none());
 }
 
 #[test]
@@ -178,32 +179,4 @@ fn missing_file_keeps_session_choices_and_damaged_file_reports() {
     let (p, error) = load(&dir.0.as_path().join(FILE), &session);
     assert_eq!(p, Preferences::default());
     assert!(error.is_some());
-}
-
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-#[test]
-fn startup_interface_is_persisted_without_registering_and_failed_save_rolls_back() {
-    let old: Preferences = serde_json::from_str(r#"{"mouse":false}"#).unwrap();
-    assert_eq!(old.startup_frontend, StartupFrontend::Tui);
-    let (mut client, dir) = settings_ui();
-    client.choose_setting(Field::StartupFrontend, 1);
-    assert_eq!(client.preferences.startup_frontend, StartupFrontend::Gui);
-    assert!(!client.preferences.startup_enabled);
-    assert_eq!(
-        load(&dir.0.join(FILE), &Session::default())
-            .0
-            .startup_frontend,
-        StartupFrontend::Gui
-    );
-    client.overlays.preferences_path = Some(dir.0.clone());
-    client.choose_setting(Field::StartupFrontend, 0);
-    assert_eq!(client.preferences.startup_frontend, StartupFrontend::Gui);
-    assert!(client
-        .message
-        .contains(t("Cannot save preferences: {}").split("{}").next().unwrap()));
-    client.overlays.preferences_path = Some(dir.0.join(FILE));
-    client.preferences.startup_enabled = true;
-    client.choose_setting(Field::StartupFrontend, 0);
-    assert_eq!(client.preferences.startup_frontend, StartupFrontend::Gui);
-    assert!(client.message.contains("Startup context is unavailable"));
 }

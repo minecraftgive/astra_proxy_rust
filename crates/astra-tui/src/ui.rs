@@ -199,7 +199,8 @@ impl Ui {
 
     fn new(session: Session) -> Self {
         let animations = animation::Motion::new(session.motion);
-        let client = Client::from_session(session).with_waker(astra_client::waker::Waker::new(wake));
+        let client =
+            Client::from_session(session).with_waker(astra_client::waker::Waker::new(wake));
         let help_scroll = client.overlays.help_open.then_some(0);
         let synced_help_open = client.overlays.help_open;
         let synced_scroll_reset_epoch = client.overlays.scroll_reset_epoch;

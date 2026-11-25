@@ -679,7 +679,9 @@ fn proxy_modes_and_route_lists_keep_toml_types() {
     field(&mut e, "watch_config", "true");
     e.form.path = path(&["tun"]);
     field(&mut e, "routes", "[\"0.0.0.0/1\", \"128.0.0.0/1\"]");
-    let interface = astra_platform::client_os::network_interfaces::names(None).unwrap().remove(0);
+    let interface = astra_platform::client_os::network_interfaces::names(None)
+        .unwrap()
+        .remove(0);
     field(&mut e, "interface", &interface);
     if cfg!(target_os = "macos") {
         e.form.path = path(&["system_proxy"]);

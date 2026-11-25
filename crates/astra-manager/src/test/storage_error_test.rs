@@ -88,7 +88,9 @@ fn missing_records_are_not_found_but_sql_failures_remain_internal() {
         store
             .set_instance_log_level("absent", LogLevel::Debug)
             .unwrap_err(),
-        store.set_server_config("absent", Path::new("/tmp/s.toml")).unwrap_err(),
+        store
+            .set_server_config("absent", Path::new("/tmp/s.toml"))
+            .unwrap_err(),
         store.set_start_bindings("absent", vec![]).unwrap_err(),
     ] {
         assert!(matches!(crate::error::code(&error), ErrorCode::NotFound));

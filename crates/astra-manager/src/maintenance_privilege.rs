@@ -144,7 +144,7 @@ pub async fn prepare(record: &mut Record) -> Result<Privilege> {
     let mut child = astra_platform::elevation::LaunchMethod::Uac.spawn(&program, &arguments)?;
     #[cfg(unix)]
     let mut child = {
-        let mut command = authorization_command(&program, &arguments, record)?;
+        let mut command = authorization_command(&program, &arguments)?;
         if terminal_authorization() {
             command
                 .stdin(Stdio::inherit())
@@ -232,7 +232,6 @@ fn terminal_authorization() -> bool {
 fn authorization_command(
     program: &std::path::Path,
     arguments: &[std::ffi::OsString],
-    record: &Record,
 ) -> Result<Command> {
     if unsafe { libc::geteuid() } == 0 {
         let mut c = Command::new(program);
@@ -242,27 +241,6 @@ fn authorization_command(
     if terminal_authorization() {
         let mut command = Command::new("/usr/bin/sudo");
         command.arg(program).args(arguments);
-        return Ok(command);
-    }
-    if let Some(frontend) = record.frontends.iter().find(|frontend| {
-        frontend
-            .executable
-            .file_stem()
-            .is_some_and(|name| name == "astra-gui" || name == "astra-server-gui")
-    }) {
-        let gui = record.target.join(
-            frontend
-                .executable
-                .file_name()
-                .context("Unknown GUI executable")?,
-        );
-        let mut command = Command::new("/usr/bin/sudo");
-        command
-            .arg("-A")
-            .arg(program)
-            .args(arguments)
-            .env("SUDO_ASKPASS", gui)
-            .env("ASTRA_GUI_ASKPASS", "1");
         return Ok(command);
     }
     #[cfg(target_os = "macos")]

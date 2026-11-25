@@ -58,10 +58,7 @@ pub fn shell_path(path: &Path) -> OsString {
 }
 
 pub fn wide_bytes(value: &OsStr) -> Vec<u8> {
-    value
-        .encode_wide()
-        .flat_map(u16::to_le_bytes)
-        .collect()
+    value.encode_wide().flat_map(u16::to_le_bytes).collect()
 }
 
 /// Windows argv quoting; there is no cmd.exe, PowerShell or percent expansion
@@ -109,7 +106,9 @@ pub fn create_shortcut(
     // when its automation properties receive Unicode strings.
     std::thread::scope(|scope| {
         scope
-            .spawn(|| create_shortcut_in_apartment(destination_path, executable, arguments, description))
+            .spawn(|| {
+                create_shortcut_in_apartment(destination_path, executable, arguments, description)
+            })
             .join()
             .map_err(|_| anyhow::anyhow!("Windows shortcut worker panicked"))?
     })
@@ -205,7 +204,9 @@ pub fn elevate_runas(program: &Path, arguments: &[String], cancel_message: &str)
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
         System::Threading::{GetExitCodeProcess, WaitForSingleObject},
-        UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW},
+        UI::Shell::{
+            ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+        },
     };
     struct Process(HANDLE);
     impl Drop for Process {

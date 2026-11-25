@@ -240,8 +240,7 @@ impl Client {
                 let Some(recovery) = self.recovery.take() else {
                     return Input::Idle;
                 };
-                self.overlays.scroll_reset_epoch =
-                    self.overlays.scroll_reset_epoch.wrapping_add(1);
+                self.overlays.scroll_reset_epoch = self.overlays.scroll_reset_epoch.wrapping_add(1);
                 match recovery.resume {
                     Resume::Prompt(prompt, input) => {
                         self.prompt = Some(prompt);

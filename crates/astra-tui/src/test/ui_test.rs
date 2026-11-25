@@ -287,7 +287,12 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
     ui.execute(&socket, action, origin.map(|origin| *origin))
         .await;
     assert_eq!(
-        ui.overlays.explanation.as_ref().unwrap().report.default_action,
+        ui.overlays
+            .explanation
+            .as_ref()
+            .unwrap()
+            .report
+            .default_action,
         "direct"
     );
     assert_eq!(ui.editor.as_ref().unwrap().text(), draft);
@@ -709,9 +714,18 @@ fn context_menu_only_offers_applicable_actions_and_keeps_shortcuts() {
 fn bindings_are_selected_without_typing_and_cancel_does_not_save() {
     let mut ui = sample_ui(false);
     ui.key(key('b'));
-    assert_eq!(ui.overlays.binding_picker.as_ref().unwrap().targets, ["rules"]);
+    assert_eq!(
+        ui.overlays.binding_picker.as_ref().unwrap().targets,
+        ["rules"]
+    );
     press(&mut ui, KeyCode::Char(' '));
-    assert!(ui.overlays.binding_picker.as_ref().unwrap().targets.is_empty());
+    assert!(ui
+        .overlays
+        .binding_picker
+        .as_ref()
+        .unwrap()
+        .targets
+        .is_empty());
     assert!(
         matches!(press(&mut ui, KeyCode::Enter), Input::Run(Action::BindStart { name, targets }, None) if name == "proxy" && targets.is_empty())
     );
@@ -809,7 +823,10 @@ fn binding_picker_selects_one_rule_or_multiple_proxies() {
     other_rule.instance.name = "other-rule".into();
     ui.rows.push(other_rule);
     ui.key(key('b'));
-    assert_eq!(ui.overlays.binding_picker.as_ref().unwrap().choices.len(), 2);
+    assert_eq!(
+        ui.overlays.binding_picker.as_ref().unwrap().choices.len(),
+        2
+    );
     assert!(ui
         .overlays
         .binding_picker
@@ -820,7 +837,10 @@ fn binding_picker_selects_one_rule_or_multiple_proxies() {
         .all(|(_, kind)| *kind == Kind::Rule));
     press(&mut ui, KeyCode::Down);
     press(&mut ui, KeyCode::Char(' '));
-    assert_eq!(ui.overlays.binding_picker.as_ref().unwrap().targets, ["other-rule"]);
+    assert_eq!(
+        ui.overlays.binding_picker.as_ref().unwrap().targets,
+        ["other-rule"]
+    );
     press(&mut ui, KeyCode::Esc);
     ui.kind = Kind::Rule;
     assert!(ui

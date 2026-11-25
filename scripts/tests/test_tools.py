@@ -97,6 +97,40 @@ class LayoutTests(unittest.TestCase):
                     self.assertEqual(env['CMAKE_GENERATOR_INSTANCE'], str(expected_root))
                     self.assertEqual(env['VS180COMNTOOLS'], str(expected_root / 'Common7/Tools'))
 
+    def test_windows_discovery_falls_back_to_program_dirs_when_vswhere_returns_empty(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            installer = root / 'Microsoft Visual Studio/Installer/vswhere.exe'
+            installer.parent.mkdir(parents=True)
+            installer.touch()
+            program_files = root / 'Program Files'
+            incomplete = program_files / 'Microsoft Visual Studio/2022/BuildTools/Common7/Tools/VsDevCmd.bat'
+            incomplete.parent.mkdir(parents=True)
+            incomplete.touch()
+            insiders = program_files / 'Microsoft Visual Studio/18/Insiders'
+            compiler = insiders / 'VC/Tools/MSVC/14.52.37025/bin/Hostx64/x64/cl.exe'
+            setup = insiders / 'Common7/Tools/VsDevCmd.bat'
+            for file in (compiler, setup):
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+            for ninja, expected_generator in ((r'C:\VS\ninja.exe', 'Ninja'), (None, 'NMake Makefiles')):
+                with self.subTest(generator=expected_generator):
+                    env = {'ProgramFiles(x86)': str(root), 'ProgramFiles': str(program_files), 'PATH': 'original'}
+                    replies = [Mock(stdout='[]'), Mock(stdout='Path=compiler-path\n')]
+                    with patch('astra_tools.workspace.subprocess.run', side_effect=replies) as run_mock, \
+                         patch('astra_tools.workspace.platform.machine', return_value='AMD64'), \
+                         patch('astra_tools.workspace._windows_program_dirs', return_value=[program_files]) as dirs_mock, \
+                         patch('astra_tools.workspace.shutil.which', return_value=ninja) as which_mock:
+                        _windows_toolchain(env)
+                    dirs_mock.assert_called_once_with(env)
+                    which_mock.assert_called_once_with('ninja', path='compiler-path')
+                    self.assertEqual(run_mock.call_count, 2)
+                    self.assertEqual(env['CC'], str(compiler))
+                    self.assertEqual(env['CXX'], str(compiler))
+                    self.assertEqual(env['CMAKE_GENERATOR'], expected_generator)
+                    self.assertNotIn('CMAKE_GENERATOR_INSTANCE', env)
+                    self.assertEqual(env['PATH'], 'compiler-path')
+
     def test_windows_build_environment_discovers_nasm_and_libclang_on_program_files_dirs(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -226,10 +226,7 @@ fn udp_packet_canonicalizes_ipv4_mapped_ipv6_and_rejects_true_family_mismatch() 
     )
     .unwrap();
     let parsed = etherparse::SlicedPacket::from_ip(&mapped).unwrap();
-    assert!(matches!(
-        parsed.net,
-        Some(etherparse::NetSlice::Ipv4(_))
-    ));
+    assert!(matches!(parsed.net, Some(etherparse::NetSlice::Ipv4(_))));
     let Some(etherparse::TransportSlice::Udp(udp)) = parsed.transport else {
         panic!("expected UDP");
     };

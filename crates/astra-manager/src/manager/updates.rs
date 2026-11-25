@@ -112,21 +112,21 @@ impl Manager {
         }
         #[cfg(feature = "abandoned-hosted")]
         {
-        let mut failed = Vec::new();
-        let mut errors = Vec::new();
-        for mut generation in self.updates.rule_generations.drain(..) {
-            if let Err(error) = stop_rule(&mut generation).await {
-                errors.push(format!("{}: {error:#}", generation.control.display()));
-                failed.push(generation);
+            let mut failed = Vec::new();
+            let mut errors = Vec::new();
+            for mut generation in self.updates.rule_generations.drain(..) {
+                if let Err(error) = stop_rule(&mut generation).await {
+                    errors.push(format!("{}: {error:#}", generation.control.display()));
+                    failed.push(generation);
+                }
             }
-        }
-        self.updates.rule_generations = failed;
-        anyhow::ensure!(
-            errors.is_empty(),
-            "Rule generation shutdown incomplete: {}",
-            errors.join("; ")
-        );
-        Ok(())
+            self.updates.rule_generations = failed;
+            anyhow::ensure!(
+                errors.is_empty(),
+                "Rule generation shutdown incomplete: {}",
+                errors.join("; ")
+            );
+            Ok(())
         }
     }
     pub(super) async fn recover_rule_generations(&mut self) -> Result<()> {
@@ -136,13 +136,13 @@ impl Manager {
         }
         #[cfg(feature = "abandoned-hosted")]
         {
-        for entry in fs::read_dir(&self.home)? {
-            let path = entry?.path();
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            if !name.starts_with("uc-") || !name.ends_with(".process.json") {
-                continue;
-            }
-            let result = async {
+            for entry in fs::read_dir(&self.home)? {
+                let path = entry?.path();
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                if !name.starts_with("uc-") || !name.ends_with(".process.json") {
+                    continue;
+                }
+                let result = async {
                 let record: RuleRecord = serde_json::from_slice(
                     &astra_platform::storage::read_bounded(&path, 64 * 1024)?)?;
                 anyhow::ensure!(record.version == 1
@@ -166,18 +166,18 @@ impl Manager {
                     }), socket: record.socket, control: record.control, log: record.log,
                 }))
             }.await;
-            match result {
-                Ok(Some(generation)) => self.updates.rule_generations.push(generation),
-                Ok(None) => {}
-                Err(error) => {
-                    self.blocked.insert(
-                        name.into_owned(),
-                        format!("Unverified rule generation: {error:#}"),
-                    );
+                match result {
+                    Ok(Some(generation)) => self.updates.rule_generations.push(generation),
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.blocked.insert(
+                            name.into_owned(),
+                            format!("Unverified rule generation: {error:#}"),
+                        );
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
         }
     }
     #[cfg(feature = "abandoned-hosted")]
@@ -287,47 +287,47 @@ impl Manager {
         }
         #[cfg(feature = "abandoned-hosted")]
         {
-        if self
-            .updates
-            .status
-            .operation
-            .as_ref()
-            .is_some_and(|operation| !operation.phase.terminal())
-        {
-            return Ok(()); // Preserve the exact generations needed by update recovery.
-        }
-        if self.updates.rule_generations.is_empty() {
-            return Ok(());
-        }
-        // Existing two-second tick: GC is conservative if any host is unavailable.
-        let (_, referenced, all_observed) = self.observe_update_hosts().await;
-        if all_observed {
-            self.collect_rule_generations(&referenced).await?;
-        }
-        if self.updates.rule_generations.is_empty() {
-            return Ok(());
-        }
-        let revisions = self.source_rule_revisions().await?;
-        self.updates.status.source_rule_revisions = revisions
-            .iter()
-            .map(|(name, revision)| (name.clone(), *revision))
-            .collect();
-        let changed = self
-            .updates
-            .rule_revisions
-            .as_ref()
-            .is_some_and(|baseline| baseline != &revisions);
-        if changed {
-            let previous = self.updates.previous_bin.clone();
-            let result = self.activate_release(self.bin.clone()).await;
-            self.updates.previous_bin = previous;
-            result?;
-        } else if self.updates.rule_revisions.is_none() {
-            self.updates.status.effective_rule_revisions =
-                self.updates.status.source_rule_revisions.clone();
-            self.updates.rule_revisions = Some(revisions);
-        }
-        Ok(())
+            if self
+                .updates
+                .status
+                .operation
+                .as_ref()
+                .is_some_and(|operation| !operation.phase.terminal())
+            {
+                return Ok(()); // Preserve the exact generations needed by update recovery.
+            }
+            if self.updates.rule_generations.is_empty() {
+                return Ok(());
+            }
+            // Existing two-second tick: GC is conservative if any host is unavailable.
+            let (_, referenced, all_observed) = self.observe_update_hosts().await;
+            if all_observed {
+                self.collect_rule_generations(&referenced).await?;
+            }
+            if self.updates.rule_generations.is_empty() {
+                return Ok(());
+            }
+            let revisions = self.source_rule_revisions().await?;
+            self.updates.status.source_rule_revisions = revisions
+                .iter()
+                .map(|(name, revision)| (name.clone(), *revision))
+                .collect();
+            let changed = self
+                .updates
+                .rule_revisions
+                .as_ref()
+                .is_some_and(|baseline| baseline != &revisions);
+            if changed {
+                let previous = self.updates.previous_bin.clone();
+                let result = self.activate_release(self.bin.clone()).await;
+                self.updates.previous_bin = previous;
+                result?;
+            } else if self.updates.rule_revisions.is_none() {
+                self.updates.status.effective_rule_revisions =
+                    self.updates.status.source_rule_revisions.clone();
+                self.updates.rule_revisions = Some(revisions);
+            }
+            Ok(())
         }
     }
     pub(super) async fn update_package(
@@ -356,35 +356,35 @@ impl Manager {
         }
         #[cfg(feature = "abandoned-hosted")]
         {
-        if self
-            .updates
-            .status
-            .operation
-            .as_ref()
-            .is_none_or(|op| op.phase != UpdatePhase::Staged)
-            || self.updates.status.staged_compatible != Some(true)
-            || std::env::var_os("ASTRA_HOSTED_EXPERIMENTAL").is_none()
-        {
-            return Ok(reply);
-        }
-        let release_id = self
-            .updates
-            .status
-            .staged_release_id
-            .clone()
-            .context("No staged release")?;
-        let reply = self
-            .update_transaction(UpdateRequest::new(UpdateIntent::Activate { release_id }))
-            .await?;
-        if let Some(operation) = &self.updates.status.operation {
-            if operation.phase == UpdatePhase::Failed {
-                anyhow::bail!(
-                    "{}",
-                    operation.error.as_deref().unwrap_or("Activation failed")
-                );
+            if self
+                .updates
+                .status
+                .operation
+                .as_ref()
+                .is_none_or(|op| op.phase != UpdatePhase::Staged)
+                || self.updates.status.staged_compatible != Some(true)
+                || std::env::var_os("ASTRA_HOSTED_EXPERIMENTAL").is_none()
+            {
+                return Ok(reply);
             }
-        }
-        Ok(reply)
+            let release_id = self
+                .updates
+                .status
+                .staged_release_id
+                .clone()
+                .context("No staged release")?;
+            let reply = self
+                .update_transaction(UpdateRequest::new(UpdateIntent::Activate { release_id }))
+                .await?;
+            if let Some(operation) = &self.updates.status.operation {
+                if operation.phase == UpdatePhase::Failed {
+                    anyhow::bail!(
+                        "{}",
+                        operation.error.as_deref().unwrap_or("Activation failed")
+                    );
+                }
+            }
+            Ok(reply)
         }
     }
 
@@ -836,7 +836,9 @@ impl Manager {
         );
         Ok(())
     }
-    pub(super) async fn update_status(&mut self) -> Result<astra_management::updates::UpdateStatus> {
+    pub(super) async fn update_status(
+        &mut self,
+    ) -> Result<astra_management::updates::UpdateStatus> {
         // Queries never collect generations, recover journals or touch the release store.
         Ok(self.cached_update_status())
     }

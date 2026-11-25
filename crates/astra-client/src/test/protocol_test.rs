@@ -127,17 +127,19 @@ fn runtime_v2_roundtrip_preserves_dns_and_traffic_counters_and_numeric_text() {
     };
     for view in [populated, empty, legacy] {
         let native = serde_json::to_value(&view).unwrap();
-        let decoded = decode_runtime_view(v::ResponseBody::Runtime(
-            v::RuntimeSnapshot::Client(native.clone()),
-        ))
+        let decoded = decode_runtime_view(v::ResponseBody::Runtime(v::RuntimeSnapshot::Client(
+            native.clone(),
+        )))
         .unwrap();
         assert_eq!(serde_json::to_value(decoded).unwrap(), native);
     }
     let mut overflow = serde_json::to_value(runtime_wire_fixture()).unwrap();
     overflow["telemetry"]["dns"]["records"][0]["duration_us"] = "18446744073709551616".into();
     assert!(
-        decode_runtime_view(v::ResponseBody::Runtime(v::RuntimeSnapshot::Client(overflow)))
-            .is_err(),
+        decode_runtime_view(v::ResponseBody::Runtime(v::RuntimeSnapshot::Client(
+            overflow
+        )))
+        .is_err(),
         "invalid counter types must error instead of becoming zero or rounding"
     );
 }
@@ -306,28 +308,48 @@ async fn save_document_uses_drafts_open_edit_save_directly() {
             last_save,
         };
         let (mut stream, _) = listener.accept().await.unwrap();
-        let req: v::Request = astra_management::client::receive(&mut stream).await.unwrap();
-        assert!(matches!(req.body, v::RequestBody::Drafts(v::DraftCommand::Open { .. })));
+        let req: v::Request = astra_management::client::receive(&mut stream)
+            .await
+            .unwrap();
+        assert!(matches!(
+            req.body,
+            v::RequestBody::Drafts(v::DraftCommand::Open { .. })
+        ));
         astra_management::client::send(
             &mut stream,
-            &v::Response::success(req.id, v::ResponseBody::Draft(draft("orig", "orig", "1", None))),
+            &v::Response::success(
+                req.id,
+                v::ResponseBody::Draft(draft("orig", "orig", "1", None)),
+            ),
         )
         .await
         .unwrap();
 
         let (mut stream, _) = listener.accept().await.unwrap();
-        let req: v::Request = astra_management::client::receive(&mut stream).await.unwrap();
-        assert!(matches!(req.body, v::RequestBody::Drafts(v::DraftCommand::Edit { ref text, .. }) if text == "edited"));
+        let req: v::Request = astra_management::client::receive(&mut stream)
+            .await
+            .unwrap();
+        assert!(
+            matches!(req.body, v::RequestBody::Drafts(v::DraftCommand::Edit { ref text, .. }) if text == "edited")
+        );
         astra_management::client::send(
             &mut stream,
-            &v::Response::success(req.id, v::ResponseBody::Draft(draft("orig", "edited", "2", None))),
+            &v::Response::success(
+                req.id,
+                v::ResponseBody::Draft(draft("orig", "edited", "2", None)),
+            ),
         )
         .await
         .unwrap();
 
         let (mut stream, _) = listener.accept().await.unwrap();
-        let req: v::Request = astra_management::client::receive(&mut stream).await.unwrap();
-        assert!(matches!(req.body, v::RequestBody::Drafts(v::DraftCommand::Save { .. })));
+        let req: v::Request = astra_management::client::receive(&mut stream)
+            .await
+            .unwrap();
+        assert!(matches!(
+            req.body,
+            v::RequestBody::Drafts(v::DraftCommand::Save { .. })
+        ));
         astra_management::client::send(
             &mut stream,
             &v::Response::success(

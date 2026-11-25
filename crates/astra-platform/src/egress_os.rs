@@ -1,9 +1,9 @@
 //! OS-specific egress interface lookup, socket binding, and IPv6 link-local scoping.
 use anyhow::{ensure, Context, Result};
-#[cfg(unix)]
-use std::{ffi::CString, os::fd::AsRawFd};
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
+#[cfg(unix)]
+use std::{ffi::CString, os::fd::AsRawFd};
 #[cfg(windows)]
 use windows_sys::Win32::{
     NetworkManagement::{IpHelper::*, Ndis::NET_LUID_LH},

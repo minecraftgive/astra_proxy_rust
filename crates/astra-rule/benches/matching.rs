@@ -1,6 +1,6 @@
 use astra_model::{Inbound, Network, RouteRequest, Target};
-use astra_rule::engine::{RuleConfig, RuleEngine, RuleSpec};
 use astra_rule::data::geoip::{Cidr, Database, GeoIp, GeoIpList};
+use astra_rule::engine::{RuleConfig, RuleEngine, RuleSpec};
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use prost::Message;
 

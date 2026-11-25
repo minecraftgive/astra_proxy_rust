@@ -15,20 +15,10 @@ class BuildInputTests(unittest.TestCase):
                          render_inputs(ROOT))
         table = input_table(ROOT)
         self.assertIn('crates/astra-model', table['astra-manager'])
-        self.assertNotIn('crates/astra-gui', table['astra-manager'])
+        self.assertNotIn('crates/astra-client', table['astra-manager'])
+        self.assertNotIn('crates/astra-tui', table['astra-manager'])
         self.assertNotIn('crates/astra-proxy', table['astra-client'])
         self.assertNotIn('crates/astra-manager', table['astra-client'])
-
-    def test_platform_embedded_icons_are_watched_without_all_gui_sources(self):
-        table = input_table(ROOT)
-        icons = {'crates/astra-gui/assets/icon.svg', 'crates/astra-gui/assets/icon.icns'}
-        for icon in icons:
-            self.assertTrue((ROOT / icon).is_file())
-        for package in ('astra-client', 'astra-gui', 'astra-manager', 'astra-tui'):
-            with self.subTest(package=package):
-                self.assertTrue(icons.issubset(table[package]))
-                if package != 'astra-gui':
-                    self.assertNotIn('crates/astra-gui', table[package])
 
     def test_target_dependencies_aliases_and_patches_but_not_dev_dependencies(self):
         with tempfile.TemporaryDirectory() as temp:

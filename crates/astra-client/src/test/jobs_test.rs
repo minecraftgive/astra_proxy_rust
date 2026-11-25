@@ -32,11 +32,6 @@ fn completion_cannot_replace_a_different_page_or_reopened_log() {
             .log_target_current
     );
     assert!(
-        !started
-            .apply_context(&Action::Logs("@gui".into()), &now, true)
-            .log_target_current
-    );
-    assert!(
         started
             .apply_context(&Action::Logs("proxy".into()), &now, false)
             .log_target_current

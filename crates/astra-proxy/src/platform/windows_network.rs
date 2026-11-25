@@ -1,10 +1,7 @@
 //! Windows interface lookup, socket pinning and owned, non-persistent routes.
 use anyhow::{ensure, Context, Result};
 use std::net::IpAddr;
-use windows_sys::Win32::{
-    NetworkManagement::IpHelper::*,
-    Networking::WinSock::*,
-};
+use windows_sys::Win32::{NetworkManagement::IpHelper::*, Networking::WinSock::*};
 
 pub use astra_platform::egress_os::{bind_socket, interface_alias, interface_index};
 

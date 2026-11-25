@@ -605,10 +605,7 @@ impl InstanceSupervisor {
         self.hub.updates.borrow().clone()
     }
 
-    pub(crate) async fn update_operation_status(
-        &self,
-        operation_id: &str,
-    ) -> Result<UpdateStatus> {
+    pub(crate) async fn update_operation_status(&self, operation_id: &str) -> Result<UpdateStatus> {
         let home = self.hub.home.clone();
         let status = self.hub.updates.borrow().clone();
         let id = operation_id.to_owned();
@@ -1057,23 +1054,21 @@ pub(super) async fn run(
     let signal = astra_ipc::shutdown_signal();
     tokio::pin!(signal);
     let mut actor_joined = false;
-    let outcome = loop {
-        tokio::select! {
-            result = &mut actor => {
-                actor_joined = true;
-                let result = result.context("native manager actor failed").and_then(|result| result);
-                if result.is_ok() {
-                    // Shutdown's caller must flush its acknowledgement before
-                    // the supervisor finishes.
-                    let _ = timeout(Duration::from_secs(3), stop.recv()).await;
-                }
-                break result;
+    let outcome = tokio::select! {
+        result = &mut actor => {
+            actor_joined = true;
+            let result = result.context("native manager actor failed").and_then(|result| result);
+            if result.is_ok() {
+                // Shutdown's caller must flush its acknowledgement before
+                // the supervisor finishes.
+                let _ = timeout(Duration::from_secs(3), stop.recv()).await;
             }
-            result = &mut polling => break Err(anyhow::anyhow!("manager status observer stopped unexpectedly: {result:?}")),
-            result = &mut update_polling => break Err(anyhow::anyhow!("manager update observer stopped unexpectedly: {result:?}")),
-            result = &mut signal => break result.map_err(Into::into),
-            _ = stop.recv() => break Ok(()),
+            result
         }
+        result = &mut polling => Err(anyhow::anyhow!("manager status observer stopped unexpectedly: {result:?}")),
+        result = &mut update_polling => Err(anyhow::anyhow!("manager update observer stopped unexpectedly: {result:?}")),
+        result = &mut signal => result.map_err(Into::into),
+        _ = stop.recv() => Ok(()),
     };
     polling.abort();
     update_polling.abort();

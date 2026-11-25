@@ -318,7 +318,8 @@ pub async fn run() -> Result<()> {
             ))
         };
         astra_nettool::run(
-            app.as_ref().map(|app| app as &dyn astra_nettool::OutboundConnector),
+            app.as_ref()
+                .map(|app| app as &dyn astra_nettool::OutboundConnector),
             &request,
             false,
             |event| {

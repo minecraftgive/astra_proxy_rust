@@ -13,8 +13,8 @@ type Target = Option<(PathBuf, Option<String>)>;
 
 /// Cheap enough for opening Settings: never creates a COM object or files.
 pub fn enabled(context: &Context) -> Result<bool> {
-    let path = shortcut::startup_directory()?
-        .join(shortcut_name(context, &crate::protocol::target()));
+    let path =
+        shortcut::startup_directory()?.join(shortcut_name(context, &crate::protocol::target()));
     shortcut_exists(&path)
 }
 
@@ -86,7 +86,7 @@ fn arguments(context: &Context, target: &Target, silent: bool) -> Result<OsStrin
     ];
     if silent {
         args.push(OsString::from("--silent"));
-    } else if !context.graphical() {
+    } else {
         args.push(OsString::from("--native-console"));
     }
     if let Some((endpoint, agent)) = target {

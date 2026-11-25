@@ -142,15 +142,16 @@ pub fn proxy_references(doc: &DocumentMut, target: &str) -> bool {
                     && b.get("tag").and_then(Item::as_str) == Some(target)
             })
         })
-        || doc.get("outbounds")
-        .and_then(Item::as_array_of_tables)
-        .is_some_and(|nodes| {
-            nodes.iter().any(|node| {
-                ["dialer_proxy", "dialer-proxy"]
-                    .iter()
-                    .any(|key| node.get(key).and_then(Item::as_str) == Some(target))
+        || doc
+            .get("outbounds")
+            .and_then(Item::as_array_of_tables)
+            .is_some_and(|nodes| {
+                nodes.iter().any(|node| {
+                    ["dialer_proxy", "dialer-proxy"]
+                        .iter()
+                        .any(|key| node.get(key).and_then(Item::as_str) == Some(target))
+                })
             })
-        })
         || doc.get("standalone_outbound").and_then(Item::as_str) == Some(target)
         || doc
             .get("proxy_groups")

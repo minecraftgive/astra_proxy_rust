@@ -548,16 +548,17 @@ async fn run(device: Arc<tun_rs::AsyncDevice>, mtu: u16, current: Current) -> Re
             if is_raw_udp && packet.len() > usize::from(mtu) {
                 identification = identification.wrapping_add(1);
                 for fragment in super::tun_fragments::split(&packet, mtu, identification)? {
-                    ensure!(device.send(&fragment).await? == fragment.len(), "partial TUN fragment write");
+                    ensure!(
+                        device.send(&fragment).await? == fragment.len(),
+                        "partial TUN fragment write"
+                    );
                 }
                 continue;
             }
             let len = packet.len();
             match device.send(&packet).await {
                 Ok(sent) => ensure!(sent == len, "partial TUN write"),
-                Err(error)
-                    if is_raw_udp && is_transient_udp_send_error(&error, len, mtu) =>
-                {
+                Err(error) if is_raw_udp && is_transient_udp_send_error(&error, len, mtu) => {
                     tracing::debug!(%error, len, mtu, "dropping oversized TUN UDP reply");
                 }
                 Err(error) => return Err(error.into()),

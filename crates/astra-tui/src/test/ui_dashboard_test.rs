@@ -764,7 +764,11 @@ async fn overview_opens_network_tools_and_esc_returns_to_overview() {
     assert!(matches!(&action, Action::Diagnostics(name) if name == "proxy-00"));
     ui.execute(std::path::Path::new("unused-overview.sock"), action, None)
         .await;
-    let view = ui.overlays.diagnostics.as_ref().expect("network tools open");
+    let view = ui
+        .overlays
+        .diagnostics
+        .as_ref()
+        .expect("network tools open");
     assert!(view.handles_escape(), "opens straight into the tools page");
     assert!(!ui.overlays.open_nettools, "the request flag is consumed");
     let text = crate::i18n::with_language(crate::i18n::Language::English, || {

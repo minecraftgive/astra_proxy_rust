@@ -42,14 +42,14 @@ def reachable(name, visiting=()):
 
 
 frontends = {'astra-tui', 'astra-tui-kit', 'ratatui', 'crossterm'}
-ui_crates = {'astra-tui', 'astra-gui', 'astra-tui-kit', 'astra-web'}
+ui_crates = {'astra-tui', 'astra-tui-kit', 'astra-web'}
 libraries = ('astra-i18n', 'astra-editor')
 application_cores = {'astra-proxy', 'astra-server-core', 'astra-rule', 'astra-manager'}
 for name in graph:
     all_deps = reachable(name)
     if name not in ('astra-tui', 'astra-tui-kit') and all_deps & frontends:
         errors.append(f'Non-TUI package depends on terminal rendering: {name}: {sorted(all_deps & frontends)}')
-    if name in ('astra-model', 'astra-platform', 'astra-resource', 'astra-protocols', 'astra-nettool', 'astra-management', 'astra-app', 'astra-client', 'astra-tui', 'astra-gui', 'astra-web', 'astra-tui-kit', *libraries):
+    if name in ('astra-model', 'astra-platform', 'astra-resource', 'astra-protocols', 'astra-nettool', 'astra-management', 'astra-app', 'astra-client', 'astra-tui', 'astra-web', 'astra-tui-kit', *libraries):
         forbidden = all_deps & application_cores
         if forbidden:
             errors.append(f'Library/frontend depends on application core: {name}: {sorted(forbidden)}')

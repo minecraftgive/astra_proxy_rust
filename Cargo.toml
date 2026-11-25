@@ -1,7 +1,7 @@
 [workspace]
-members = ["crates/astra-process-routing", "crates/astra-i18n", "crates/astra-editor", "crates/astra-gui", "crates/astra-client", "crates/astra-model", "crates/astra-platform", "crates/astra-management", "crates/astra-manager", "crates/astra-tui-kit", "crates/astra-app", "crates/astra-update", "crates/astra-dns", "crates/astra-nettool", "crates/astra-protocols", "crates/astra-ipc", "crates/astra-rule", "crates/astra-proxy", "crates/astra-tui", "crates/astra-convert", "crates/astra-server-core"]
+members = ["crates/astra-process-routing", "crates/astra-i18n", "crates/astra-editor", "crates/astra-client", "crates/astra-model", "crates/astra-platform", "crates/astra-management", "crates/astra-manager", "crates/astra-tui-kit", "crates/astra-app", "crates/astra-update", "crates/astra-dns", "crates/astra-nettool", "crates/astra-protocols", "crates/astra-ipc", "crates/astra-rule", "crates/astra-proxy", "crates/astra-tui", "crates/astra-convert", "crates/astra-server-core"]
 resolver = "2"
-exclude = ["crates/astra-web", "vendor/meow-proxy", "vendor/netstack-smoltcp", "vendor/meow-common", "vendor/gpui-component"]
+exclude = ["crates/astra-web", "vendor/meow-proxy", "vendor/netstack-smoltcp", "vendor/meow-common"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,7 +21,6 @@ anyhow = "1"
 meow-common = { path = "vendor/meow-common" }
 meow-proxy = { path = "vendor/meow-proxy" }
 netstack-smoltcp = { path = "vendor/netstack-smoltcp" }
-gpui-component = { path = "vendor/gpui-component" }
 
 # Exactly two build profiles are supported: `dev` and `release`.
 # Do not add custom [profile.*] sections; the built-in `test` and `bench`

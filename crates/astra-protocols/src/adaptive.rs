@@ -27,7 +27,8 @@ pub struct Buffer {
 impl Buffer {
     pub fn new(max: usize) -> Self {
         assert!(max >= MIN_SIZE);
-        astra_model::observe::gauge!("buffer.copy.bytes", "转发缓冲已分配", "bytes").add(MIN_SIZE as u64);
+        astra_model::observe::gauge!("buffer.copy.bytes", "转发缓冲已分配", "bytes")
+            .add(MIN_SIZE as u64);
         Self {
             bytes: vec![0; MIN_SIZE].into_boxed_slice(),
             max,

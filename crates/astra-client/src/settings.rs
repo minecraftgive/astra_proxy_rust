@@ -58,8 +58,6 @@ pub enum Field {
     Terminal,
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     StartupRegistration,
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-    StartupFrontend,
     #[cfg(any(windows, target_os = "macos"))]
     SilentStartup,
     #[cfg(windows)]
@@ -89,8 +87,6 @@ pub const ALL_FIELDS: &[Field] = &[
     Field::Terminal,
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     Field::StartupRegistration,
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-    Field::StartupFrontend,
     #[cfg(any(windows, target_os = "macos"))]
     Field::SilentStartup,
     #[cfg(windows)]
@@ -108,9 +104,9 @@ pub const ALL_FIELDS: &[Field] = &[
 ];
 /// Row of the first marquee field.
 pub const MARQUEE_ROW: usize = 13
-    + 4 * cfg!(windows) as usize
-    + 3 * cfg!(target_os = "macos") as usize
-    + 2 * cfg!(target_os = "linux") as usize;
+    + 3 * cfg!(windows) as usize
+    + 2 * cfg!(target_os = "macos") as usize
+    + cfg!(target_os = "linux") as usize;
 /// Rows shown now; the marquee section stays hidden until it is unlocked.
 pub fn fields(p: &Preferences) -> &'static [Field] {
     if p.marquee.unlocked {
@@ -144,8 +140,6 @@ impl Field {
             Self::ExitInterval => "Latency interval",
             Self::ExitKeepAlive => "Keep probe process",
             Self::Terminal => "Terminal",
-            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-            Self::StartupFrontend => "Startup interface",
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             Self::StartupRegistration => {
                 if cfg!(target_os = "macos") {
@@ -186,8 +180,6 @@ impl Field {
             Self::ExitInterval => "Seconds between latency rounds, 5–3600. ←→ ±5, Shift ±60.",
             Self::ExitKeepAlive => "On keeps one probe process loaded and idle between rounds, so each round costs only a handshake. Off starts and ends a probe process every round. An idle probe process exits shortly after probes stop.",
             Self::Terminal => "Choose the terminal for the next TUI launch, new windows and non-silent startup. The current window stays here. Silent startup does not use a terminal. Press r to scan again.",
-            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-            Self::StartupFrontend => "Choose the graphical interface or terminal interface for future sign-in startup.",
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             Self::StartupRegistration => {
                 if cfg!(target_os = "macos") {
@@ -242,8 +234,6 @@ impl Field {
             ],
             Self::Motion => &["Normal", "Reduced", "Off"],
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-            Self::StartupFrontend => &["TUI", "GUI"],
-            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             Self::StartupRegistration => {
                 if cfg!(target_os = "linux") {
                     &["Created", "Not created"]
@@ -292,8 +282,6 @@ impl Field {
             Self::Terminal => 0, // The cached terminal list resolves the saved ID.
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             Self::StartupRegistration => usize::from(!p.startup_enabled),
-            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-            Self::StartupFrontend => p.startup_frontend as usize,
             #[cfg(any(windows, target_os = "macos"))]
             Self::SilentStartup => usize::from(!p.silent_startup),
             #[cfg(windows)]
@@ -348,10 +336,6 @@ impl Field {
             Self::Terminal => p.terminal = "auto".into(),
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             Self::StartupRegistration => p.startup_enabled = index == 0,
-            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-            Self::StartupFrontend => {
-                p.startup_frontend = [StartupFrontend::Tui, StartupFrontend::Gui][index]
-            }
             #[cfg(any(windows, target_os = "macos"))]
             Self::SilentStartup => p.silent_startup = index == 0,
             #[cfg(windows)]
@@ -427,10 +411,7 @@ impl Client {
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub fn load_startup_context(&mut self, context: &crate::windows::Context) {
         self.overlays.startup_context = Some(context.clone());
-        match context
-            .for_frontend(self.preferences.startup_frontend)
-            .and_then(|context| startup_registration::enabled(&context))
-        {
+        match startup_registration::enabled(context) {
             Ok(enabled) => self.preferences.startup_enabled = enabled,
             Err(error) => {
                 self.message = tr!("Cannot read startup registration: {}", format!("{error:#}"));
@@ -610,11 +591,6 @@ impl Client {
             self.choose_terminal(index);
             return;
         }
-        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-        if field == Field::StartupFrontend {
-            self.choose_startup_frontend(index);
-            return;
-        }
         #[cfg(windows)]
         if field == Field::WindowsService {
             self.change_windows_service(index == 0);
@@ -627,7 +603,6 @@ impl Client {
                 .startup_context
                 .as_ref()
                 .context("Startup context is unavailable")
-                .and_then(|context| context.for_frontend(self.preferences.startup_frontend))
                 .and_then(|context| {
                     if index == 0 {
                         anyhow::ensure!(
@@ -638,7 +613,7 @@ impl Client {
                         );
                     }
                     startup_registration::set_enabled(
-                        &context,
+                        context,
                         index == 0,
                         self.preferences.silent_startup,
                     )
@@ -647,10 +622,7 @@ impl Client {
                 Ok(()) => self.preferences.startup_enabled = index == 0,
                 Err(error) => {
                     if let Some(context) = &self.overlays.startup_context {
-                        if let Ok(enabled) = context
-                            .for_frontend(self.preferences.startup_frontend)
-                            .and_then(|context| startup_registration::enabled(&context))
-                        {
+                        if let Ok(enabled) = startup_registration::enabled(context) {
                             self.preferences.startup_enabled = enabled;
                         }
                     }
@@ -668,10 +640,7 @@ impl Client {
             );
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(context) = &self.overlays.startup_context {
-                if let Ok(path) = context
-                    .for_frontend(self.preferences.startup_frontend)
-                    .and_then(|context| startup_registration::managed_path(&context))
-                {
+                if let Ok(path) = startup_registration::managed_path(context) {
                     self.message.push_str(&format!(" · {}", path.display()));
                 }
             }
@@ -685,13 +654,7 @@ impl Client {
                 .startup_context
                 .as_ref()
                 .context("Startup context is unavailable")
-                .and_then(|context| {
-                    context
-                        .for_frontend(self.preferences.startup_frontend)
-                        .and_then(|context| {
-                            startup_registration::set_enabled(&context, true, index == 0)
-                        })
-                });
+                .and_then(|context| startup_registration::set_enabled(context, true, index == 0));
             if let Err(error) = result {
                 self.message = tr!(
                     "Cannot change startup registration: {}",
@@ -701,12 +664,7 @@ impl Client {
             }
             if !self.change_preferences(|p| p.silent_startup = index == 0) {
                 if let Some(context) = &self.overlays.startup_context {
-                    if let Err(error) = context
-                        .for_frontend(self.preferences.startup_frontend)
-                        .and_then(|context| {
-                            startup_registration::set_enabled(&context, true, previous)
-                        })
-                    {
+                    if let Err(error) = startup_registration::set_enabled(context, true, previous) {
                         self.message.push_str(&format!(
                             "\n{}",
                             tr!(
@@ -734,10 +692,7 @@ impl Client {
         if field == Field::StartupRegistration {
             let mut details = Vec::new();
             if let Some(context) = &self.overlays.startup_context {
-                if let Ok(path) = context
-                    .for_frontend(self.preferences.startup_frontend)
-                    .and_then(|context| startup_registration::managed_path(&context))
-                {
+                if let Ok(path) = startup_registration::managed_path(context) {
                     details.push(
                         path.display()
                             .to_string()
@@ -747,10 +702,7 @@ impl Client {
                     );
                 }
                 if self.preferences.startup_enabled {
-                    if let Ok(instructions) = context
-                        .for_frontend(self.preferences.startup_frontend)
-                        .and_then(|context| startup_registration::instructions(&context))
-                    {
+                    if let Ok(instructions) = startup_registration::instructions(context) {
                         details.extend(instructions.lines().map(str::to_owned));
                     }
                 }
@@ -780,72 +732,13 @@ impl Client {
     }
 
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-    pub fn choose_startup_frontend(&mut self, index: usize) {
-        let previous = self.preferences.startup_frontend;
-        let next = [StartupFrontend::Tui, StartupFrontend::Gui][index.min(1)];
-        if previous == next {
-            return;
-        }
-        let result = (|| -> Result<()> {
-            if self.preferences.startup_enabled {
-                let base = self
-                    .overlays
-                    .startup_context
-                    .as_ref()
-                    .context("Startup context is unavailable")?;
-                let old = base.for_frontend(previous)?;
-                let new = base.for_frontend(next)?;
-                anyhow::ensure!(
-                    new.executable.is_file(),
-                    "{}: {}",
-                    t("Interface executable is unavailable"),
-                    new.executable.display()
-                );
-                startup_registration::set_enabled(&new, true, self.preferences.silent_startup)?;
-                if let Err(error) =
-                    startup_registration::set_enabled(&old, false, self.preferences.silent_startup)
-                {
-                    let _ = startup_registration::set_enabled(
-                        &new,
-                        false,
-                        self.preferences.silent_startup,
-                    );
-                    return Err(error);
-                }
-                if !self.change_preferences(|p| p.startup_frontend = next) {
-                    startup_registration::set_enabled(&old, true, self.preferences.silent_startup)?;
-                    startup_registration::set_enabled(
-                        &new,
-                        false,
-                        self.preferences.silent_startup,
-                    )?;
-                    return Ok(());
-                }
-            } else if !self.change_preferences(|p| p.startup_frontend = next) {
-                return Ok(());
-            }
-            self.message = format!(
-                "{}: {}",
-                t(Field::StartupFrontend.label()),
-                Field::StartupFrontend.value_label(&self.preferences)
-            );
-            Ok(())
-        })();
-        if let Err(error) = result {
-            self.message = tr!(
-                "Cannot change startup registration: {}",
-                format!("{error:#}")
-            );
-        }
-    }
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub fn start_terminal_interface(&mut self) -> Result<()> {
         let context = self
             .overlays
             .startup_context
             .as_ref()
             .context("Startup context is unavailable")?
-            .for_frontend(StartupFrontend::Tui)?;
+            .clone();
         anyhow::ensure!(
             context.executable.is_file(),
             "{}: {}",

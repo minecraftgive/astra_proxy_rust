@@ -8,16 +8,6 @@ from pathlib import Path
 import tomllib
 
 
-# astra-platform embeds these GUI assets in native installation entries. They
-# are outside its manifest dependency tree; watch the files, not all GUI code.
-EMBEDDED_INPUTS = {
-    'astra-platform': (
-        'crates/astra-gui/assets/icon.svg',
-        'crates/astra-gui/assets/icon.icns',
-    ),
-}
-
-
 def dependency_sections(manifest):
     yield manifest.get('dependencies', {})
     yield manifest.get('build-dependencies', {})
@@ -66,11 +56,7 @@ def input_table(root):
         return seen
 
     def watched_paths(directory):
-        dependencies = closure(directory)
-        paths = {path.relative_to(root).as_posix() for path in dependencies}
-        for dependency in dependencies:
-            paths.update(EMBEDDED_INPUTS.get(packages[dependency][0], ()))
-        return sorted(paths)
+        return sorted(path.relative_to(root).as_posix() for path in closure(directory))
 
     return {name: watched_paths(directory)
             for directory, (name, _) in packages.items()

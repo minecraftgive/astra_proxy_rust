@@ -88,28 +88,30 @@ pub use crate::{counter, gauge, operation};
 #[macro_export]
 macro_rules! counter {
     ($name:literal, $description:literal) => {{
-        static VALUE: std::sync::LazyLock<$crate::observe::Handle> = std::sync::LazyLock::new(|| {
-            $crate::observe::Handle::register(
-                $name,
-                $description,
-                "count",
-                $crate::observe::Kind::Counter,
-            )
-        });
+        static VALUE: std::sync::LazyLock<$crate::observe::Handle> =
+            std::sync::LazyLock::new(|| {
+                $crate::observe::Handle::register(
+                    $name,
+                    $description,
+                    "count",
+                    $crate::observe::Kind::Counter,
+                )
+            });
         &*VALUE
     }};
 }
 #[macro_export]
 macro_rules! gauge {
     ($name:literal, $description:literal, $unit:literal) => {{
-        static VALUE: std::sync::LazyLock<$crate::observe::Handle> = std::sync::LazyLock::new(|| {
-            $crate::observe::Handle::register(
-                $name,
-                $description,
-                $unit,
-                $crate::observe::Kind::Gauge,
-            )
-        });
+        static VALUE: std::sync::LazyLock<$crate::observe::Handle> =
+            std::sync::LazyLock::new(|| {
+                $crate::observe::Handle::register(
+                    $name,
+                    $description,
+                    $unit,
+                    $crate::observe::Kind::Gauge,
+                )
+            });
         &*VALUE
     }};
 }

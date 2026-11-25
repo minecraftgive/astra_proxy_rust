@@ -77,9 +77,7 @@ fn extra_modifiers_do_not_trigger_global_shortcuts() {
                 Input::Idle
             ));
             assert!(
-                ui.palette.is_none()
-                    && ui.help_scroll.is_none()
-                    && ui.overlays.monitor.is_none()
+                ui.palette.is_none() && ui.help_scroll.is_none() && ui.overlays.monitor.is_none()
             );
             assert!(ui.tui_viewer.is_none() && !ui.tasks.showing_details());
         }

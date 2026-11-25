@@ -300,13 +300,11 @@ impl View {
 }
 
 async fn sample_core(socket: &Path, module: Module, name: String, pid: u32) -> Part {
-    let result: Result<MonitorSnapshot> = tokio::time::timeout(
-        ROUND_LIMIT,
-        crate::protocol::monitor(socket, name.clone()),
-    )
-    .await
-    .context("Monitor request timed out")
-    .and_then(|r| r);
+    let result: Result<MonitorSnapshot> =
+        tokio::time::timeout(ROUND_LIMIT, crate::protocol::monitor(socket, name.clone()))
+            .await
+            .context("Monitor request timed out")
+            .and_then(|r| r);
     match result {
         Ok(snapshot) => Part {
             module,

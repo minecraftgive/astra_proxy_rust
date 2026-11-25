@@ -653,55 +653,54 @@ async fn run_inner(
                     continue;
                 }
                 match result {
-                    Ok(Ok((text, managed, app))) => match state
-                        .apply_subscription(path, &text, &effective, app)
-                        .await
-                    {
-                        Ok(()) => {
-                            generation = state.generation;
-                            effective = text;
-                            tracing::info!(
-                                subscription = %source,
-                                %endpoint, previous_nodes,
-                                nodes = managed.managed_nodes.len(),
-                                groups = managed.managed_groups.len(),
-                                elapsed_ms = started.elapsed().as_millis() as u64, retry_secs,
-                                "subscription updated"
-                            );
-                            ownership.insert(source.clone(), managed);
-                            let cache = crate::subscription::Cache {
-                                base: state.text.clone(),
-                                effective: effective.clone(),
-                                subscriptions: ownership.clone(),
-                            };
-                            let cache_path = state.path.clone();
-                            // Serialize after commit; a cache failure cannot discard valid nodes.
-                            drop(state);
-                            let saved = tokio::task::spawn_blocking(move || {
-                                crate::subscription::save(&cache_path, &cache)
-                            })
-                            .await
-                            .context("subscription cache worker failed")
-                            .and_then(|result| result);
-                            if let Err(error) = saved {
-                                tracing::warn!(
+                    Ok(Ok((text, managed, app))) => {
+                        match state.apply_subscription(path, &text, &effective, app).await {
+                            Ok(()) => {
+                                generation = state.generation;
+                                effective = text;
+                                tracing::info!(
                                     subscription = %source,
-                                    error = %astra_convert::subscription::diagnostics::error(&error),
-                                    "subscription updated but node cache could not be saved"
+                                    %endpoint, previous_nodes,
+                                    nodes = managed.managed_nodes.len(),
+                                    groups = managed.managed_groups.len(),
+                                    elapsed_ms = started.elapsed().as_millis() as u64, retry_secs,
+                                    "subscription updated"
                                 );
-                            } else {
-                                tracing::info!(subscription = %source,
+                                ownership.insert(source.clone(), managed);
+                                let cache = crate::subscription::Cache {
+                                    base: state.text.clone(),
+                                    effective: effective.clone(),
+                                    subscriptions: ownership.clone(),
+                                };
+                                let cache_path = state.path.clone();
+                                // Serialize after commit; a cache failure cannot discard valid nodes.
+                                drop(state);
+                                let saved = tokio::task::spawn_blocking(move || {
+                                    crate::subscription::save(&cache_path, &cache)
+                                })
+                                .await
+                                .context("subscription cache worker failed")
+                                .and_then(|result| result);
+                                if let Err(error) = saved {
+                                    tracing::warn!(
+                                        subscription = %source,
+                                        error = %astra_convert::subscription::diagnostics::error(&error),
+                                        "subscription updated but node cache could not be saved"
+                                    );
+                                } else {
+                                    tracing::info!(subscription = %source,
                                     elapsed_ms = started.elapsed().as_millis() as u64,
                                     "subscription node cache saved");
+                                }
                             }
-                        }
-                        Err(error) => {
-                            tracing::warn!(subscription = %source, %endpoint, previous_nodes,
+                            Err(error) => {
+                                tracing::warn!(subscription = %source, %endpoint, previous_nodes,
                                 elapsed_ms = started.elapsed().as_millis() as u64, retry_secs,
                                 error = %astra_convert::subscription::diagnostics::error(&error),
                                 "subscription apply failed; previous nodes retained")
+                            }
                         }
-                    },
+                    }
                     Ok(Err(error)) => tracing::warn!(
                         subscription = %source, %endpoint, previous_nodes,
                         elapsed_ms = started.elapsed().as_millis() as u64, retry_secs,

@@ -322,40 +322,40 @@ impl Manager {
         }
         #[cfg(feature = "abandoned-hosted")]
         {
-        anyhow::ensure!(
-            std::env::var_os("ASTRA_HOSTED_EXPERIMENTAL").is_some(),
-            "Online activation is disabled; package remains staged"
-        );
-        ensure_unprivileged_updates()?;
-        let target = operation
-            .target_directory
-            .clone()
-            .context("Missing fixed update target")?;
-        if let UpdateIntent::Activate { release_id } = &operation.request.intent {
-            let importer = store.clone();
-            let checked = target.clone();
-            let installed = tokio::task::spawn_blocking(move || {
-                importer.import(
-                    checked,
-                    &ImportOptions {
-                        enforce_host_protocol: true,
-                        ..Default::default()
-                    },
-                )
-            })
-            .await??;
             anyhow::ensure!(
-                &installed.manifest.release_id == release_id,
-                "Release identity changed"
+                std::env::var_os("ASTRA_HOSTED_EXPERIMENTAL").is_some(),
+                "Online activation is disabled; package remains staged"
             );
-            self.update_checkpoint(UpdatePhase::Preparing, |op| {
-                op.release_id = Some(release_id.clone())
-            })?;
-        } else {
-            self.update_checkpoint(UpdatePhase::Preparing, |_| {})?;
-        }
-        self.activate_release(target).await?;
-        self.complete_committed_update().await
+            ensure_unprivileged_updates()?;
+            let target = operation
+                .target_directory
+                .clone()
+                .context("Missing fixed update target")?;
+            if let UpdateIntent::Activate { release_id } = &operation.request.intent {
+                let importer = store.clone();
+                let checked = target.clone();
+                let installed = tokio::task::spawn_blocking(move || {
+                    importer.import(
+                        checked,
+                        &ImportOptions {
+                            enforce_host_protocol: true,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .await??;
+                anyhow::ensure!(
+                    &installed.manifest.release_id == release_id,
+                    "Release identity changed"
+                );
+                self.update_checkpoint(UpdatePhase::Preparing, |op| {
+                    op.release_id = Some(release_id.clone())
+                })?;
+            } else {
+                self.update_checkpoint(UpdatePhase::Preparing, |_| {})?;
+            }
+            self.activate_release(target).await?;
+            self.complete_committed_update().await
         }
     }
     async fn complete_committed_update(&mut self) -> Result<()> {
@@ -458,133 +458,134 @@ impl Manager {
         }
         #[cfg(feature = "abandoned-hosted")]
         {
-        let mut operation = operation;
-        // Observe every participant before issuing a repair. Generation numbers alone are not identities.
-        let mut preparations = Vec::new();
-        for preparation in &operation.uncertain_preparations {
-            let status: Status = serde_json::from_value(
-                hosted::request(&preparation.endpoint, HostCommand::Status).await?,
-            )?;
-            anyhow::ensure!(
+            let mut operation = operation;
+            // Observe every participant before issuing a repair. Generation numbers alone are not identities.
+            let mut preparations = Vec::new();
+            for preparation in &operation.uncertain_preparations {
+                let status: Status = serde_json::from_value(
+                    hosted::request(&preparation.endpoint, HostCommand::Status).await?,
+                )?;
+                anyhow::ensure!(
                 !preparation.host_boot_id.is_empty()
                     && status.boot_id == preparation.host_boot_id
                     && status.active == preparation.previous_generation
                     && !status.busy,
                 "Unacknowledged preparation cannot yet be reconciled; its host changed or is busy"
             );
-            let unknown: Vec<_> = status
-                .generations
-                .into_iter()
-                .filter(|g| !preparation.known_generations.contains(&g.generation))
-                .collect();
-            anyhow::ensure!(unknown.iter().all(|g| g.prepared && Some(&g.directory) == operation.target_directory.as_ref()),
+                let unknown: Vec<_> = status
+                    .generations
+                    .into_iter()
+                    .filter(|g| !preparation.known_generations.contains(&g.generation))
+                    .collect();
+                anyhow::ensure!(unknown.iter().all(|g| g.prepared && Some(&g.directory) == operation.target_directory.as_ref()),
                 "Unacknowledged preparation has unexpected generations; inspect the host before maintenance");
-            preparations.push((preparation, unknown));
-        }
-        let mut observed = Vec::new();
-        for participant in &operation.participants {
-            let status: Status = serde_json::from_value(
-                hosted::request(&participant.endpoint, HostCommand::Status).await?,
-            )?;
-            anyhow::ensure!(
-                !participant.host_boot_id.is_empty() && status.boot_id == participant.host_boot_id,
-                "Host restarted; recorded generation IDs cannot be recovered automatically"
-            );
-            anyhow::ensure!(
+                preparations.push((preparation, unknown));
+            }
+            let mut observed = Vec::new();
+            for participant in &operation.participants {
+                let status: Status = serde_json::from_value(
+                    hosted::request(&participant.endpoint, HostCommand::Status).await?,
+                )?;
+                anyhow::ensure!(
+                    !participant.host_boot_id.is_empty()
+                        && status.boot_id == participant.host_boot_id,
+                    "Host restarted; recorded generation IDs cannot be recovered automatically"
+                );
+                anyhow::ensure!(
                 status.active == participant.candidate_generation
                     || (!operation.runtime_committed
                         && status.active == participant.previous_generation),
                 "Active generation changed after this operation; inspect status before maintenance"
             );
-            observed.push(status);
-        }
-        // A crash can happen after the last host switched but before the commit
-        // checkpoint reached disk. The actual, boot-checked assignment is decisive;
-        // never reverse a fully applied transition merely because its reply was lost.
-        if !operation.runtime_committed
-            && !operation.participants.is_empty()
-            && operation.uncertain_preparations.is_empty()
-            && operation
-                .participants
-                .iter()
-                .zip(&observed)
-                .all(|(participant, status)| status.active == participant.candidate_generation)
-        {
-            self.update_checkpoint(UpdatePhase::Resuming, |op| op.runtime_committed = true)?;
-            operation.runtime_committed = true;
-        }
-        for (preparation, generations) in preparations {
-            for generation in generations {
-                hosted::request(
-                    &preparation.endpoint,
-                    HostCommand::Abort {
-                        generation: generation.generation,
-                    },
-                )
-                .await?;
+                observed.push(status);
             }
-            self.update_checkpoint(UpdatePhase::Preparing, |op| {
-                op.uncertain_preparations
-                    .retain(|pending| pending.endpoint != preparation.endpoint);
-            })?;
-        }
-        for (participant, status) in operation.participants.iter().zip(observed) {
-            let mut must_resume = participant.resume_needed || status.paused;
-            if !operation.runtime_committed {
-                if status.active == participant.candidate_generation {
-                    anyhow::ensure!(status.generations.iter().any(|generation|generation.generation == participant.previous_generation && !generation.failed),
-                        "Previous generation is unavailable; no new generation was started during recovery");
-                    self.update_checkpoint(UpdatePhase::RestoringPrevious, |operation| {
-                        for pending in &mut operation.participants {
-                            if pending.endpoint == participant.endpoint {
-                                pending.resume_needed = true;
-                            }
-                        }
-                    })?;
-                    hosted::request(&participant.endpoint, HostCommand::Pause).await?;
-                    must_resume = true;
-                    hosted::request(
-                        &participant.endpoint,
-                        HostCommand::SelectExisting {
-                            generation: participant.previous_generation,
-                        },
-                    )
-                    .await?;
-                }
-                if status
-                    .generations
+            // A crash can happen after the last host switched but before the commit
+            // checkpoint reached disk. The actual, boot-checked assignment is decisive;
+            // never reverse a fully applied transition merely because its reply was lost.
+            if !operation.runtime_committed
+                && !operation.participants.is_empty()
+                && operation.uncertain_preparations.is_empty()
+                && operation
+                    .participants
                     .iter()
-                    .any(|g| g.generation == participant.candidate_generation && g.prepared)
-                {
+                    .zip(&observed)
+                    .all(|(participant, status)| status.active == participant.candidate_generation)
+            {
+                self.update_checkpoint(UpdatePhase::Resuming, |op| op.runtime_committed = true)?;
+                operation.runtime_committed = true;
+            }
+            for (preparation, generations) in preparations {
+                for generation in generations {
                     hosted::request(
-                        &participant.endpoint,
+                        &preparation.endpoint,
                         HostCommand::Abort {
-                            generation: participant.candidate_generation,
+                            generation: generation.generation,
                         },
                     )
                     .await?;
                 }
+                self.update_checkpoint(UpdatePhase::Preparing, |op| {
+                    op.uncertain_preparations
+                        .retain(|pending| pending.endpoint != preparation.endpoint);
+                })?;
             }
-            if must_resume {
-                hosted::request(&participant.endpoint, HostCommand::Resume).await?;
-            }
-            self.update_checkpoint(UpdatePhase::Resuming, |op| {
-                for p in &mut op.participants {
-                    if p.endpoint == participant.endpoint {
-                        p.resume_needed = false;
+            for (participant, status) in operation.participants.iter().zip(observed) {
+                let mut must_resume = participant.resume_needed || status.paused;
+                if !operation.runtime_committed {
+                    if status.active == participant.candidate_generation {
+                        anyhow::ensure!(status.generations.iter().any(|generation|generation.generation == participant.previous_generation && !generation.failed),
+                        "Previous generation is unavailable; no new generation was started during recovery");
+                        self.update_checkpoint(UpdatePhase::RestoringPrevious, |operation| {
+                            for pending in &mut operation.participants {
+                                if pending.endpoint == participant.endpoint {
+                                    pending.resume_needed = true;
+                                }
+                            }
+                        })?;
+                        hosted::request(&participant.endpoint, HostCommand::Pause).await?;
+                        must_resume = true;
+                        hosted::request(
+                            &participant.endpoint,
+                            HostCommand::SelectExisting {
+                                generation: participant.previous_generation,
+                            },
+                        )
+                        .await?;
+                    }
+                    if status
+                        .generations
+                        .iter()
+                        .any(|g| g.generation == participant.candidate_generation && g.prepared)
+                    {
+                        hosted::request(
+                            &participant.endpoint,
+                            HostCommand::Abort {
+                                generation: participant.candidate_generation,
+                            },
+                        )
+                        .await?;
                     }
                 }
-            })?;
-        }
-        if operation.runtime_committed {
-            self.bin = operation
-                .target_directory
-                .clone()
-                .context("Missing committed target")?;
-            self.complete_committed_update().await
-        } else {
-            self.update_checkpoint(UpdatePhase::Failed, |op| op.error = Some("Previous workers restored; activation was not replayed. Start a new operation to try again".into()))
-        }
+                if must_resume {
+                    hosted::request(&participant.endpoint, HostCommand::Resume).await?;
+                }
+                self.update_checkpoint(UpdatePhase::Resuming, |op| {
+                    for p in &mut op.participants {
+                        if p.endpoint == participant.endpoint {
+                            p.resume_needed = false;
+                        }
+                    }
+                })?;
+            }
+            if operation.runtime_committed {
+                self.bin = operation
+                    .target_directory
+                    .clone()
+                    .context("Missing committed target")?;
+                self.complete_committed_update().await
+            } else {
+                self.update_checkpoint(UpdatePhase::Failed, |op| op.error = Some("Previous workers restored; activation was not replayed. Start a new operation to try again".into()))
+            }
         }
     }
 }

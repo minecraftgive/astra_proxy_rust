@@ -13,14 +13,14 @@ pub mod system_proxy;
 pub mod system_proxy;
 pub mod transparent;
 pub mod tun;
-mod tun_ingress;
 mod tun_fragments;
+mod tun_ingress;
 #[cfg(not(windows))]
 mod unix_network;
 #[cfg(windows)]
-pub mod windows_network;
-#[cfg(windows)]
 pub(crate) mod windows_capture;
+#[cfg(windows)]
+pub mod windows_network;
 pub(crate) mod worker;
 
 pub(crate) const PROCESS_BINDINGS_SUPPORTED: bool = cfg!(windows);

@@ -121,19 +121,12 @@ impl State {
                 use crate::startup as registration;
                 #[cfg(unix)]
                 use crate::startup_unix as registration;
-                for frontend in [
-                    crate::preferences::StartupFrontend::Tui,
-                    crate::preferences::StartupFrontend::Gui,
-                ] {
-                    let old = context.for_frontend(frontend)?;
-                    if registration::enabled(&old)? {
-                        let new = target.for_frontend(frontend)?;
-                        ensure!(
-                            new.executable.is_file(),
-                            "The updated package lacks a registered frontend"
-                        );
-                        registration::set_enabled(&new, true, silent)?;
-                    }
+                if registration::enabled(context)? {
+                    ensure!(
+                        target.executable.is_file(),
+                        "The updated package lacks a registered frontend"
+                    );
+                    registration::set_enabled(target, true, silent)?;
                 }
                 self.startup_updated = true;
             }
@@ -357,7 +350,12 @@ async fn prepare(context: &Context, target: &Context) -> Result<Record> {
     else {
         anyhow::bail!("Cannot identify local manager")
     };
-    ensure!(hello.capabilities.iter().any(|c| c == m::CAPABILITY), crate::i18n::t("The package is installed; this manager requires a manual maintenance upgrade."));
+    ensure!(
+        hello.capabilities.iter().any(|c| c == m::CAPABILITY),
+        crate::i18n::t(
+            "The package is installed; this manager requires a manual maintenance upgrade."
+        )
+    );
     let digest = manifest_hash(&target.bin)?;
     let ResponseBody::MaintenanceStatus(Some(record)) = crate::protocol::request(
         &socket,

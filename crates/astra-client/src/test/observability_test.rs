@@ -26,7 +26,7 @@ fn page_commands_do_not_edit_hidden_documents_or_logs() {
 fn log_controls_validate_limits_and_keep_frontend_source_independent() {
     let mut client = Client::new(Kind::Proxy);
     client.viewer = Some(Viewer::new("profile".into(), Settings::default()));
-    let mut frontend = Viewer::new("@gui".into(), Settings::default());
+    let mut frontend = Viewer::new("@tui".into(), Settings::default());
     for text in ["INFO one", "ERROR needle", "INFO three"] {
         frontend.records.push_back(Record {
             text: text.into(),
@@ -44,14 +44,13 @@ fn log_controls_validate_limits_and_keep_frontend_source_independent() {
     assert_eq!(frontend.records.len(), 1);
     client.tui_viewer = Some(frontend);
     assert!(
-        matches!(client.frontend_log_command(Command::Reconnect),Input::Run(Action::Logs(name),None)if name=="@gui")
+        matches!(client.frontend_log_command(Command::Reconnect),Input::Run(Action::Logs(name),None)if name=="@tui")
     );
     client.frontend_log_command(Command::Close);
     assert!(client.tui_viewer.is_none());
     assert_eq!(client.viewer.as_ref().unwrap().name, "profile");
-    assert_eq!(crate::tui_log::source_name("@gui"), Some("gui"));
     assert_eq!(crate::tui_log::source_name("@tui"), Some("tui"));
-    assert_eq!(crate::tui_log::source_name("../gui"), None);
+    assert_eq!(crate::tui_log::source_name("../tui"), None);
 }
 #[tokio::test]
 async fn diagnostics_mouse_intents_share_validation_and_abort_stream() {

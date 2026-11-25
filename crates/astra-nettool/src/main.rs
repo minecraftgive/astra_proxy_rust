@@ -28,8 +28,11 @@ impl astra_nettool::OutboundConnector for UnsupportedOutbound {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    astra_nettool::cli(std::env::args().skip(1), |_| -> anyhow::Result<UnsupportedOutbound> {
-        anyhow::bail!("--via outbound requires running via `astra-proxy --nettool`")
-    })
+    astra_nettool::cli(
+        std::env::args().skip(1),
+        |_| -> anyhow::Result<UnsupportedOutbound> {
+            anyhow::bail!("--via outbound requires running via `astra-proxy --nettool`")
+        },
+    )
     .await
 }

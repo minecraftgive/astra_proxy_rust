@@ -237,7 +237,9 @@ impl Store {
             matches!(version, 0 | 2 | 3),
             "Unsupported management database version {version}; database is retained unchanged"
         );
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
+        )?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, task TEXT NOT NULL, response TEXT);
@@ -672,9 +674,10 @@ impl Store {
     }
     pub fn remove_server(&self, name: &str) -> Result<()> {
         let tx = ImmediateTx::begin(&self.db)?;
-        let deleted = self
-            .db
-            .execute("DELETE FROM instances WHERE name=?1 AND kind='server'", [name])?;
+        let deleted = self.db.execute(
+            "DELETE FROM instances WHERE name=?1 AND kind='server'",
+            [name],
+        )?;
         if deleted > 0 {
             self.db
                 .execute("DELETE FROM identities WHERE name=?1", [name])?;
@@ -693,9 +696,9 @@ impl Store {
         Ok(())
     }
     pub fn instances(&self) -> Result<Vec<StoredInstance>> {
-        let mut query = self
-            .db
-            .prepare("SELECT name, kind, config, log_level FROM instances ORDER BY position ASC, name ASC")?;
+        let mut query = self.db.prepare(
+            "SELECT name, kind, config, log_level FROM instances ORDER BY position ASC, name ASC",
+        )?;
         let rows = query
             .query_map([], row_to_stored_instance)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -810,7 +813,9 @@ impl Store {
             "SELECT instance_name, target_name FROM instance_start_bindings ORDER BY instance_name ASC, position ASC, target_name ASC",
         )?;
         let rows = query
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut bindings: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (instance_name, target_name) in rows {
@@ -837,10 +842,7 @@ impl Store {
         for target in &targets {
             anyhow::ensure!(
                 target != instance_name,
-                crate::error::message(
-                    ErrorCode::InvalidRequest,
-                    "instance cannot bind to itself"
-                )
+                crate::error::message(ErrorCode::InvalidRequest, "instance cannot bind to itself")
             );
             let target_exists: bool = self.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM instances WHERE name = ?1)",
@@ -903,10 +905,16 @@ impl Store {
 
         let mut registry = if let Some(path) = &registry_path {
             let text = std::fs::read_to_string(path).with_context(|| {
-                format!("Read legacy registry {}; original file is retained", path.display())
+                format!(
+                    "Read legacy registry {}; original file is retained",
+                    path.display()
+                )
             })?;
             toml::from_str::<LegacyRegistry>(&text).with_context(|| {
-                format!("Parse legacy registry {}; original file is retained", path.display())
+                format!(
+                    "Parse legacy registry {}; original file is retained",
+                    path.display()
+                )
             })?
         } else {
             LegacyRegistry::default()
@@ -995,10 +1003,7 @@ impl Store {
             |row| row.get(0),
         )?;
         for (idx, instance) in registry.instances.iter().enumerate() {
-            let level = log_levels
-                .get(&instance.name)
-                .copied()
-                .unwrap_or_default();
+            let level = log_levels.get(&instance.name).copied().unwrap_or_default();
             self.db.execute(
                 "INSERT INTO instances(name, kind, config, log_level, position) VALUES(?1, ?2, ?3, ?4, ?5)",
                 params![

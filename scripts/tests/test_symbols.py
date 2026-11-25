@@ -51,7 +51,8 @@ class SymbolArchiveTests(unittest.TestCase):
                     self.assertEqual(row['original_sha256'], hashlib.sha256(original).hexdigest())
                     self.assertEqual(row['published_sha256'], hashlib.sha256(published).hexdigest())
                     self.assertNotEqual(original, published)
-                    self.assertTrue((staged / row['path']).stat().st_mode & 0o111)
+                    if os.name != 'nt':
+                        self.assertTrue((staged / row['path']).stat().st_mode & 0o111)
             self.assertEqual(sorted(path.name for path in staged.iterdir()), ['astra-one', 'astra-two'])
 
     def test_failed_strip_keeps_entire_staged_set_and_previous_archive(self):

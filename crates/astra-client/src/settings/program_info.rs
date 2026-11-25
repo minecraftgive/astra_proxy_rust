@@ -108,7 +108,7 @@ fn features(lines: &mut Vec<Vec<Token>>, title: &str, features: &[FeatureSupport
 }
 
 impl Client {
-    /// `terminal_colors` is omitted for graphical frontends; `Some(None)` means a
+    /// `terminal_colors` may be `None` when omitted; `Some(None)` means a
     /// terminal which reports no colors. The caller supplies its own build identity.
     pub fn settings_program_info(
         &self,

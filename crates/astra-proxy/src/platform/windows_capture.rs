@@ -45,10 +45,10 @@ impl Capture {
             capture
                 ._claims
                 .push(AppClaim::acquire(executable).with_context(|| {
-                format!(
+                    format!(
                     "claim application {path} (check elevation and ownership by another instance)"
                 )
-            })?);
+                })?);
             if matches!(binding, Binding::Block) {
                 capture._blocks.push(BlockLease::acquire(executable)?);
                 continue;
@@ -147,20 +147,20 @@ fn scoped_binding(destination: SocketAddr, binding: Binding) -> Result<Binding> 
     Ok(binding)
 }
 
-async fn tcp(
-    stream: TcpStream,
-    source: SocketAddr,
-    app: Arc<App>,
-    binding: Binding,
-) -> Result<()> {
+async fn tcp(stream: TcpStream, source: SocketAddr, app: Arc<App>, binding: Binding) -> Result<()> {
     let ctx = RedirectContext::read(&stream)?;
     ensure!(
         ctx.source_pid != 0 && !astra_process_routing::owner::own_process(ctx.source_pid),
         "invalid WFP source PID"
     );
-    forward_tcp(stream, source, app, binding, ctx.destination, move |socket| {
-        ctx.apply_to_outgoing(socket)
-    })
+    forward_tcp(
+        stream,
+        source,
+        app,
+        binding,
+        ctx.destination,
+        move |socket| ctx.apply_to_outgoing(socket),
+    )
     .await
 }
 

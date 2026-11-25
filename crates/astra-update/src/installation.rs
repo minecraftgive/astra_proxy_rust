@@ -157,10 +157,6 @@ pub fn role_name(role: ReleaseRole) -> &'static str {
 }
 fn entry_binary(manifest: &ReleaseManifest) -> &'static str {
     match manifest.role {
-        ReleaseRole::Client if manifest.components.contains_key("astra-gui") => "astra-gui",
-        ReleaseRole::Server if manifest.components.contains_key("astra-server-gui") => {
-            "astra-server-gui"
-        }
         ReleaseRole::Client => "astra-tui",
         ReleaseRole::Server => "astra-server-tui",
         ReleaseRole::Controller => "astra-manager",
@@ -297,14 +293,7 @@ fn inspect(source: &Source, paths: &InstallPaths) -> Result<InstallationStatus> 
 /// Read-only; querying installation never creates directories or launch entries.
 pub fn status(source_directory: &Path, scope: InstallScope) -> Result<InstallationStatus> {
     let source = source(source_directory)?;
-    let paths = platform::layout_for_frontend(
-        scope,
-        role_name(source.manifest.role),
-        matches!(
-            entry_binary(&source.manifest),
-            "astra-gui" | "astra-server-gui"
-        ),
-    )?;
+    let paths = platform::layout(scope, role_name(source.manifest.role))?;
     inspect(&source, &paths)
 }
 
@@ -316,14 +305,7 @@ pub fn install(
     on_progress: impl FnMut(InstallProgress),
 ) -> Result<InstallOutcome> {
     let source = source(source_directory)?;
-    let paths = platform::layout_for_frontend(
-        scope,
-        role_name(source.manifest.role),
-        matches!(
-            entry_binary(&source.manifest),
-            "astra-gui" | "astra-server-gui"
-        ),
-    )?;
+    let paths = platform::layout(scope, role_name(source.manifest.role))?;
     install_at(
         source,
         expected_release_id,

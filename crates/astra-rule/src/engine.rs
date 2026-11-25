@@ -10,8 +10,8 @@ use std::{
     path::Path,
 };
 
-pub use astra_model::config::rule::{RuleConfig, RuleSpec};
 use crate::data::RuleSetExt;
+pub use astra_model::config::rule::{RuleConfig, RuleSpec};
 #[derive(Debug, Clone, Copy)]
 struct Entry {
     index: u32,

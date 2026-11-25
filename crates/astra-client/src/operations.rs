@@ -293,9 +293,7 @@ async fn perform_update(socket: &std::path::Path, action: Action) -> JobResult {
         Action::UpdateOperationStatus { operation_id } => {
             update_operation_status(socket, operation_id.clone()).await
         }
-        Action::UpdateTransaction { request } => {
-            update_transaction(socket, request.clone()).await
-        }
+        Action::UpdateTransaction { request } => update_transaction(socket, request.clone()).await,
         Action::UpdatePackage(package) => update_package(socket, package.clone()).await,
         Action::Rollback => rollback_update(socket).await,
         Action::RecoverUpdate { operation_id } => {
@@ -341,12 +339,10 @@ async fn perform_runtime(socket: &std::path::Path, name: String, action: Action)
             name,
             command: astra_model::runtime::Command::Snapshot,
             ..
-        } => {
-            match query(socket, v2::Query::Runtime { instance: name }).await {
-                Ok(body) => decode_runtime_snapshot(body),
-                Err(error) => Err(error),
-            }
-        }
+        } => match query(socket, v2::Query::Runtime { instance: name }).await {
+            Ok(body) => decode_runtime_snapshot(body),
+            Err(error) => Err(error),
+        },
         Action::Runtime {
             name,
             command: astra_model::runtime::Command::Tun(true),
@@ -404,7 +400,7 @@ async fn perform_logs(
     // The legacy UI rows retain each instance's kind, while the server adapter
     // deliberately offers log reading without dynamic capture-level control.
     let server = !name.starts_with('@') && input.target(&name).kind == Kind::Server;
-    let capture_supported = name == "@tui" || (name != "@gui" && !server);
+    let capture_supported = name == "@tui" || !server;
     let mut viewer = logs::Viewer::new(
         name.clone(),
         input.log_settings.remove(&name).unwrap_or_default(),
@@ -605,31 +601,29 @@ async fn perform_profile(
                 name,
                 original,
                 text,
-            } => {
-                match save_document(socket, name.clone(), original.clone(), text.clone()).await {
-                    Ok(message) => {
-                        return JobResult::Done {
-                            message,
-                            rows: None,
-                            quit: false,
-                        }
-                    }
-                    Err(error) => {
-                        return profile_failure(
-                            socket,
-                            &input,
-                            Action::Save {
-                                name,
-                                original,
-                                text,
-                            },
-                            origin,
-                            error,
-                        )
-                        .await
+            } => match save_document(socket, name.clone(), original.clone(), text.clone()).await {
+                Ok(message) => {
+                    return JobResult::Done {
+                        message,
+                        rows: None,
+                        quit: false,
                     }
                 }
-            }
+                Err(error) => {
+                    return profile_failure(
+                        socket,
+                        &input,
+                        Action::Save {
+                            name,
+                            original,
+                            text,
+                        },
+                        origin,
+                        error,
+                    )
+                    .await
+                }
+            },
             Action::ExplainRoute { name, request } => {
                 match explain_route(socket, name.clone(), request.clone()).await {
                     Ok(report) => {
@@ -955,7 +949,6 @@ pub fn apply_operation<H: OperationHost>(
 pub fn action_description(action: &Action) -> String {
     let (label, name) = match action {
         Action::Logs(name) if name == "@tui" => ("TUI log", ""),
-        Action::Logs(name) if name == "@gui" => ("GUI log", ""),
         Action::Logs(name) => ("Logs", name.as_str()),
         Action::Diagnostics(name) => ("Connectivity / Exit IP", name.as_str()),
         Action::Runtime { name, .. } => ("Applying runtime change", name.as_str()),

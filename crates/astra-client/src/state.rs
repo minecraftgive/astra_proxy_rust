@@ -177,8 +177,6 @@ pub struct Recovery {
 #[serde(deny_unknown_fields)]
 pub struct Session {
     #[serde(default)]
-    pub gui_windows: Vec<usize>,
-    #[serde(default)]
     pub session_version: u32,
     #[serde(default)]
     pub keymap_version: u32,
@@ -218,7 +216,6 @@ pub fn launch_directory() -> PathBuf {
 impl Default for Session {
     fn default() -> Self {
         Self {
-            gui_windows: Vec::new(),
             session_version: 1,
             keymap_version: drafts::KEYMAP_VERSION,
             keymap_notice_pending: false,
@@ -670,8 +667,7 @@ impl Client {
                     push_line("  ", disk_lines[i]);
                     i += 1;
                     j += 1;
-                } else if i < n
-                    && (j == m || dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)])
+                } else if i < n && (j == m || dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)])
                 {
                     push_line("- ", disk_lines[i]);
                     i += 1;

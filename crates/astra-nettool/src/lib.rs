@@ -61,10 +61,12 @@ impl Path<'_> {
         match self {
             Path::System => Some(Path::System),
             Path::Interface(name) => Some(Path::Interface(name.clone())),
-            Path::Outbound(outbound, RouteAction::Direct) => Some(match outbound.direct_interface() {
-                Some(name) => Path::Interface(name),
-                None => Path::System,
-            }),
+            Path::Outbound(outbound, RouteAction::Direct) => {
+                Some(match outbound.direct_interface() {
+                    Some(name) => Path::Interface(name),
+                    None => Path::System,
+                })
+            }
             Path::Outbound(..) => None,
         }
     }
@@ -505,7 +507,9 @@ impl Prepared<'_> {
                     Transport::Udp => udp_exchange(path.interface(), server, &bytes).await?,
                     Transport::Tcp | Transport::Tls => {
                         let stream: astra_protocols::outbound::Stream = match path {
-                            Path::Outbound(outbound, action) => outbound.connect(server, action).await?,
+                            Path::Outbound(outbound, action) => {
+                                outbound.connect(server, action).await?
+                            }
                             _ => Box::new(dial_tcp(server, path.interface()).await?),
                         };
                         if *transport == Transport::Tls {

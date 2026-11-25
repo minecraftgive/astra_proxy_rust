@@ -178,9 +178,7 @@ impl AgentService {
         Ok(task)
     }
     pub(crate) fn supervisor(&self) -> Result<&InstanceSupervisor> {
-        self.native
-            .get()
-            .context("Native actor not initialized")
+        self.native.get().context("Native actor not initialized")
     }
     async fn servers(&self) -> Result<Vec<(String, PathBuf)>> {
         self.store.servers().await
@@ -420,7 +418,10 @@ impl AgentService {
                     astra_process_routing::search_processes(&filter)
                 })
                 .await?;
-                ResponseBody::RunningProcesses { programs, truncated }
+                ResponseBody::RunningProcesses {
+                    programs,
+                    truncated,
+                }
             }
             Query::NetworkState => {
                 ResponseBody::NetworkState(self.network_state.sample(&self.identity.id).await)
@@ -524,9 +525,9 @@ impl AgentService {
             Query::NodeTags { instance } => {
                 ResponseBody::NodeTags(self.supervisor()?.node_tags(&instance).await?)
             }
-            Query::SubscriptionNodes { instance } => {
-                ResponseBody::SubscriptionNodes(self.supervisor()?.subscription_nodes(&instance).await?)
-            }
+            Query::SubscriptionNodes { instance } => ResponseBody::SubscriptionNodes(
+                self.supervisor()?.subscription_nodes(&instance).await?,
+            ),
             Query::DiagnosticTargets { instance } => ResponseBody::DiagnosticTargets(
                 serde_json::to_value(self.supervisor()?.diagnostic_targets(&instance).await?)?,
             ),
@@ -636,22 +637,20 @@ impl AgentService {
                 let source = self.log_source(&instance).await?;
                 let path = match session {
                     Some(id) => Some(
-                        astra_platform::log_sessions::resolve(
-                            &self.config.state_dir,
-                            &source,
-                            &id,
-                        )
-                        .ok_or_else(|| {
-                            crate::error::message(ErrorCode::NotFound, "log session not found")
-                        })?,
+                        astra_platform::log_sessions::resolve(&self.config.state_dir, &source, &id)
+                            .ok_or_else(|| {
+                                crate::error::message(ErrorCode::NotFound, "log session not found")
+                            })?,
                     ),
                     None => astra_platform::log_sessions::current(&self.config.state_dir, &source),
                 };
                 let chunk = match path {
-                    Some(path) => tokio::task::spawn_blocking(move || {
-                        crate::log_stream::read_chunk(&path, cursor.as_ref())
-                    })
-                    .await??,
+                    Some(path) => {
+                        tokio::task::spawn_blocking(move || {
+                            crate::log_stream::read_chunk(&path, cursor.as_ref())
+                        })
+                        .await??
+                    }
                     None => LogChunk::Waiting,
                 };
                 ResponseBody::LogChunk(chunk)
@@ -736,8 +735,7 @@ impl AgentService {
                         "nettool".into(),
                     ]);
                 }
-                if r.instance.kind == astra_model::CoreKind::Rule
-                    && r.details.explanation_supported
+                if r.instance.kind == astra_model::CoreKind::Rule && r.details.explanation_supported
                 {
                     capabilities.push("explain_route".into());
                 }
@@ -1197,9 +1195,7 @@ impl AgentService {
             Command::Diagnostics { instance, targets } => {
                 if let Some(targets) = targets {
                     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-                    let future = self
-                        .supervisor()?
-                        .diagnostics(&instance, targets, tx);
+                    let future = self.supervisor()?.diagnostics(&instance, targets, tx);
                     tokio::pin!(future);
                     let report = loop {
                         tokio::select! {

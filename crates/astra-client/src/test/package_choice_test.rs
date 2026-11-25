@@ -6,7 +6,6 @@ pub(crate) fn package(directory: &Path, content: &[u8]) -> Package {
         "astra-host",
         "astra-manager",
         "astra-tui",
-        "astra-gui",
         "astra-rule",
         "astra-proxy",
         "astra-convert",
@@ -74,21 +73,16 @@ fn same_version_different_build_requires_a_choice_without_changing_saved_selecti
     let new = package(&root.0.join("new"), b"new payload");
     let saved = select(&root.0, &old);
     let before = std::fs::read(&saved).unwrap();
-    for frontend in ["astra-tui", "astra-gui"] {
-        let mut options = options(&root.0, &new);
-        options.executable = new
-            .directory
-            .join(astra_platform::platform::executable(frontend));
-        let choice = Choice::discover(&options).unwrap().unwrap();
-        assert_eq!(choice.opened, new);
-        assert_eq!(choice.selected, old);
-        assert_eq!(new.release_id, old.release_id);
-        choice.choose(true, &mut options).unwrap();
-        assert_eq!(options.bin, new.directory);
-        assert!(Choice::discover(&options).unwrap().is_none());
-        choice.choose(false, &mut options).unwrap();
-        assert_eq!(options.bin, old.directory);
-    }
+    let mut options = options(&root.0, &new);
+    let choice = Choice::discover(&options).unwrap().unwrap();
+    assert_eq!(choice.opened, new);
+    assert_eq!(choice.selected, old);
+    assert_eq!(new.release_id, old.release_id);
+    choice.choose(true, &mut options).unwrap();
+    assert_eq!(options.bin, new.directory);
+    assert!(Choice::discover(&options).unwrap().is_none());
+    choice.choose(false, &mut options).unwrap();
+    assert_eq!(options.bin, old.directory);
     assert_eq!(std::fs::read(saved).unwrap(), before);
     assert!(!root.0.join("state/management.sock").exists());
     assert!(!root.0.join("state/logs").exists());

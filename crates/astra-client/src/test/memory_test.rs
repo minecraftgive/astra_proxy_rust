@@ -47,7 +47,7 @@ fn targets_cover_running_cores_by_module() {
 fn composition_sums_modules_and_shares_of_readable_total() {
     let composition = Composition {
         parts: vec![
-            part(Module::Interface, "astra-gui", Some(100)),
+            part(Module::Interface, "astra-tui", Some(100)),
             part(Module::Proxy, "a", Some(200)),
             part(Module::Proxy, "b", Some(100)),
             part(Module::Proxy, "c", None),
@@ -71,7 +71,7 @@ fn composition_sums_modules_and_shares_of_readable_total() {
 #[test]
 fn absent_cores_stay_listed_without_a_share() {
     let composition = Composition {
-        parts: vec![part(Module::Interface, "astra-gui", Some(64))],
+        parts: vec![part(Module::Interface, "astra-tui", Some(64))],
     };
     let summaries = composition.summaries();
     assert_eq!(summaries.len(), 3);

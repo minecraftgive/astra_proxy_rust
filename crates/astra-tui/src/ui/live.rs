@@ -860,8 +860,11 @@ impl Ui {
             })
             .collect();
         let mut state = ListState::default().with_selected(
-            (!items.is_empty())
-                .then_some(self.live_state.group_selection.min(items.len().saturating_sub(1))),
+            (!items.is_empty()).then_some(
+                self.live_state
+                    .group_selection
+                    .min(items.len().saturating_sub(1)),
+            ),
         );
         let groups_area = columns[0];
         self.record_live_viewport(

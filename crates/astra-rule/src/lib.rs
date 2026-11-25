@@ -465,7 +465,8 @@ async fn serve(
     mut revisions: watch::Receiver<u64>,
 ) -> Result<()> {
     let _channel =
-        astra_model::observe::gauge!("rule.ipc_channels", "规则 IPC 连接（含版本订阅）", "count").enter();
+        astra_model::observe::gauge!("rule.ipc_channels", "规则 IPC 连接（含版本订阅）", "count")
+            .enter();
     static NEXT_PEER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let peer_id = NEXT_PEER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     loop {
@@ -558,9 +559,15 @@ async fn serve(
             }
         };
         match &response.action {
-            RouteAction::Direct => astra_model::observe::counter!("rule.direct", "规则结果：直连").add(1),
-            RouteAction::Block => astra_model::observe::counter!("rule.block", "规则结果：拦截").add(1),
-            RouteAction::Proxy(_) => astra_model::observe::counter!("rule.proxy", "规则结果：代理").add(1),
+            RouteAction::Direct => {
+                astra_model::observe::counter!("rule.direct", "规则结果：直连").add(1)
+            }
+            RouteAction::Block => {
+                astra_model::observe::counter!("rule.block", "规则结果：拦截").add(1)
+            }
+            RouteAction::Proxy(_) => {
+                astra_model::observe::counter!("rule.proxy", "规则结果：代理").add(1)
+            }
         }
         if let Err(error) = astra_ipc::send(&mut stream, &response).await {
             operation.finish(false);

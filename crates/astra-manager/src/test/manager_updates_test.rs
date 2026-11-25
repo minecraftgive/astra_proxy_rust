@@ -229,7 +229,9 @@ async fn scenario(manager: &mut Manager, root: &Path, bin: &Path) -> Result<()> 
     }
     drop((reserve_one, reserve_two));
     for name in ["proxy-one", "proxy-two"] {
-        manager.execute(SupervisorCommand::Start(name.into())).await?;
+        manager
+            .execute(SupervisorCommand::Start(name.into()))
+            .await?;
     }
     let first = statuses(manager).await?;
     let mut original = vec![];

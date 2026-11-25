@@ -80,14 +80,7 @@ impl UdpCapture {
         super::redirect::transaction(&engine, || {
             for (index, (layer, callout)) in CALLOUTS.into_iter().enumerate() {
                 if index >= 2 {
-                    add_filter(
-                        &engine,
-                        layer,
-                        callout,
-                        None,
-                        0,
-                        FWP_ACTION_CALLOUT_UNKNOWN,
-                    )?;
+                    add_filter(&engine, layer, callout, None, 0, FWP_ACTION_CALLOUT_UNKNOWN)?;
                 } else {
                     for &(path, binding) in paths {
                         let app = AppId::from_path(path)?;

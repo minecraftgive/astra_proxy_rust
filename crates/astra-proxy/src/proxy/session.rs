@@ -2,8 +2,8 @@
 use super::group_sessions::Lease;
 use crate::{egress, native, outbound, proxy, App};
 use anyhow::{bail, Context, Result};
-use astra_model::{Inbound, Network, RouteAction, Target};
 pub(crate) use astra_model::config::proxy::ProcessEgress as Binding;
+use astra_model::{Inbound, Network, RouteAction, Target};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::time::timeout;
 
