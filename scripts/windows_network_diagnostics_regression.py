@@ -118,9 +118,9 @@ def run(args):
     endpoint = state / "management.sock"
     manager_config = args.output_dir / "manager.toml"
     manager_config.write_text(
-        'role="agent"\n[storage]\n' + "\n".join(f"{key}={json.dumps(str(value))}" for key, value in (
+        '[storage]\n' + "\n".join(f"{key}={json.dumps(str(value))}" for key, value in (
             ("state_dir", state), ("config_dir", configs), ("runtime_dir", runtime), ("bin_dir", args.bin_dir)))
-        + f'\n[upstream]\nenabled=false\nagent_id="{AGENT}"\n[local_ipc]\nendpoint={json.dumps(str(endpoint))}\n', encoding="utf-8")
+        + f'\n[agent]\nid="{AGENT}"\nname="{AGENT}"\n[local_ipc]\nendpoint={json.dumps(str(endpoint))}\n', encoding="utf-8")
     manager_log = (args.output_dir / "manager.log").open("w", encoding="utf-8")
     manager = None
     try:
@@ -141,7 +141,7 @@ def run(args):
                     time.sleep(.1)
             profile = args.output_dir / "tun.toml"
             profile.write_text(base(server, free_port()) + f'\n[tun]\nname="{name}"\naddress="{ADDRESSES[0]}"\nprefix=30\nipv6_address="{ADDRESSES[1]}"\nipv6_prefix=126\nmtu=1500\ninterface="{args.physical_interface}"\nroutes={json.dumps(PREFIXES)}\n', encoding="utf-8")
-            execute(args, endpoint, "add", {"name": "tun-fixture", "kind": "proxy", "config": str(profile)})
+            execute(args, endpoint, "add", {"name": "tun-fixture", "kind": "core", "config": str(profile)})
             instance = next(item["id"] for item in query(args, endpoint, "instances", agent=AGENT) if item["name"] == "tun-fixture")
             execute(args, endpoint, "start", {"instance": instance})
             actual = query(args, endpoint, "runtime", {"instance": instance}, AGENT)["snapshot"]
@@ -209,7 +209,7 @@ def run(args):
                     manager.wait(timeout=25)
             finally:
                 if manager.poll() is None:
-                    subprocess.run([str(args.bin_dir / "astra-proxy.exe"), "--stop", str(state / "tun-fixture.sock")], capture_output=True, timeout=15)
+                    subprocess.run([str(args.bin_dir / "astra-core.exe"), "--stop", str(state / "tun-fixture.sock")], capture_output=True, timeout=15)
                     manager.terminate()
                     manager.wait(timeout=10)
         manager_log.close()

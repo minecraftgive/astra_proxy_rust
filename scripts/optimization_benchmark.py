@@ -32,7 +32,7 @@ def digest(path):
 def binary_hashes(directory):
     extension = '.exe' if os.name == 'nt' else ''
     return {name: digest(directory / (name + extension))
-            for name in ('astra-proxy', 'astra-rule')}
+            for name in ('astra-core',)}
 
 
 def trial_command(args, family, directory, output):
@@ -125,7 +125,7 @@ def run(args):
         'requested_pairs': args.rounds, 'maximum_pairs': args.max_rounds,
         'thresholds': {'throughput_decrease_percent': 3, 'p95_p99_increase_percent': 5},
         'method': 'Alternating paired trials; flip before/after order each pair. Each child runs one round. Aggregate medians of round metrics, not pooled latency quantiles. Local Python loopback load only; no TUN, external encrypted peers or production-capacity claim.',
-        'fixture_correction': 'benchmark.py explicitly disables direct_local for both builds. This selects the default-action fallback; direct_local was evaluated inside Rule Core after matching and did not bypass IPC. Cache misses call Rule Core, and warm cache hits bypass that call. The rule echo fixture actively closes after exactly 1024 bytes, and the client waits for remote EOF outside the latency timestamps; completed connections/second includes this close wait. This prevents macOS client ephemeral-port exhaustion at 1000 samples without changing OS settings or dropping samples.',
+        'fixture_correction': 'benchmark.py explicitly disables direct_local for both builds. This selects the default-action fallback inside the embedded routing engine. Cache misses evaluate rules, and warm cache hits bypass evaluation. The echo fixture actively closes after exactly 1024 bytes, and the client waits for remote EOF outside the latency timestamps; completed connections/second includes this close wait. This prevents macOS client ephemeral-port exhaustion at 1000 samples without changing OS settings or dropping samples.',
         'trials': [],
     }
     destination = args.output_dir / 'comparison.json'

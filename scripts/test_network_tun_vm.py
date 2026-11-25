@@ -8,7 +8,7 @@ or production application configuration is changed. Requires VM root via sudo -n
 import argparse
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--profile',required=True)
-parser.add_argument('--binary',required=True,help='Absolute Linux astra-proxy path inside the VM')
+parser.add_argument('--binary',required=True,help='Absolute Linux astra-core path inside the VM')
 args=parser.parse_args()
 import json,socket,struct,subprocess,threading
 udp=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);udp.bind(('127.0.0.1',0));port=udp.getsockname()[1];received=[]

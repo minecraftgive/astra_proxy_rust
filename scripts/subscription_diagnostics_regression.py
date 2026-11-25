@@ -30,7 +30,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', type=pathlib.Path, required=True)
     args = parser.parse_args()
-    binary = str(args.bin_dir.resolve()/executable('astra-proxy'))
+    binary = str(args.bin_dir.resolve()/executable('astra-core'))
     env = dict(os.environ, RUST_LOG='info', ASTRA_LOG_LEVEL='info')
     with tempfile.TemporaryDirectory(prefix='astra subscription diagnostics ') as td, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Subscription) as server:
         directory = pathlib.Path(td)

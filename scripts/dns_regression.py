@@ -74,9 +74,11 @@ def lookup(port, name, ident, tcp=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', type=pathlib.Path, default=None)
-    args = parser.parse_args(); args.bin_dir = resolve_binary_dir(args.bin_dir, profile='release')
+    parser.add_argument('--debug', action='store_true')
+    args = parser.parse_args()
+    args.bin_dir = resolve_binary_dir(args.bin_dir, profile='debug' if args.debug else 'release')
     binaries = args.bin_dir.resolve()
-    core = binaries/executable('astra-proxy')
+    core = binaries/executable('astra-core')
     with tempfile.TemporaryDirectory(prefix='astra-dns-') as temp, socketserver.UDPServer(('127.0.0.1', 0), Upstream) as upstream:
         directory = pathlib.Path(temp)
         upstream.queries = 0
@@ -125,7 +127,7 @@ def main():
             yaml.write_text('proxies:\n  - {name: node, type: socks5, server: 127.0.0.1, port: 9}\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [tls://1.1.1.1]\n', encoding='utf-8')
             output = directory/'imported'
             subprocess.run([str(binaries/executable('astra-convert')), str(yaml), '--include-config', '-o', str(output)], check=True, capture_output=True)
-            imported = output/'proxy.toml'
+            imported = output/'core.toml'
             dns = tomllib.loads(imported.read_text(encoding='utf-8'))['dns']
             assert dns['fake_ip'] is True
             assert dns['proxy_nameserver'] == ['tls://1.1.1.1'] and dns['direct_nameserver']

@@ -19,7 +19,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from astra_tools.platform import process_flags, interrupt
+from astra_tools.platform import executable, process_flags, interrupt
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -63,9 +63,7 @@ def run_case(case, binaries, engines, echo_port, payload_bytes=65536, trailer=Fa
             inbound['streamSettings'].pop('tlsSettings', None)
             inbound['streamSettings'].update(security='reality', realitySettings={'target':f'127.0.0.1:{cover_port}','serverNames':['localhost'],'privateKey':private,'shortIds':['0123456789abcdef']})
             if case=='vless-vision':inbound['settings']['clients'][0]['flow']='xtls-rprx-vision'
-        proxy = d / 'proxy.toml' 
-        rule = d / 'rule.toml'
-        rule.write_text(f'socket="{d.as_posix()}/rules.sock"\ndirect_local=false\ndefault_action="proxy:edge"\n')
+        core = d / 'core.toml'
         if case in ('xray-direct','sing-direct'):
             raise ValueError('reference-engine client tests removed: Astra must be native Rust')
         if case.startswith('sing-'):
@@ -112,13 +110,13 @@ def run_case(case, binaries, engines, echo_port, payload_bytes=65536, trailer=Fa
             cfg = cfg.replace(f'ca_file="{(d / "ca.pem").as_posix()}"\n', '')
         elif fault == 'pin':
             cfg = cfg.replace(hashlib.sha256(der).hexdigest(), '00'*32)
-        proxy.write_text(f'rule_socket="{d.as_posix()}/rules.sock"\nsocks5_listen="127.0.0.1:{proxy_port}"\nconnect_timeout_secs=10\nshutdown_timeout_secs=1\n[[outbounds]]\nkind="native"\ntag="edge"\n[outbounds.config]\n'+cfg)
+        core.write_text(f'socks5_listen="127.0.0.1:{proxy_port}"\nconnect_timeout_secs=10\nshutdown_timeout_secs=1\n[routing]\ndirect_local=false\ndefault_action="proxy:edge"\n[[outbounds]]\nkind="native"\ntag="edge"\n[outbounds.config]\n'+cfg)
         if case.startswith(('socks-', 'http-', 'sing-socks-')):
             kind = 'socks5' if case.startswith(('socks-', 'sing-socks-')) else 'http'
             credentials = f'username="astra"\npassword="{PASSWORD}"\n' if case.endswith('-auth') else ''
             if bad_auth:
                 credentials = credentials.replace(PASSWORD, 'incorrect-password')
-            proxy.write_text(f'rule_socket="{d.as_posix()}/rules.sock"\nsocks5_listen="127.0.0.1:{proxy_port}"\nshutdown_timeout_secs=1\n[[outbounds]]\nkind="{kind}"\ntag="edge"\nserver="127.0.0.1:{peer_port}"\n'+credentials)
+            core.write_text(f'socks5_listen="127.0.0.1:{proxy_port}"\nshutdown_timeout_secs=1\n[routing]\ndirect_local=false\ndefault_action="proxy:edge"\n[[outbounds]]\nkind="{kind}"\ntag="edge"\nserver="127.0.0.1:{peer_port}"\n'+credentials)
         with contextlib.ExitStack() as stack:
             if reality:
                 cover,cover_log=stack.enter_context(process([openssl_binary(),'s_server','-accept',f'127.0.0.1:{cover_port}','-cert',str(cert),'-key',str(key),'-www','-alpn','h2'],d,'cover'))
@@ -134,14 +132,7 @@ def run_case(case, binaries, engines, echo_port, payload_bytes=65536, trailer=Fa
                         raise RuntimeError(peer_log.read_text())
                 else:
                     wait_port(peer_port, peer, peer_log)
-            rules, rules_log = stack.enter_context(process([str(binaries / 'astra-rule'), str(rule)], d, 'rule'))
-            for _ in range(100):
-                if (d / 'rules.sock').exists():
-                    break
-                if rules.poll() is not None:
-                    raise RuntimeError(rules_log.read_text())
-                time.sleep(.02)
-            app, app_log = stack.enter_context(process([str(binaries / 'astra-proxy'), str(proxy)], d, 'proxy'))
+            app, app_log = stack.enter_context(process([str(binaries / executable('astra-core')), str(core)], d, 'core'))
             wait_port(proxy_port, app, app_log)
             if fault:
                 try:

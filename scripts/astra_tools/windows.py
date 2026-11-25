@@ -201,7 +201,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
 
 class Core:
     def __init__(self, args, directory, config, name):
-        self.binary = str(args.bin_dir/'astra-proxy.exe')
+        self.binary = str(args.bin_dir/'astra-core.exe')
         self.control = directory/(name+f'-{os.getpid()}.ctl')
         self.journal = self.control.with_suffix('.system-proxy-state.toml')
         self.config = directory/(name+'.toml')

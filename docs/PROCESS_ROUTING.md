@@ -1,8 +1,8 @@
 # 系统级进程出口的原生验证
 
-`astra-process-routing` 提供目标主机上的进程枚举、连接归属查询和平台接管原语。管理协议 v2 的 `running_processes_v1` 能力支持 `running_processes` 查询。可执行路径和 PID 来自收到查询的 Agent。搜索先过滤再截取最多 128 项，响应的 `truncated` 表示还有匹配项。
+`astra_platform::process_routing`（位于 `crates/astra-platform/src/process_routing/`）提供目标主机上的进程枚举、连接归属查询和平台接管原语。管理协议 v2（`v2::VERSION == 3`）支持 `Query::RunningProcesses` 查询，可执行路径和 PID 来自收到查询的 Agent。搜索先过滤再截取最多 128 项，响应的 `truncated` 表示还有匹配项。
 
-现有 `process_path`、`process_name` 继续用于已经进入核心的连接。系统接管需要显式安装接管策略。由系统 DNS 服务代发的请求归属于该服务。Windows 的绑定保存在各代理实例的配置中，Agent 提供远端进程列表和配置编辑。实例启动时安装该实例的系统策略。
+现有 `process_path`、`process_name` 继续用于已经进入核心的连接。系统接管需要显式安装接管策略。由系统 DNS 服务代发的请求归属于该服务。Windows 的绑定保存在各代理实例的配置中，Agent 提供远端进程列表和配置编辑，TUI 可选择或编辑进程路径。实例启动时安装该实例的系统策略。
 
 ## Linux
 
@@ -24,7 +24,7 @@ python3 scripts/process_capture_linux_regression.py
 
 ```sh
 python3 scripts/build_process_routing_macos.py --output target/capture/AstraProcessRouting.app
-cargo build -p astra-proxy
+cargo build -p astra-core
 python3 scripts/process_capture_channel_regression.py --bin-dir target/aarch64-apple-darwin/debug
 ```
 
@@ -44,7 +44,7 @@ python3 scripts/build_process_routing_macos.py \
 ```sh
 python3 scripts/process_capture_macos_regression.py \
   --host /Applications/AstraProcessRouting.app/Contents/MacOS/AstraProcessRouting \
-  --core target/aarch64-apple-darwin/debug/astra-proxy \
+  --core target/aarch64-apple-darwin/debug/astra-core \
   --ipv4 "$ECHO_V4" --ipv6 "$ECHO_V6" --ports 31441 31442
 ```
 
@@ -60,7 +60,7 @@ python3 scripts/process_capture_macos_regression.py \
 
 ## Windows
 
-在目标 Agent 的代理实例中打开「分应用代理」。Web 可以搜索该主机上的进程或手动输入完整路径，TUI 可以按路径新增和编辑。路径采用目标 Windows 主机的本地盘符绝对路径。同名程序放在不同目录可以选择不同出口。仅使用分应用绑定的配置可以独立运行，最小示例如下。
+在目标 Agent 的核心实例中打开「分应用代理」，可以在 TUI 中搜索主机进程或手动输入完整路径。路径采用目标 Windows 主机的本地盘符绝对路径。同名程序放在不同目录可以选择不同出口。仅使用分应用绑定的配置可以独立运行，最小示例如下。
 
 ~~~toml
 [process_bindings.'C:\Apps\Browser\browser.exe']
@@ -80,17 +80,17 @@ tag = "edge"
 server = "127.0.0.1:1080"
 ~~~
 
-出口还可选 direct 和 block。在本机安装并启动 AstraRoute 后启动该实例，或使用实例的自动启动设置。运行时需要管理员权限，无人值守启动沿用现有 Windows 权限服务。两个实例争用同一应用时后启动的实例会报错。修改已绑定路径的转发出口可以热重载，新建流使用新出口。新增、删除路径或切换阻断与转发时，先停止实例、保存配置再启动。实验性托管 worker 模式目前不支持这些绑定。
+出口还可选 direct 和 block。在本机安装并启动 AstraRoute 后启动该实例，或使用实例的自动启动设置。运行时需要管理员权限，无人值守启动沿用现有 Windows 权限服务。两个实例争用同一应用时后启动的实例会报错。修改已绑定路径的转发出口可以热重载，新建流使用新出口。新增、删除路径或切换阻断与转发时，先停止实例、保存配置再启动。
 
 - **TCP** 在双栈回环监听器上读取 WFP 提供的原始目的地址、端口、IPv6 作用域和源 PID，按该路径的绑定选择出口。在新建出站 TCP socket 连接前写入 WFP 重定向记录。
 - **UDP** 在 ALE 层按应用标识关联新流，在数据报层接收选中流的出站数据。启用策略前已经建立的会话需要重新连接。核心按绑定打开 UDP 会话。驱动仅接受该核心持有的活动流的回包，按原对端地址、端口及接口送回应用。使用代理节点时出口必须支持 UDP。[Microsoft WFP 的 UDP 层顺序](https://learn.microsoft.com/en-us/windows/win32/fwp/udp-packet-flows)
 - **阻断** 使用系统 WFP 的双栈 TCP/UDP 过滤器，无需安装 AstraRoute。绑定由运行该配置的核心持有，核心停止或退出时 WFP 释放动态策略。若开启自动启动，下次启动会重新安装。
 
-驱动工程位于 `crates/astra-process-routing/native/windows`，面向 Windows 10 2004 及以后版本的 x64。在安装了匹配版本 Visual Studio、SDK 和 WDK 的开发命令行构建。
+驱动工程位于 `crates/astra-platform/native/windows`，面向 Windows 10 2004 及以后版本的 x64。在安装了匹配版本 Visual Studio、SDK 和 WDK 的开发命令行构建。
 
 ```powershell
 $build = Join-Path $PWD 'target\AstraRoute'
-msbuild crates\astra-process-routing\native\windows\AstraRoute.vcxproj /p:Configuration=Release /p:Platform=x64 "/p:OutDir=$build/"
+msbuild crates\astra-platform\native\windows\AstraRoute.vcxproj /p:Configuration=Release /p:Platform=x64 "/p:OutDir=$build/"
 ```
 
 本次构建使用 x64 MSBuild。若使用 Visual Studio 18 搭配仅提供 `Microsoft.DriverKit.Build.Tasks.17.0.dll` 的 WDK 10.0.26100，给上述命令附加 `/p:VisualStudioVersion=17.0`。
@@ -112,8 +112,8 @@ signtool verify /kp /c AstraRoute.cat AstraRoute.inf
 以管理员身份在原生 Windows 运行以下回归。测试只拦截临时目录里的程序副本。
 
 ```powershell
-cargo test --locked -p astra-process-routing --lib -- --ignored --exact windows::tests::native_block_lease --nocapture
-cargo test --locked -p astra-process-routing --lib -- --ignored --exact windows::tests::native_tcp_redirect --nocapture
+cargo test --locked -p astra-platform --lib -- --ignored --exact process_routing::windows::tests::native_block_lease --nocapture
+cargo test --locked -p astra-platform --lib -- --ignored --exact process_routing::windows::tests::native_tcp_redirect --nocapture
 ```
 
 正式核心的端到端回归还需要 Python、aioquic、OpenSSL 和 rustc。脚本使用两个同名可执行文件和两个回环 SOCKS 出口，核对双栈 TCP、connected UDP、多目标 sendto、回包来源和热重载后的出口。QUIC 用独立的程序路径，通过选定的 SOCKS 出口完成 TLS 握手和 64 KiB 回传。

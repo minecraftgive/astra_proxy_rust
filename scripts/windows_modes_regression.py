@@ -242,8 +242,8 @@ def main():
     else:
         directory.mkdir(parents=True, exist_ok=True)
     report = {'mode':args.mode, 'passed':False, 'platform':platform.platform(),
-              'program':str(args.bin_dir/'astra-proxy.exe'),
-              'program_sha256':hashlib.sha256((args.bin_dir/'astra-proxy.exe').read_bytes()).hexdigest()}
+              'program':str(args.bin_dir/'astra-core.exe'),
+              'program_sha256':hashlib.sha256((args.bin_dir/'astra-core.exe').read_bytes()).hexdigest()}
     try:
         report['checks'] = (system_proxy if args.mode == 'system-proxy' else tun)(args,directory)
         report['passed'] = True

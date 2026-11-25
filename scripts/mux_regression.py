@@ -13,10 +13,9 @@ import tempfile
 import threading
 from astra_tools.workspace import ROOT
 from astra_tools.fixtures.protocols import USER, tls_material, write_json, fixture
-from astra_tools.net import EchoServer, Echo, UdpEchoServer, UdpEchoServer6, UdpEcho, exact, free_port, udp_probe
+from astra_tools.net import EchoServer, Echo, UdpEchoServer, UdpEchoServer6, UdpEcho, exact, free_port, udp_probe, socks
+from astra_tools.platform import executable
 from astra_tools.processes import process, wait_port
-from astra_tools.net import socks
-from astra_tools.processes import wait_socket
 
 
 
@@ -62,13 +61,12 @@ def check(protocol, mux, binaries, engines):
         meter.lock = threading.Lock()
         threading.Thread(target=meter.serve_forever, daemon=True).start()
         stack.callback(meter.shutdown)
-        rules = directory/'rules.toml'
-        uds = directory/'rules.sock'
-        rules.write_text(f'socket="{uds.as_posix()}"\ndirect_local=false\ndefault_action="proxy:edge"\n')
-        proxy = directory/'proxy.toml'
-        proxy.write_text(f'''rule_socket="{uds.as_posix()}"
-socks5_listen="127.0.0.1:{proxy_port}"
+        core = directory/'core.toml'
+        core.write_text(f'''socks5_listen="127.0.0.1:{proxy_port}"
 shutdown_timeout_secs=1
+[routing]
+direct_local=false
+default_action="proxy:edge"
 [[outbounds]]
 kind="native"
 tag="edge"
@@ -82,9 +80,7 @@ mux="{mux}"
 server_name="localhost"
 ca_file="{(directory/'ca.pem').as_posix()}"
 ''')
-        rule, rule_log = stack.enter_context(process([str(binaries/'astra-rule'), str(rules)], directory, 'rules'))
-        wait_socket(uds, rule, rule_log)
-        app, app_log = stack.enter_context(process([str(binaries/'astra-proxy'), str(proxy)], directory, 'proxy'))
+        app, app_log = stack.enter_context(process([str(binaries/executable('astra-core')), str(core)], directory, 'core'))
         wait_port(proxy_port, app, app_log)
         try:
             echo_stream(proxy_port, echo.server_address[1], 0)

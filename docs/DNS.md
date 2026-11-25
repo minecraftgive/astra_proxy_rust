@@ -1,7 +1,7 @@
 # DNS 与 Fake IP
 
 DNS 核心位于独立的 `astra-dns` crate，负责报文、TTL 缓存、上游选择和域名映射；
-`astra-proxy/src/dns` 负责监听和代理出站，网卡绑定继续复用平台适配层。
+`astra-core/src/dns` 负责监听和代理出站，网卡绑定继续复用平台适配层。
 Windows、Linux、macOS 共用实现。
 
 ## 使用
@@ -163,7 +163,7 @@ system_takeover_without_tun = true
 
 TUN 关闭时，核心额外在 `0.0.0.0:53` 监听 DNS（普通用户在 macOS 上可以绑定通配地址的 53 端口，
 但不能绑定 `127.0.0.1:53`），并把每个启用网络服务的 DNS 设为 `127.0.0.1`，退出或开启 TUN 时
-恢复原值。这个隐式监听只应答本机回环来源，不受 `allow_lan` 影响；若在 `listen` 中显式写了
+恢复原值。这个隐式监听只应答本机回环来源，不对局域网开放；若在 `listen` 中显式写了
 `0.0.0.0:53`，则按普通监听处理并遵循 LAN ACL。开启 TUN 时改用上面的 TUN 接管。
 53 端口被占用时配置应用失败并报错；Linux/Windows 上该选项只记录警告，请改用 TUN。
 默认关闭，因为它会占用 53 端口并修改系统设置。
@@ -204,7 +204,7 @@ Fake IP 表有容量上限，满时返回 SERVFAIL，不提前回收仍有效的
 映射目前不跨进程重启持久化；重启后客户端应重新解析，必要时清理系统或浏览器 DNS 缓存。
 未启用 TUN 且未开启 `system_takeover_without_tun` 时不修改系统/网卡 DNS。
 
-仅运行 DNS 服务时可以直接使用 `configs/dns.example.toml`，不需要 Rule Core；
+仅运行 DNS 服务时可以直接使用 `configs/dns.example.toml`（无需代理节点即可独立运行）；
 设置 respect_rules=true 或同时运行代理入站时，按正常客户端配置连接规则核心/独立代理组。
 
 ## Mihomo 导入
@@ -233,4 +233,4 @@ TUN DNS/UDP 回包还原、TCP/UDP 域名规则 IPC；本地 DoH/DoT TLS 交换�
 独立代理 DNS 覆盖规则绕过、不可用代理、关闭 DNS 服务、引导解析、独立缓存及可选备用上游。
 这些验证不创建或修改用户当前的系统 TUN/网卡设置。
 
-2026-11-19 在 Windows 11 x64 的实际网卡上验证了系统解析器查询、Fake IP 域名规则和代理组出站。正常退出和开启实验性恢复后的强杀用例均恢复了原 DNS、搜索后缀及路由。[全局 TUN 验收记录](WINDOWS_MODES_VERIFICATION.md)
+2026-11-19 在 Windows 11 x64 的实际网卡上验证了系统解析器查询、Fake IP 域名规则和代理组出站。正常退出和开启实验性恢复后的强杀用例均恢复了原 DNS、搜索后缀及路由（归档记录见 [全局 TUN 验收记录](history/WINDOWS_MODES_VERIFICATION.md)）。

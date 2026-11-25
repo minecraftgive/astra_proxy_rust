@@ -1,8 +1,6 @@
 # Native physical path diagnostics
 
-`network_diagnostics_path_v1` identifies the new trace/echo event format. It is
-checked on the actual diagnostic executable before launching a probe. Runtime
-socket permission is reported separately; declaring this format does not grant
+The structured trace/echo diagnostics in `astra-core` (`--network-diagnostics-stream`) and `astra-nettool` require a matching `astra-core` binary verified via `--program-info` before launching a probe. Runtime socket permission is reported separately; building or passing binary verification does not grant raw socket privileges.
 raw-socket permission or promise a route.
 
 Trace requires an explicitly selected physical interface or a fully resolved,
@@ -43,7 +41,7 @@ by the constrained TCP probe, never inferred from TUN echo.
 - `cargo test -p astra-platform diagnostic_path`: native permission inspection,
   loopback echo correlation, rejection of loopback/unknown physical choices,
   unconnected UDP binding, invalidation and raw ICMP quotation fixtures.
-- `cargo test -p astra-proxy --lib path_probe`: TUN echo emits no resolution or
+- `cargo test -p astra-nettool --lib path_probe`: TUN echo emits no resolution or
   network attempt, system trace refuses, proxies/unbound DIRECT refuse, and
   trace budgets are bounded before platform work.
 - `cargo check -p astra-platform --tests --target x86_64-unknown-linux-gnu`
@@ -59,8 +57,8 @@ permits that known environmental no-response result, and still requires no RTT o
 source evidence. This is not a successful IPv4 echo verification. Offline IPv4/IPv6
 quotation fixtures are macOS adapter tests. Windows native execution has occurred:
 4 path tests, 8 network-snapshot tests, physical binding readback and a real remote
-Client → Controller → Agent → Core task flow are recorded in
-[Windows native validation](network-windows-validation.md). Its virtual path to the
+Client → Controller → Agent → Core task flow are recorded in the archived
+[Windows native validation](history/network-windows-validation.md) (historical 2026-11 validation prior to Controller removal; current diagnostics run through local `astra-manager` and `astra-core`). Its virtual path to the
 Mac is not counted as a Windows physical NAT success. Windows positive IPv4
 ICMP, service-account and physical hot-removal scenarios remain unverified.
 Cross-compilation alone is not runtime evidence. NAT's isolated namespace matrix is
@@ -81,7 +79,7 @@ route table and TUN, and cleanup was independently checked.
 ```sh
 python3 scripts/test_network_tun_vm.py \
   --profile astra-network-test \
-  --binary /tmp/astra-network-target/aarch64-unknown-linux-gnu/debug/astra-proxy
+  --binary /tmp/astra-network-target/aarch64-unknown-linux-gnu/debug/astra-core
 ```
 
 This is an opt-in disposable-VM acceptance script, not a product operation. It
@@ -144,7 +142,7 @@ remaining proxy process. No host or Windows physical interface was changed.
 ```sh
 python3 scripts/test_network_interface_vm.py \
   --profile astra-network-test \
-  --binary /tmp/astra-network-target/aarch64-unknown-linux-gnu/debug/astra-proxy
+  --binary /tmp/astra-network-target/aarch64-unknown-linux-gnu/debug/astra-core
 ```
 
 This is an opt-in disposable-VM test. It does not substitute for physical cable

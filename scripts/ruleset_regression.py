@@ -12,17 +12,22 @@ import subprocess
 import tempfile
 import threading
 import time
+
+from astra_tools.fixtures.rules import geoip, geosite, mmdb
+from astra_tools.net import Echo, EchoServer, exact, free_port, socks_connect
 from astra_tools.platform import executable, process_flags
-from astra_tools.net import Echo, EchoServer, exact, free_port
-from astra_tools.processes import wait_port
-from astra_tools.net import socks_connect
-from astra_tools.fixtures.rules import mmdb, geosite, geoip
+from astra_tools.processes import wait_port, wait_socket
+from astra_tools.workspace import resolve_binary_dir
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--bin-dir', type=Path, required=True)
-    binaries = parser.parse_args().bin_dir.resolve()
+    parser.add_argument('--bin-dir', type=Path, default=None)
+    parser.add_argument('--debug', action='store_true')
+    args = parser.parse_args()
+    binaries = resolve_binary_dir(args.bin_dir, profile='debug' if args.debug else 'release').resolve()
+    core_bin = str(binaries / executable('astra-core'))
+    convert_bin = str(binaries / executable('astra-convert'))
     state = {'payload': b'DST-PORT,1\n', 'requests': 0}
 
     class Provider(http.server.BaseHTTPRequestHandler):
@@ -37,7 +42,7 @@ def main():
         def log_message(self, *args):
             pass
 
-    with tempfile.TemporaryDirectory(prefix='astra-rule-sources-') as temporary, contextlib.ExitStack() as stack:
+    with tempfile.TemporaryDirectory(prefix='astra-sources-') as temporary, contextlib.ExitStack() as stack:
         root = Path(temporary)
         runtime = root / 'runtime'
         env = dict(os.environ, ASTRA_RUNTIME_DIR=str(runtime))
@@ -59,7 +64,6 @@ def main():
             stack.callback(server.shutdown)
         port = echo.server_address[1]
         socks = free_port()
-        route = root / 'route.sock'
         state['payload'] = f'DST-PORT,{port}\n'.encode()
         local = source / 'local.txt'
         local.write_text('127.0.0.1/32\n', encoding='utf-8')
@@ -90,35 +94,26 @@ rules:
   - GEOIP,CN,REJECT,no-resolve
   - MATCH,REJECT
 ''', encoding='utf-8')
-        run([str(binaries / executable('astra-convert')), str(yaml), '--include-config', '--strict', '--rule-socket', str(route), '-o', str(output)], check=True, capture_output=True, timeout=10)
+        run([convert_bin, str(yaml), '--include-config', '--strict', '-o', str(output)], check=True, capture_output=True, timeout=10)
         assert state['requests'] == 0, 'converter must remain offline'
-        rules = output / 'rule.toml'
-        rules.write_text('watch_config=true\n' + rules.read_text(encoding='utf-8'), encoding='utf-8')
-        proxy = output / 'proxy.toml'
-        proxy.write_text('shutdown_timeout_secs=1\n' + proxy.read_text(encoding='utf-8'), encoding='utf-8')
-        children = []
-        for name, config in [('astra-rule', rules), ('astra-proxy', proxy)]:
-            control = root / f'{name}.ctl'
-            log = root / f'{name}.log'
-            output_log = stack.enter_context(log.open('w', encoding='utf-8'))
-            binary = str(binaries / executable(name))
-            child = subprocess.Popen([binary, str(config)], stdout=output_log, stderr=subprocess.STDOUT, env=dict(env, ASTRA_CONTROL_SOCKET=str(control)), **process_flags())
-            children.append((child, control, log))
+        core_cfg = output / 'core.toml'
+        core_cfg.write_text('watch_config=true\nshutdown_timeout_secs=1\n' + core_cfg.read_text(encoding='utf-8'), encoding='utf-8')
+        control = root / 'astra-core.ctl'
+        log = root / 'astra-core.log'
+        output_log = stack.enter_context(log.open('w', encoding='utf-8'))
+        child = subprocess.Popen([core_bin, str(core_cfg)], stdout=output_log, stderr=subprocess.STDOUT,
+                                 env=dict(env, ASTRA_CONTROL_SOCKET=str(control)), **process_flags())
 
-            def cleanup(child=child, binary=binary, control=control):
-                if child.poll() is None:
-                    result = run([binary, '--stop', str(control)], capture_output=True, timeout=10)
-                    if result.returncode:
-                        child.kill()
-                child.wait(timeout=15)
+        def cleanup():
+            if child.poll() is None:
+                result = run([core_bin, '--stop', str(control)], capture_output=True, timeout=10)
+                if result.returncode:
+                    child.kill()
+            child.wait(timeout=15)
 
-            stack.callback(cleanup)
-            if name == 'astra-rule':
-                deadline = time.monotonic() + 10
-                while not route.exists():
-                    assert child.poll() is None and time.monotonic() < deadline, log.read_text(encoding='utf-8')
-                    time.sleep(.02)
-        wait_port(socks, children[1][0], children[1][2])
+        stack.callback(cleanup)
+        wait_socket(control, child, log, timeout=10)
+        wait_port(socks, child, log)
 
         def status(host='127.0.0.1'):
             client, result = socks_connect(socks, host, port)
@@ -134,8 +129,11 @@ rules:
                 result = status(host)
                 if result == expected:
                     return
-                assert time.monotonic() < deadline, (expected, result, children[0][2].read_text(encoding='utf-8'))
+                assert time.monotonic() < deadline, (expected, result, log.read_text(encoding='utf-8'))
                 time.sleep(.1)
+
+        def core_doc(routing_body):
+            return f'socks5_listen="127.0.0.1:{socks}"\nshutdown_timeout_secs=1\n[routing]\n{routing_body}'
 
         assert status('a.blocked.test') == 2
         assert status() == 2, 'remote provider must block before local allow'
@@ -168,25 +166,26 @@ rules:
         local.write_text('127.0.0.1/32\n', encoding='utf-8')
         until(0)
         alternate = root / 'geoip.toml'
-        alternate.write_text(f'socket={json.dumps(str(route))}\ndefault_action="direct"\ngeoip_database={json.dumps(database.as_posix())}\n[[rules]]\nkind="geoip"\nvalue="CN"\naction="block"\n', encoding='utf-8')
-        run([str(binaries / executable('astra-rule')), '--switch', str(children[0][1]), str(alternate)], check=True, capture_output=True, timeout=10)
+        alternate.write_text(core_doc(f'default_action="direct"\ngeoip_database={json.dumps(database.as_posix())}\n[[routing.rules]]\nkind="geoip"\nvalue="CN"\naction="block"\n'), encoding='utf-8')
+        run([core_bin, '--switch', str(control), str(alternate)], check=True, capture_output=True, timeout=10)
         until(2)
         database.write_bytes(b'invalid-mmdb')
-        result = run([str(binaries / executable('astra-rule')), '--reload', str(children[0][1])], capture_output=True, timeout=10)
+        result = run([core_bin, '--reload', str(control)], capture_output=True, timeout=10)
         assert result.returncode != 0 and status() == 2, 'invalid MMDB reload changed active rules'
         mmdb(database)
         ip_source = source / 'geoip.dat'
         geoip(ip_source)
         state['geoip'] = ip_source.read_bytes()
         ip_yaml = source / 'ip.yaml'
-        ip_yaml.write_text(f"geodata-mode: true\ngeox-url: {{geoip: 'http://127.0.0.1:{provider_server.server_address[1]}/geoip'}}\nrule-providers: {{ips: {{type: inline, behavior: classical, payload: ['GEOIP,telegram,no-resolve']}}}}\nrules: ['RULE-SET,ips,REJECT,no-resolve','MATCH,DIRECT']\n", encoding='utf-8')
+        ip_yaml.write_text(f"socks-port: {socks}\ngeodata-mode: true\ngeox-url: {{geoip: 'http://127.0.0.1:{provider_server.server_address[1]}/geoip'}}\nrule-providers: {{ips: {{type: inline, behavior: classical, payload: ['GEOIP,telegram,no-resolve']}}}}\nrules: ['RULE-SET,ips,REJECT,no-resolve','MATCH,DIRECT']\n", encoding='utf-8')
         ip_output = root / 'ip-converted'
         before = state['requests']
-        run([str(binaries / executable('astra-convert')), str(ip_yaml), '--include-config', '--strict', '--rule-socket', str(route), '-o', str(ip_output)], check=True, capture_output=True, timeout=10)
+        run([convert_bin, str(ip_yaml), '--include-config', '--strict', '-o', str(ip_output)], check=True, capture_output=True, timeout=10)
         assert state['requests'] == before, 'GeoIP conversion must remain offline'
-        ip_config = ip_output / 'rule.toml'
-        ip_config.write_text('geoip_interval=1\n' + ip_config.read_text(encoding='utf-8'), encoding='utf-8')
-        result = run([str(binaries / executable('astra-rule')), '--switch', str(children[0][1]), str(ip_config)], capture_output=True, timeout=10)
+        ip_config = ip_output / 'core.toml'
+        ip_text = 'shutdown_timeout_secs=1\n' + ip_config.read_text(encoding='utf-8').replace('[routing]\n', '[routing]\ngeoip_interval = 1\n', 1)
+        ip_config.write_text(ip_text, encoding='utf-8')
+        result = run([core_bin, '--switch', str(control), str(ip_config)], capture_output=True, timeout=10)
         assert result.returncode == 0, result.stderr.decode(errors='replace')
         until(2)
         ip_cache = cached_resource(state['geoip'])
@@ -203,17 +202,19 @@ rules:
         until(0)
         # A failed explicit local switch keeps the currently applied generation.
         broken_ip = root / 'missing-category.toml'
-        broken_ip.write_text(f'socket={json.dumps(str(route))}\ndefault_action="direct"\ngeoip_database={json.dumps(ip_source.as_posix())}\n[[rules]]\nkind="geoip"\nvalue="missing"\naction="block"\n', encoding='utf-8')
-        result = run([str(binaries / executable('astra-rule')), '--switch', str(children[0][1]), str(broken_ip)], capture_output=True, timeout=10)
+        broken_ip.write_text(core_doc(f'default_action="direct"\ngeoip_database={json.dumps(ip_source.as_posix())}\n[[routing.rules]]\nkind="geoip"\nvalue="missing"\naction="block"\n'), encoding='utf-8')
+        result = run([core_bin, '--switch', str(control), str(broken_ip)], capture_output=True, timeout=10)
         assert result.returncode != 0 and status() == 0
         site_source = source / 'geosite.dat'
         geosite(site_source, include_localhost=True)
         state['geosite'] = site_source.read_bytes()
         site_config = root / 'geosite.toml'
+
         def select_site(selector):
-            site_config.write_text(f'socket={json.dumps(str(route))}\ndefault_action="direct"\ngeosite_database="site-cache.dat"\ngeosite_url="http://127.0.0.1:{provider_server.server_address[1]}/geosite"\ngeosite_interval=1\n[[rules]]\nkind="geosite"\nvalue="{selector}"\naction="block"\n', encoding='utf-8')
-            result = run([str(binaries / executable('astra-rule')), '--switch', str(children[0][1]), str(site_config)], capture_output=True, timeout=10)
+            site_config.write_text(core_doc(f'default_action="direct"\ngeosite_database="site-cache.dat"\ngeosite_url="http://127.0.0.1:{provider_server.server_address[1]}/geosite"\ngeosite_interval=1\n[[routing.rules]]\nkind="geosite"\nvalue="{selector}"\naction="block"\n'), encoding='utf-8')
+            result = run([core_bin, '--switch', str(control), str(site_config)], capture_output=True, timeout=10)
             assert result.returncode == 0, result.stderr.decode(errors='replace')
+
         select_site('TEST')
         assert status('localhost') == 2
         for host in ['exact.test', 'suffix.test', 'rx42.test', 'a.keyword.test']:
@@ -233,31 +234,31 @@ rules:
         assert status('localhost') == 2 and site_cache.read_bytes() == cached_site
         # Check the converter's local-database override and classical GEOSITE provider.
         site_yaml = source / 'site.yaml'
-        site_yaml.write_text("rule-providers: {sites: {type: inline, behavior: classical, payload: ['GEOSITE,test@!cn']}}\nrules: ['RULE-SET,sites,REJECT','MATCH,DIRECT']\n", encoding='utf-8')
+        site_yaml.write_text(f"socks-port: {socks}\nrule-providers: {{sites: {{type: inline, behavior: classical, payload: ['GEOSITE,test@!cn']}}}}\nrules: ['RULE-SET,sites,REJECT','MATCH,DIRECT']\n", encoding='utf-8')
         site_output = root / 'site-converted'
-        run([str(binaries / executable('astra-convert')), str(site_yaml), '--include-config', '--strict', '--geosite-db', str(site_source), '--rule-socket', str(route), '-o', str(site_output)], check=True, capture_output=True, timeout=10)
-        result = run([str(binaries / executable('astra-rule')), '--switch', str(children[0][1]), str(site_output / 'rule.toml')], capture_output=True, timeout=10)
+        run([convert_bin, str(site_yaml), '--include-config', '--strict', '--geosite-db', str(site_source), '-o', str(site_output)], check=True, capture_output=True, timeout=10)
+        result = run([core_bin, '--switch', str(control), str(site_output / 'core.toml')], capture_output=True, timeout=10)
         assert result.returncode == 0, result.stderr.decode(errors='replace')
         assert status('localhost') == 2
         provider_server.shutdown()
         provider_server.server_close()
-        result = run([str(binaries / executable('astra-rule')), '--check', str(rules)], capture_output=True, timeout=20)
+        result = run([core_bin, '--check', str(core_cfg)], capture_output=True, timeout=20)
         assert result.returncode == 0, result.stderr.decode(errors='replace')
         missing = output / 'missing-cache.toml'
-        missing_text, replacements = re.subn(r'rule-cache/provider-\d+\.[a-z]+', 'rule-cache/missing.text', rules.read_text(encoding='utf-8'))
+        missing_text, replacements = re.subn(r'rule-cache/provider-\d+\.[a-z]+', 'rule-cache/missing.text', core_cfg.read_text(encoding='utf-8'))
         assert replacements == 1, 'expected one remote provider cache reference'
         missing.write_text(missing_text, encoding='utf-8')
         # Unavailable resources retain the existing warn-and-skip behavior; invalid
         # content is rejected above. Check in an isolated runtime without a cache.
         empty_runtime = root / 'empty-runtime'
-        result = run([str(binaries / executable('astra-rule')), '--check', str(missing)], capture_output=True, timeout=20, env=dict(env, ASTRA_RUNTIME_DIR=str(empty_runtime)))
+        result = run([core_bin, '--check', str(missing)], capture_output=True, timeout=20, env=dict(env, ASTRA_RUNTIME_DIR=str(empty_runtime)))
         warning = result.stdout + result.stderr
         assert result.returncode == 0, warning.decode(errors='replace')
         assert b'rule-set unavailable' in warning and b'skipping dependent rules' in warning, warning
         assert not list((empty_runtime / 'resources').glob('*.cache')), 'unavailable provider unexpectedly produced a cache'
         # The missing provider must leave the inline/local rules and explicit
         # default action intact, rather than replacing the whole engine.
-        result = run([str(binaries / executable('astra-rule')), '--switch', str(children[0][1]), str(missing)], capture_output=True, timeout=20)
+        result = run([core_bin, '--switch', str(control), str(missing)], capture_output=True, timeout=20)
         assert result.returncode == 0, result.stderr.decode(errors='replace')
         until(0)
         assert status('a.blocked.test') == 2

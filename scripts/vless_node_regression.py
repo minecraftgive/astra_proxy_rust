@@ -12,10 +12,9 @@ import tempfile
 import threading
 from astra_tools.workspace import ROOT
 from astra_tools.fixtures.protocols import USER, tls_material, write_json
-from astra_tools.net import Echo, EchoServer, exact, free_port, tls_probe, TlsEcho
+from astra_tools.net import Echo, EchoServer, exact, free_port, tls_probe, TlsEcho, socks
+from astra_tools.platform import executable
 from astra_tools.processes import process, wait_port
-from astra_tools.net import socks
-from astra_tools.processes import wait_socket
 
 
 def check(binaries, wrong_pin=False, inner_tls=False):
@@ -43,12 +42,12 @@ def check(binaries, wrong_pin=False, inner_tls=False):
         stack.callback(echo.shutdown)
         pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
         if wrong_pin: pin = '00'*32
-        rules, proxy, uds = d/'rules.toml',d/'proxy.toml',d/'rules.sock'
-        rules.write_text(f'socket="{uds}"\ndefault_action="proxy:edge"\n')
-        proxy.write_text(f'''rule_socket="{uds}"
-socks5_listen="127.0.0.1:{proxy_port}"
+        core = d/'core.toml'
+        core.write_text(f'''socks5_listen="127.0.0.1:{proxy_port}"
 shutdown_timeout_secs=1
 connect_timeout_secs=10
+[routing]
+default_action="proxy:edge"
 [[outbounds]]
 kind="native"
 tag="edge"
@@ -68,9 +67,7 @@ kind="xhttp"
 path="/astra-test"
 mode="auto"
 ''')
-        rule, rule_log=stack.enter_context(process([str(binaries/'astra-rule'),str(rules)],d,'rules'))
-        wait_socket(uds,rule,rule_log)
-        app, app_log=stack.enter_context(process([str(binaries/'astra-proxy'),str(proxy)],d,'proxy'))
+        app, app_log=stack.enter_context(process([str(binaries/executable('astra-core')),str(core)],d,'core'))
         wait_port(proxy_port,app,app_log)
         try:
             # Multiple dials exercise initial 1-RTT and cached 0-RTT tickets.
@@ -106,7 +103,7 @@ def main():
     parser.add_argument('--bin-dir',type=pathlib.Path,default=None)
     args=parser.parse_args();args.bin_dir=resolve_binary_dir(args.bin_dir, profile='debug')
     import os
-    os.environ['RUST_LOG'] = 'astra_proxy=debug,meow_proxy=debug'
+    os.environ['RUST_LOG'] = 'astra_core=debug,meow_proxy=debug'
     if args.inner_tls and not ssl.HAS_TLSv1_3:
         parser.error('inner-tls requires a TLS 1.3-capable Python runtime')
     check(args.bin_dir.resolve())

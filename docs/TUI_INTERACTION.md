@@ -1,6 +1,6 @@
-# TUI interaction and resident-host status
+# TUI interaction and status
 
-The six main pages share a region focus model. `Tab` / `Shift-Tab` change regions;
+The eight main pages share a region focus model. `Tab` / `Shift-Tab` change regions;
 arrows select within the region and `Enter` activates the focused item. The active
 configuration is independent of the row being browsed in Profiles.
 
@@ -9,7 +9,7 @@ configuration is independent of the row being browsed in Profiles.
 | Ctrl-K / F2 | Command palette |
 | F1 | Keyboard help |
 | Ctrl-P | Choose the current configuration |
-| 1–6 | Change pages outside text input |
+| 1–8 | Change pages outside text input |
 | Ctrl-F, F3 / Shift-F3 | Search, next / previous match |
 | Ctrl-S, Ctrl-Z / Ctrl-Y | Save and apply, undo / redo |
 | Space | Pause the connection/log display, or toggle a focused control |
@@ -18,9 +18,8 @@ configuration is independent of the row being browsed in Profiles.
 | Ctrl-C, q in browse mode | Save the session and close this interface |
 
 Inside the Ctrl-P configuration chooser, Tab cycles through search, configuration
-type, and results. Arrows on the type control choose Proxy or Rules; Enter moves
-to the results, where Enter selects a configuration. Choosing a rule core opens
-that object in Profiles without changing the active proxy profile. Page Up / Down
+type, and results. Arrows on the type control choose Core or Server; Enter moves
+to the results, where Enter selects a configuration. Page Up / Down
 in either palette moves by the visible result count.
 
 Restart, stop all, external editing, import/export, and explicit draft discard are
@@ -45,10 +44,9 @@ imports, and Esc cancels. Only selected nodes are appended to the draft; save
 with `Ctrl-S`. Imports remain undoable, and export selection clears after edits
 so it cannot silently point at changed nodes.
 
-For a stopped Proxy or Rules profile whose previous session cannot be recovered,
+For a stopped Core or Server profile whose previous session cannot be recovered,
 choose **Force start** from its operations and confirm the replacement. This
-discards old session markers and identity records for the profile and stopped
-startup dependencies; managed running dependencies remain running. Normal Start
+discards old session markers and identity records for the profile. Normal Start
 retains its safety checks. Force start never kills a PID from an unverified
 record, and an active or inaccessible OS endpoint may still prevent replacement.
 
@@ -60,26 +58,22 @@ list is a sample, not a complete list of active connections.
 
 ## Updates and data freshness
 
-Import validates and stages a local release. Online activation is a separate
-experimental action, available only when the resident host and release satisfy
-the existing gates. The confirmation fixes its target before submission.
+Package staging validates a local release archive before installation or
+maintenance restart; see [SEAMLESS_UPDATES.md](SEAMLESS_UPDATES.md). F6 shows
+active tasks, staged update details, and maintenance restart progress (bounded by
+a 30-second helper deadline; applying an update restarts `astra-manager` and
+managed cores and does not guarantee FakeIP mapping persistence).
 
-F6 distinguishes the staged release, new-flow release, draining generations,
-persisted next-launch selection, and resident host versions. Worker activation
-does not replace a resident host or migrate existing connections. Host maintenance
-requires a restart and does not guarantee FakeIP mapping persistence.
+Each update request has a durable operation ID. Repeating that ID observes the
+same operation. After an unknown or partial result, refresh status and recover
+the recorded maintenance steps cleanly instead of starting a duplicate update.
+Status streaming is read-only and remains available while the mutation actor
+works.
 
-Each new update request has a durable operation ID. Repeating that ID observes
-the same operation. After an unknown or partial result, refresh status and recover
-that operation; recovery repairs recorded remaining steps without activating a
-second generation. Status subscription is read-only and remains available while
-the mutation actor works.
-
-Enhanced runtime data carries the network host's boot identity, active generation,
-sample sequence and source time. Repeated cached samples do not add zero-speed
-points. Partial or old data is explicitly marked; a worker generation switch
-does not reset totals. Older hosts remain usable with source freshness marked as
-unverified.
+Runtime data carries the core's boot identity, sample sequence, and source time.
+Repeated cached samples do not add zero-speed points. Partial or stale samples
+are explicitly marked; management connections require matching `v2::VERSION == 3`
+and `build_id`.
 
 ## Settings information
 

@@ -156,7 +156,7 @@ finally:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--profile', required=True)
-    parser.add_argument('--binary', required=True, help='Absolute Linux astra-proxy path in the VM')
+    parser.add_argument('--binary', required=True, help='Absolute Linux astra-core path in the VM')
     parser.add_argument('--interface', default='eth0')
     args = parser.parse_args()
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

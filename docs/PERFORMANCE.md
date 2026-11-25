@@ -1,6 +1,6 @@
-# 本地 release 性能基线
+# 本地 release 性能基线（历史双核基线）
 
-自适应缓冲、DNS、规则和日志的后续优化及独立对照结果见 [自适应内存优化](ADAPTIVE_MEMORY.md)。本页保留初始基线数据。
+本页保留 2026-10 初始双核基线数据。自适应缓冲、DNS、规则和日志的后续优化及独立对照结果归档在 [自适应内存优化](history/ADAPTIVE_MEMORY.md)。当前版本已将原代理核心与规则核心合并为单进程 `astra-core`。
 
 本次是可复现的初始测量，不是容量承诺，也不是优化前后对比。
 
@@ -30,4 +30,4 @@ cargo build --release --workspace
 python3 scripts/benchmark.py
 ```
 
-原始逐组分位数、测试条件和二进制 SHA-256 见 [performance-baseline.json](performance-baseline.json)。
+原始逐组分位数、测试条件和二进制 SHA-256 见 [performance-baseline.json](history/performance-baseline.json)。

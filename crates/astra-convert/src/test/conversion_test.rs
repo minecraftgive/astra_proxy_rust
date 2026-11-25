@@ -786,7 +786,7 @@ fn chain_import_rejects_unknown_front_instead_of_discarding_it() {
 #[test]
 fn merge_legacy_preserves_comments_moves_routing_and_strips_ipc_fields() {
     let legacy_proxy = r#"# proxy top comment
-rule_socket = "/tmp/astra-rule.sock"
+rule_socket = "/tmp/legacy-rule.sock"
 rule_file = "configs/rule.toml"
 ipc_connections = 8
 decision_timeout_ms = 2000
@@ -803,7 +803,7 @@ server = "127.0.0.1:1081"
 "#;
     let legacy_rule = r#"# rule header comment
 auto_start = true
-socket = "/tmp/astra-rule.sock"
+socket = "/tmp/legacy-rule.sock"
 watch_config = true
 default_action = "proxy:node"
 direct_local = true
@@ -874,12 +874,12 @@ fn cli_merge_legacy_writes_valid_core_toml_and_honors_check_and_no_overwrite() {
     let out_path = dir.join("core.toml");
     fs::write(
         &proxy_path,
-        "rule_socket = '/tmp/astra-rule.sock'\nsocks5_listen = '127.0.0.1:1080'\n[[outbounds]]\ntag = 'node'\nkind = 'socks5'\nserver = '127.0.0.1:1081'\n",
+        "rule_socket = '/tmp/legacy-rule.sock'\nsocks5_listen = '127.0.0.1:1080'\n[[outbounds]]\ntag = 'node'\nkind = 'socks5'\nserver = '127.0.0.1:1081'\n",
     )
     .unwrap();
     fs::write(
         &rule_path,
-        "socket = '/tmp/astra-rule.sock'\ndefault_action = 'proxy:node'\n[[rules]]\nkind = 'domain_exact'\nvalue = 'example.com'\naction = 'direct'\n",
+        "socket = '/tmp/legacy-rule.sock'\ndefault_action = 'proxy:node'\n[[rules]]\nkind = 'domain_exact'\nvalue = 'example.com'\naction = 'direct'\n",
     )
     .unwrap();
 

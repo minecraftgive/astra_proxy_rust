@@ -48,7 +48,7 @@ def direct_peers():
 def exercise(args, report):
     if os.name != "nt" or not ctypes.windll.shell32.IsUserAnAdmin():
         raise PermissionError("requires elevated native Windows and an installed signed AstraRoute driver")
-    binary = args.bin_dir / "astra-proxy.exe"
+    binary = args.bin_dir / "astra-core.exe"
     report["proxy_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
     with tempfile.TemporaryDirectory() as tmp, upstream(True) as first, upstream(True) as second:
         directory = Path(tmp)

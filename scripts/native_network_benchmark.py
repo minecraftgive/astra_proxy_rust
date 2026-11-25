@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Paired loopback proxy measurements using one shared native load generator.
+"""Paired loopback core measurements using one shared native load generator.
 
 Uses the established process/configuration fixtures, but neither the load nor
 the echo service runs on Python's event loop. Retains failed and noisy samples.
@@ -16,55 +16,52 @@ import tempfile
 import threading
 import time
 
-from astra_tools.net import free_port
-from astra_tools.platform import executable
-from astra_tools.processes import wait_port, wait_socket
 from astra_tools.benchmark_helpers import (
     Resources,
     aggregate,
     binary_hashes,
     digest,
     proxy_process,
-    rules_text,
     save,
     trial_config,
 )
+from astra_tools.net import free_port
+from astra_tools.platform import executable
+from astra_tools.processes import wait_port
 
 
 def trial(directory, driver, scenario, connections, seconds):
-    mode, route_kind, rules, cache, concurrency = scenario
+    _, route_kind, rules, cache, concurrency = scenario
     with tempfile.TemporaryDirectory(prefix='an-', dir='/private/tmp' if platform.system() == 'Darwin' else None) as temporary:
         root = Path(temporary)
-        rule_root = root / 'rule'
-        rule_root.mkdir()
-        route = rule_root / 'route.sock'
         port = free_port()
-        rule_text, proxy_text = trial_config(route, port, route_kind, 4096)
-        if rules:
-            rule_text = rules_text(rules, route)
-            proxy_text += f'decision_cache_ttl_secs={cache}\n'
-        rule_config = rule_root / 'rule.toml'
-        config = root / 'proxy.toml'
-        rule_config.write_text(rule_text)
-        config.write_text(proxy_text)
+        core_text = trial_config(
+            port,
+            route_kind,
+            4096,
+            rules=rules,
+            decision_cache_ttl_secs=cache if rules else None,
+        )
+        config = root / 'core.toml'
+        config.write_text(core_text, encoding='utf-8')
         with contextlib.ExitStack() as stack:
-            rule, rule_log = stack.enter_context(proxy_process(directory / executable('astra-rule'), rule_config, rule_root))
-            wait_socket(route, rule, rule_log)
-            proxy, proxy_log = stack.enter_context(proxy_process(directory / executable('astra-proxy'), config, root))
-            wait_port(port, proxy, proxy_log)
-            resources = Resources(proxy.pid, rule.pid)
+            core, core_log = stack.enter_context(proxy_process(directory / executable('astra-core'), config, root))
+            wait_port(port, core, core_log)
+            resources = Resources(core.pid)
             start_cpu = resources.sample()
             stop = threading.Event()
+
             def monitor():
                 while not stop.wait(.1):
                     resources.sample()
+
             sampler = threading.Thread(target=monitor, daemon=True)
             sampler.start()
             started = time.monotonic()
             try:
                 child = subprocess.run([str(driver), 'network', str(port), str(concurrency), str(connections), str(seconds if not rules else 0)], capture_output=True, text=True, timeout=180)
                 if child.returncode:
-                    raise RuntimeError(child.stderr + proxy_log.read_text(errors='replace')[-4000:])
+                    raise RuntimeError(child.stderr + core_log.read_text(errors='replace')[-4000:])
                 row = json.loads(child.stdout)
             finally:
                 stop.set()
@@ -103,7 +100,7 @@ def main():
               'platform': platform.platform(), 'logical_cpus': os.cpu_count(),
               'binary_sha256': hashes, 'driver_sha256': driver_hash,
               'connections': args.connections, 'stream_seconds': args.seconds,
-              'method': 'One shared native client/echo binary, current-thread Tokio runtime. 512 warmup connections. Fixed concurrency, 1 KiB echo and remote EOF per connection. Setup/echo latency excludes EOF wait; connection throughput includes it. 4 persistent 64 KiB streams for ordinary/hosted throughput. Medians of alternating paired rounds; no dropped samples. CPU/RSS cover proxy tree plus rule, excluding load generator. Local unencrypted loopback only.',
+              'method': 'One shared native client/echo binary, current-thread Tokio runtime. 512 warmup connections. Fixed concurrency, 1 KiB echo and remote EOF per connection. Setup/echo latency excludes EOF wait; connection throughput includes it. 4 persistent 64 KiB streams for ordinary/group throughput. Medians of alternating paired rounds; no dropped samples. CPU/RSS cover the core process tree, excluding load generator. Local unencrypted loopback only.',
               'thresholds': {'throughput_decrease_percent': 3, 'p95_p99_increase_percent': 5}, 'trials': []}
     save(destination, report)
     target = args.rounds
@@ -114,7 +111,7 @@ def main():
             order = scenarios if pair % 2 else list(reversed(scenarios))
             for scenario in order:
                 mode, route, rules, cache, concurrency = scenario
-                name = (f'rule/{rules}/{"warm" if cache else "disabled"}/concurrency-{concurrency}' if rules else f'hosted/{mode}/{route}')
+                name = (f'rule/{rules}/{"warm" if cache else "disabled"}/concurrency-{concurrency}' if rules else f'direct/{mode}/{route}')
                 for side in (('before', 'after') if pair % 2 else ('after', 'before')):
                     print(f'pair {pair}/{target} {name} {side}', flush=True)
                     row = trial(directories[side], driver, scenario, args.connections, args.seconds)

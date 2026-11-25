@@ -13,10 +13,9 @@ import threading
 import time
 from astra_tools.workspace import ROOT
 from astra_tools.fixtures.protocols import USER, PASSWORD, fixture, tls_material, write_json
-from astra_tools.net import Echo, EchoServer, UdpEcho, UdpEchoServer, UdpEchoServer6, exact, free_port, udp_probe
+from astra_tools.net import Echo, EchoServer, UdpEcho, UdpEchoServer, UdpEchoServer6, exact, free_port, udp_probe, socks
+from astra_tools.platform import executable
 from astra_tools.processes import process, wait_port
-from astra_tools.net import socks
-from astra_tools.processes import wait_socket
 
 
 def main():
@@ -25,7 +24,7 @@ def main():
     parser.add_argument('--bin-dir', type=pathlib.Path, default=None)
     args = parser.parse_args(); args.bin_dir = resolve_binary_dir(args.bin_dir, profile='debug')
     binaries = args.bin_dir.resolve()
-    os.environ['RUST_LOG'] = 'astra_proxy=debug,astra_protocols=debug'
+    os.environ['RUST_LOG'] = 'astra_core=debug,astra_protocols=debug'
     with tempfile.TemporaryDirectory(prefix='astra-tuic-') as td, contextlib.ExitStack() as stack:
         directory = pathlib.Path(td)
         cert, key = tls_material(directory)
@@ -43,12 +42,13 @@ def main():
         peer, peer_log = stack.enter_context(process(server_command,directory,'peer'))
         time.sleep(.3)
         assert peer.poll() is None
-        rule_path, config_path = directory/'rule.toml',directory/'proxy.toml'
-        rule_path.write_text(f'socket="{directory.as_posix()}/rules.sock"\ndirect_local=false\ndefault_action="proxy:edge"\n')
-        config = f'''rule_socket="{directory.as_posix()}/rules.sock"
-socks5_listen="127.0.0.1:{proxy_port}"
+        config_path = directory/'core.toml'
+        config = f'''socks5_listen="127.0.0.1:{proxy_port}"
 connect_timeout_secs=6
 shutdown_timeout_secs=1
+[routing]
+direct_local=false
+default_action="proxy:edge"
 [[outbounds]]
 kind="native"
 tag="edge"
@@ -63,8 +63,6 @@ server_name="localhost"
 ca_file="{directory.as_posix()}/ca.pem"
 '''
         config_path.write_text(config)
-        rule, log = stack.enter_context(process([str(binaries/'astra-rule'),str(rule_path)],directory,'rule'))
-        wait_socket(directory/'rules.sock',rule,log)
         def transfer(index):
             connection, status = socks(proxy_port,destination)
             with connection:
@@ -74,7 +72,8 @@ ca_file="{directory.as_posix()}/ca.pem"
                 assert exact(connection,len(data)) == data
                 connection.shutdown(socket.SHUT_WR)
                 assert connection.recv(1) == b''
-        with process([str(binaries/'astra-proxy'),str(config_path)],directory,'proxy') as (app, log):
+        core_bin = str(binaries/executable('astra-core'))
+        with process([core_bin,str(config_path)],directory,'core') as (app, log):
             wait_port(proxy_port,app,log)
             try:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
@@ -105,7 +104,7 @@ ca_file="{directory.as_posix()}/ca.pem"
             ('untrusted-certificate',config.replace(f'ca_file="{directory.as_posix()}/ca.pem"','')),
         ]:
             config_path.write_text(changed)
-            with process([str(binaries/'astra-proxy'),str(config_path)],directory,name) as (app,log):
+            with process([core_bin,str(config_path)],directory,name) as (app,log):
                 wait_port(proxy_port,app,log)
                 connection, status = socks(proxy_port,destination)
                 with connection:

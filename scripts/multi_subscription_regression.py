@@ -30,7 +30,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', type=pathlib.Path, required=True)
     args = parser.parse_args()
-    binary = str(args.bin_dir.resolve()/executable('astra-proxy'))
+    binary = str(args.bin_dir.resolve()/executable('astra-core'))
     with tempfile.TemporaryDirectory(prefix='astra multi subscriptions ') as td, contextlib.ExitStack() as stack:
         directory = pathlib.Path(td)
         runtime = directory / 'runtime'

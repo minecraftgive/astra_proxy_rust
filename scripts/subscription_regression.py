@@ -6,16 +6,17 @@ import http.server
 import json
 import os
 import pathlib
-import socket
+import re
 import subprocess
 import tempfile
 import threading
 import time
+import tomllib
+
+from astra_tools.fixtures.groups import Handler, Upstream
+from astra_tools.net import free_port, socks_connect
 from astra_tools.platform import executable, process_flags
-from astra_tools.fixtures.groups import Upstream, Handler
-from astra_tools.net import free_port
 from astra_tools.processes import wait_port
-from astra_tools.net import socks_connect
 
 
 class Subscription(http.server.BaseHTTPRequestHandler):
@@ -35,6 +36,7 @@ def main():
     parser.add_argument('--bin-dir', type=pathlib.Path, required=True)
     args = parser.parse_args()
     binaries = args.bin_dir.resolve()
+    core_bin = str(binaries / executable('astra-core'))
     with tempfile.TemporaryDirectory(prefix='astra subscription ') as td, contextlib.ExitStack() as stack:
         directory = pathlib.Path(td)
         runtime = directory / 'runtime'
@@ -57,15 +59,14 @@ def main():
         threading.Thread(target=subscription.serve_forever, daemon=True).start()
         stack.callback(subscription.shutdown)
         url = f'http://127.0.0.1:{subscription.server_address[1]}/config?token=secret'
-        subprocess.run([str(binaries/executable('astra-convert')), url, '--interval', '60', '-o', str(directory)], check=True, capture_output=True)
-        config = directory/'proxy.toml'
-        import tomllib
+        subprocess.run([str(binaries / executable('astra-convert')), url, '--interval', '60', '-o', str(directory)], check=True, capture_output=True)
+        config = directory / 'core.toml'
         parsed = tomllib.loads(config.read_text(encoding='utf-8'))
         assert parsed['subscription']['managed_nodes'] == ['node-0']
         assert parsed['subscription']['interval'] == 60
         assert parsed['subscription']['import_groups'] is False
         assert parsed['subscription']['managed_groups'] == []
-        assert not (directory/'rule.toml').exists(), 'node subscription imported rules'
+        assert parsed['routing']['rules'] == [], 'node subscription imported rules'
         groups = parsed['proxy_groups']
         owned_groups = [(name, group) for name, group in groups.items()
                         if group.get('subscription') == '__legacy__']
@@ -75,15 +76,15 @@ def main():
         assert subscription_group['members'] == parsed['subscription']['managed_nodes'], 'subscription group membership differs from owned nodes'
         assert subscription_group['include_in_proxy'] is True, 'subscription group must join PROXY by default'
         assert 'remote-only' not in groups, 'nodes-only import must exclude remote groups'
-        full = directory/'full'
-        subprocess.run([str(binaries/executable('astra-convert')), url, '--include-config', '-o', str(full)], check=True, capture_output=True)
-        assert (full/'rule.toml').is_file()
-        assert 'remote-only' in tomllib.loads((full/'proxy.toml').read_text(encoding='utf-8'))['proxy_groups']
+        full = directory / 'full'
+        subprocess.run([str(binaries / executable('astra-convert')), url, '--include-config', '-o', str(full)], check=True, capture_output=True)
+        full_parsed = tomllib.loads((full / 'core.toml').read_text(encoding='utf-8'))
+        assert full_parsed['routing']['default_action'] == 'proxy:PROXY'
+        assert 'remote-only' in full_parsed['proxy_groups']
         initial_requests = subscription.requests
         port = free_port()
         # Keep the generated subscription ownership but isolate all listeners and routing.
         original = config.read_text(encoding='utf-8')
-        import re
         # The synthetic outbound returns markers, not a forwarded subscription.
         # Download from this loopback fixture explicitly through DIRECT.
         if re.search(r'(?m)^proxy\s*=', original):
@@ -91,12 +92,12 @@ def main():
         else:
             original = original.replace('[subscription]', '[subscription]\nproxy = "DIRECT"')
         original = re.sub(r'(?m)^socks5_listen\s*=.*$', f'socks5_listen = "127.0.0.1:{port}"', original)
-        config.write_text('standalone=true\nstandalone_outbound="PROXY"\nshutdown_timeout_secs=1\n'+original, encoding='utf-8')
+        config.write_text('standalone=true\nstandalone_outbound="PROXY"\nshutdown_timeout_secs=1\n' + original, encoding='utf-8')
         saved = config.read_bytes()
-        log_path = directory/'core.log'
+        log_path = directory / 'core.log'
         with log_path.open('w', encoding='utf-8') as log:
-            child = subprocess.Popen([str(binaries/executable('astra-proxy')), str(config)], stdout=log, stderr=subprocess.STDOUT,
-                env=env, **process_flags())
+            child = subprocess.Popen([core_bin, str(config)], stdout=log, stderr=subprocess.STDOUT,
+                                     env=env, **process_flags())
             try:
                 wait_port(port, child, log_path)
 
@@ -112,20 +113,20 @@ def main():
                         return bytes(data).split(b'\r\n\r\n', 1)[1]
 
                 assert probe() == b'a'
-                deadline = time.monotonic()+10
+                deadline = time.monotonic() + 10
                 while subscription.requests <= initial_requests:
                     assert time.monotonic() < deadline, 'startup subscription fetch missing'
                     time.sleep(.1)
                 time.sleep(1)
                 subscription.content = content(1)
-                deadline = time.monotonic()+70
+                deadline = time.monotonic() + 70
                 while probe() != b'b':
                     assert time.monotonic() < deadline, 'timed refresh did not replace node'
                     time.sleep(1)
                 print('Timed refresh replaced the node; checking invalid refresh retention.', flush=True)
                 subscription.content = '<html>invalid subscription</html>'
                 requests = subscription.requests
-                deadline = time.monotonic()+70
+                deadline = time.monotonic() + 70
                 while subscription.requests == requests:
                     assert time.monotonic() < deadline, 'next timed refresh missing'
                     time.sleep(1)
@@ -137,8 +138,8 @@ def main():
                 assert not config.with_suffix('.subscription-cache.json').exists(), 'core wrote cache beside source configuration'
                 child.terminate()
                 child.wait(timeout=15)
-                child = subprocess.Popen([str(binaries/executable('astra-proxy')), str(config)], stdout=log, stderr=subprocess.STDOUT,
-                    env=env, **process_flags())
+                child = subprocess.Popen([core_bin, str(config)], stdout=log, stderr=subprocess.STDOUT,
+                                         env=env, **process_flags())
                 wait_port(port, child, log_path)
                 assert probe() == b'b', 'offline restart lost the most recent working nodes'
                 child.terminate()
@@ -146,13 +147,14 @@ def main():
                 # Core can bootstrap directly from its saved URL, with no converted nodes.
                 subscription.content = content(1)
                 config.write_text(f'standalone=true\nstandalone_outbound="PROXY"\nsocks5_listen="127.0.0.1:{port}"\nshutdown_timeout_secs=1\n[subscription]\nproxy="DIRECT"\nurl={json.dumps(url)}\ninterval=60\n', encoding='utf-8')
-                child = subprocess.Popen([str(binaries/executable('astra-proxy')), str(config)], stdout=log, stderr=subprocess.STDOUT,
-                    env=env, **process_flags())
+                child = subprocess.Popen([core_bin, str(config)], stdout=log, stderr=subprocess.STDOUT,
+                                         env=env, **process_flags())
                 wait_port(port, child, log_path)
-                deadline = time.monotonic()+15
+                deadline = time.monotonic() + 15
                 while True:
                     try:
-                        if probe() == b'b': break
+                        if probe() == b'b':
+                            break
                     except (OSError, AssertionError):
                         pass
                     assert time.monotonic() < deadline, 'core did not import from its own subscription URL'

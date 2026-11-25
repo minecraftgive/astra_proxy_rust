@@ -74,7 +74,7 @@ class DriverTests(unittest.TestCase):
                                       seconds=3, rounds=5, max_rounds=10, timeout=300, pause_seconds=0)
             for side in (args.before, args.after):
                 side.mkdir()
-                for name in ('astra-proxy', 'astra-rule'):
+                for name in ('astra-core',):
                     extension = '.exe' if benchmark.os.name == 'nt' else ''
                     (side / (name + extension)).write_bytes(side.name.encode())
             observed = []

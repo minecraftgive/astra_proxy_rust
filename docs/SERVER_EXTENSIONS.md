@@ -1,6 +1,6 @@
 # 服务器端扩展
 
-本文只配置 `astra-server-core` 的入站。客户端由 `astra-proxy`、`astra-rule`、`astra-tui` 及离线转换工具 `astra-convert` 组成，服务端使用独立的 `astra-server-core`、`astra-server-tui` 和本地管理端点。两端不会互相启动、加载对方配置或调用外部协议核心。
+本文只配置 `astra-server-core` 的入站。客户端由单进程 `astra-core`、`astra-tui`、`astra-manager` 及离线转换工具 `astra-convert` 组成，服务端使用独立的 `astra-server-core`、`astra-server-tui` 和本地管理端点。两端不会互相启动、加载对方配置或调用外部协议核心。
 
 | 内容 | 客户端 | 服务器端 |
 |---|---|---|

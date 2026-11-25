@@ -35,7 +35,7 @@ def main():
         subprocess.run(["clang", "-target", "bpf", "-O2", "-g", f"-I/usr/include/{multiarch}",
                         *shlex.split(args.bpf_cflags), "-c",
                         ROOT / "crates/astra-platform/native/linux/capture.bpf.c", "-o", obj], check=True)
-        core = executable("build", "-p", "astra-proxy", "--bin", "astra-proxy")
+        core = executable("build", "-p", "astra-core", "--bin", "astra-core")
         tests = executable("test", "-p", "astra-platform", "--lib", "--no-run")
         subprocess.run([*(["sudo"] if os.geteuid() else []), "unshare", "--net", "env",
                         f"ASTRA_CAPTURE_OBJECT={obj}", f"ASTRA_CAPTURE_CORE={core}", tests,

@@ -56,7 +56,7 @@ def main():
         steps.append((script,[sys.executable,f'scripts/{script}.py','--bin-dir',str(binaries)]))
     report = {'scope':'Native release functional gate; known peer/mode limitations documented separately',
               'target': target, 'platform': platform.platform(),
-              'binary_sha256': {name:hashlib.sha256((binaries/executable(name)).read_bytes()).hexdigest() for name in ('astra-rule','astra-proxy','astra-tui','astra-manager')}, 'steps':[], 'passed':False}
+              'binary_sha256': {name:hashlib.sha256((binaries/executable(name)).read_bytes()).hexdigest() for name in ('astra-core','astra-tui','astra-manager','astra-convert')}, 'steps':[], 'passed':False}
     args.output.parent.mkdir(parents=True,exist_ok=True)
     for label, command in steps:
         print('RUN',label,flush=True)

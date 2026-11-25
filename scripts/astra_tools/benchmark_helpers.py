@@ -28,7 +28,7 @@ def digest(path):
 def binary_hashes(directory):
     extension = '.exe' if os.name == 'nt' else ''
     return {name: digest(directory / (name + extension))
-            for name in ('astra-proxy', 'astra-rule')}
+            for name in ('astra-core',)}
 
 
 def save(path, value):
@@ -37,8 +37,8 @@ def save(path, value):
     temporary.replace(path)
 
 
-def rules_text(count, sock):
-    rows = [f'socket={json.dumps(str(sock), ensure_ascii=False)}\ndefault_action="direct"\ndirect_local=false\n']
+def rules_text(count):
+    rows = ['[routing]\ndefault_action="direct"\ndirect_local=false\n']
     for index in range(count):
         kind, value = [
             ('domain_exact', f'host{index}.example.invalid'),
@@ -46,20 +46,29 @@ def rules_text(count, sock):
             ('ip_cidr', f'198.18.{(index // 256) % 256}.{index % 256}/32'),
             ('port', str(1 + index % 1024)),
         ][index % 4]
-        rows.append(f'[[rules]]\nkind="{kind}"\nvalue="{value}"\naction="direct"\n')
+        rows.append(f'[[routing.rules]]\nkind="{kind}"\nvalue="{value}"\naction="direct"\n')
     return ''.join(rows)
 
 
-def trial_config(route, port, route_kind, max_connections):
+def trial_config(port, route_kind, max_connections, *, rules=0, decision_cache_ttl_secs=None):
     action = 'proxy:bench' if route_kind == 'group' else 'direct'
-    rule = (f'socket = {json.dumps(str(route))}\ndefault_action = "{action}"\n'
-            'direct_local = false\n')
-    proxy = (f'rule_socket = {json.dumps(str(route))}\nsocks5_listen = "127.0.0.1:{port}"\n'
-             f'max_connections = {max_connections}\nshutdown_timeout_secs = 1\n')
+    lines = [
+        f'socks5_listen = "127.0.0.1:{port}"',
+        f'max_connections = {max_connections}',
+        'shutdown_timeout_secs = 1',
+    ]
+    if decision_cache_ttl_secs is not None:
+        lines.append(f'decision_cache_ttl_secs = {decision_cache_ttl_secs}')
     if route_kind == 'group':
-        proxy += ('[proxy_groups.bench]\nmode = "select"\nmembers = ["DIRECT"]\n'
-                  'selected = "DIRECT"\ndisconnect_on_manual = true\n')
-    return rule, proxy
+        lines.append(
+            '[proxy_groups.bench]\nmode = "select"\nmembers = ["DIRECT"]\n'
+            'selected = "DIRECT"\ndisconnect_on_manual = true'
+        )
+    if rules:
+        lines.append(rules_text(rules).rstrip())
+    else:
+        lines.append(f'[routing]\ndefault_action = "{action}"\ndirect_local = false')
+    return '\n'.join(lines) + '\n'
 
 
 @contextlib.contextmanager
@@ -75,7 +84,7 @@ def proxy_process(binary, config, directory):
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = subprocess.SW_HIDE
         options['startupinfo'] = startup
-    log_path = directory / 'proxy.log'
+    log_path = directory / 'core.log'
     with log_path.open('w', encoding='utf-8') as log:
         child = subprocess.Popen([str(binary), str(config)], cwd=ROOT, env=environment,
                                  stdin=subprocess.DEVNULL, stdout=log, stderr=log, **options)
@@ -155,7 +164,7 @@ class Resources:
             available = start_cpu is not None and end_cpu is not None and not self.errors
             seconds = max(0, end_cpu - start_cpu) if available else None
             return {
-                'collector': 'psutil proxy tree plus rule process' if self.roots else 'unavailable (install psutil)',
+                'collector': 'psutil core process tree' if self.roots else 'unavailable (install psutil)',
                 'cpu_seconds_during_throughput': round(seconds, 6) if seconds is not None else None,
                 'cpu_percent_one_core_100': round(seconds / elapsed * 100, 2) if seconds is not None else None,
                 'sampled_peak_aggregate_rss_bytes': self.peak_rss if self.samples else None,

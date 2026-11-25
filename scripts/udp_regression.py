@@ -9,10 +9,9 @@ import tempfile
 import threading
 import time
 from astra_tools.workspace import ROOT
-from astra_tools.net import UdpEcho, UdpEchoServer, exact, free_port
+from astra_tools.net import UdpEcho, UdpEchoServer, exact, free_port, socks
+from astra_tools.platform import executable
 from astra_tools.processes import process, wait_port
-from astra_tools.processes import wait_socket
-from astra_tools.net import socks
 
 
 def association(port, source_port=0):
@@ -48,14 +47,11 @@ def main():
         for echo in echoes:
             threading.Thread(target=echo.serve_forever, daemon=True).start()
         ports = [echo.server_address[1] for echo in echoes]
-        rule_path, proxy_path, rule_socket = directory/'rule.toml', directory/'proxy.toml', directory/'rule.sock'
-        rule_path.write_text(f'socket="{rule_socket.as_posix()}"\ndirect_local=false\ndefault_action="block"\n[[rules]]\nkind="network"\nvalue="udp"\naction="direct"\n')
+        core_path = directory/'core.toml'
         port = free_port()
-        proxy_path.write_text(f'rule_socket="{rule_socket.as_posix()}"\nsocks5_listen="127.0.0.1:{port}"\nmax_udp_flows=1\nudp_targets_per_association=1\nudp_idle_timeout_secs=2\nshutdown_timeout_secs=1\n')
-        rule, log = stack.enter_context(process([str(binaries/'astra-rule'),str(rule_path)],directory,'rule'))
-        wait_socket(rule_socket,rule,log)
-        proxy, log = stack.enter_context(process([str(binaries/'astra-proxy'),str(proxy_path)],directory,'proxy'))
-        wait_port(port,proxy,log)
+        core_path.write_text(f'socks5_listen="127.0.0.1:{port}"\nmax_udp_flows=1\nudp_targets_per_association=1\nudp_idle_timeout_secs=2\nshutdown_timeout_secs=1\n[routing]\ndirect_local=false\ndefault_action="block"\n[[routing.rules]]\nkind="network"\nvalue="udp"\naction="direct"\n')
+        core, log = stack.enter_context(process([str(binaries/executable('astra-core')),str(core_path)],directory,'core'))
+        wait_port(port,core,log)
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as intruder:
             udp.bind(('127.0.0.1',0)); udp.settimeout(.2)
             intruder.bind(('127.0.0.1',0)); intruder.settimeout(.2)

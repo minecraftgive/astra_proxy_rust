@@ -25,7 +25,7 @@ CASES = ['socks5', 'http', 'ss-aes128', 'ss-aes256', 'ss-chacha', 'ss2022-aes128
 
 def run(case,bins,echo_port,udp_port,bad=False,private=False,hosts=None):
     with tempfile.TemporaryDirectory(prefix='astra-native-server-') as temp, contextlib.ExitStack() as stack:
-        d=pathlib.Path(temp);server=bins/executable('astra-server-core');proxy=bins/executable('astra-proxy');control=d/'control.sock'
+        d=pathlib.Path(temp);server=bins/executable('astra-server-core');proxy=bins/executable('astra-core');control=d/'control.sock'
         subprocess.run([str(server),'--generate-cert',str(d/'tls'),'localhost'],check=True,stdout=subprocess.DEVNULL)
         cert=d/'tls/cert.pem';key=d/'tls/key.pem';peer_port,proxy_port=free_port(),free_port()
         proto=case.split('-')[0];proto={'ss':'shadowsocks','ss2022':'shadowsocks'}.get(proto,proto)

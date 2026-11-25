@@ -58,10 +58,10 @@ fn report(scenario: &str, started: Instant, mut samples: Vec<f64>) {
     std::thread::sleep(std::time::Duration::from_millis(250));
 }
 fn rules() {
+    use astra_core::routing::engine::{RoutingConfig, RuleEngine, RuleSpec};
     use astra_model::{Inbound, Network, RouteRequest, Target};
-    use astra_rule::engine::{RuleConfig, RuleEngine, RuleSpec};
-    let mut config: RuleConfig =
-        toml::from_str("socket='unused'\ndefault_action='direct'\ndirect_local=false").unwrap();
+    let mut config: RoutingConfig =
+        toml::from_str("default_action='direct'\ndirect_local=false").unwrap();
     config.rules = (0..2000)
         .map(|i| RuleSpec {
             kind: "domain_regex".into(),
@@ -75,8 +75,6 @@ fn rules() {
     let mut samples = Vec::new();
     for i in 0..10000 {
         let request = RouteRequest {
-            api_version: 1,
-            id: 1,
             target: Target {
                 host: format!("host{}.example.test", i % 2500),
                 port: 443,

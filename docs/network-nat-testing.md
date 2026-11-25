@@ -36,8 +36,8 @@
 ## 便携式本地回归
 
 ```sh
-cargo test -p astra-proxy --lib nettool::nat::tests
-cargo test -p astra-proxy --lib nettool::stun::tests
+cargo test -p astra-nettool --lib nat
+cargo test -p astra-nettool --lib stun
 ```
 
 测试专用 `network_nat_fixture.rs` 启动四个真实 UDP socket，以双本机 IP/双端口响应 CHANGE-REQUEST、RESPONSE-ORIGIN 和 OTHER-ADDRESS，并模拟三种映射与三种过滤行为的九种组合。Linux 使用回环地址；不支持第二回环地址的主机使用另一个已存在的本机 IPv4 地址。请求始终送往本机地址，不访问公共 STUN。该 fixture、可放行虚拟接口的 guard 和算法测试仅编译到测试程序，不进入产品。
@@ -49,9 +49,9 @@ cargo test -p astra-proxy --lib nettool::stun::tests
 `scripts/test_nat_namespaces.py` 创建三个临时命名空间（客户端、路由器、STUN 服务），只在隔离空间内设置 veth、地址、路由、SNAT/DNAT 与过滤策略。对三种映射、三种过滤执行九次 Rust 原算法。测试结束或失败均终止服务并清理命名空间。宿主机路由和防火墙表不被修改；需要 Linux root、iproute2、iptables 及 xt_recent。
 
 ```sh
-# 先取得 cargo 输出的 astra-proxy lib 测试 executable 路径。
-cargo test -p astra-proxy --lib --no-run
-sudo python3 scripts/test_nat_namespaces.py --test-binary /absolute/path/to/astra_proxy-test-executable
+# 先取得 cargo 输出的 astra-nettool lib 测试 executable 路径。
+cargo test -p astra-nettool --lib --no-run
+sudo python3 scripts/test_nat_namespaces.py --test-binary /absolute/path/to/astra_nettool-test-executable
 ```
 
 只在脚本内运行的 ignored Rust 测试使用测试专用固定端口 guard；生产 `PhysicalGuard` 仍拒绝 veth，不因此放宽 NAT 物理网卡门槛。`scripts/nat_test_service.py` 是本地可控服务，不自动部署、不作为产品监听器发布。

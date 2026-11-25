@@ -150,7 +150,7 @@ sys.exit(p.returncode)
         if dns and 'partial' not in scenario:
             assert resolver()['dns'].endswith('198.18.22.2'), logs.read_text()
         if 'compete' in scenario:
-            # Simulate an abandoned journal in another runtime directory. Even
+            # Simulate a stale journal in another runtime directory. Even
             # matching values/tokens do not authorize changing a live target.
             elsewhere = root / 'other'
             elsewhere.mkdir(mode=0o700)

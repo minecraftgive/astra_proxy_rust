@@ -1,28 +1,19 @@
 #!/usr/bin/env python3
 """Local end-to-end proxy groups: rule references, probing, switching, UDP and rollback."""
 import argparse
-from astra_tools.fixtures.groups import headers, Upstream, Handler
 import contextlib
 import json
 import os
 import pathlib
-import socket
-import socketserver
 import subprocess
 import tempfile
 import threading
 import time
+
+from astra_tools.fixtures.groups import Handler, Upstream
+from astra_tools.net import UdpEcho, UdpEchoServer, free_port, socks_connect, udp_probe
 from astra_tools.platform import executable, process_flags
-from astra_tools.workspace import ROOT
-from astra_tools.net import UdpEcho, UdpEchoServer, free_port, udp_probe
 from astra_tools.processes import wait_port
-from astra_tools.net import socks_connect
-
-
-
-
-
-
 
 
 def main():
@@ -42,14 +33,18 @@ def main():
         udp = stack.enter_context(UdpEchoServer(('127.0.0.1', 0), UdpEcho))
         threading.Thread(target=udp.serve_forever, daemon=True).start()
         stack.callback(udp.shutdown)
-        route = directory/'route.sock'
-        rule = directory/'rule.toml'
-        proxy = directory/'proxy.toml'
-        rule.write_text(f'socket={json.dumps(route.as_posix())}\ndefault_action="proxy:main"\ndirect_local=false\n', encoding='utf-8')
+        core_cfg = directory / 'core.toml'
         port = free_port()
 
-        def config(selected='speed', cycle=False, manual=False, automatic=False, failure=False, dynamic_filter=None, nested=False):
-            text = f'rule_socket={json.dumps(route.as_posix())}\nsocks5_listen="127.0.0.1:{port}"\nshutdown_timeout_secs=1\ndecision_cache_ttl_secs=60\n'
+        def config(selected='speed', cycle=False, manual=False, automatic=False, failure=False, dynamic_filter=None, nested=False, default_action='proxy:main'):
+            text = (
+                f'socks5_listen="127.0.0.1:{port}"\n'
+                'shutdown_timeout_secs=1\n'
+                'decision_cache_ttl_secs=60\n'
+                '[routing]\n'
+                f'default_action={json.dumps(default_action)}\n'
+                'direct_local=false\n'
+            )
             for server in servers:
                 text += f'[[outbounds]]\nkind="http"\ntag="{server.marker}"\nserver="127.0.0.1:{server.server_address[1]}"\n'
             text += '[proxy_groups.speed]\nmode="auto"\nmembers=["a","b"]\nurl="http://example.test/204"\ninterval=1\ntimeout_ms=1000\ntolerance_ms=0\n'
@@ -61,18 +56,18 @@ def main():
             text += f'disconnect_on_manual={str(manual).lower()}\n'
             if dynamic_filter is not None:
                 text += '[proxy_groups.PROXY]\nmode="select"\ninclude_all=true\nfilter=' + json.dumps(dynamic_filter) + '\n'
-            proxy.write_text(text, encoding='utf-8')
+            core_cfg.write_text(text, encoding='utf-8')
 
         @contextlib.contextmanager
         def core(name, path):
-            binary = str(binaries/executable(name))
-            control = directory/(name+'.ctl')
-            log_path = directory/(name+'.log')
+            binary = str(binaries / executable(name))
+            control = directory / (name + '.ctl')
+            log_path = directory / (name + '.log')
             with log_path.open('w', encoding='utf-8') as log:
                 child = subprocess.Popen([binary, str(path)], stdout=log, stderr=subprocess.STDOUT,
-                    env=dict(os.environ, ASTRA_CONTROL_SOCKET=str(control)), **process_flags())
+                                         env=dict(os.environ, ASTRA_CONTROL_SOCKET=str(control)), **process_flags())
                 try:
-                    deadline = time.monotonic()+15
+                    deadline = time.monotonic() + 15
                     while not control.exists():
                         if child.poll() is not None or time.monotonic() > deadline:
                             raise RuntimeError(log_path.read_text(encoding='utf-8'))
@@ -98,7 +93,7 @@ def main():
                     data.extend(chunk)
 
         def expect(value):
-            deadline = time.monotonic()+12
+            deadline = time.monotonic() + 12
             while True:
                 if request() == value:
                     return
@@ -107,7 +102,7 @@ def main():
                 time.sleep(.1)
 
         config(automatic=True, failure=True)
-        with core('astra-rule', rule) as (rule_binary, rule_control, _, _), core('astra-proxy', proxy) as (binary, control, child, log_path):
+        with core('astra-core', core_cfg) as (binary, control, child, log_path):
             wait_port(port, child, log_path)
             expect('a')
             retained, status = socks_connect(port, 'example.test', 80)
@@ -179,18 +174,16 @@ def main():
             config('DIRECT')
             subprocess.run([binary, '--reload', str(control)], check=True, timeout=10)
             udp_probe(port, udp.server_address[1], sizes=[0, 32, 8192], hosts=['127.0.0.1'])
-            rule.write_text(f'socket={json.dumps(route.as_posix())}\ndefault_action="proxy:PROXY"\ndirect_local=false\n', encoding='utf-8')
-            subprocess.run([rule_binary, '--reload', str(rule_control)], check=True, timeout=10)
-            config(dynamic_filter='^a$')
+            config(dynamic_filter='^a$', default_action='proxy:PROXY')
             subprocess.run([binary, '--reload', str(control)], check=True, timeout=10)
             expect('a')
-            config(dynamic_filter='^b$')
+            config(dynamic_filter='^b$', default_action='proxy:PROXY')
             subprocess.run([binary, '--reload', str(control)], check=True, timeout=10)
             expect('b')
-            config(dynamic_filter='^missing$')
+            config(dynamic_filter='^missing$', default_action='proxy:PROXY')
             subprocess.run([binary, '--reload', str(control)], check=True, timeout=10)
             expect(None)
-            config(dynamic_filter='^a$')
+            config(dynamic_filter='^a$', default_action='proxy:PROXY')
             subprocess.run([binary, '--reload', str(control)], check=True, timeout=10)
             expect('a')
 

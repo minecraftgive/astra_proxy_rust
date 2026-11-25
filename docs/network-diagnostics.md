@@ -1,48 +1,31 @@
 # 网络诊断：实现与验收状态
 
-阶段 0 的任务、取消、报告存储与兼容机制已经实现；阶段 1–3 的系统状态、受约束解析、常用工具、系统证书快照、STUN/NAT、逐跳、批量任务、证据拓扑和共享规则均已有实现。本轮已完成三平台各自的原生与 TUN 样本、macOS 普通/root 权限差异、真实 Mac→Windows 远程链路和三组新旧版本组合验收。样本覆盖范围与环境限制分别记录，不把本地测试或单个样本外推为全部环境通过。逐条映射见 [计划验收清单](network-plan-acceptance.md)。
+阶段 0 的任务、取消、报告存储已经实现；阶段 1–3 的系统状态、受约束解析、常用工具、系统证书快照、STUN/NAT、逐跳、批量任务、证据拓扑和共享规则均已有实现。历史联合验收记录（含早期三平台原生/TUN 样本、macOS 权限差异及跨机验证样本）归档在 [历史计划验收清单](history/network-plan-acceptance.md) 与 [Windows 历史验证记录](history/network-windows-validation.md)；当前架构已合并为单进程 `astra-core` 与 TUI-first 本地管理，样本覆盖范围与环境限制以各自记录为准，不把本地测试或单个样本外推为全部环境通过。
 
-新后台诊断支持系统路由、指定网卡、配置 DIRECT，以及可确认的 SOCKS5 / HTTP CONNECT 固定代理路径。TCP、TLS、HTTP、DNS 共用受约束解析；代理 DNS 只支持 TCP/DoT/DoH，代理 UDP/STUN 只声明已验证的 SOCKS5 UDP ASSOCIATE。其他协议组合明确拒绝，不静默改走系统路由或 DIRECT。单项任务和完整诊断批次均可恢复查询、取消及保留部分结果。
+后台诊断支持系统路由、指定网卡、配置 DIRECT，以及可确认的 SOCKS5 / HTTP CONNECT 固定代理路径。TCP、TLS、HTTP、DNS 共用受约束解析；代理 DNS 只支持 TCP/DoT/DoH，代理 UDP/STUN 只声明已验证的 SOCKS5 UDP ASSOCIATE。其他协议组合明确拒绝，不静默改走系统路由或 DIRECT。单项任务和完整诊断批次均可恢复查询、取消及保留部分结果。
 
-新诊断不初始化完整代理 profile，不额外启动健康检查、组测速或订阅刷新。配置出口只重建一个固定叶节点与选择链，将必要节点配置私下传给诊断子进程；报告不包含节点凭据。系统路由或指定网卡仍是独立探测，不能解释为实例当前代理出口。旧 `NetTool` 接口及文本结果继续保留给旧调用者；三端不再回退到旧工具路径，目标 Agent 未声明 `network_diagnostics_jobs_v1` 时直接提示更新。
+诊断不初始化完整代理 profile，不额外启动健康检查、组测速或订阅刷新。配置出口只重建一个固定叶节点与选择链，将必要节点配置私下传给诊断子进程；报告不包含节点凭据。系统路由或指定网卡仍是独立探测，不能解释为实例当前代理出口。已移除旧版 `Command::NetTool`、`--nettool-stream`、按能力位降级回退和 Web/Controller 接口。
 
-## 能力与目标
+## 协议版本与目标核对
 
-提交新命令前读取目标 Agent 的 `Query::Hello`，检查 `Hello.capabilities`：
+发起管理操作前读取目标 Agent 的 `Query::Hello`，校验单版本精确握手（`v2::VERSION == 3`、`role == "agent"` 且 `build_id` 与当前版本一致）：
 
-- `network_diagnostics_jobs_v1`：支持本文的异步任务和报告接口。
-- `network_diagnostics_system_tcp_dns_v1`：系统路由 TCP、UDP/TCP DNS 基础工具。
-- `network_diagnostics_dns_detail_v1`：新 DNS 详情请求与报告接口。
-- `network_diagnostics_interface_ip_v1`：显式网卡、目标 IP 或 DNS 引导 IP 的受约束请求。
-- `network_diagnostics_resolution_v1`：显式解析器、加密 DNS 与网卡域名等新版解析请求。
-- `network_diagnostics_pinned_v1`：配置 DIRECT/节点/代理组的固定路径请求。
-- `network_diagnostics_tools_v1`：新常用工具、地址族与系统信任库语义。
-- `network_diagnostics_nat_v1`：独立物理网卡 NAT 请求。
-- `network_diagnostics_path_v1`：TUN 感知的 ICMP / 逐跳请求。
-- `network_diagnostics_batch_v1`：最多 32 项、3 路径的完整诊断批次。
-- `network_state_v1`：目标 Agent 网卡、地址、路由与系统 DNS 采集。
-- `core_network_v1`：读取运行核心身份和能力，以及有界 Fake-IP 查询的管理桥接。
+- 异步诊断任务与报告接口统一由 `v2::VERSION == 3` 提供，不再拆分或探测 `network_diagnostics_*`、`network_state_v1`、`core_network_v1` 等旧能力标签。
+- 版本或 `build_id` 不匹配时直接拒绝提交并提示同步升级，不做静默字段裁剪或旧工具降级（包括 TUI DNS 检查器也不回退旧系统 DNS 路径）。通信失败或响应类型错误报告原错误，不误判为版本过旧。
 
-通过 Controller 访问时，`Hello` 请求必须携带所选 `agent_id`，不能使用 Controller 自身的能力代替目标 Agent 能力。旧 Agent 未声明新能力时，界面提示“目标 Agent 版本过旧”，不提交任何探测。通信失败或响应类型错误要报告原错误，不能当作旧版本不支持。
+共享客户端位于 `crates/astra-client/src/network_diagnostics.rs`。`Client::new` 在创建时固定当前本地管理端点；`submit`、`task`、`report`、`cancel` 分别对应提交、通用任务查询、报告分页与取消确认。
 
-提交时重新读取目标 Agent 的最新 Hello。仅有 `network_diagnostics_jobs_v1` 不能证明旧 Agent 理解新增 `resolver` 字段；显式解析器、DoT/DoH、网卡 TCP 域名或需要解析的网卡 DNS 服务名必须声明解析能力，Outbound 必须声明固定路径能力。新工具、指定地址族、NAT、路径工具与批次还需各自能力；未声明时在提交前明确拒绝，不发送会被忽略的选项；带解析器的请求不能丢弃字段降级为旧工具。探测程序的独立能力校验不能替代这一 Agent 门槛。
+Manager 在执行诊断与核心查询时，另对运行核心与磁盘上的探测可执行文件做明确校验：
 
-三端已移除旧 Agent 准入矩阵：没有任务接口的 Agent 不再执行任何前端探测（包括 TUI DNS 检查器的即时查询），以免旧接口的系统 DNS 行为被当作受约束诊断。
-
-共享客户端位于 `crates/astra-client/src/network_diagnostics.rs`。`Client::new` 在创建时固定当前管理端点和 Agent；后续切换界面目标不会把旧任务的查询或取消发给另一 Agent。`availability` 与每次 `submit` 都读取目标能力；`submit`、`task`、`report`、`cancel` 分别对应提交、通用任务查询、报告分页与取消确认。Web 使用生成的 `apps/web/src/generated/management.ts` 契约。
-
-Agent 能力只说明管理接口，不能代替运行核心或实际探测可执行文件的能力声明：
-
-- 运行核心身份通过现有 `Identity` 返回可选能力列表，身份版本不递增；Fake-IP 最多查询 64 个地址，先确认 `fake_ip_lookup_v1` 再发送。缺少能力字段、明确不支持、通信失败和协议错误分别处理。查询未命中不按地址段推断 Fake-IP。兼容的二进制身份扩展、管理查询及错误分类见 [核心能力与 Fake-IP 查询](core-capabilities.md)。
-- 探测前，Agent 对**实际将启动的程序**执行有界 `--program-info` 查询，要求程序身份为 `astra-proxy`，并根据其自身的 `network_diagnostics_stream_v1` 声明选择新详细输出。不能因为正在运行的旧核心或 Agent 声明了某项能力，就假设安装目录中的另一份程序支持它。
-- 固定配置出口要求实际程序声明 `network_diagnostics_pinned_v1`；新增解析策略以及 DoT/DoH 要求 `network_diagnostics_resolution_v1`。报告只保留解析端点的协议、主机和端口，省略可能含令牌的 URL 路径、查询参数及用户信息；用于实际请求的 URL 不因此改变。
-- 实际程序合法声明不提供新流时，只允许系统 TCP、无引导片段的 UDP/TCP DNS 使用旧输出，并在上下文中标为 `legacy_details`。网卡、配置出口、显式解析器、DoT/DoH 和引导 IP 请求不通过旧流执行。查询失败、超时、损坏输出或重复能力声明直接报告错误，不用旧流掩盖异常。
+- 运行核心身份通过 `Identity` 读取，`Query::FakeIpLookup` 最多查询 64 个地址，不依赖追加能力尾标；通信失败、协议错误、核心拒绝、请求越界分类处理，未命中不按地址段推断 Fake-IP。细节见 [核心能力与 Fake-IP 查询](core-capabilities.md)。
+- 探测前，Manager 对**实际将启动的 `astra-core` 程序**执行有界 `--program-info` 查询核对程序身份，随后统一以 `astra-core --network-diagnostics-stream` 从 stdin 读取结构化 `DetailedRequest` 执行探测；不再使用 `--nettool-stream` 降级分支。
+- 报告只保留解析端点的协议、主机和端口，省略可能含令牌的 URL 路径、查询参数及用户信息；用于实际请求的 URL 不因此改变。
 
 ## 诊断进程环境与准确性边界
 
-环境隔离以诊断准确性为优先：**由 Agent/Manager 启动的**每次新诊断及旧 System/Interface 基础探测，默认使用私有运行目录、临时目录与工作目录，移除继承的 `ASTRA_*` 应用控制变量，再显式设置本次私有 `ASTRA_RUNTIME_DIR`。这些目录只承载本次探测的临时状态，正常结束、失败或取消并确认回收子进程后清理；回收未确认或执行流程异常中断时保留目录，避免移除仍被子进程使用的文件。清理失败保留错误，不能当作已清理成功。持久任务和报告仍由 Agent 管理。旧 System/Interface 入口即使收到非空配置也不加载完整 App，不读取实例订阅缓存或编译无关节点。Agent 启动的能力查询也使用诊断环境；既有节点测速 `--diagnose-stream` 与订阅刷新流程不在本次隔离范围内。
+环境隔离以诊断准确性为优先：**由 Agent/Manager 启动的**每次诊断探测，默认使用私有运行目录、临时目录与工作目录，移除继承的 `ASTRA_*` 应用控制变量，再显式设置本次私有 `ASTRA_RUNTIME_DIR`。这些目录只承载本次探测的临时状态，正常结束、失败或取消并确认回收子进程后清理；回收未确认或执行流程异常中断时保留目录，避免移除仍被子进程使用的文件。清理失败保留错误，不能当作已清理成功。持久任务和报告仍由 Agent 管理。Agent 启动的 `--program-info` 查询也使用该诊断环境；既有节点测速 `--diagnose-stream` 与订阅刷新流程不在本次隔离范围内。
 
-用户独立运行 `astra-proxy --nettool` 时仍继承调用者的主机环境、runtime、临时目录与工作目录，不自动套用 Agent 的私有目录启动器。System/Interface 即使提供 `--config` 也不加载该 profile；Outbound 仍按原配置路径读取配置、订阅缓存和相对资源，保留旧行为。下面的目录隔离矩阵仅针对经过 Agent/Manager 启动器的诊断。
+用户独立运行 `astra-core --nettool` 时仍继承调用者的主机环境、runtime、临时目录与工作目录，不自动套用 Agent 的私有目录启动器。System/Interface 即使提供 `--config` 也不加载该 profile；Outbound 仍按原配置路径读取配置、订阅缓存和相对资源。下面的目录隔离矩阵仅针对经过 Agent/Manager 启动器的诊断。
 
 子进程继续处于目标 Agent 当前网络命名空间，保留其账户、权限、真实网卡与路由、TUN、系统解析服务和账户可见信任库。不会为了隔离创建额外虚拟网卡、容器网络、替代 DNS、替代根证书，也不会自动提权或降权改变探测能力。私有目录隔离的是应用运行状态；同账户仍可读取诊断所需的系统配置和明确指定的信任文件，不提供完整文件系统访问沙箱。
 
@@ -69,19 +52,19 @@ Agent 能力只说明管理接口，不能代替运行核心或实际探测可�
 
 如果额外的系统扩展或动态加载配置依赖原工作目录，应保留该项必要上下文或明确报告不支持，不能在改变含义后把结果称为原环境诊断。隔离不改变现有能力门槛、旧线协议、请求/报告结构或取消回收语义。
 
-## 三端页面（单页）
+## TUI 诊断页面（单页）
 
-三端使用同一套单页布局：GUI/TUI 共享 `astra-client/src/nettools`（`chain.rs`、`nat.rs`、`result.rs`、`full_check.rs`、`form.rs`），Web 在 `networkChain.ts`、`networkNat.ts`、`networkToolsModel.ts` 中按同一规则实现。链路与 NAT 分类由 `crates/astra-client/src/test/fixtures/network_{chain,nat}_cases.json` 共享夹具同时约束 Rust 与 Web。
+TUI 使用 `astra-client/src/nettools`（`chain.rs`、`nat.rs`、`result.rs`、`full_check.rs`、`form.rs`）提供的单页布局与模型；链路与 NAT 分类由 `crates/astra-client/src/test/fixtures/network_{chain,nat}_cases.json` 夹具验证。
 
 1. **常驻链路条**：始终显示所选出口的流量路径，顺序为 `系统 › [TUN | 系统代理] › [规则] › 组 → 选择 … › 叶节点 › 网卡（来源）`。数据来自已轮询的运行快照与目标 Agent 网络状态，不额外查询。系统路由仅在 TUN 捕获时接入实例的默认链（规则模式标出“规则”，全局为 `PROXY`，直连为 `DIRECT`）；指定网卡绕过 TUN，只显示网卡；配置出口从该出口沿各组 `selected` 下行，最多 32 层，循环、无选择或快照截断作为提示显示，不猜测。网卡取非虚拟默认路由，标注“默认路由”或“指定网卡”。最近一次 NAT 结果以标签挂在网卡上。
 2. **工具**：Ping、TCP 连接（`host:443` 或 `host:80,443,8080`，最多 16 端口）、DNS 查询（UDP/TCP/DoT/DoH）、逐跳路径、HTTP(S)（含 TLS 版本、验证结果与首张证书摘要）、公网 IP、NAT 类型、Fake-IP 与完整检查。出口按工具过滤：逐跳仅网卡或 DIRECT，ICMP 不接受代理节点，NAT 使用手选物理网卡。TCP/HTTP/公网 IP/完整检查可填可选解析器。
 3. **完整检查**：一键提交固定批次（DNS TCP 与 DoH、TLS 含内置根对照、HTTPS、IPv4 公网 IP、STUN，可选 IPv6 公网 IP），可选对照出口（第二路径）、两轮对照与 NAT（第三路径）。这样后端分析规则（两轮 DNS/证书差异、IPv4/IPv6 与 HTTPS/STUN 出口差异等）有可比较的证据。TLS 与 STUN 探测只作为完整检查的固定项目，不再单独作为工具入口。
 4. **结果（单栏）**：任务状态 → 收发汇总（发送/接收/丢失/min/avg/max）→ 逐次尝试 → 工具详情（DNS 应答与 CNAME、TCP 逐端口状态、HTTP 状态与阶段耗时、TLS 摘要、公网 IP、逐跳跳表）→ 后端分析结论（严重程度、置信度、说明、建议）。批次结果以项目标识前缀分组，只显示每个项目的最新状态。未知事件类型直接跳过，7 天内保存的旧报告仍可读取。
-5. **探测路径条**：来自后端 `AnalysisReport.topology`，每条路径按连接/DNS/逐跳分行线性化；边以 `─›` 实测、`┄›` 配置推断、`?›` 未知区分。GUI/Web 可点击节点或边查看证据引用及匹配的原始事件，TUI 以文字行显示。前端不推断拓扑。
+5. **探测路径条**：来自后端 `AnalysisReport.topology`，每条路径按连接/DNS/逐跳分行线性化；边以 `─›` 实测、`┄›` 配置推断、`?›` 未知区分。TUI 以文字行显示，前端不推断拓扑。
 
-页面可见时约每 5 秒刷新运行与系统状态；所有主动探测由用户点击启动。切换目标 Agent 后清空网卡选择，既有任务查询与取消固定在原目标。Web 用 sessionStorage 保存当前 Agent/实例的任务标识用于页面重连；接受回执丢失时只查询原标识，不自动重放。只有 `invalid_request`、`unsupported`、`conflict` 会清除未被接受的任务标识。
+页面可见时约每 5 秒刷新运行与系统状态；所有主动探测由用户点击启动。切换目标 Agent 后清空网卡选择，既有任务查询与取消固定在原目标。接受回执丢失时只查询原 `operation_id`，不自动重放。只有 `invalid_request`、`unsupported`、`conflict` 会清除未被接受的任务标识。
 
-Fake-IP 是手动只读查询，限制 1–64 个 IP，先确认实例核心声明 `fake_ip_lookup_v1`；未命中不推断地址用途。
+Fake-IP 是手动只读查询，限制 1–64 个 IP；未命中不推断地址用途。
 
 快捷键：Enter 运行/取消，Esc 返回，←→ 或空格切换选项，Ctrl+U 清空当前字段，Ctrl+Y 复制结果，Ctrl+E 复制 JSON，Ctrl+↑/↓ 或 PgUp/PgDn 滚动。NetTool 页面吞掉 F1–F12，避免触发全局绑定。结果用文字与颜色同时标识（绿成功、黄注意、红失败、蓝/青信息、淡色细节）；任务完成不代表探测成功。
 
@@ -116,7 +99,7 @@ DNS 单独缓存 30 秒；整快照缓存 2 秒以合并并发刷新，读取结
 
 ## DNS、解析边界与探测上下文
 
-**已知旧接口限制：** `astra-proxy/src/nettool/mod.rs::resolve` 对非 IP 使用系统 `lookup_host`；该解析先于业务 socket 的网卡绑定，不能证明 DNS 查询沿所选网卡或配置代理出口。旧 `Command::NetTool`、`--nettool-stream` 和文本入口仍为兼容用途保留，旧调用者直接使用这些入口时仍可能触发此行为。新三端不再调用旧 Agent 的这些入口。新 Agent 的详细诊断使用独立受约束解析层，不以旧入口存在作为新路径已完成约束的证明。兼容调用尚未完全迁移，因此本轮不废弃或删除旧接口。
+受约束解析层的共享诊断实现位于 `crates/astra-nettool/src/`，并经 `astra-core --network-diagnostics-stream` 运行。对于显式指定的网卡、解析器或固定代理链路，诊断先按受约束策略解析目标或保留代理端解析，不使用无绑定约束的系统 `lookup_host` 冒充已走所选出口。旧 `Command::NetTool` 与 `--nettool-stream` 兼容入口已经移除。
 
 详细 DNS 支持 `udp://`、`tcp://`、`tls://` / `dot://` 和 `https://`。DoH 通过同一路径的 HTTPS POST 发送 DNS 报文，不跟随重定向；校验 HTTP 状态和 DNS 内容类型，并限制报文大小。响应展示查询类型、记录类型、RCODE、标志、EDNS、问题区、answer/authority/additional 三个记录区段、TTL 和 CNAME 链。DNS AD 是服务器断言，不表示本机执行了 DNSSEC 验证。
 
@@ -196,7 +179,7 @@ ICMP/逐跳按目标平台原生能力执行：Linux UDP TTL/Hop-Limit 错误队
 }
 ```
 
-任务及请求指纹持久化后，立即返回 `ResponseBody::Task`。`state: "running"` 表示任务已接受，可能仍在排队，**不表示探测完成或成功**。Controller 将此响应记为 `accepted`。报告中的 `queued` 与 `running` 区分实际执行阶段。
+任务及请求指纹持久化后，立即返回 `ResponseBody::Task`。`state: "running"` 表示任务已接受，可能仍在排队，**不表示探测完成或成功**。客户端与本地 Agent 将此响应记为 `accepted`。报告中的 `queued` 与 `running` 区分实际执行阶段。
 
 新版 `NetworkDiagnosticsRequest` 保留既有请求字段，增加可选 `resolver` 与 `family`（`ipv4` / `ipv6` / `null`）；省略或 `null` 表示采用该路径允许的解析方式。指定出口可将 `egress` 换为 `{ "kind": "interface", "name": "en0" }` 或 `{ "kind": "outbound", "name": "DIRECT" }` / 实际节点或组名。需要显式解析器时可填 `"resolver": "tcp://192.0.2.53:53"`；示例地址需替换为测试环境真实解析器。固定链、有效网卡、节点凭据和自动接口解析器都由 Agent 准备，客户端不能注入这些内部字段。
 
@@ -319,7 +302,7 @@ DNS 请求可将 `probe` 替换为以下内容。这里的地址应替换为用�
 
 16,000 是接收详细 DNS 分块的子进程流上限，**不是**持久化进度事件上限；`Query::Events` 仍最多每任务 256 条、每条 2 KiB。详细结果仍受单任务 2 MiB 和分页 64 KiB 预算约束。
 
-HTTP 头最多 32 KiB、正文预览最多 64 KiB；证书最多 16 张、DER 合计最多 256 KiB，以分块事件保留并标明截断。HTTP 认证与敏感响应头、URL 用户信息/路径/query、敏感预览在输出前过滤；原始表单 URL 不进入 Web 复制摘要和 JSON 导出。
+HTTP 头最多 32 KiB、正文预览最多 64 KiB；证书最多 16 张、DER 合计最多 256 KiB，以分块事件保留并标明截断。HTTP 认证与敏感响应头、URL 用户信息/路径/query、敏感预览在输出前过滤；原始表单 URL 不进入复制摘要。
 
 ## 验证与后续工作
 
@@ -329,25 +312,15 @@ HTTP 头最多 32 KiB、正文预览最多 64 KiB；证书最多 16 张、DER �
 cargo test -p astra-manager --lib network
 cargo test -p astra-platform --lib network_snapshot
 cargo test -p astra-client --lib nettools
-cargo test -p astra-proxy --lib nettool
+cargo test -p astra-nettool
 cargo test -p astra-ipc --lib control::fake_ip
-cargo run -p astra-management --features bindings --bin export-contracts -- --check
 python3 scripts/check_architecture.py
-npm --prefix apps/web run typecheck
-npm --prefix apps/web test
-npm --prefix apps/web run test:e2e -- tests/e2e/network-tools.spec.ts
 ```
 
 关键验证点包括：运行/排队容量、重复提交与指纹冲突、断线后查询、重启中断、排队取消不启动、运行取消等待进程退出、维护等待退出、报告分页及截断、证据清理后防重放、事件游标失效提示，以及客户端不把接受任务当作任务完成。
 
-新增回归覆盖目标 Agent 状态来源、DNS 缓存与分域解析、受约束路径拒绝系统解析、固定链与网卡优先级、DIRECT/可审计代理边界、DNS 详情/截断/同出口重试和 Core 能力兼容。Web 回归覆盖切换 Agent 不误发旧任务、终态分页读完整、丢失回执不重放、停止观察与原标识恢复、核心重启/摘要/Runtime 变化、64 IP 限制与查询能力门槛，以及固定链和各类解析证据。实际浏览器 fixture 已检查桌面与 390px 窄窗口、表格滚动、长 DNS 记录显示和仅手动触发探测；这些 fixture 不等于真实网络成功验证。GUI/TUI/Web 已接入本轮接口，但编译和自动测试不能代替三端完整人工交互验收。
+新增回归覆盖目标 Agent 状态来源、DNS 缓存与分域解析、受约束路径拒绝系统解析、固定链与网卡优先级、DIRECT/可审计代理边界、DNS 详情/截断/同出口重试，以及 64 IP 限制、核心重启/摘要/Runtime 变化、固定链与各类解析证据。TUI 与 `astra-nettool` 已接入本轮接口，编译和自动测试不能代替实机交互验证。
 
-已进行 macOS 本机采集、普通权限拒绝、root 单跳和物理网卡跨机 STUN，Linux VM 原生 UDP 错误队列及九种内核 NAT 组合，以及 Windows 原生网卡/DNS/路由采集、IPv6 ICMP、双族 socket 绑定读回与系统根加载。实际 Mac 共享客户端经临时 TLS Controller 驱动 Windows Agent/Core 完成五项批量、超过 64 KiB 的分页恢复和取消后不继续发包。Windows IPv4 回环 ICMP 同系统 ping 一样无响应，未将它算作正向回包成功。详情见 [Windows 验证与限制](network-windows-validation.md) 和 [逐项清单](network-plan-acceptance.md)。
+平台与历史跨机验证范围见 [Windows 历史验证记录](history/network-windows-validation.md) 和 [历史计划验收清单](history/network-plan-acceptance.md)（其中记录了早期 macOS/Linux/Windows 样本及重构前 Mac→Windows 跨机校验样本）；Windows 原生网卡/DNS/路由采集、IPv6 ICMP、双族 socket 绑定读回与系统根加载，以及 Wintun 场景和 macOS/Linux 样本的范围与限制以对应记录为准，不把本地测试或单个样本外推为全部环境通过。非空企业 NRPT、所有服务账户、物理公网 IPv6 多出口、实物热拔插及企业完整根策略属于未覆盖的补充场景；Windows 物理目标 IPv4 正向 ICMP 受环境限制，未宣称其成功。未审计的代理协议组合、load-balance 下一连接未知、订阅有效配置不可确认和未知系统解析策略保持明确拒绝。
 
-Windows 独立新 Agent/Wintun 场景也已实测：Runtime/核心身份确认开启 TUN，普通双族 echo 成功；诊断 ICMP 不记 RTT 或目标可达，System Trace 零探测，虚拟网卡 NAT 与物理口到本机 TUN 目标的 NAT 均拒绝。测试专用接口/路由清理后，全路由和本轮生产 Runtime 前后一致。另有一次显式授权的 Windows 物理网卡公共 STUN Basic：接口 DNS 约束解析 Cloudflare，同 socket 两次合法响应，绑定/路由证明均为 true、完整 Done；只作为独立基础现场样本，不推断完整 NAT 类型，也不让自动测试依赖公共服务。
-
-macOS 独立 TUN 最终样本也通过：真实 Runtime.tun=true、普通 TUN echo 成功，诊断 ICMP 无 RTT/目标可达性，系统逐跳明确拒绝且零探测，虚拟 NAT 拒绝；物理 en0 在开启前后分别收到两次合法 STUN 回复，绑定/路由证据均为 true。临时接口、专用路由和 Core 已清理，原实例、默认路由和系统代理前后一致。**本轮联合验收的具体证据已齐备，覆盖范围仍以逐项清单为准。** 非空企业 NRPT、所有服务账户、物理公网 IPv6 多出口、实物热拔插、企业完整根策略及三端完整人工交叉矩阵属于未覆盖的补充场景；Windows 物理目标 IPv4 正向 ICMP 受当前环境限制，未宣称其成功。未审计的代理协议组合、load-balance 下一连接未知、订阅有效配置不可确认和未知系统解析策略保持明确拒绝。核心业务流量解析审计不在本期网络诊断子进程范围内。
-
-Web 报告接收额外拒绝非数值/倒退/停滞游标、重复或乱序结果、单页超过 64 KiB 及累计超过 2 MiB 的证据。错误保留原任务与已接受证据，只允许继续查询，不重新执行。共享报告导出不包含表单原始解析器/HTTP URL。
-
-NAT 便携式 8 项和 STUN 3 项测试已经通过；独立 Linux ARM64 虚拟机内的网络命名空间九种映射/过滤组合也已实际运行通过。详见 [NAT 测试设施与边界](network-nat-testing.md)。网页已覆盖新工具构造、NAT 手选与清空、能力门槛、批量手动启动、证书失败、TUN 本地应答及可点击未知拓扑；桌面和 390px Chromium 检查通过。完整阶段验收状态以 [逐项清单](network-plan-acceptance.md) 为准。
+NAT 便携式测试与 STUN 测试及 Linux 网络命名空间 9 种映射/过滤组合的验证细节见 [NAT 测试设施与边界](network-nat-testing.md)。

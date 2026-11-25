@@ -4,10 +4,10 @@
 Suites (default: unit live client):
   check    Rust workspace and all target compilation checks
   unit     cargo unit and integration tests for the whole workspace
-  live     TUI and manager end-to-end tests that drive real proxy and rule cores
+  live     TUI and manager end-to-end tests that drive real client and server cores
   client   local client regressions (subscriptions, DNS, groups, routes, Windows)
   server   server core regressions; build first with build.py --role server
-  management  real TLS Controller/Agents/Web; --artifact-dir validates all four packages
+  management  local agent management, IPC lifecycle, and role package validation
   package  boot the archives in dist/; build first with build.py --package
   release  full protocol gate; needs reference servers (install_test_servers.py)
 

@@ -8,7 +8,7 @@ publish = false
 legacy = []
 [dependencies]
 astra-client = { path = "../../crates/astra-client" }
-astra-rule = { path = "../../crates/astra-rule" }
+astra-core = { path = "../../crates/astra-core" }
 astra-dns = { path = "../../crates/astra-dns" }
 astra-model = { path = "../../crates/astra-model" }
 anyhow = "1"
@@ -22,3 +22,8 @@ lto = "fat"
 codegen-units = 1
 debug = false
 panic = "unwind"
+
+[patch.crates-io]
+meow-common = { path = "../../vendor/meow-common" }
+meow-proxy = { path = "../../vendor/meow-proxy" }
+netstack-smoltcp = { path = "../../vendor/netstack-smoltcp" }

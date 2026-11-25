@@ -18,7 +18,7 @@ CASES=['reality','vision','vision-reality','reality-grpc','reality-xhttp',
 def run(case,bins,bad=False,fault=None):
     with tempfile.TemporaryDirectory(prefix='astra-server-extension-') as temp,contextlib.ExitStack() as stack:
         d=pathlib.Path(temp);sd=d/'server';cd=d/'client';sd.mkdir();cd.mkdir()
-        binary=bins/executable('astra-server-core');proxy=bins/executable('astra-proxy')
+        binary=bins/executable('astra-server-core');proxy=bins/executable('astra-core')
         subprocess.run([str(binary),'--generate-cert',str(sd/'tls'),'localhost'],check=True,stdout=subprocess.DEVNULL)
         cert=sd/'tls/cert.pem';key=sd/'tls/key.pem';control=sd/'control.sock'
         tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);tls.load_cert_chain(cert,key)
