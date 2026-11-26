@@ -3,8 +3,8 @@
 当前版本已移除运行期能力扩展矩阵（不再在核心身份后附加 `ASTRA-CAPS\0`，也不再使用旧能力位降级兼容路径）。管理层与核心、管理客户与服务端之间采用**单版本精确协议握手**：
 
 - 本地控制 IPC（`crates/astra-ipc/src/control.rs`）要求 `API_VERSION == 5`。
-- 本地管理 IPC（`crates/astra-ipc/src/management/v2.rs`）要求 `v2::VERSION == 4`，客户端同时校验 `Hello.role == "agent"` 与 `Hello.build_id == CARGO_PKG_VERSION`。
-- 不再支持 `--nettool-stream`、旧版 `Command::NetTool` 降级分支或部分支持的能力掩码；版本不匹配时直接拒绝连接或提示同步升级。
+- 本地管理 IPC（`crates/astra-ipc/src/management/v2.rs`）要求 `v2::VERSION == 5`，客户端同时校验 `Hello.role == "agent"` 与 `Hello.build_id == CARGO_PKG_VERSION`。
+- 不再支持 Gen-1 `--nettool`、`--nettool-stream`、旧版 `Command::NetTool` 降级分支或部分支持的能力掩码；版本不匹配时直接拒绝连接或提示同步升级。
 
 ## 运行核心身份与 Fake-IP 只读查询
 
@@ -22,11 +22,11 @@ cargo test -p astra-dns
 
 ## 诊断子进程入口与环境隔离
 
-后台网络诊断在 `astra-manager` 中通过本地运行状态机驱动实际安装的 `astra-core` 可执行文件执行，不沿用旧版能力探测或文本流降级逻辑：
+后台网络诊断在 `astra-manager` 中通过本地状态机直接驱动同版本的 `astra-manager` 诊断子进程执行，不再经由 `astra-core --nettool`、`--nettool-stream` 或旧版能力探测逻辑：
 
-- 启动探测前，Manager 对**实际将执行的 `astra-core` 二进制**调用 `--program-info`，读取 `ProgramInfo`（包含构建与平台元信息）并校验可执行文件身份与路径，而不假设磁盘上的程序与内存中已在运行的实例一定来自同一构建。
-- 结构化网络诊断统一使用 `astra-core --network-diagnostics-stream`，通过标准输入接收 `astra_model::nettool::DetailedRequest`，不加载完整代理 profile、不启动健康检查/订阅刷新或入站监听。
-- 由 Agent/Manager 启动的诊断子进程将应用状态与真实网络上下文分开：诊断子进程与 `--program-info` 探针默认使用每次私有的 runtime、临时和工作目录，清除继承的 `ASTRA_*` 控制变量并显式设置隔离的 runtime 目录。用户独立运行 `astra-core --nettool` 时则继续继承调用者环境变量，不自动套用 Agent 私有目录启动器（System/Interface 模式仍忽略所给 profile；Outbound 模式仍按配置读取订阅缓存和相对资源）。
+- 探测上下文 `DiagnosticContext.probe_binary` 由 `astra-manager` 记录实际执行的诊断二进制路径及 `astra_platform::build_info!()` 编译元信息（与运行核心之间的身份校验继续通过控制 IPC `Identity` 完成）。
+- 结构化网络诊断统一使用 `astra-manager --network-diagnostics-stream <配置路径>`，通过标准输入接收 `astra_model::nettool::DetailedRequest`，调用 `astra_nettool::run_detailed_context` 执行探测，不加载完整代理 profile、不启动健康检查/订阅刷新或入站监听。
+- 由 `astra-manager` 启动的诊断子进程将应用状态与真实网络上下文分开：默认使用每次私有的 runtime、临时和工作目录，清除继承的 `ASTRA_*` 控制变量并显式设置隔离的 runtime 目录。
 - 诊断保留目标 Agent 的当前账户/权限、网络命名空间、接口、路由、TUN、系统 DNS 和账户可见根证书；这不是完整文件系统访问沙箱。`SSL_CERT_FILE` / `SSL_CERT_DIR` 等实际信任输入不能被清空，相对证书路径、文件型系统 DNS 环境路径和 `PATH` 搜索目录在改工作目录前固定。非空 `LD_*` / `DYLD_*` 保留原 cwd，不重写加载器语法；路径列表无法无损表示时（例如 Unix cwd 含 `:`）整体放弃改写并保留原 cwd 与全部原路径变量，但这两种例外仍会隔离 runtime 与临时目录。逐工具边界见 [网络诊断文档](network-diagnostics.md)。
 
 ## 报告上下文与固定出口约束

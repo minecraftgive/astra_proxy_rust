@@ -455,7 +455,10 @@ fn terminal_script(executable: &Path, args: &[OsString]) -> Result<PathBuf> {
         let candidate = std::env::temp_dir().join(format!(
             "astra-terminal-{}-{}-{}",
             std::process::id(),
-            astra_ipc::progress::now_ms(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {

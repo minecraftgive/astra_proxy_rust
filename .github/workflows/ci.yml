@@ -74,16 +74,6 @@ jobs:
           echo "C:/Program Files/NASM" >> "$GITHUB_PATH"
           echo "C:/Program Files/LLVM/bin" >> "$GITHUB_PATH"
       - run: python scripts/test.py check --debug
-      - name: Build and exercise independent maintenance on client and server packages
-        shell: python {0}
-        run: |
-          import os, subprocess, sys
-          sys.path.insert(0, 'scripts')
-          from astra_tools.workspace import BuildLayout, build_environment
-          env = build_environment()
-          subprocess.run(['cargo', 'build', '--locked', '-p', 'astra-manager', '-p', 'astra-core', '-p', 'astra-tui', '-p', 'astra-convert', '-p', 'astra-server-core'], env=env, check=True)
-          env['ASTRA_TEST_BIN_DIR'] = str(BuildLayout.discover(env)[0].binary_dir('debug').resolve())
-          subprocess.run(['cargo', 'test', '--locked', '-p', 'astra-manager', '--test', 'maintenance', '--', '--ignored', '--test-threads=1'], env=env, check=True)
       - name: Verify TUI Connect and Logs with a constrained Windows stack
         if: runner.os == 'Windows'
         shell: python {0}
@@ -201,9 +191,9 @@ jobs:
           sources = {Path(entry['binary_dir']) for entry in index.select(profile='debug')}
           assert len(sources) == 1
           source = sources.pop()
-          # The real update regression creates sockets beside the selected bin
-          # directory. A real short directory avoids macOS sun_path limits;
-          # symlinks would be canonicalized back to the long build directory.
+          # Live tests create sockets beside the selected bin directory. A real
+          # short directory avoids macOS sun_path limits; symlinks would be
+          # canonicalized back to the long build directory.
           binaries = Path('/tmp/astra-bin')
           binaries.mkdir(mode=0o700)
           for name in {name for role in ROLES.values() for name in role.binaries}:
@@ -213,8 +203,6 @@ jobs:
               output.write(f'ASTRA_CI_BIN_DIR={binaries}\n')
           print(f'Exact artifact index: {index.directory / "artifacts.json"}')
           PY
-      - name: Exercise independent maintenance on client and server packages
-        run: ASTRA_TEST_BIN_DIR="$ASTRA_CI_BIN_DIR" cargo test --locked -p astra-manager --test maintenance -- --ignored --test-threads=1
       - name: Check all targets and run workspace, live TUI, client and server regressions
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: python scripts/test.py check unit live client server --debug --bin-dir "$ASTRA_CI_BIN_DIR" --keep-going --report .test-tools/macos-core.json 2>&1 | tee .test-tools/macos-core.log

@@ -74,4 +74,3 @@ jobs:
           path: |
             ${{ env.RUN_DIR }}/artifacts.json
             ${{ env.RUN_DIR }}/release/*.tar.gz
-            ${{ env.RUN_DIR }}/release/symbols/*.tar.gz

@@ -155,7 +155,7 @@ def main():
     parser.add_argument('--concurrency', nargs='+', type=int, default=[1, 32])
     parser.add_argument('--connections', type=int, default=300)
     parser.add_argument('--rounds', type=int, default=3)
-    parser.add_argument('--output', type=pathlib.Path, default=ROOT / 'docs/history/performance-baseline.json')
+    parser.add_argument('--output', type=pathlib.Path, default=ROOT / '.test-tools/performance-baseline.json')
     args = parser.parse_args()
     args.bin_dir = resolve_binary_dir(args.bin_dir, profile='release')
     if min(args.rules + args.concurrency + [args.connections, args.rounds]) <= 0:

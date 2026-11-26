@@ -13,7 +13,7 @@ configuration is independent of the row being browsed in Profiles.
 | Ctrl-F, F3 / Shift-F3 | Search, next / previous match |
 | Ctrl-S, Ctrl-Z / Ctrl-Y | Save and apply, undo / redo |
 | Space | Pause the connection/log display, or toggle a focused control |
-| F6, F7, F8 | Tasks and update status, TUI log, new window |
+| F6, F7 | Tasks status, TUI log |
 | Esc | Leave one layer, retaining configuration drafts |
 | Ctrl-C, q in browse mode | Save the session and close this interface |
 
@@ -25,8 +25,9 @@ in either palette moves by the visible result count.
 Restart, stop all, external editing, import/export, and explicit draft discard are
 named commands. Destructive confirmations start on Cancel. Legacy `Q`, `R` and
 `0` no longer execute destructive actions. A migrated session retains its draft
-and shows a dismissible keyboard notice. Source files still use optimistic
-concurrency checks: an external edit is never silently overwritten.
+and shows a dismissible keyboard notice. Source files use optimistic concurrency
+checks via single-RPC `SaveConfig` (and `SaveRouting` for companion `.routing.toml`
+files): an external edit is never silently overwritten.
 
 In the **7 Profiles** (`core.toml`) node editor, `v` selects the current node and `V` selects all or clears
 the selection. `Ctrl-E` exports selected nodes as TOML; `Ctrl-Shift-E` exports
@@ -51,28 +52,23 @@ retains its safety checks. Force start never kills a PID from an unverified
 record, and an active or inaccessible OS endpoint may still prevent replacement.
 
 Pause freezes a view, not the collectors. Logs continue to receive and apply
-rotation; runtime health and update outcomes continue to arrive. Resume shows the
+rotation; runtime health outcomes continue to arrive. Resume shows the
 latest state without replaying intermediate frames. A missing connection remains
 an unavailable selection instead of selecting its neighbor. The bounded runtime
 list is a sample, not a complete list of active connections.
 
-## Updates and data freshness
+## Runtime freshness and version matching
 
-Package staging validates a local release archive before installation or
-maintenance restart; see [SEAMLESS_UPDATES.md](SEAMLESS_UPDATES.md). F6 shows
-active tasks, staged update details, and maintenance restart progress (bounded by
-a 30-second helper deadline; applying an update restarts `astra-manager` and
-managed cores and does not guarantee FakeIP mapping persistence).
-
-Each update request has a durable operation ID. Repeating that ID observes the
-same operation. After an unknown or partial result, refresh status and recover
-the recorded maintenance steps cleanly instead of starting a duplicate update.
-Status streaming is read-only and remains available while the mutation actor
-works.
+F6 shows active and recent bounded background task records in the current
+`astra-manager` session. Each mutating request has an operation ID; repeating
+that ID observes the same bounded in-memory outcome instead of starting a
+duplicate execution. After an unknown or partial result, refresh status before
+retrying. Status streaming is read-only and remains available while mutations
+proceed.
 
 Runtime data carries the core's boot identity, sample sequence, and source time.
 Repeated cached samples do not add zero-speed points. Partial or stale samples
-are explicitly marked; management connections require matching `v2::VERSION == 4`
+are explicitly marked; management connections require matching `v2::VERSION == 5`
 and `build_id`.
 
 ## Settings information

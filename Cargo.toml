@@ -56,3 +56,4 @@ lto = "fat"
 codegen-units = 1
 incremental = false
 panic = "unwind"
+strip = "symbols"

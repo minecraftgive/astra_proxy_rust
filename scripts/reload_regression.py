@@ -78,7 +78,7 @@ tag="b"
 server="127.0.0.1:{meters[1].server_address[1]}"
 ''', encoding='utf-8')
             target.with_name(f'{target.stem}.routing.toml').write_text(
-                f'default_action="proxy:{selected}"\n',
+                f'direct_local=false\ndefault_action="proxy:{selected}"\n',
                 encoding='utf-8',
             )
 

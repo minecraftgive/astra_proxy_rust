@@ -1,6 +1,6 @@
 # 系统级进程出口的原生验证
 
-`astra_platform::process_routing`（位于 `crates/astra-platform/src/process_routing/`）提供目标主机上的进程枚举、连接归属查询和平台接管原语。管理协议 v2（`v2::VERSION == 4`）支持 `Query::RunningProcesses` 查询，可执行路径和 PID 来自收到查询的 Agent。搜索先过滤再截取最多 128 项，响应的 `truncated` 表示还有匹配项。
+`astra_platform::process_routing`（位于 `crates/astra-platform/src/process_routing/`）提供目标主机上的进程枚举、连接归属查询和平台接管原语。管理协议 v2（`v2::VERSION == 5`）支持 `Query::RunningProcesses` 查询，可执行路径和 PID 来自收到查询的 Agent。搜索先过滤再截取最多 128 项，响应的 `truncated` 表示还有匹配项。
 
 现有 `process_path`、`process_name` 继续用于已经进入核心的连接。系统接管需要显式安装接管策略。由系统 DNS 服务代发的请求归属于该服务。Windows 的绑定保存在各代理实例的配置中，Agent 提供远端进程列表和配置编辑，TUI 可选择或编辑进程路径。实例启动时安装该实例的系统策略。
 

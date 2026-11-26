@@ -119,7 +119,7 @@ pub fn unix_ids() -> (u32, u32) {
 }
 
 #[cfg(unix)]
-pub fn unix_metadata(meta: &Metadata) -> (u32, u32, u64, u32) {
+pub fn unix_metadata(meta: &std::fs::Metadata) -> (u32, u32, u64, u32) {
     use std::os::unix::fs::MetadataExt;
     (meta.uid(), meta.gid(), meta.nlink(), meta.mode())
 }

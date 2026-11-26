@@ -96,7 +96,7 @@ astra-convert mihomo.yaml --include-config -o converted --geoip-db /path/to/Coun
 
 `GEOIP` 支持 MMDB 和标准 V2Ray `geoip.dat`，按文件内容识别格式。MMDB 支持 GeoIP2/GeoLite2 国家记录、分类字符串和分类列表；`geoip.dat` 支持 CN、telegram 等命名分类、IPv4/IPv6 CIDR 和数据库的 inverse_match。分类不区分大小写，必须存在于所用数据库；DAT 缺少引用分类会拒绝加载，并在更新时保留有效缓存和当前规则。
 
-`--geoip-db` 指定本地数据库并禁用源配置的 GeoIP 下载地址。未指定时，`geodata-mode: true` 使用 `geox-url.geoip`（DAT），否则使用 `geox-url.mmdb`；缓存放在输出目录中的 `geoip/`。没有提供下载地址的自定义分类规则会优先读取源 YAML 旁的 `geoip.dat`，缺少文件时使用 MetaCubeX 默认 DAT 下载源；普通国家规则继续使用源 YAML 旁的 `Country.mmdb`。转换离线进行，数据库在规则核心校验或启动时加载。MRS 规则集暂不支持。
+`--geoip-db` 指定本地数据库并禁用源配置的 GeoIP 下载地址。未指定时，`geodata-mode: true` 使用 `geox-url.geoip`（DAT），否则使用 `geox-url.mmdb`；缓存放在输出目录中的 `geoip/`。没有提供下载地址的自定义分类规则会优先读取源 YAML 旁的 `geoip.dat`，缺少文件时使用 MetaCubeX 默认 DAT 下载源；普通国家规则继续使用源 YAML 旁的 `Country.mmdb`。转换离线进行，数据库在核心校验或启动时加载。MRS 规则集暂不支持。
 
 支持 `rule-providers` 的 `inline`、`file`、`http`；`behavior` 为 `classical`、`domain`、`ipcidr`，`format` 为 `yaml`、`text`。本地文件路径按输入 YAML 的目录解析并输出绝对路径；HTTP 缓存放在输出规则文件旁的 `rule-cache/`，保留 URL 和更新间隔。stdin 可用 `--base-dir DIR` 指定本地资源目录。规则集文件不会在转换时下载或复制；迁移设备时需同时迁移本地文件和数据库并调整路径。
 
@@ -139,7 +139,7 @@ converter 也能生成包含订阅链接的代理配置：
 astra-convert "https://example.com/clash?token=YOUR_TOKEN" -o configs/subscribed --interval 3600
 ```
 
-订阅默认只生成 `core.toml`（`standalone = true` 或仅含节点与订阅信息），不采用订阅的组、规则、DNS/Fake IP、代理监听或 TUN 设置。默认 `PROXY` 仍是本地动态节点组。普通本地 YAML、stdin 和使用 `--subscribe URL` 绑定订阅的转换也默认仅节点；所有输入都需要显式 `--include-config` 才采用来源的其他配置。
+订阅默认只生成 `core.toml`（仅含节点与订阅信息），不采用订阅的组、规则、DNS/Fake IP、代理监听或 TUN 设置。默认 `PROXY` 仍是本地动态节点组。普通本地 YAML、stdin 和使用 `--subscribe URL` 绑定订阅的转换也默认仅节点；所有输入都需要显式 `--include-config` 才采用来源的其他配置。
 
 需要首次转换时额外采用源配置的组、规则、DNS 和监听配置，可显式使用 `--include-config`；绑定订阅时还会设置 `import_groups = true`，后续核心更新节点及订阅管理的组。定时更新始终不会覆盖本地已有 `.routing.toml` 规则、本地 DNS 和入站设置。只有设置 `import_groups = true` 时，订阅里的组定义才参与周期转换与校验；默认节点模式会忽略无效或不支持的远程规则、组、DNS 和监听设置。
 

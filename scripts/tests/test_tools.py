@@ -246,6 +246,10 @@ class ArtifactTests(unittest.TestCase):
             index.save()
             with self.assertRaisesRegex(ValueError, 'escapes'):
                 ArtifactIndex.load(root)
+            index.entries = [{'role':'server','profile':'release','staged':'server','archive':'../outside.tar.gz'}]
+            index.save()
+            with self.assertRaisesRegex(ValueError, 'escapes'):
+                ArtifactIndex.load(root)
             index.entries = [{'role':'server','profile':'release','staged':'server','archive':None}] * 2
             index.save()
             with self.assertRaisesRegex(ValueError, 'duplicate'):

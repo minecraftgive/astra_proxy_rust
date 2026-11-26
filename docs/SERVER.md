@@ -12,7 +12,7 @@ python scripts/build.py --role server
 
 产物位于 `target/<本机 Rust target>/release/`，调试构建使用 `python scripts/build.py --role server --debug`。Windows 原生编译所需工具与客户端相同，见 INSTALL.md；服务端运行不需要 Wintun 或管理员权限。Linux/macOS 使用相同 Python 构建入口，二进制没有 `.exe` 后缀。首次生成的配置只监听回环地址，包含随机 UUID。公网部署请先配置域名、TLS 证书及实际监听地址。完整字段示例见仓库 `configs/server.example.toml`。
 
-统一 TUI 的配置档类型包含 Proxy、Rule、Server；在 Server 配置档创建实例或绑定已有 server.toml，然后使用启动、停止、重启、校验与编辑命令。客户端和服务端共用终端输入、表单与布局，不再使用旧专用服务器 TUI 的快捷键或 `--config` 参数。多主机管理、权限与部署配置见 [MANAGEMENT.md](MANAGEMENT.md)，通用操作见 [TUI.md](TUI.md)。
+统一 TUI 的配置档类型包含 Core 与 Server；在 Server 配置档创建实例或绑定已有 server.toml，然后使用启动、停止、重启、校验与编辑命令。客户端和服务端共用终端输入、表单与布局，不再使用旧专用服务器 TUI 的快捷键或 `--config` 参数。本地管理、权限与部署配置见 [MANAGEMENT.md](MANAGEMENT.md)，通用操作见 [TUI.md](TUI.md)。
 
 需要在打开主 TUI 或静默启动时自动启动某个已注册服务端实例，可在该实例的 TOML 顶层设置 `auto_start = true`（缺省 `false`），也可在实例配置编辑器修改并按 Ctrl-S 保存。此项只选择尚未运行的实例，不会重启已有进程；附加窗口不触发自动启动。Windows、macOS、Linux 均可直接运行 `astra-server-tui --silent`（Windows 加 `.exe`）；普通 Windows TUI 在独立终端窗口运行。Windows / macOS 登录启动和 Linux 用户服务文件仍在 TUI 设置页配置，旧版 Windows 静默快捷方式需重新生成，详见 [TUI 启动设置](TUI.md)。
 

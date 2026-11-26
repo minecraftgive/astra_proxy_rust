@@ -112,13 +112,13 @@ def verify_manager_lifecycle(manager, directory, bin_dir, agent_id, passed):
         assert child.wait(timeout=15) == 0, log.read_text(encoding='utf-8')
     assert not endpoint.exists(), 'manager left stale management endpoint'
     instances_path = directory / 'state/instances.toml'
-    assert instances_path.is_file(), 'manager did not persist state/instances.toml'
-    persisted = tomllib.loads(instances_path.read_text(encoding='utf-8'))
-    assert isinstance(persisted, dict), persisted
-    persisted_instances = persisted.get('instances', [])
-    assert isinstance(persisted_instances, list) and persisted_instances == [], persisted
+    assert not (directory / 'state/management.sqlite').exists(), 'manager created legacy management.sqlite'
+    assert not instances_path.exists(), 'clean state dir unexpectedly created state/instances.toml'
 
-    # Restart against the persisted state/instances.toml registry and verify a fresh boot_id.
+    # Seed state/instances.toml and restart against it to verify a fresh boot_id and preserved registry.
+    instances_path.write_text('instances = []\n', encoding='utf-8')
+    persisted_instances = []
+
     with process([str(manager), '--config', str(config)], directory, f'manager-{agent_id}-restart', stop=stop) as (child, log):
         wait_socket(endpoint, child, log, timeout=20)
         second = query_status()

@@ -159,15 +159,10 @@ def main():
                 if (wintun / name).is_file():
                     shutil.copy2(wintun / name, bin_dir / name)
         for role in roles:
-            symbols_archive = (run_dir / profile / 'symbols' / f'astra-{role}-{label}-{layout.target}-symbols.tar.gz'
-                               if profile == 'release' else None)
             staged = stage(role, bin_dir, run_dir / profile / role, target=layout.target, versions=versions,
-                           label=label, profile=profile, symbols_archive=symbols_archive,
-                           build_identity={'revision': index.source_revision, 'role': role,
-                                           'label': label, 'versions': versions})
+                           label=label, profile=profile)
             archive = package(role, staged, run_dir / profile, label, target=layout.target) if args.package else None
-            index.add(role=role, profile=profile, binary_dir=bin_dir, staged=staged, archive=archive,
-                      symbols_archive=symbols_archive)
+            index.add(role=role, profile=profile, binary_dir=bin_dir, staged=staged, archive=archive)
             index.save()
         print(f'Built {", ".join(roles)} in {elapsed:.2f}s: {bin_dir}')
     print(f'Distribution: {run_dir}\nArtifact index: {run_dir / "artifacts.json"}')

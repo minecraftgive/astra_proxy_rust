@@ -1,6 +1,6 @@
 # 系统接管模式与配置热重载
 
-运行本次构建的 `target/<本机 Rust target>/release/astra-core` 和 `astra-tui`。管理协议 v2 版本为 3（需匹配的 `build_id`），控制 IPC 版本为 5，旧程序与新程序不能混用。后台 TUI 管理服务也需在更新后重新启动；停止已有实例会断开其连接，请在合适的时间操作。
+运行本次构建的 `target/<本机 Rust target>/release/astra-core` 和 `astra-tui`。管理协议 v2 版本为 5（需匹配的 `build_id`），控制 IPC 版本为 5，旧程序与新程序不能混用。后台 TUI 管理服务也需在更新后重新启动；停止已有实例会断开其连接，请在合适的时间操作。
 
 ## 选择接管方式
 
@@ -12,7 +12,7 @@
 | `[tproxy]` | Linux | 策略路由与 TPROXY 送入的 TCP/UDP | CAP_NET_ADMIN 或 CAP_NET_RAW、内核 TPROXY、nftables/iptables |
 | `[redirect]` | Linux | NAT REDIRECT 送入的 TCP | 外部 NAT 规则；UDP 使用 TPROXY |
 
-这些模式可并用。系统代理和 TUN 的启停已移出配置，保存在独立运行目录 `overrides/`；首次启动默认关闭，通过 TUI 的 S/T 或 `--runtime SOCKET system-proxy on|off`、`--runtime SOCKET tun on|off` 切换。对应配置表只定义固定网络参数，缺失时使用运行时默认参数；重置会关闭两种模式。TPROXY/REDIRECT 的监听定义仍属于固定入站配置。TPROXY/REDIRECT 在 macOS/Windows 的配置检查阶段就会被拒绝。普通监听、原生出站和 standalone 保持原有语义。Windows TUN、系统代理与普通 HTTP 转发已通过本机集成检查，范围及复现见 [Windows 模式验证](history/WINDOWS_MODES_VERIFICATION.md)。
+这些模式可并用。系统代理和 TUN 的启停已移出配置，保存在独立运行目录 `overrides/`；首次启动默认关闭，通过 TUI 的 S/T 或 `--runtime SOCKET system-proxy on|off`、`--runtime SOCKET tun on|off` 切换。对应配置表只定义固定网络参数，缺失时使用运行时默认参数；重置会关闭两种模式。TPROXY/REDIRECT 的监听定义仍属于固定入站配置。TPROXY/REDIRECT 在 macOS/Windows 的配置检查阶段就会被拒绝。普通监听与原生出站保持原有语义。Windows TUN、系统代理与普通 HTTP 转发已通过本机集成检查，范围及历史记录见 [Windows 模式验证](history/WINDOWS_MODES_VERIFICATION.md)（现统一通过 `scripts/windows_regression.py --modes` / `--global-tun` / `--tun-reuse` 复现）。
 
 完整字段见 `example_core.toml`，精简模板见 `configs/modes.toml`。
 
@@ -88,9 +88,9 @@ Linux/macOS 的进程需以具备建卡/改路由权限的身份运行。Windows
 
 TUI manager 持有系统返回的进程句柄，继续校验核心 PID、读取原实例日志、通过 IPC 热重载和优雅停止；IPC 失败或停止超时才通过持有的句柄强制终止。默认每次重启均重新判断权限。在 TUI 中为运行中的普通权限核心开启 TUN 时，原核心在等待授权期间继续服务；取消或授权失败时原核心与运行开关均保持不变。批准后原核心才排空退出，新的管理员核心等它退出（最多 60 秒）后再加载配置并接管端点，切换窗口只包含排空时间。UAC 必须使用原 Windows 账户，避免切换账户后操作错误的用户代理设置或失去私有 IPC 访问权限。
 
-可在本地 TUI **8 设置 → 启动 → Windows 权限服务** 通过一次 UAC 注册固定核心的权限服务，供该账户之后的 TUN 启动、重启和静默自启动使用。服务不会将整个管理器提升为 LocalSystem，使用受保护的核心及 Wintun 副本，并让网络工作进程降至普通权限。服务返回的核心句柄仅用于查询、等待和终止，不能写入进程内存或复制令牌。安装账户需为具有关联 UAC 令牌的管理员；升级受保护副本或卸载需要再次授权，见 [安装说明](INSTALL.md)。未注册服务时保留原来的逐次 UAC 流程，已注册但失败时不会擅自退回弹窗。
+可在本地 TUI **8 设置 → 启动 → Windows 权限服务** 通过一次 UAC 注册固定核心的权限服务，供该账户之后的 TUN 启动、重启和静默自启动使用。服务不会将整个管理器提升为 LocalSystem，使用受保护的核心及 Wintun 副本，并让网络工作进程降至普通权限。服务返回的核心句柄仅用于查询、等待和终止，不能写入进程内存或复制令牌。安装账户需为具有关联 UAC 令牌的管理员；替换受保护副本或卸载需要再次授权，见 [安装说明](INSTALL.md)。未注册服务时保留原来的逐次 UAC 流程，已注册但失败时不会擅自退回弹窗。
 
-直接运行 `astra-core.exe 配置文件` 也支持按需提权，原进程等待管理员核心退出，日志写入独立运行目录的 `elevated-logs/<源路径摘要>.cache`；Ctrl+C 会通过管理端点请求停止。没有指定 `ASTRA_CONTROL_SOCKET` 时使用独立运行目录的 `elevated-control/<源路径摘要>.cache` 作为 Windows 命名管道标识。普通权限实例通过热重载首次开启 TUN 时会拒绝候选配置并保留当前运行状态，需要重启该实例以请求 UAC。关闭 TUN 会清理设备和路由；该核心的管理员令牌持续到进程退出，若要恢复普通权限，应关闭 TUN 后重启实例。
+直接运行 `astra-core.exe 配置文件` 也支持按需提权，原进程等待管理员核心退出，日志写入独立运行目录的 `elevated-logs/<源路径摘要>.cache`；Ctrl-C 会通过管理端点请求停止。没有指定 `ASTRA_CONTROL_SOCKET` 时使用独立运行目录的 `elevated-control/<源路径摘要>.cache` 作为 Windows 命名管道标识。普通权限实例通过热重载首次开启 TUN 时会拒绝候选配置并保留当前运行状态，需要重启该实例以请求 UAC。关闭 TUN 会清理设备和路由；该核心的管理员令牌持续到进程退出，若要恢复普通权限，应关闭 TUN 后重启实例。
 
 Windows 使用 [Wintun 官方签名 DLL](https://www.wintun.net/)。运行前按 [安装说明](INSTALL.md) 准备匹配架构的 DLL 和许可文件；准备脚本只下载和复制文件，不加载驱动。DLL 默认从可执行文件目录按完整路径加载，也可由 `ASTRA_WINTUN_DLL` 指定可信路径。同名设备存在时尝试打开已有 Wintun 并建立会话，成功后按配置设置地址、MTU 和 metric；设备被占用、不是 Wintun 或无法访问时返回底层错误。退出时关闭本次会话和句柄，不卸载共享驱动；打开外部创建的设备不会取得其删除所有权。
 
@@ -163,13 +163,13 @@ ASTRA_CONTROL_SOCKET=/tmp/astra-core-control.sock ./target/<本机 Rust target>/
 
 先解析、校验并编译候选，再准备新增监听/设备/路由；成功后一次切换后续会话使用的配置。返回失败时保留运行中的配置；端口占用、无权限、协议参数错误不会通过先停止旧 core 来处理。`--switch` 成功后会记住新路径，后续 SIGHUP/监测针对新文件。管理状态会报告实际加载的配置路径和内容摘要，自动重载后 TUI 的 pending 状态也会更新。
 
-已经接收的 TCP 会话和 SOCKS5 UDP association 保留其配置；后续新连接/新关联使用新配置。TUN/TPROXY 已有 UDP flow 保留原出口，新 flow 使用新配置。规则核心在每个新路由请求时读取当前规则；持久 IPC 连接无需重连。规则更改通过独立订阅通道推送版本，代理缓存按版本隔离；规则服务断连时停止使用旧版本缓存，已有数据连接继续。推送传播有短暂异步延迟，不是跨进程的同步事务。
+已经接收的 TCP 会话和 SOCKS5 UDP association 保留其配置；后续新连接/新关联使用新配置。TUN/TPROXY 已有 UDP flow 保留原出口，新 flow 使用新配置。规则由 `astra-core` 在同进程内读取伴随 `<stem>.routing.toml` 并编译，决策缓存按规则版本隔离；候选配置校验与资源准备全部成功后原子切换，既有连接保留原路由，新连接立即应用新规则。
 
 TCP/UDP 限额跨配置版本共享；降低额度不切断已有会话，降到新额度以下才接受新会话。关闭某种接管模式或重建 TUN 设备可能结束该模式关联的流；系统代理只影响之后应用新建的连接。多个实例共用配置时，只有显式重载或启用文件监测的实例才会同步应用。
 
 ## 验证与边界
 
-2026-10-19 已完成 Windows 实际设备与 WinINet 集成检查：系统 HTTP/HTTPS、独占接管、热开关、正常/崩溃恢复；Wintun 双栈 TCP 1..1MiB、UDP 0..1200 字节、重载及设备/测试路由清理。首轮发现并修复 TUN UDP 回包方向错误。仅使用专用测试地址路由，未验证全局路由接管或公网部署，历史记录归档在 [Windows 模式验证](history/WINDOWS_MODES_VERIFICATION.md)。
+2026-10-19 已完成 Windows 实际设备与 WinINet 集成检查：系统 HTTP/HTTPS、独占接管、热开关、正常/崩溃恢复；Wintun 双栈 TCP 1..1MiB、UDP 0..1200 字节、重载及设备/测试路由清理。首轮发现并修复 TUN UDP 回包方向错误。仅使用专用测试地址路由，历史记录归档在 [Windows 模式验证](history/WINDOWS_MODES_VERIFICATION.md)。
 
 此后在 macOS 验证了配置切换、SIGHUP、文件监测、监听端口更新、解析/绑定失败回滚、旧 TCP 保留、规则更新和缓存状态通知。用户态 TUN 测试注入原始 TCP/UDP 包并通过选定 SOCKS5 出站回显，覆盖 TCP 握手以及 UDP 空包、普通包、1200 字节包；IPv4/IPv6 UDP 包编码均有检查。系统代理的设置计划与恢复顺序有隔离测试。
 

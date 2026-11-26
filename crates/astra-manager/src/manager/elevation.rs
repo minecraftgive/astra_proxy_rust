@@ -43,6 +43,7 @@ pub(super) struct Pending {
     ticket: String,
     digest: u64,
     config_text: String,
+    routing_config: Option<String>,
     previous_pid: Option<u32>,
     /// Dropping the sender aborts a hand-off that is still waiting for sudo.
     _cancel: Option<oneshot::Sender<()>>,
@@ -189,12 +190,16 @@ pub(super) async fn prepare(
     }
     let (cancel, cancelled) = oneshot::channel();
     let digest = control::config_digest(&active.text);
+    let routing_config = read_routing_text_if_needed(&instance.config, &active.text)
+        .ok()
+        .flatten();
     manager.elevations.insert(
         name.clone(),
         Pending {
             ticket: ticket.clone(),
             digest,
             config_text: active.text,
+            routing_config,
             previous_pid: pid,
             _cancel: Some(cancel),
         },
@@ -497,6 +502,7 @@ async fn commit(
                                     lifeline,
                                 )),
                                 config: pending.config_text,
+                                routing_config: pending.routing_config,
                                 config_path: instance.config,
                             },
                         );
