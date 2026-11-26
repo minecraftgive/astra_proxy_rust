@@ -37,7 +37,7 @@ fn shortcuts_open_pages_and_selected_logs_without_editing_or_navigation() {
     };
     assert_eq!(launch.view, Some(View::Connections));
     assert_eq!(launch.instance.as_deref(), Some("edge"));
-    ui.editor = Some(Editor::new("edge".into(), "standalone=true\n".into()).with_kind(Kind::Core));
+    ui.editor = Some(Editor::new("edge".into(), "auto_start=true\n".into()).with_kind(Kind::Core));
     let draft = ui.editor.as_ref().unwrap().text();
     assert!(matches!(
         ui.key(event::KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)),

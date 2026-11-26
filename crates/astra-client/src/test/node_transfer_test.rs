@@ -7,8 +7,10 @@ use crate::{
 const NODES: &str = "[[outbounds]]\ntag='first'\nkind='socks5'\nserver='127.0.0.1:1080'\n[[outbounds]]\ntag='second'\nkind='socks5'\nserver='127.0.0.1:1081'\n";
 fn client() -> Client {
     let mut client = Client::new(Kind::Core);
-    client.editor =
-        Some(Editor::new("proxy".into(), "standalone=true\n".into()).with_kind(Kind::Core));
+    client.editor = Some(
+        Editor::new("proxy".into(), "socks5_listen='127.0.0.1:1080'\n".into())
+            .with_kind(Kind::Core),
+    );
     client
 }
 #[test]

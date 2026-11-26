@@ -31,7 +31,7 @@ async fn detailed_diagnostics_entrypoint_ignores_unrelated_broken_profiles() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_astra-core"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_astra-manager"));
     command
         .env("ASTRA_RUNTIME_DIR", &runtime)
         .arg("--network-diagnostics-stream")

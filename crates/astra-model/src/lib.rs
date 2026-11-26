@@ -4,7 +4,6 @@ pub mod chain;
 pub mod config;
 pub mod groups;
 pub mod network_analysis;
-pub mod network_nat;
 pub mod network_path;
 pub mod network_state;
 pub mod network_tls;

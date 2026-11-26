@@ -107,7 +107,7 @@ fn extra_modifiers_do_not_trigger_global_shortcuts() {
 fn global_overlay_keys_replace_visible_layers_and_preserve_underlying_input() {
     crate::i18n::with_language(crate::i18n::Language::English, || {
         let mut ui = Ui::new(Session::default());
-        ui.editor = Some(Editor::new("draft".into(), "standalone=true\n".into()));
+        ui.editor = Some(Editor::new("draft".into(), "auto_start=true\n".into()));
         ui.prompt(Prompt::AddName);
         ui.paste_prompt("pending name");
         let editor = serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap();
@@ -188,12 +188,12 @@ fn ordinary_text_edits_at_unicode_cursor_and_palette_paste_stays_local() {
     press(&mut ui, KeyCode::Delete);
     assert_eq!(ui.input, "bc");
     press(&mut ui, KeyCode::Esc);
-    ui.editor = Some(Editor::new("a".into(), "standalone=true\n".into()));
+    ui.editor = Some(Editor::new("a".into(), "auto_start=true\n".into()));
     press(&mut ui, KeyCode::F(2));
     ui.paste("Motion");
     assert_eq!(ui.palette.as_ref().unwrap().query, "Motion");
     assert!(ui.prompt.is_none());
-    assert_eq!(ui.editor.as_ref().unwrap().text(), "standalone=true\n");
+    assert_eq!(ui.editor.as_ref().unwrap().text(), "auto_start=true\n");
     press(&mut ui, KeyCode::Home);
     press(&mut ui, KeyCode::Delete);
     assert_eq!(ui.palette.as_ref().unwrap().query, "otion");
@@ -201,11 +201,11 @@ fn ordinary_text_edits_at_unicode_cursor_and_palette_paste_stays_local() {
 #[test]
 fn focus_navigation_and_quit_do_not_apply_or_lose_a_draft() {
     let mut ui = Ui::new(Session::default());
-    ui.editor = Some(Editor::new("a".into(), "standalone=true\n".into()));
+    ui.editor = Some(Editor::new("a".into(), "auto_start=true\n".into()));
     ui.editor
         .as_mut()
         .unwrap()
-        .import("standalone=false\n".into())
+        .import("auto_start=false\n".into())
         .unwrap();
     press(&mut ui, KeyCode::Tab);
     assert_eq!(ui.focus.region, focus::Region::Controls);
@@ -213,7 +213,7 @@ fn focus_navigation_and_quit_do_not_apply_or_lose_a_draft() {
     assert!(matches!(press(&mut ui, KeyCode::Char('q')), Input::Quit));
     assert_eq!(
         ui.drafts.values().next().unwrap().editor.text(),
-        "standalone=false\n"
+        "auto_start=false\n"
     );
     let before = ui.editor.as_ref().unwrap().text();
     let mut key = event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
@@ -278,7 +278,7 @@ fn connection_search_cycles_filtered_results_by_identity_and_wraps() {
 fn repeat_space_does_not_toggle_member_picker_but_repeated_text_inserts() {
     let mut ui = Ui::new(Session::default());
     let mut value =
-        serde_json::to_value(Editor::new("draft".into(), "standalone=true\n".into())).unwrap();
+        serde_json::to_value(Editor::new("draft".into(), "auto_start=true\n".into())).unwrap();
     value["form"]["mode"] =
         serde_json::json!({"Members":{"options":["DIRECT"],"chosen":[],"cursor":0,"find":null}});
     ui.editor = Some(serde_json::from_value(value).unwrap());
@@ -317,7 +317,7 @@ fn f2_inside_editor_field_toggles_secret_reveal_instead_of_opening_palette() {
     let mut ui = Ui::new(Session::default());
     let mut editor = Editor::new(
         "draft".into(),
-        "standalone=true\n[[outbounds]]\ntag='n1'\nkind='vless'\nserver='1.1.1.1:443'\nuuid='secret'\n".into(),
+        "[[outbounds]]\ntag='n1'\nkind='vless'\nserver='1.1.1.1:443'\nuuid='secret'\n".into(),
     );
     editor.form.path = vec![
         astra_model::document::PathPart::Key("outbounds".into()),

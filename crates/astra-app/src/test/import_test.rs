@@ -24,8 +24,8 @@ impl Drop for Fixture {
 }
 #[test]
 fn selected_nodes_keep_source_order_nested_tables_and_only_selected_conflicts() {
-    let current = "# keep draft\nstandalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\ntag='old'\nkind='direct'\n";
-    let source = "standalone=false\nsocks5_listen='0.0.0.0:9999'\n[[outbounds]]\ntag='old'\nkind='direct'\n[[outbounds]]\ntag='first'\nkind='native'\n[outbounds.config]\nprotocol='vless'\nserver='first.example'\n[outbounds.config.tls]\nserver_name='first.example'\n[[outbounds]]\ntag='second'\nkind='native'\n[outbounds.config]\nprotocol='trojan'\nserver='second.example'\n[outbounds.config.transport]\nkind='ws'\npath='/second'\n[subscriptions.remote]\nurl='https://example.test/sub'\n";
+    let current = "# keep draft\nauto_start=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\ntag='old'\nkind='direct'\n";
+    let source = "auto_start=false\nsocks5_listen='0.0.0.0:9999'\n[[outbounds]]\ntag='old'\nkind='direct'\n[[outbounds]]\ntag='first'\nkind='native'\n[outbounds.config]\nprotocol='vless'\nserver='first.example'\n[outbounds.config.tls]\nserver_name='first.example'\n[[outbounds]]\ntag='second'\nkind='native'\n[outbounds.config]\nprotocol='trojan'\nserver='second.example'\n[outbounds.config.transport]\nkind='ws'\npath='/second'\n[subscriptions.remote]\nurl='https://example.test/sub'\n";
     let candidates = node_candidates_at(source, Path::new(".")).unwrap();
     assert_eq!(candidates.tags, ["old", "first", "second"]);
     let preview: toml::Table = toml::from_str(&candidates.text).unwrap();
@@ -33,7 +33,7 @@ fn selected_nodes_keep_source_order_nested_tables_and_only_selected_conflicts() 
     let merged = merge_selected_nodes(current, &candidates, &[2, 1], MergeMode::Append).unwrap();
     assert!(merged.text.contains("# keep draft"));
     let value: toml::Value = toml::from_str(&merged.text).unwrap();
-    assert_eq!(value["standalone"].as_bool(), Some(true));
+    assert_eq!(value["auto_start"].as_bool(), Some(true));
     assert_eq!(value["socks5_listen"].as_str(), Some("127.0.0.1:1080"));
     assert!(value.get("subscriptions").is_none());
     let nodes = value["outbounds"].as_array().unwrap();
@@ -61,7 +61,7 @@ fn selected_nodes_validate_indices_duplicate_tags_and_merge_modes() {
     let source =
         "outbounds=[{tag='edge',kind='socks5',server='new:1080'}, {tag='other',kind='direct'}]";
     let mut candidates = node_candidates_at(source, Path::new(".")).unwrap();
-    let current = "standalone=true\noutbounds=[{tag='edge',kind='socks5',server='old:1080'}]";
+    let current = "auto_start=true\noutbounds=[{tag='edge',kind='socks5',server='old:1080'}]";
     for selected in [&[][..], &[0, 0][..], &[2][..]] {
         assert!(merge_selected_nodes(current, &candidates, selected, MergeMode::Append).is_err());
     }
@@ -78,7 +78,7 @@ fn selected_nodes_validate_indices_duplicate_tags_and_merge_modes() {
     let replaced = merge_selected_nodes(current, &candidates, &[1], MergeMode::Replace).unwrap();
     let value: toml::Value = toml::from_str(&replaced.text).unwrap();
     assert_eq!(value["outbounds"][0]["tag"].as_str(), Some("other"));
-    assert_eq!(value["standalone"].as_bool(), Some(true));
+    assert_eq!(value["auto_start"].as_bool(), Some(true));
     candidates.tags[0] = "changed".into();
     assert!(merge_selected_nodes(current, &candidates, &[0], MergeMode::Overwrite(0)).is_err());
 
@@ -121,8 +121,13 @@ fn node_candidates_accept_multiple_dropped_paths_and_snapshot_files() {
     );
     let candidates = node_candidates_at("\"节点 one.toml\" two.yaml", &fixture.0).unwrap();
     std::fs::write(first, "broken after preview").unwrap();
-    let imported =
-        merge_selected_nodes("standalone=true", &candidates, &[0], MergeMode::Append).unwrap();
+    let imported = merge_selected_nodes(
+        "socks5_listen='127.0.0.1:1080'",
+        &candidates,
+        &[0],
+        MergeMode::Append,
+    )
+    .unwrap();
     assert_eq!(
         toml::from_str::<toml::Value>(&imported.text).unwrap()["outbounds"][0]["tag"].as_str(),
         Some("one")
@@ -141,15 +146,25 @@ fn node_candidates_keep_conversion_warnings_and_support_share_links() {
         .warnings
         .iter()
         .any(|warning| warning.contains("unsupported")));
-    let merged =
-        merge_selected_nodes("standalone=true", &candidates, &[0], MergeMode::Append).unwrap();
+    let merged = merge_selected_nodes(
+        "socks5_listen='127.0.0.1:1080'",
+        &candidates,
+        &[0],
+        MergeMode::Append,
+    )
+    .unwrap();
     assert_eq!(merged.warnings, candidates.warnings);
     let link = "vless://00000000-0000-4000-8000-000000000001@example.com:443?security=tls&sni=example.com&type=ws&path=%2Fhello#first";
     let links = format!("{link}\n{}", link.replace("#first", "#second"));
     let candidates = node_candidates_at(&links, Path::new(".")).unwrap();
     assert_eq!(candidates.tags, ["first", "second"]);
-    let merged =
-        merge_selected_nodes("standalone=true", &candidates, &[1], MergeMode::Append).unwrap();
+    let merged = merge_selected_nodes(
+        "socks5_listen='127.0.0.1:1080'",
+        &candidates,
+        &[1],
+        MergeMode::Append,
+    )
+    .unwrap();
     let node = &toml::from_str::<toml::Value>(&merged.text).unwrap()["outbounds"][0];
     assert_eq!(node["tag"].as_str(), Some("second"));
     assert_eq!(node["config"]["transport"]["path"].as_str(), Some("/hello"));
@@ -166,7 +181,7 @@ fn quoted_reality_batch_candidates_and_selected_merge_preserve_native_fields() {
             let number = index + 1;
             format!("vless://00000000-0000-4000-8000-00000000000{number}@edge{number}.example.invalid:443?encryption=none&headerType=&spx=%2F&fp=chrome&type=tcp&flow=xtls-rprx-vision&security=reality&sni=front.example.invalid&sid=abcd&pbk={PUBLIC_KEY}#{label}")
         }).collect::<Vec<_>>().join("\n");
-    let current = "# keep draft\nstandalone=true\nsocks5_listen='127.0.0.1:1080'\n";
+    let current = "# keep draft\nsocks5_listen='127.0.0.1:1080'\n";
     for quote in ['"', '\''] {
         let batch = format!("{quote}{lines}{quote}");
         assert!(astra_convert::share::is_share(&batch));
@@ -248,7 +263,7 @@ fn node_candidates_reject_bad_sources_and_bound_cumulative_file_sizes() {
 #[test]
 fn share_links_append_without_replacing_draft_or_local_settings() {
     let link = "vless://00000000-0000-4000-8000-000000000001@example.com:443?security=tls&sni=example.com&type=xhttp&mode=auto&path=%2Fhello#new-node";
-    let current = "# keep comment\nstandalone=true\nstandalone_outbound='PROXY'\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='local'\nserver='localhost:1234'\n[subscriptions.local]\nurl='https://example.com/sub'\n";
+    let current = "# keep comment\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='local'\nserver='localhost:1234'\n[subscriptions.local]\nurl='https://example.com/sub'\n";
     let imported = links(link, Kind::Core, current).unwrap();
     assert!(imported.text.contains("# keep comment"));
     let doc: toml::Value = toml::from_str(&imported.text).unwrap();
@@ -263,11 +278,7 @@ fn share_links_append_without_replacing_draft_or_local_settings() {
 #[test]
 fn fragment_helpers_append_nodes_rules_and_sets_with_conflict_checks() {
     let node = "[[outbounds]]\nkind='socks5'\ntag='new'\nserver='127.0.0.1:1'\n";
-    let imported = load_node(
-        node,
-        "standalone=true\n[[outbounds]]\ntag='old'\nkind='direct'\n",
-    )
-    .unwrap();
+    let imported = load_node(node, "[[outbounds]]\ntag='old'\nkind='direct'\n").unwrap();
     let value: toml::Value = toml::from_str(&imported.text).unwrap();
     assert_eq!(value["outbounds"].as_array().unwrap().len(), 2);
     assert!(load_node(node, &imported.text).is_err());
@@ -287,7 +298,7 @@ fn fragment_helpers_append_nodes_rules_and_sets_with_conflict_checks() {
 #[test]
 fn appended_native_nodes_keep_nested_tables_with_their_node() {
     let link = "vless://00000000-0000-4000-8000-000000000001@example.com:443?security=tls&sni=example.com&type=xhttp&mode=auto&path=%2Fhello#first";
-    let current = "standalone=true\n[[outbounds]]\nkind='native'\ntag='existing'\n[outbounds.config]\nprotocol='vless'\nserver='old.example:443'\n[outbounds.config.tls]\nenabled=true\nserver_name='old.example'\n";
+    let current = "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='native'\ntag='existing'\n[outbounds.config]\nprotocol='vless'\nserver='old.example:443'\n[outbounds.config.tls]\nenabled=true\nserver_name='old.example'\n";
     let first = links(link, Kind::Core, current).unwrap();
     let second = links(&link.replace("#first", "#second"), Kind::Core, &first.text).unwrap();
     let doc: toml::Value = toml::from_str(&second.text).unwrap();
@@ -399,7 +410,11 @@ fn invalid_wrong_core_large_and_unsupported_inputs_are_rejected() {
             "[[listeners]]\ntag='a'\nprotocol='socks5'\nlisten='127.0.0.1:1080'\n",
             Kind::Core,
         ),
-        ("wrong_server.toml", "standalone=true\n", Kind::Server),
+        (
+            "wrong_server.toml",
+            "socks5_listen='127.0.0.1:1080'\n",
+            Kind::Server,
+        ),
         ("bad.toml", "[routing\n", Kind::Core),
         ("empty.yaml", "", Kind::Core),
         ("bad.yml", "rules: ['UNSUPPORTED,test,DIRECT']", Kind::Core),

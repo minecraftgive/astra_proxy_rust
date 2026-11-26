@@ -43,9 +43,7 @@ def main():
             stack.callback(server.shutdown)
         socks_port = free_port()
         config = root / "core.toml"
-        config.write_text(f'''standalone = true
-standalone_outbound = "offline"
-socks5_listen = "127.0.0.1:{socks_port}"
+        config.write_text(f'''socks5_listen = "127.0.0.1:{socks_port}"
 [[outbounds]]
 kind = "socks5"
 tag = "offline"
@@ -57,6 +55,7 @@ server = "127.0.0.1:{meter.server_address[1]}"
 [proxy_groups.selected]
 members = ["observed"]
 ''')
+        (root / "core.routing.toml").write_text('default_action = "proxy:offline"\n', encoding='utf-8')
         endpoint = root / "capture"
         core_bin = args.bin_dir.resolve() / executable("astra-core")
         core = subprocess.Popen([core_bin, config],
@@ -80,11 +79,9 @@ members = ["observed"]
                                           kind, value], timeout=12)
                 assert result.returncode == (0 if success else 2), (network, kind, result.returncode)
                 assert meter.connections - before == int(kind == "proxy" and success)
-        # Switch the same core from standalone to companion core.routing.toml that blocks
-        # the destination. Explicit application bindings still own their flow.
+        # Update companion core.routing.toml to block the destination. Explicit
+        # application bindings still own their flow.
         (root / "core.routing.toml").write_text('direct_local = false\ndefault_action = "block"\n', encoding='utf-8')
-        config.write_text(config.read_text().replace('standalone = true\nstandalone_outbound = "offline"',
-                                                     'standalone = false'))
         subprocess.run([core_bin, "--reload", root / "ctl"],
                        check=True, capture_output=True, timeout=10)
         denied, status = socks(socks_port, tcp.server_address[1])

@@ -44,13 +44,13 @@ fn startup_selects_instance_after_state_arrives_and_does_not_act_on_a_replacemen
 fn navigation_retains_draft_and_does_not_push_history_when_returning() {
     let mut client = setup();
     client.editor = Some(
-        crate::editor::Editor::new("edge".into(), "standalone=true\n".into()).with_kind(Kind::Core),
+        crate::editor::Editor::new("edge".into(), "auto_start=true\n".into()).with_kind(Kind::Core),
     );
     client
         .editor
         .as_mut()
         .unwrap()
-        .import("standalone=false\n".into())
+        .import("auto_start=false\n".into())
         .unwrap();
     assert!(matches!(
         client.navigate(crate::navigation::PROXIES),

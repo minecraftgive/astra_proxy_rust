@@ -28,7 +28,7 @@ impl Drop for TempDir {
 }
 
 #[test]
-fn proxy_config_validation_requires_routing_unless_standalone_or_self_routed() {
+fn proxy_config_validation_requires_routing_unless_self_routed() {
     use astra_model::config::routing::RoutingConfig;
 
     let valid: ProxyConfig = toml::from_str("socks5_listen = '127.0.0.1:1080'\n").unwrap();
@@ -157,7 +157,6 @@ async fn config_reload_increments_revision_and_invalidates_decision_cache() {
                 destination_ip: None,
             },
         )
-        .await
         .unwrap();
     assert_eq!(updated, RouteAction::Block);
 }

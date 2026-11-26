@@ -184,7 +184,7 @@ async fn single_and_batch_receipts_use_typed_codes_and_never_replay() {
                     projects: vec![v::NetworkBatchProject {
                         id: "tcp".into(),
                         path_id: "system".into(),
-                        request: view.request().unwrap().into(),
+                        request: view.request().unwrap(),
                     }],
                     comparison: false,
                 });

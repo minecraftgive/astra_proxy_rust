@@ -68,10 +68,7 @@ impl DiagnosticPlan {
             _ = cancelled(&mut cancel) => return Ok(()),
             context = self.diagnostic_context(&request) => context,
         };
-        if matches!(
-            request.probe,
-            Probe::Trace { .. } | Probe::Icmp { .. } | Probe::Nat { .. }
-        ) {
+        if matches!(request.probe, Probe::Trace { .. } | Probe::Icmp { .. }) {
             request.path_context = Some(self.path_context(&context).await);
         }
         if matches!(request.egress, Egress::Outbound(_)) {
@@ -119,9 +116,6 @@ impl DiagnosticPlan {
                 leaf_tag: Some(pin.leaf_tag.clone()),
             }
         });
-        if matches!(request.probe, Probe::Nat { .. }) {
-            context.interface_source = Some("nat_manual_interface".into());
-        }
         tokio::select! {
             biased;
             _ = cancelled(&mut cancel) => return Ok(()),
@@ -137,7 +131,7 @@ impl DiagnosticPlan {
                 result = output.send(Event::Policy(policy)) => result.context("Diagnostic result receiver closed")?,
             }
         }
-        let mut command = environment.command(&self.executable)?;
+        let mut command = environment.command(&self.diagnostic_executable)?;
         command
             .arg("--network-diagnostics-stream")
             .arg(self.config_path)
@@ -147,7 +141,7 @@ impl DiagnosticPlan {
             .kill_on_drop(true);
         let mut child = environment
             .spawn(&mut command)
-            .context("Start diagnostic core")?;
+            .context("Start diagnostic manager")?;
         run_child(&mut child, payload, output, running_config, cancel).await
     }
 
@@ -174,7 +168,7 @@ impl DiagnosticPlan {
             probe_binary: {
                 let info = astra_platform::build_info!();
                 ProbeBinaryIdentity {
-                    name: "astra-core".into(),
+                    name: "astra-manager".into(),
                     version: info.version,
                     compiled_at: info.compiled_at,
                     target: info.target,
@@ -182,7 +176,7 @@ impl DiagnosticPlan {
                     rustc: info.rustc,
                     git_revision: info.git_revision,
                     capability_process_id: std::process::id(),
-                    executable: Some(self.executable.display().to_string()),
+                    executable: Some(self.diagnostic_executable.display().to_string()),
                     capabilities: Vec::new(),
                 }
             },

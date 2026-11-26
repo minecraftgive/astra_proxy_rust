@@ -101,7 +101,7 @@ fn instance_auto_start_can_be_toggled_saved_and_reset_in_every_config_editor() {
 }
 #[test]
 fn subscription_update_proxy_offers_groups_nodes_and_direct() {
-    let mut editor = Editor::new("proxy".into(), "standalone=true\n[[outbounds]]\ntag='node'\nkind='http'\nserver='127.0.0.1:1234'\n[subscriptions.remote]\nurl='https://example.com/sub'\n[proxy_groups.custom]\nmembers=['node']\n".into());
+    let mut editor = Editor::new("proxy".into(), "[[outbounds]]\ntag='node'\nkind='http'\nserver='127.0.0.1:1234'\n[subscriptions.remote]\nurl='https://example.com/sub'\n[proxy_groups.custom]\nmembers=['node']\n".into());
     editor.form.path = vec![
         Part::Key("subscriptions".into()),
         Part::Key("remote".into()),
@@ -116,7 +116,7 @@ fn subscription_update_proxy_offers_groups_nodes_and_direct() {
 fn selected_node_export_uses_the_visible_node_row() {
     let mut editor = Editor::new(
         "proxy".into(),
-        "standalone=true\n[[outbounds]]\ntag='first'\nkind='http'\nserver='127.0.0.1:1234'\n[[outbounds]]\ntag='second'\nkind='socks5'\nserver='127.0.0.1:2345'\n".into(),
+        "[[outbounds]]\ntag='first'\nkind='http'\nserver='127.0.0.1:1234'\n[[outbounds]]\ntag='second'\nkind='socks5'\nserver='127.0.0.1:2345'\n".into(),
     );
     let doc = editor.document().unwrap();
     editor.form.selected = editor
@@ -156,7 +156,7 @@ fn selected_rule_export_uses_the_visible_rule_row() {
 }
 #[test]
 fn selected_export_rejects_non_item_visible_rows() {
-    let mut editor = Editor::new("proxy".into(), "standalone=true\n".into());
+    let mut editor = Editor::new("proxy".into(), "".into());
     let doc = editor.document().unwrap();
     editor.form.selected = editor
         .visible_rows(&doc)
@@ -170,7 +170,7 @@ fn selected_export_rejects_non_item_visible_rows() {
 fn selected_export_rejects_child_rows() {
     let mut node_editor = Editor::new(
         "proxy".into(),
-        "standalone=true\n[[outbounds]]\ntag='node'\nkind='http'\nserver='127.0.0.1:1234'\n".into(),
+        "[[outbounds]]\ntag='node'\nkind='http'\nserver='127.0.0.1:1234'\n".into(),
     );
     node_editor.form.expanded_nodes.push(0);
     let doc = node_editor.document().unwrap();
@@ -203,7 +203,7 @@ fn selected_export_rejects_child_rows() {
 }
 #[test]
 fn nested_subscription_picker_exposes_nodes_and_update_entry() {
-    let mut editor = Editor::new("proxy".into(), "standalone=true\n[subscriptions.remote]\nurl='https://example.com/sub'\n[proxy_groups.parent]\nmembers=['remote']\n".into());
+    let mut editor = Editor::new("proxy".into(), "[subscriptions.remote]\nurl='https://example.com/sub'\n[proxy_groups.parent]\nmembers=['remote']\n".into());
     editor.set_subscription_nodes(
         [(
             "remote".into(),
@@ -242,7 +242,7 @@ fn nested_subscription_picker_exposes_nodes_and_update_entry() {
 }
 #[test]
 fn subscription_nodes_are_read_only_source_scoped_and_hide_after_draft_url_change() {
-    let mut editor=Editor::new("proxy".into(),"standalone=true\n[subscriptions.a]\nurl='https://example.com/a'\n[subscriptions.b]\nurl='https://example.com/b'\n".into());
+    let mut editor=Editor::new("proxy".into(),"[subscriptions.a]\nurl='https://example.com/a'\n[subscriptions.b]\nurl='https://example.com/b'\n".into());
     let original = editor.text();
     editor.set_subscription_nodes(
         [
@@ -333,30 +333,31 @@ fn subscription_list_creates_multiple_named_sources_and_keeps_ownership_internal
 }
 #[test]
 fn node_references_filter_complete_select_cancel_and_follow_draft_tags() {
-    let mut e = Editor::new("proxy".into(), "standalone=true\nstandalone_outbound='edge-a'\n[[outbounds]]\nkind='socks5'\ntag='edge-a'\nserver='127.0.0.1:1'\n[[outbounds]]\nkind='socks5'\ntag='中文节点'\nserver='127.0.0.1:2'\n".into()).with_kind(CoreKind::Core);
-    open_field(&mut e, "standalone_outbound");
+    let mut e = Editor::new("proxy".into(), "[[outbounds]]\nkind='socks5'\ntag='edge-a'\nserver='127.0.0.1:1'\n[[outbounds]]\nkind='socks5'\ntag='中文节点'\nserver='127.0.0.1:2'\n[[outbounds]]\nkind='socks5'\ntag='caller'\nserver='127.0.0.1:3'\ndialer_proxy='edge-a'\n".into()).with_kind(CoreKind::Core);
+    e.form.path = vec![Part::Key("outbounds".into()), Part::Index(2)];
+    open_field(&mut e, "dialer_proxy");
     e.paste("中文");
     press(&mut e, KeyCode::Tab);
     assert!(matches!(&e.form.mode, Mode::Field {input,..} if input.text=="中文节点"));
     press(&mut e, KeyCode::Esc);
     assert_eq!(
-        e.document().unwrap()["standalone_outbound"].as_str(),
+        e.document().unwrap()["outbounds"][2]["dialer_proxy"].as_str(),
         Some("edge-a")
     );
-    open_field(&mut e, "standalone_outbound");
+    open_field(&mut e, "dialer_proxy");
     e.paste("中文");
     press(&mut e, KeyCode::Down);
     let mut restored: Editor = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
     let saved = restored.prepare_save().unwrap();
     assert_eq!(
-        saved.parse::<DocumentMut>().unwrap()["standalone_outbound"].as_str(),
+        saved.parse::<DocumentMut>().unwrap()["outbounds"][2]["dialer_proxy"].as_str(),
         Some("中文节点")
     );
     restored.form.path = node_path();
     field(&mut restored, "tag", "renamed");
-    restored.form.path.clear();
+    restored.form.path = vec![Part::Key("outbounds".into()), Part::Index(2)];
     let values = restored
-        .reference_values(&restored.document().unwrap(), "standalone_outbound")
+        .reference_values(&restored.document().unwrap(), "dialer_proxy")
         .unwrap();
     assert!(values.contains(&"renamed".into()));
     assert!(!values.contains(&"edge-a".into()));
@@ -401,7 +402,7 @@ fn route_actions_accept_picked_or_short_tags_and_keep_explicit_manual_values() {
 }
 #[test]
 fn default_proxy_dynamic_candidates_and_empty_explicit_members_are_editable() {
-    let mut e=Editor::new("p".into(),"standalone=true\nstandalone_outbound='PROXY'\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='JP-a'\nserver='127.0.0.1:1081'\n[[outbounds]]\nkind='socks5'\ntag='US-b'\nserver='127.0.0.1:1082'".into());
+    let mut e=Editor::new("p".into(),"socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='JP-a'\nserver='127.0.0.1:1081'\n[[outbounds]]\nkind='socks5'\ntag='US-b'\nserver='127.0.0.1:1082'".into());
     e.form.path = vec![Part::Key("proxy_groups".into()), Part::Key("PROXY".into())];
     let doc = e.document().unwrap();
     assert_eq!(
@@ -436,7 +437,7 @@ fn default_proxy_dynamic_candidates_and_empty_explicit_members_are_editable() {
 }
 #[test]
 fn member_picker_finds_members_without_toggling_them() {
-    let mut e = Editor::new("p".into(), "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='tokyo-1'\nserver='127.0.0.1:1081'\n[[outbounds]]\nkind='socks5'\ntag='osaka'\nserver='127.0.0.1:1082'\n[[outbounds]]\nkind='socks5'\ntag='tokyo-2'\nserver='127.0.0.1:1083'".into());
+    let mut e = Editor::new("p".into(), "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='tokyo-1'\nserver='127.0.0.1:1081'\n[[outbounds]]\nkind='socks5'\ntag='osaka'\nserver='127.0.0.1:1082'\n[[outbounds]]\nkind='socks5'\ntag='tokyo-2'\nserver='127.0.0.1:1083'".into());
     let path = vec![Part::Key("proxy_groups".into())];
     e.form.selected = e
         .visible_rows(&e.document().unwrap())
@@ -478,8 +479,8 @@ fn member_picker_finds_members_without_toggling_them() {
     );
 }
 #[test]
-fn new_proxy_group_opens_member_picker_and_is_available_as_default() {
-    let mut e=Editor::new("p".into(),"standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='a'\nserver='127.0.0.1:1081'".into());
+fn new_proxy_group_opens_member_picker_and_is_available_as_dialer() {
+    let mut e=Editor::new("p".into(),"socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='a'\nserver='127.0.0.1:1081'".into());
     let path = vec![Part::Key("proxy_groups".into())];
     e.form.selected = e
         .visible_rows(&e.document().unwrap())
@@ -499,12 +500,12 @@ fn new_proxy_group_opens_member_picker_and_is_available_as_default() {
     }
     press(&mut e, KeyCode::Char(' '));
     press(&mut e, KeyCode::Enter);
-    e.form.path.clear();
+    e.form.path = node_path();
     assert!(e
-        .reference_values(&e.document().unwrap(), "standalone_outbound")
+        .reference_values(&e.document().unwrap(), "dialer_proxy")
         .unwrap()
         .contains(&"my-group".into()));
-    field(&mut e, "standalone_outbound", "my-group");
+    field(&mut e, "dialer_proxy", "my-group");
     assert_eq!(
         e.document().unwrap()["proxy_groups"]["my-group"]["members"][0].as_str(),
         Some("a")
@@ -512,7 +513,7 @@ fn new_proxy_group_opens_member_picker_and_is_available_as_default() {
 }
 #[test]
 fn direct_and_reject_groups_are_built_in_editable_and_protected() {
-    let mut e = Editor::new("p".into(), "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='a'\nserver='127.0.0.1:1081'".into())
+    let mut e = Editor::new("p".into(), "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='a'\nserver='127.0.0.1:1081'".into())
         .with_kind(CoreKind::Core);
     let doc = e.document().unwrap();
     assert_eq!(
@@ -637,7 +638,7 @@ fn rule_set_network_and_enum_fields_share_filter_and_completion() {
 }
 #[test]
 fn each_proxy_group_saves_its_own_adapter_without_changing_tun() {
-    let mut editor = Editor::new("proxy".into(), "standalone=true\n[tun]\nauto_interface=true\n[proxy_groups.one]\nmembers=['DIRECT']\n[proxy_groups.two]\nmembers=['DIRECT']\n".into());
+    let mut editor = Editor::new("proxy".into(), "[tun]\nauto_interface=true\n[proxy_groups.one]\nmembers=['DIRECT']\n[proxy_groups.two]\nmembers=['DIRECT']\n".into());
     for (group, adapter) in [("one", "Ethernet"), ("two", "虚拟网卡 VPN")] {
         editor.form.path = path(&["proxy_groups", group]);
         let doc = editor.document().unwrap();
@@ -692,7 +693,7 @@ fn proxy_modes_and_route_lists_keep_toml_types() {
 }
 #[test]
 fn hidden_platform_fields_are_preserved_and_not_reintroduced() {
-    let mut e = Editor::new("proxy".into(), "# preserve platform settings\nstandalone = true\n[tproxy]\nlisten = '127.0.0.1:7893'\n[redirect]\nlisten = '127.0.0.1:7894'\n[system_proxy]\nservices = ['Wi-Fi']\n".into());
+    let mut e = Editor::new("proxy".into(), "# preserve platform settings\nsocks5_listen = '127.0.0.1:1080'\n[tproxy]\nlisten = '127.0.0.1:7893'\n[redirect]\nlisten = '127.0.0.1:7894'\n[system_proxy]\nservices = ['Wi-Fi']\n".into());
     let platform = astra_model::document::Platform::current();
     let doc = e.document().unwrap();
     let rows = e.visible_rows(&doc);
@@ -726,11 +727,8 @@ fn hidden_platform_fields_are_preserved_and_not_reintroduced() {
     assert!(saved.starts_with("# preserve platform settings"));
 }
 #[test]
-fn standalone_without_routing_is_editable_as_core() {
-    let mut e = Editor::new(
-        "custom".into(),
-        "standalone = true\nsocks5_listen = '127.0.0.1:1080'\n".into(),
-    );
+fn core_schema_excludes_legacy_routing_fields() {
+    let mut e = Editor::new("custom".into(), "socks5_listen = '127.0.0.1:1080'\n".into());
     let doc = e.document().unwrap();
     assert!(e.is_core(&doc));
     let rows = e.schema_rows(&doc, &[]);
@@ -740,13 +738,9 @@ fn standalone_without_routing_is_editable_as_core() {
     assert!(!rows
         .iter()
         .any(|r| matches!(r, Row::Group { key, .. } if key == "routing")));
-    field(&mut e, "standalone", "false");
-    assert_eq!(e.document().unwrap()["standalone"].as_bool(), Some(false));
-    field(&mut e, "standalone", "true");
-    field(&mut e, "standalone_outbound", "selected");
+    field(&mut e, "auto_start", "true");
     let parsed: toml::Value = toml::from_str(&e.text()).unwrap();
-    assert_eq!(parsed["standalone"].as_bool(), Some(true));
-    assert_eq!(parsed["standalone_outbound"].as_str(), Some("selected"));
+    assert_eq!(parsed["auto_start"].as_bool(), Some(true));
     assert!(parsed.get("rule_socket").is_none());
 }
 #[test]
@@ -804,7 +798,7 @@ fn strings_are_escaped_and_comments_are_preserved() {
 fn typed_numbers_reject_invalid_values_and_keep_pending_input_for_retry() {
     let mut e = Editor::new(
         "proxy".into(),
-        "socks5_listen = '127.0.0.1:1080'\nmax_connections = 8\nstandalone = true\n".into(),
+        "socks5_listen = '127.0.0.1:1080'\nmax_connections = 8\n".into(),
     );
     let doc = e.document().unwrap();
     e.form.selected = e
@@ -937,10 +931,7 @@ fn rule_add_edit_reorder_and_confirm_delete_keep_matching_order() {
 }
 #[test]
 fn new_outbound_wizard_and_protocol_switch_use_valid_field_shapes() {
-    let mut e = Editor::new(
-        "proxy".into(),
-        "standalone = true\nsocks5_listen = '127.0.0.1:1080'\n".into(),
-    );
+    let mut e = Editor::new("proxy".into(), "socks5_listen = '127.0.0.1:1080'\n".into());
     e.form.path = path(&["outbounds"]);
     press(&mut e, KeyCode::Char('n'));
     press(&mut e, KeyCode::Down);
@@ -1063,10 +1054,7 @@ fn geoip_and_named_rule_sets_can_be_created_and_edited() {
 }
 #[test]
 fn moving_native_nodes_keeps_each_nested_configuration_with_its_node() {
-    let mut e = Editor::new(
-        "proxy".into(),
-        "standalone = true\nsocks5_listen = '127.0.0.1:1080'\n".into(),
-    );
+    let mut e = Editor::new("proxy".into(), "socks5_listen = '127.0.0.1:1080'\n".into());
     let mut doc = e.document().unwrap();
     let mut array = ArrayOfTables::new();
     for (tag, server) in [("first", "first.example"), ("second", "second.example")] {

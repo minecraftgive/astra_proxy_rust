@@ -202,7 +202,7 @@ fn configuration_review_pauses_remaining_starts() {
     enable_all(&mut ui);
     let mut startup = Instances::new(&Launch::default());
     assert_start(next(&mut startup, &ui, true), "first");
-    ui.editor = Some(Editor::new("first".into(), "standalone=true\n".into()));
+    ui.editor = Some(Editor::new("first".into(), "auto_start=true\n".into()));
     assert!(next(&mut startup, &ui, true).is_none());
     ui.editor = None;
     assert_start(next(&mut startup, &ui, true), "second");

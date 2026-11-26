@@ -54,22 +54,6 @@ def main():
             subprocess.run([str(root / executable(name)), '--help'], check=True, capture_output=True, timeout=10)
         core_bin = str(root / executable('astra-core'))
         subprocess.run([core_bin, '--check', str(root / 'client.example.toml')], check=True, timeout=15)
-        # Validate pairing client.example.toml (with standalone = false) + client.example.routing.toml.
-        text = (root / 'client.example.toml').read_text(encoding='utf-8')
-        lines = []
-        for line in text.splitlines():
-            if line.startswith('standalone = true'):
-                line = 'standalone = false'
-            elif line.startswith('standalone_outbound ='):
-                line = '# ' + line
-            lines.append(line)
-        pair = directory / 'client-routing-pair.toml'
-        pair.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-        (directory / 'client-routing-pair.routing.toml').write_text(
-            (root / 'client.example.routing.toml').read_text(encoding='utf-8'),
-            encoding='utf-8',
-        )
-        subprocess.run([core_bin, '--check', str(pair)], check=True, timeout=15)
 
         manager = str(root / executable('astra-manager'))
         # A short state path fits macOS UDS limits even when extraction uses /var/folders.
@@ -121,7 +105,7 @@ def main():
                 'client executable binaries',
                 'strict client file list',
                 'TUI, convert, and manager IPC shutdown',
-                'client.example.toml standalone and client.example.routing.toml pair checks',
+                'client.example.toml and client.example.routing.toml pair checks',
                 'single-process astra-core from extracted directory',
                 '65536-byte SOCKS echo and EOF',
                 'graceful exit and endpoint cleanup',

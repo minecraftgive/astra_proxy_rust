@@ -9,7 +9,6 @@ fn request() -> DetailedRequest {
         probe: Probe::Http {
             url: "http://127.0.0.1".into(),
             method: "GET".into(),
-            compare_bundled: false,
         },
         count: 1,
         interval_ms: 0,
@@ -58,7 +57,6 @@ async fn get_and_head_are_bounded_and_authentication_fields_are_redacted() {
             &format!("{url}/private-path?token=query-secret"),
             method,
             false,
-            false,
             &|event| record(&events, event),
         )
         .await
@@ -87,7 +85,7 @@ async fn redirects_stop_after_five_and_unknown_response_headers_are_hidden() {
     let request = request();
     let route = Route::new(&request).unwrap();
     let events = Mutex::new(vec![]);
-    assert!(run(&route, 1, &url, "GET", false, false, &|event| record(
+    assert!(run(&route, 1, &url, "GET", false, &|event| record(
         &events, event
     ))
     .await
@@ -140,10 +138,25 @@ async fn https_fixture(
     response: String,
 ) -> (
     String,
-    super::super::tls::TrustSnapshot,
+    tokio_rustls::rustls::RootCertStore,
     tokio::task::JoinHandle<String>,
 ) {
-    let (acceptor, trust) = super::super::tls::tests::fixture();
+    use std::sync::Arc;
+    use tokio_rustls::rustls::{self, pki_types::PrivatePkcs8KeyDer, RootCertStore};
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let task = tokio::spawn(async move {
@@ -158,35 +171,45 @@ async fn https_fixture(
     });
     (
         format!("https://localhost:{port}/#bootstrap=127.0.0.1"),
-        trust,
+        roots,
         task,
     )
 }
 #[tokio::test]
-async fn https_ip_is_separate_source_and_uses_verified_system_snapshot() {
+async fn https_ip_is_separate_source_and_uses_verified_roots() {
     let body = "203.0.113.9\n";
-    let (url,trust,server)=https_fixture(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())).await;
+    let (url, roots, server) = https_fixture(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ))
+    .await;
     let request = request();
     let route = Route::new(&request).unwrap();
-    route.tls.set_fixture(trust);
+    route.set_test_roots(roots);
     let events = Mutex::new(vec![]);
-    run(&route, 1, &url, "GET", true, true, &|event| {
+    run(&route, 1, &url, "GET", true, &|event| {
         record(&events, event)
     })
     .await
     .unwrap();
     server.await.unwrap();
-    assert!(events.lock().unwrap().iter().any(|event|matches!(event,Event::PublicIp {address,source,..} if address=="203.0.113.9"&&source=="https")));
+    assert!(events.lock().unwrap().iter().any(|event| {
+        matches!(event, Event::PublicIp { address, source, .. } if address == "203.0.113.9" && source == "https")
+    }));
 }
 #[tokio::test]
 async fn https_downgrade_is_stopped_before_any_http_socket_is_opened() {
     let downgrade = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (url,trust,server)=https_fixture(format!("HTTP/1.1 302 Found\r\nLocation: http://{}/private?token=secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",downgrade.local_addr().unwrap())).await;
+    let (url, roots, server) = https_fixture(format!(
+        "HTTP/1.1 302 Found\r\nLocation: http://{}/private?token=secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        downgrade.local_addr().unwrap()
+    ))
+    .await;
     let request = request();
     let route = Route::new(&request).unwrap();
-    route.tls.set_fixture(trust);
+    route.set_test_roots(roots);
     let events = Mutex::new(vec![]);
-    assert!(run(&route, 1, &url, "GET", false, false, &|event| record(
+    assert!(run(&route, 1, &url, "GET", false, &|event| record(
         &events, event
     ))
     .await
@@ -199,11 +222,26 @@ async fn https_downgrade_is_stopped_before_any_http_socket_is_opened() {
             .await
             .is_err()
     );
-    assert!(events.lock().unwrap().iter().any(|event|matches!(event,Event::Http {detail,..} if matches!(detail.as_ref(),HttpDetail::Redirect {followed:false,reason,..} if reason.contains("downgrade")))));
+    assert!(events.lock().unwrap().iter().any(|event| {
+        matches!(event, Event::Http { detail, .. } if matches!(detail.as_ref(), HttpDetail::Redirect { followed: false, reason, .. } if reason.contains("downgrade")))
+    }));
 }
 #[tokio::test]
-async fn tls_failure_retains_certificates_and_prevents_http_request_bytes() {
-    let (acceptor, _) = super::super::tls::tests::fixture();
+async fn https_tls_failure_emits_failure_and_prevents_http_request_bytes() {
+    use std::sync::Arc;
+    use tokio_rustls::rustls::{self, pki_types::PrivatePkcs8KeyDer};
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {
@@ -212,11 +250,7 @@ async fn tls_failure_retains_certificates_and_prevents_http_request_bytes() {
     });
     let request = request();
     let route = Route::new(&request).unwrap();
-    route
-        .tls
-        .set_fixture(super::super::tls::TrustSnapshot::fixture(
-            tokio_rustls::rustls::RootCertStore::empty(),
-        ));
+    route.set_test_roots(tokio_rustls::rustls::RootCertStore::empty());
     let events = Mutex::new(vec![]);
     assert!(run(
         &route,
@@ -224,14 +258,18 @@ async fn tls_failure_retains_certificates_and_prevents_http_request_bytes() {
         &format!("https://localhost:{port}/#bootstrap=127.0.0.1"),
         "GET",
         false,
-        false,
         &|event| record(&events, event)
     )
     .await
     .is_err());
     server.await.unwrap();
-    assert!(events.lock().unwrap().iter().any(|event|matches!(event,Event::Tls {detail,..} if matches!(detail.as_ref(),astra_model::network_tls::TlsDetail::CertificateDer {..}))));
-    assert!(!events.lock().unwrap().iter().any(|event|matches!(event,Event::Http {detail,..} if matches!(detail.as_ref(),HttpDetail::Response {..}))));
+    let recorded = events.lock().unwrap();
+    assert!(recorded.iter().any(|event| {
+        matches!(event, Event::Http { detail, .. } if matches!(detail.as_ref(), HttpDetail::Failure { phase, .. } if phase == "TLS"))
+    }));
+    assert!(!recorded.iter().any(|event| {
+        matches!(event, Event::Http { detail, .. } if matches!(detail.as_ref(), HttpDetail::Response { .. }))
+    }));
 }
 #[tokio::test]
 async fn headers_and_body_limits_are_enforced_without_unbounded_evidence() {
@@ -241,7 +279,7 @@ async fn headers_and_body_limits_are_enforced_without_unbounded_evidence() {
     let request = request();
     let route = Route::new(&request).unwrap();
     let events = Mutex::new(vec![]);
-    run(&route, 1, &url, "GET", false, false, &|event| {
+    run(&route, 1, &url, "GET", false, &|event| {
         record(&events, event)
     })
     .await
@@ -268,7 +306,7 @@ async fn headers_and_body_limits_are_enforced_without_unbounded_evidence() {
         "y".repeat(40 * 1024)
     );
     let (url, server) = fixture(response, 1).await;
-    assert!(run(&route, 2, &url, "GET", false, false, &|_| Ok(()))
+    assert!(run(&route, 2, &url, "GET", false, &|_| Ok(()))
         .await
         .is_err());
     server.await.unwrap();

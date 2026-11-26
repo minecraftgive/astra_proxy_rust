@@ -154,7 +154,6 @@ pub fn proxy_references(doc: &DocumentMut, target: &str) -> bool {
                         .any(|key| node.get(key).and_then(Item::as_str) == Some(target))
                 })
             })
-        || doc.get("standalone_outbound").and_then(Item::as_str) == Some(target)
         || doc
             .get("proxy_groups")
             .and_then(Item::as_table_like)
@@ -201,9 +200,6 @@ pub fn rename_proxy_references(doc: &mut DocumentMut, previous: &str, next: &str
         }
     }
 
-    if doc.get("standalone_outbound").and_then(Item::as_str) == Some(previous) {
-        replace_field(doc.as_table_mut(), "standalone_outbound", value(next));
-    }
     if let Some(groups) = doc
         .get_mut("proxy_groups")
         .and_then(Item::as_table_like_mut)

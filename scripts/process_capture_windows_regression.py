@@ -73,9 +73,7 @@ def exercise(args, report):
                     peers.append(f"[{host}]:{port}" if family == socket.AF_INET6 else f"{host}:{port}")
                 families.append(peers)
             listener_port = free_port()
-            config = f"""standalone=true
-standalone_outbound="a"
-socks5_listen="127.0.0.1:{listener_port}"
+            config = f"""socks5_listen="127.0.0.1:{listener_port}"
 shutdown_timeout_secs=1
 [[outbounds]]
 kind="socks5"
@@ -95,6 +93,8 @@ tag="route"
             from astra_tools.fixtures.windows_quic import copied_interpreter, exchange
             quic_client = copied_interpreter(directory / "quic")
             config += f'\n[process_bindings.{json.dumps(str(quic_client))}]\nkind="proxy"\ntag="b"\n'
+            (args.output_dir / "wfp.routing.toml").write_text('default_action="proxy:a"\n', encoding="utf-8")
+            (args.output_dir / "contender.routing.toml").write_text('default_action="proxy:a"\n', encoding="utf-8")
             core = Core(args, args.output_dir, config, "wfp")
             try:
                 core.ready()

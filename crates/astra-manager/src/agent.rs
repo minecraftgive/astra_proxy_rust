@@ -11,7 +11,6 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, sync::Mutex as AsyncMutex};
 mod core_network;
-mod network_admission;
 mod network_batch;
 #[cfg(test)]
 #[path = "test/agent_test.rs"]
@@ -758,56 +757,22 @@ impl AgentService {
             unreachable!()
         };
         crate::network::validate(&request)?;
-        let selected = if let astra_model::nettool::Probe::Nat { request: nat } = &request.probe {
-            Some(self.validate_nat_interface(nat).await?)
-        } else {
-            None
-        };
-        let exclusive = selected.is_some();
         let native = self.native.get().cloned();
         let store = self.store.clone();
         let scheduler = self.diagnostics.clone();
-        let agent_id = self.identity.id.clone();
         self.diagnostics
-            .submit_mode(
-                id,
-                fingerprint,
-                exclusive,
-                move |output, cancel| async move {
-                    if let (Some(before), astra_model::nettool::Probe::Nat { request: nat }) =
-                        (&selected, &request.probe)
-                    {
-                        let snapshot = astra_platform::network_snapshot::Sampler::default()
-                            .sample(&agent_id)
-                            .await;
-                        let after =
-                            network_admission::physical_interface(nat, &snapshot, &agent_id)?;
-                        anyhow::ensure!(
-                            network_admission::same_interface(before, &after),
-                            "NAT physical interface changed while queued; choose it again"
-                        );
-                    }
-                    if *cancel.borrow() {
-                        return Ok(());
-                    }
-                    let _project = scheduler.project_permit().await?;
-                    let instance = store.resolve(&instance).await?;
-                    native
-                        .context("Native actor not initialized")?
-                        .network_diagnostic(&instance, request.into_core()?, output, cancel)
-                        .await
-                },
-            )
+            .submit_mode(id, fingerprint, false, move |output, cancel| async move {
+                if *cancel.borrow() {
+                    return Ok(());
+                }
+                let _project = scheduler.project_permit().await?;
+                let instance = store.resolve(&instance).await?;
+                native
+                    .context("Native actor not initialized")?
+                    .network_diagnostic(&instance, request.into_core()?, output, cancel)
+                    .await
+            })
             .await
-    }
-    async fn validate_nat_interface(
-        &self,
-        request: &astra_model::network_nat::Request,
-    ) -> Result<astra_model::network_state::Interface> {
-        let snapshot = astra_platform::network_snapshot::Sampler::default()
-            .sample(&self.identity.id)
-            .await;
-        network_admission::physical_interface(request, &snapshot, &self.identity.id)
     }
     async fn execute(&self, id: String, command: Command) -> Result<ResponseBody> {
         let fingerprint = store::revision(&serde_json::to_string(&command)?);

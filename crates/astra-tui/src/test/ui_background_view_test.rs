@@ -18,7 +18,7 @@ async fn late_tui_log_failure_does_not_reopen_a_replaced_overlay_and_current_fai
                     test_rpc::error(stream,request,"TUI log unavailable in test").await;
                 });
                 let mut ui = Ui::new(Session::default());
-                ui.editor = Some(Editor::new("draft".into(), "standalone=true\n".into()));
+                ui.editor = Some(Editor::new("draft".into(), "auto_start=true\n".into()));
                 let draft = serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap();
                 let mut jobs = Jobs::new(&socket);
                 let Input::Run(action, origin) =
@@ -89,7 +89,7 @@ async fn late_tui_log_failure_does_not_reopen_a_replaced_overlay_and_current_fai
 #[test]
 fn details_and_tui_log_capture_input_without_touching_editor() {
     let mut ui = Ui::new(Session::default());
-    ui.editor = Some(Editor::new("draft".into(), "standalone=true\n".into()).with_kind(Kind::Core));
+    ui.editor = Some(Editor::new("draft".into(), "auto_start=true\n".into()).with_kind(Kind::Core));
     let draft = ui.editor.as_ref().unwrap().text();
     ui.tasks.records.push_back(Record {
         id: 1,

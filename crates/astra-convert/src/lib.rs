@@ -958,6 +958,25 @@ pub fn merge_legacy(proxy_toml: &str, rule_toml: &str) -> Result<(String, String
     ] {
         take_key_preserving_comments(core.as_table_mut(), key);
     }
+    let standalone = match take_key_preserving_comments(core.as_table_mut(), "standalone") {
+        Some(item) => item
+            .as_bool()
+            .context("proxy 配置中的 standalone 必须是布尔值")?,
+        None => false,
+    };
+    let standalone_outbound =
+        match take_key_preserving_comments(core.as_table_mut(), "standalone_outbound") {
+            Some(item) => Some(
+                item.as_str()
+                    .context("proxy 配置中的 standalone_outbound 必须是字符串")?
+                    .to_owned(),
+            ),
+            None => None,
+        };
+    ensure!(
+        standalone || standalone_outbound.is_none(),
+        "standalone_outbound 需要同时设置 standalone = true"
+    );
 
     let mut rule: toml_edit::DocumentMut = rule_toml.parse().context("解析 rule TOML 失败")?;
     take_key_preserving_comments(rule.as_table_mut(), "socket");
@@ -978,9 +997,33 @@ pub fn merge_legacy(proxy_toml: &str, rule_toml: &str) -> Result<(String, String
     }
 
     let core_out = core.to_string();
-    let routing_out = rule.to_string();
     let parsed_core: astra_model::config::proxy::ProxyConfig =
         toml::from_str(&core_out).context("迁移后的 core 配置格式无效")?;
+    if standalone {
+        let action = if let Some(tag) = standalone_outbound {
+            match tag.as_str() {
+                "DIRECT" => "direct".to_owned(),
+                "REJECT" => "block".to_owned(),
+                _ => format!("proxy:{tag}"),
+            }
+        } else if !parsed_core.subscriptions.is_empty()
+            && parsed_core.proxy_groups.contains_key("PROXY")
+        {
+            "proxy:PROXY".to_owned()
+        } else if parsed_core.outbounds.len() == 1 {
+            format!("proxy:{}", parsed_core.outbounds[0].tag())
+        } else if parsed_core.outbounds.is_empty() && parsed_core.proxy_groups.len() == 1 {
+            format!("proxy:{}", parsed_core.proxy_groups.keys().next().unwrap())
+        } else if parsed_core.outbounds.is_empty() && parsed_core.proxy_groups.is_empty() {
+            "direct".to_owned()
+        } else {
+            bail!("standalone 配置存在多个出站或代理组且未指定 standalone_outbound");
+        };
+        rule.remove("rules");
+        rule.remove("rule_sets");
+        rule["default_action"] = toml_edit::value(action);
+    }
+    let routing_out = rule.to_string();
     let parsed_routing: astra_model::config::routing::RoutingConfig =
         toml::from_str(&routing_out).context("迁移后的 routing 配置格式无效")?;
     parsed_core

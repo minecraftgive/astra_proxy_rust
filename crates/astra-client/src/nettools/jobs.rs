@@ -455,15 +455,7 @@ impl View {
             return;
         }
         self.reset_result();
-        self.note = Some("完整检查：最多并发 4 项，总时限 180 秒；NAT 先独占执行".into());
-        // A NAT selection is never carried over to another run.
-        if request
-            .projects
-            .iter()
-            .any(|p| matches!(p.request.probe, Probe::Nat { .. }))
-        {
-            self.nat_interface = None;
-        }
+        self.note = Some("完整检查：最多并发 4 项，总时限 180 秒".into());
         let (sender, receiver) = mpsc::channel(32);
         let (cancel, control) = watch::channel(false);
         let client = self.client.clone();

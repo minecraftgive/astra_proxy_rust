@@ -1,5 +1,5 @@
 # client.example.toml 的伴随规则分流完整示例（client.example.routing.toml）。
-# 当 client.example.toml 中 standalone = false 时生效；按 [[rules]] 出现顺序匹配，第一条命中生效。
+# 按 [[rules]] 出现顺序匹配，第一条命中生效；未命中时使用 default_action。
 
 # 显式规则未命中时，本地 IP 段默认直连，再使用 default_action。设为 false 可关闭。
 direct_local = true
@@ -108,7 +108,6 @@ action = "proxy:vless-tls"
 # ---------- 修改规则、热重载与缓存行为 ----------
 # watch_config=true 或 SIGHUP / TUI Ctrl-S / R / --reload / --switch 可热更新配置（含节点与规则）。
 # 规则版本升级时决策缓存按版本隔离；已有 TCP/UDP 数据流保持原出口，新连接使用新规则。
-# standalone=true 时完全不读取也不执行本文件中的规则匹配，也不会下载 geoip/geosite/rule_sets 资源。
 # TUN/TPROXY/REDIRECT 可结合 [dns] hijack / fake_ip 或显式 ip_cidr / port / network 规则分流。
 # 规则动作仅支持 direct/block/proxy:TAG；支持 GeoIP MMDB、GeoSite .dat 与命名 rule_sets。
 # 启动记录级别可用 ASTRA_LOG_LEVEL=info；也可在 TUI 日志页 L 动态修改，不是本文件的 TOML 字段。

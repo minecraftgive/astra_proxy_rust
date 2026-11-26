@@ -89,15 +89,6 @@ impl View {
             .map(unwrap)
             .find(|event| event["event"] == "analysis")
     }
-    /// Latest NAT report, if any.
-    pub fn nat_report(&self) -> Option<&Value> {
-        self.details
-            .iter()
-            .rev()
-            .map(unwrap)
-            .find(|event| event["event"] == "nat" && event["kind"] == "report")
-            .map(|event| &event["report"])
-    }
     pub fn path_strips(&self) -> Vec<chain::PathStrip> {
         self.analysis().map(chain::path_strips).unwrap_or_default()
     }
@@ -113,12 +104,6 @@ impl View {
         let mut rows = Vec::new();
         if let Some(notice) = &self.context.notice {
             rows.push(OutputLine::new(Warning, notice));
-        }
-        if self.kind == Kind::Nat && self.details.is_empty() && !self.running() {
-            rows.push(OutputLine::new(
-                Info,
-                "NAT 检测使用手选的物理网卡直连测试服务，服务会看到该网络的公网出口 IP。",
-            ));
         }
         if self.path_stale {
             rows.push(OutputLine::new(
@@ -366,59 +351,6 @@ fn event_rows(original: &Value) -> Vec<OutputLine> {
             )),
             _ => {}
         },
-        Some("tls") if d["kind"] == "handshake" => {
-            let verified = d["verified"] == true;
-            rows.push(OutputLine::new(
-                if verified { Success } else { Error },
-                format!(
-                    "TLS {} · {} · {}",
-                    text(&d["server_name"]),
-                    d["protocol"]
-                        .as_str()
-                        .map(clean)
-                        .unwrap_or_else(|| "协议未知".into()),
-                    if verified {
-                        "证书验证通过"
-                    } else if d["verification_attempted"] == false {
-                        "握手未完成，证书未验证"
-                    } else {
-                        "验证或握手失败"
-                    }
-                ),
-            ));
-            for key in ["verification_error", "handshake_error"] {
-                if let Some(s) = d[key].as_str() {
-                    rows.push(OutputLine::new(Error, format!("  {s}")));
-                }
-            }
-            if let (Some(system), Some(bundled)) = (
-                d["system_chain_verified"].as_bool(),
-                d["bundled_comparison"]["verified"].as_bool(),
-            ) {
-                if system != bundled {
-                    rows.push(OutputLine::new(
-                        Warning,
-                        "  系统与内置根证书验证结果不同；差异本身不表示监听。",
-                    ));
-                }
-            }
-        }
-        Some("tls") if d["kind"] == "certificate" && number(&d["index"]) == 0 => {
-            rows.push(OutputLine::new(
-                Muted,
-                format!(
-                    "  证书 {} · 签发 {} · 有效期 {} 至 {}",
-                    text(&d["subject"]),
-                    text(&d["issuer"]),
-                    text(&d["not_before"]),
-                    text(&d["not_after"])
-                ),
-            ));
-        }
-        Some("tls") if d["kind"] == "trust" => rows.extend(
-            list(&d["load_errors"])
-                .map(|e| OutputLine::new(Warning, format!("根证书加载问题：{}", text(e)))),
-        ),
         Some("http") => match d["kind"].as_str() {
             Some("response") => {
                 let status = number(&d["status"]);
@@ -493,23 +425,6 @@ fn event_rows(original: &Value) -> Vec<OutputLine> {
                 text(&e["service"])
             ),
         )),
-        Some("stun") => {
-            let o = &e["observation"];
-            if let Some(error) = o["error"].as_str() {
-                rows.push(OutputLine::new(
-                    Error,
-                    format!("STUN 失败：{}", clean(error)),
-                ));
-            } else if o["mapped_endpoint"].is_string() {
-                rows.push(OutputLine::new(
-                    Info,
-                    format!("STUN 出口映射：{}", text(&o["mapped_endpoint"])),
-                ));
-            } else {
-                rows.push(OutputLine::new(Warning, "STUN 未取得出口映射"));
-            }
-        }
-        Some("nat") if e["kind"] == "report" => rows.extend(nat_rows(&e["report"])),
         Some("trace_summary") => rows.push(OutputLine::new(
             if e["reached"] == true {
                 Success
@@ -599,74 +514,5 @@ fn event_rows(original: &Value) -> Vec<OutputLine> {
             );
         }
     }
-    rows
-}
-
-/// NAT verdict, the fixed comparison table (detected row marked) and the
-/// measured behaviours.
-pub fn nat_rows(report: &Value) -> Vec<OutputLine> {
-    use OutputTone::*;
-    let kind = nat::nat_type(report);
-    let mut rows = vec![OutputLine::new(
-        if kind.highlighted().is_some() || kind == nat::NatType::NoTranslation {
-            Success
-        } else {
-            Warning
-        },
-        format!(
-            "NAT 类型：{} · 网卡 {}",
-            kind.label(),
-            text(&report["interface_name"])
-        ),
-    )];
-    let widths = [34, 18, 20, 10];
-    let cell = |value: &str, width: usize| {
-        let pad = width.saturating_sub(display_width(value));
-        format!("{value}{}", " ".repeat(pad))
-    };
-    rows.push(OutputLine::new(
-        Muted,
-        format!(
-            "  {}{}{}{}",
-            cell(nat::NAT_HEADERS[0], widths[0]),
-            cell(nat::NAT_HEADERS[1], widths[1]),
-            cell(nat::NAT_HEADERS[2], widths[2]),
-            nat::NAT_HEADERS[3]
-        ),
-    ));
-    for row in &nat::NAT_TABLE {
-        let detected = kind.highlighted() == Some(row.kind);
-        rows.push(OutputLine::new(
-            if detected { Success } else { Muted },
-            format!(
-                "{} {}{}{}{}",
-                if detected { "▶" } else { " " },
-                cell(row.name, widths[0]),
-                cell(row.mapping, widths[1]),
-                cell(row.inbound, widths[2]),
-                row.p2p
-            ),
-        ));
-    }
-    rows.push(OutputLine::new(
-        Muted,
-        format!(
-            "  测得映射：{} · 过滤：{}",
-            nat::behavior_label(&report["mapping"]),
-            nat::behavior_label(&report["filtering"])
-        ),
-    ));
-    let mapped = list(&report["observations"])
-        .find_map(|o| o["mapped_endpoint"].as_str())
-        .map(clean);
-    rows.push(OutputLine::new(
-        Muted,
-        format!(
-            "  本地 {} · 公网映射 {}",
-            text(&report["local_endpoint"]),
-            mapped.unwrap_or_else(|| "未取得".into())
-        ),
-    ));
-    rows.extend(list(&report["notes"]).map(|s| OutputLine::new(Muted, format!("  {}", text(s)))));
     rows
 }

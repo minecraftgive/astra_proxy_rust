@@ -587,8 +587,6 @@ pub fn routing_file_at(
             "tproxy",
             "redirect",
             "dns",
-            "standalone",
-            "standalone_outbound",
             "process_bindings",
             "subscriptions",
         ] {
@@ -995,8 +993,6 @@ pub fn load(path: &Path, kind: Kind, current: &str) -> Result<Imported> {
     let mut doc: toml_edit::DocumentMut = text.parse().context(t("Invalid configuration"))?;
     // Reject the opposite core's or legacy unmerged rule document before replacing the draft.
     let core = [
-        "standalone",
-        "standalone_outbound",
         "outbounds",
         "proxy_groups",
         "subscriptions",

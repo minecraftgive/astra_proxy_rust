@@ -38,7 +38,7 @@ fn screen(view: &View, width: u16, height: u16) -> String {
 }
 
 #[tokio::test]
-async fn chain_results_and_nat_table_render_in_one_column() {
+async fn chain_results_render_in_one_column() {
     let mut view = view();
     view.egress = 3;
     view.context.runtime = Some(json!({
@@ -60,21 +60,8 @@ async fn chain_results_and_nat_table_render_in_one_column() {
         },
     ];
     view.summary = Some(Summary::from_attempts(&view.attempts));
-    view.details = vec![json!({"event": "nat", "kind": "report", "report": {
-        "interface_name": "en0", "physical_path": {"binding_verified": true, "route_verified": true},
-        "traditional_type": "symmetric_observed", "advanced_capable": true, "unstable": false,
-        "partial": false, "mapping": "address_and_port_dependent", "filtering": "address_and_port_dependent",
-        "local_endpoint": "192.168.1.5:5000", "observations": [], "notes": []}})];
     let text = screen(&view, 120, 40);
-    for expected in [
-        "链路",
-        "HK01→hk-node",
-        "12.50ms",
-        "timedout",
-        "丢失50%",
-        "▶对称型",
-        "P2P",
-    ] {
+    for expected in ["链路", "HK01→hk-node", "12.50ms", "timedout", "丢失50%"] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
     assert!(!view.key(key(KeyCode::Esc)), "Esc while idle leaves");
@@ -141,7 +128,12 @@ async fn live_network_tools_probe_through_manager_and_profile_outbound() {
     let socket = state.join("management.sock");
     let config = home.0.join("proxy.toml");
     std::fs::create_dir_all(&home.0).unwrap();
-    std::fs::write(&config, format!("standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='edge'\nserver='{server}'\n")).unwrap();
+    std::fs::write(&config, format!("socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='edge'\nserver='{server}'\n")).unwrap();
+    std::fs::write(
+        astra_model::config::routing::routing_path_for(&config),
+        "default_action='proxy:edge'\n",
+    )
+    .unwrap();
     let bin = crate::manager::test_binaries();
     let manager = tokio::spawn(crate::manager::serve(state, bin));
     for _ in 0..100 {

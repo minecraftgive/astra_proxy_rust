@@ -193,7 +193,7 @@ fn shortcut_captures_input_and_preserves_the_underlying_draft() {
         uptime: 10,
         changed: false,
     });
-    ui.editor = Some(Editor::new("proxy".into(), "standalone=true\n".into()));
+    ui.editor = Some(Editor::new("proxy".into(), "auto_start=true\n".into()));
     ui.prompt(Prompt::AddName);
     ui.paste_prompt("pending name");
     let editor = serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap();

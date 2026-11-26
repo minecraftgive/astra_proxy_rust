@@ -69,27 +69,9 @@
       "kind": "system"
     },
     "probe": {
-      "kind": "tls",
-      "host": "192.0.2.1",
-      "port": 443,
-      "server_name": "example.test",
-      "compare_bundled": true
-    },
-    "count": 1,
-    "interval_ms": "0",
-    "timeout_ms": "1000"
-  },
-  {
-    "resolver": null,
-    "family": null,
-    "egress": {
-      "kind": "system"
-    },
-    "probe": {
       "kind": "http",
       "url": "https://example.test/",
-      "method": "HEAD",
-      "compare_bundled": false
+      "method": "HEAD"
     },
     "count": 1,
     "interval_ms": "0",
@@ -103,45 +85,7 @@
     },
     "probe": {
       "kind": "https_ip",
-      "url": "https://example.test/ip",
-      "compare_bundled": false
-    },
-    "count": 1,
-    "interval_ms": "0",
-    "timeout_ms": "1000"
-  },
-  {
-    "resolver": null,
-    "family": null,
-    "egress": {
-      "kind": "system"
-    },
-    "probe": {
-      "kind": "stun",
-      "server": "stun:192.0.2.1:3478"
-    },
-    "count": 1,
-    "interval_ms": "0",
-    "timeout_ms": "1000"
-  },
-  {
-    "resolver": null,
-    "family": null,
-    "egress": {
-      "kind": "interface",
-      "name": "eth0"
-    },
-    "probe": {
-      "kind": "nat",
-      "request": {
-        "agent_id": "agent-test",
-        "interface_id": "eth0",
-        "family": "ipv4",
-        "servers": [
-          "192.0.2.1:3478"
-        ],
-        "advanced": false
-      }
+      "url": "https://example.test/ip"
     },
     "count": 1,
     "interval_ms": "0",

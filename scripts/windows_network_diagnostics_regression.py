@@ -141,6 +141,7 @@ def run(args):
                     time.sleep(.1)
             profile = args.output_dir / "tun.toml"
             profile.write_text(base(server, free_port()) + f'\n[tun]\nname="{name}"\naddress="{ADDRESSES[0]}"\nprefix=30\nipv6_address="{ADDRESSES[1]}"\nipv6_prefix=126\nmtu=1500\ninterface="{args.physical_interface}"\nroutes={json.dumps(PREFIXES)}\n', encoding="utf-8")
+            (args.output_dir / "tun.routing.toml").write_text('default_action="proxy:local-test-upstream"\n', encoding="utf-8")
             execute(args, endpoint, "add", {"name": "tun-fixture", "kind": "core", "config": str(profile)})
             instance = next(item["id"] for item in query(args, endpoint, "instances", agent=AGENT) if item["name"] == "tun-fixture")
             execute(args, endpoint, "start", {"instance": instance})
@@ -186,19 +187,7 @@ def run(args):
             assert int(summary["probes_sent"]) == 0 and not summary["reached"]
             assert not any(event["event"] in ("resolution", "trace", "connection") for event in traced["events"])
             evidence["trace"] = traced
-            virtual_request = {"kind": "nat", "request": {"agent_id": AGENT, "interface_id": virtual["id"], "family": "ipv4", "servers": [ADDRESSES[0] + ":3478"], "advanced": False}}
-            try:
-                probe(args, endpoint, instance, virtual_request, egress={"kind": "interface", "name": virtual["id"]})
-                raise AssertionError("virtual NAT interface was accepted")
-            except RuntimeError as error:
-                assert "physical interface" in str(error), str(error)
-                evidence["virtual_nat_rejection"] = str(error)
-            physical_request = {"kind": "nat", "request": {"agent_id": AGENT, "interface_id": physical["id"], "family": "ipv4", "servers": [ADDRESSES[0] + ":3478"], "advanced": False}}
-            nat = probe(args, endpoint, instance, physical_request, egress={"kind": "interface", "name": physical["id"]})
-            assert nat["state"] in ("failed", "partial"), nat
-            assert not any(event["event"] == "nat" and event.get("kind") == "observation" for event in nat["events"])
-            evidence["physical_nat_local_target_rejection"] = nat
-            evidence["checks"].append("known TUN echo has no RTT/reachability; System trace sends zero probes; NAT rejects virtual interface and local TUN target")
+            evidence["checks"].append("known TUN echo has no RTT/reachability; System trace sends zero probes")
             evidence["upstream_requests"] = len(server.hits)
             assert not server.hits, "guarded diagnostics unexpectedly used the test proxy"
     finally:

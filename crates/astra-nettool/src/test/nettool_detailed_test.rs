@@ -374,23 +374,6 @@ async fn doh_http_parser_bounds_body_checks_media_type_and_rejects_redirects() {
         task.await.unwrap();
     }
 }
-#[tokio::test]
-async fn legacy_dns_stream_does_not_emit_detailed_events() {
-    let (server, task) =
-        udp_fixture(|query| answer(query, ResponseCode::NoError).to_vec().unwrap()).await;
-    let events = Mutex::new(Vec::new());
-    super::super::run(None, &request(server), false, |event| {
-        events.lock().unwrap().push(event);
-        Ok(())
-    })
-    .await
-    .unwrap();
-    task.await.unwrap();
-    assert!(!events.into_inner().unwrap().iter().any(|event| matches!(
-        event,
-        Event::Dns { .. } | Event::Resolution { .. } | Event::Context(_)
-    )));
-}
 
 #[test]
 fn cname_chain_follows_question_and_unrelated_answers_are_not_resolution() {
@@ -596,4 +579,201 @@ async fn stream_dns_truncation_retains_records_and_reports_incomplete_failure() 
     assert!(events
         .iter()
         .any(|event| matches!(event,Event::Attempt(attempt) if attempt.error.is_some())));
+}
+
+#[tokio::test]
+async fn one_port_and_multiple_ports_share_typed_connection_outcomes() {
+    use astra_model::nettool::ConnectionOutcome;
+    let open = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+    let port = open.local_addr().unwrap().port();
+    let closed = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let expected_closed = ConnectionOutcome::Refused;
+    #[cfg(windows)]
+    let expected_closed = if std::env::var("ASTRA_TEST_TCP_CLOSED_TIMED_OUT").as_deref() == Ok("1")
+    {
+        // Opt in only after an independent OS socket probe confirmed that this
+        // host drops closed-port connections. Do not relabel timeouts as refusals.
+        let independent = tokio::time::timeout(
+            std::time::Duration::from_millis(1000),
+            tokio::net::TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, closed_port)),
+        )
+        .await;
+        assert!(
+            independent.is_err(),
+            "environment exception requires an actual closed-port timeout"
+        );
+        ConnectionOutcome::TimedOut
+    } else {
+        expected_closed
+    };
+    let make_req = |probe| -> DetailedRequest {
+        Request {
+            config: String::new(),
+            egress: Egress::System,
+            probe,
+            count: 1,
+            interval_ms: 0,
+            timeout_ms: 1000,
+        }
+        .into()
+    };
+    async fn collect_detailed(request: &DetailedRequest) -> (Summary, Vec<Event>) {
+        let events = Mutex::new(Vec::new());
+        let summary = run_context(request, |event| {
+            events.lock().unwrap().push(event);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        (summary, events.into_inner().unwrap())
+    }
+    for (probe, expected) in [
+        (
+            Probe::Tcp {
+                host: "::1".into(),
+                port,
+            },
+            vec![ConnectionOutcome::Connected],
+        ),
+        (
+            Probe::Tcp {
+                host: "::1".into(),
+                port: closed_port,
+            },
+            vec![expected_closed],
+        ),
+        (
+            Probe::TcpPorts {
+                host: "::1".into(),
+                ports: vec![port, closed_port],
+            },
+            vec![ConnectionOutcome::Connected, expected_closed],
+        ),
+    ] {
+        let (summary, events) = collect_detailed(&make_req(probe)).await;
+        assert_eq!(
+            summary.received as usize,
+            expected
+                .iter()
+                .filter(|outcome| **outcome == ConnectionOutcome::Connected)
+                .count()
+        );
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|event| {
+                if let Event::Tcp { result, .. } = event {
+                    Some(result)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(results.len(), expected.len());
+        for (result, expected) in results.iter().zip(&expected) {
+            assert_eq!(&result.outcome, expected);
+            if *expected != ConnectionOutcome::Connected {
+                assert!(result.connect_ms.is_none());
+                assert!(!result.message.is_empty());
+            }
+        }
+        for event in events {
+            if let Event::Attempt(attempt) = event {
+                if attempt.error.is_some() {
+                    assert!(attempt.rtt_ms.is_none());
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn socks5_refusal_retains_protocol_error_kind() {
+    use astra_model::nettool::ConnectionOutcome;
+    for (code, expected) in [
+        (3, ConnectionOutcome::Unreachable),
+        (4, ConnectionOutcome::Unreachable),
+        (5, ConnectionOutcome::Refused),
+        (6, ConnectionOutcome::TimedOut),
+    ] {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            stream.write_all(&[5, 0]).await.unwrap();
+            let mut connect = [0; 10];
+            stream.read_exact(&mut connect).await.unwrap();
+            stream
+                .write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+        });
+        let mut req: DetailedRequest = Request {
+            config: String::new(),
+            egress: Egress::Outbound("fixture".into()),
+            probe: Probe::Tcp {
+                host: "192.0.2.1".into(),
+                port: 443,
+            },
+            count: 1,
+            interval_ms: 0,
+            timeout_ms: 1000,
+        }
+        .into();
+        req.pinned = Some(astra_model::nettool::PinnedEgress {
+            version: 1,
+            requested_tag: "fixture".into(),
+            leaf_tag: "fixture".into(),
+            effective_interface: None,
+            interface_source: None,
+            selection_chain: vec![],
+            node: Some(astra_model::config::protocol::OutboundConfig::Socks5 {
+                dialer_proxy: None,
+                tag: "fixture".into(),
+                server: address.to_string(),
+                username: None,
+                password: None,
+            }),
+        });
+        let events = Mutex::new(Vec::new());
+        run_context(&req, |event| {
+            events.lock().unwrap().push(event);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let events = events.into_inner().unwrap();
+        peer.await.unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::Tcp { result, .. } if result.outcome == expected)));
+    }
+}
+
+#[tokio::test]
+async fn duplicate_ports_are_rejected_before_any_connection() {
+    let req: DetailedRequest = Request {
+        config: String::new(),
+        egress: Egress::System,
+        probe: Probe::TcpPorts {
+            host: "127.0.0.1".into(),
+            ports: vec![80, 80],
+        },
+        count: 1,
+        interval_ms: 0,
+        timeout_ms: 1000,
+    }
+    .into();
+    let events = Mutex::new(vec![]);
+    assert!(run_context(&req, |e| {
+        events.lock().unwrap().push(e);
+        Ok(())
+    })
+    .await
+    .is_err());
+    assert!(events.into_inner().unwrap().is_empty());
 }

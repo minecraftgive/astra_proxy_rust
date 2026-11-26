@@ -38,9 +38,9 @@ def main():
         shutil.copy2(target, control)
         endpoint = root / "capture"
         profile = root / "proxy.toml"
-        profile.write_text(f'standalone = true\nstandalone_outbound = "offline"\n'
-                           f'socks5_listen = "127.0.0.1:{free_port()}"\n[[outbounds]]\nkind = "socks5"\n'
+        profile.write_text(f'socks5_listen = "127.0.0.1:{free_port()}"\n[[outbounds]]\nkind = "socks5"\n'
                            f'tag = "offline"\nserver = "127.0.0.1:{free_port()}"\n')
+        (root / "proxy.routing.toml").write_text('default_action = "proxy:offline"\n')
         core = subprocess.Popen([args.core, profile], env={**os.environ, "ASTRA_RUNTIME_DIR": temp,
                                 "ASTRA_CONTROL_SOCKET": str(root / "control.sock"), "ASTRA_PROCESS_INGRESS": str(endpoint)})
         def stop():

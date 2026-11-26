@@ -219,13 +219,7 @@ impl Client {
         } else {
             not_running.or(Some("Runtime unavailable"))
         };
-        let standalone = profile.is_some_and(|row| {
-            self.details
-                .get(&row.instance.name)
-                .is_some_and(|d| d.modes.iter().any(|m| m == "Standalone"))
-        });
-        let no_explain =
-            not_running.or_else(|| standalone.then_some("Standalone mode has no routing rules"));
+        let no_explain = not_running;
         let mut add = |scope, label: &str, key, run, unavailable| {
             entries.push(Entry {
                 scope,

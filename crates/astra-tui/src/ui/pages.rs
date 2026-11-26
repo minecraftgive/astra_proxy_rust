@@ -17,18 +17,12 @@ impl Ui {
             );
             return;
         };
-        let details = self.details.get(&core.instance.name);
-        let standalone = details.is_some_and(|d| d.modes.iter().any(|m| m == "Standalone"));
         let dirty = self
             .rule_editor
             .as_ref()
             .filter(|e| e.name == core.instance.name)
             .is_some_and(Editor::is_dirty);
-        let banner = if standalone {
-            Some(t(
-                "Standalone mode is active: connections use one fixed outbound until standalone = false",
-            ))
-        } else if core.changed && !dirty {
+        let banner = if core.changed && !dirty {
             Some(t("Changed on disk but not applied · r reload"))
         } else {
             None

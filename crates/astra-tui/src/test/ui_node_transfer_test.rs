@@ -9,8 +9,7 @@ fn key(code: KeyCode) -> event::KeyEvent {
 fn ui() -> Ui {
     let mut ui = Ui::new(Session::default());
     ui.page = PROFILES;
-    let mut editor =
-        Editor::new("proxy".into(), format!("standalone=true\n{NODES}")).with_kind(Kind::Core);
+    let mut editor = Editor::new("proxy".into(), NODES.into()).with_kind(Kind::Core);
     for _ in 0..100 {
         if editor.selected_node_tag().ok().as_deref() == Some("first") {
             break;
@@ -115,7 +114,7 @@ fn node_transfer_multiline_import_reviews_selection_and_keeps_cancel_and_undo() 
     ui.editor = Some(
         Editor::new(
             "proxy".into(),
-            "standalone=true\n[[outbounds]]\ntag='first'\nkind='direct'\n".into(),
+            "[[outbounds]]\ntag='first'\nkind='direct'\n".into(),
         )
         .with_kind(Kind::Core),
     );

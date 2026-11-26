@@ -172,11 +172,11 @@ async fn server_logs_read_chunks_without_requesting_capture_control() {
 #[test]
 fn late_document_is_cached_without_replacing_a_newer_view_or_save_baseline() {
     let mut ui = Ui::new(Session::default());
-    ui.open_draft("proxy".into(), "standalone=true\n".into());
+    ui.open_draft("proxy".into(), "auto_start=true\n".into());
     ui.remember_draft();
     let prepared = OperationInput::capture(&ui)
-        .prepare("proxy".into(), "standalone=true\n# external\n".into());
-    ui.editor.as_mut().unwrap().original = "standalone=true\n# newly saved\n".into();
+        .prepare("proxy".into(), "auto_start=true\n# external\n".into());
+    ui.editor.as_mut().unwrap().original = "auto_start=true\n# newly saved\n".into();
     merge_observation(&mut ui, &prepared);
     assert!(!ui.drafts.values().next().unwrap().conflict);
     let newer = ui.editor.as_ref().unwrap().original.clone();
@@ -202,8 +202,8 @@ fn late_document_is_cached_without_replacing_a_newer_view_or_save_baseline() {
         },
         &Action::Save {
             name: "proxy".into(),
-            original: "standalone=true\n".into(),
-            text: "standalone=false\n".into(),
+            original: "auto_start=true\n".into(),
+            text: "auto_start=false\n".into(),
         },
         ApplyContext {
             same: true,

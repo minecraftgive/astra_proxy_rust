@@ -901,6 +901,34 @@ action = "block"
     // Refuses proxy.toml that already contains [routing].
     let with_inline = format!("{legacy_proxy}\n[routing]\ndefault_action = 'direct'\n");
     assert!(merge_legacy(&with_inline, legacy_rule).is_err());
+
+    // Legacy standalone=true strips standalone fields and sets default_action on routing.
+    let standalone_proxy = r#"# standalone comment
+standalone = true
+standalone_outbound = "node"
+mixed_listen = "127.0.0.1:7890"
+[[outbounds]]
+tag = "node"
+kind = "socks5"
+server = "127.0.0.1:1081"
+"#;
+    let (core_s, routing_s) =
+        merge_legacy(standalone_proxy, "default_action = 'direct'\n").unwrap();
+    assert!(toml(&core_s).get("standalone").is_none());
+    assert!(toml(&core_s).get("standalone_outbound").is_none());
+    assert_eq!(
+        toml(&routing_s)["default_action"].as_str(),
+        Some("proxy:node")
+    );
+
+    let empty_outbounds_standalone = r#"standalone = true
+[dns]
+enable = true
+listen = ["127.0.0.1:1053"]
+"#;
+    let (core_d, routing_d) = merge_legacy(empty_outbounds_standalone, "").unwrap();
+    assert!(toml(&core_d).get("standalone").is_none());
+    assert_eq!(toml(&routing_d)["default_action"].as_str(), Some("direct"));
 }
 
 #[test]

@@ -22,6 +22,7 @@ async fn cancellation_before_start_does_not_spawn_a_core() {
         runtime_dir: root.path().into(),
         log_path: root.path().join("core.log"),
         executable: root.path().join("nonexistent-core"),
+        diagnostic_executable: root.path().join("nonexistent-manager"),
         config_path: root.path().join("config.toml"),
         text: String::new(),
         running: false,
@@ -76,14 +77,15 @@ mod unix {
     async fn actual_binary_selects_stream_and_context_keeps_configuration_unused() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
-        let binary = root.path().join("probe-core");
+        let binary = root.path().join("probe-manager");
         let script = "#!/bin/sh\nset -eu\n[ \"$1\" = --network-diagnostics-stream ]\n[ -d \"$ASTRA_RUNTIME_DIR\" ]\n[ -d \"$TMPDIR\" ]\npayload=$(cat)\ncase \"$payload\" in *'\"config\":\"\"'*) ;; *) exit 9;; esac\nprintf '%s\\n' '{\"event\":\"done\"}'\n";
         std::fs::write(&binary, script).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         let plan = DiagnosticPlan {
             runtime_dir: root.path().into(),
             log_path: root.path().join("core.log"),
-            executable: binary,
+            executable: root.path().join("unused"),
+            diagnostic_executable: binary,
             config_path: root.path().join("config.toml"),
             text: "sensitive config".into(),
             running: false,
@@ -101,7 +103,7 @@ mod unix {
         let Event::Context(context) = events.recv().await.unwrap() else {
             panic!("missing context")
         };
-        assert_eq!(context.probe_binary.name, "astra-core");
+        assert_eq!(context.probe_binary.name, "astra-manager");
         assert_eq!(
             context.config_digest,
             Some(astra_ipc::control::config_digest("sensitive config").to_string())
@@ -195,6 +197,7 @@ mod unix {
                 runtime_dir: root.path().into(),
                 log_path: root.path().join("core.log"),
                 executable: root.path().join("unused"),
+                diagnostic_executable: root.path().join("unused-manager"),
                 config_path: path,
                 text: "old cached text".into(),
                 running: true,
@@ -226,14 +229,13 @@ mod unix {
             runtime_dir: root.path().into(),
             log_path: root.path().join("core.log"),
             executable: root.path().join("unused"),
+            diagnostic_executable: root.path().join("unused-manager"),
             config_path: root.path().join("config.toml"),
             text: String::new(),
             running: false,
             control: None,
         };
-        let context = plan
-            .diagnostic_context(&request(), info(true), StreamMode::Detailed)
-            .await;
+        let context = plan.diagnostic_context(&request()).await;
         let injected = serde_json::to_string(&Event::Context(Box::new(context)))
             .unwrap()
             .replace('\'', "'\\''");

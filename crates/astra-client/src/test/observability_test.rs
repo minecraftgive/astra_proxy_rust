@@ -11,7 +11,7 @@ fn page_commands_do_not_edit_hidden_documents_or_logs() {
     let mut client = Client::new(Kind::Core);
     client.editor = Some(crate::editor::Editor::new(
         "profile".into(),
-        "standalone=true\n".into(),
+        "auto_start=true\n".into(),
     ));
     client.viewer = Some(Viewer::new("profile".into(), Settings::default()));
     client.run_page_command(crate::navigation::CONNECTIONS, Id::Search);

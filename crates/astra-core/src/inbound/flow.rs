@@ -55,11 +55,9 @@ impl<'a> Flow<'a> {
         }
     }
 
-    async fn owner(&self, app: &App) -> Option<ProcessInfo> {
-        if app.rules.standalone_action.is_none() || self.inbound == Inbound::Tun {
-            if let (Some(source), Some(local)) = (self.source, self.local) {
-                return crate::platform::process::lookup(self.network, source, local).await;
-            }
+    async fn owner(&self) -> Option<ProcessInfo> {
+        if let (Some(source), Some(local)) = (self.source, self.local) {
+            return crate::platform::process::lookup(self.network, source, local).await;
         }
         None
     }
@@ -69,7 +67,7 @@ impl<'a> Flow<'a> {
             self.inbound,
             Inbound::Socks5 | Inbound::HttpConnect | Inbound::Mixed
         );
-        let process = self.owner(app).await;
+        let process = self.owner().await;
         if self.inbound == Inbound::Tun
             && process
                 .as_ref()
@@ -92,7 +90,6 @@ impl<'a> Flow<'a> {
         };
         app.rules
             .decide(app.overrides.load().mode, app.cache.as_ref(), query)
-            .await
     }
 
     pub(crate) async fn plan(self, app: &App, policy: FlowPolicy) -> Result<Session> {

@@ -17,11 +17,10 @@ mod form;
 pub mod full_check;
 mod jobs;
 mod lookup;
-pub mod nat;
 mod result;
 pub use chain::{LiveChain, PathStrip};
 pub use form::{egress_allowed, target_ports};
-pub use result::{display_width, nat_rows, unwrap, wrap_lines, OutputLine, OutputTone};
+pub use result::{display_width, unwrap, wrap_lines, OutputLine, OutputTone};
 
 pub const RECORDS: [&str; 8] = ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "HTTPS", "SOA"];
 
@@ -33,19 +32,17 @@ pub enum Kind {
     Trace,
     Http,
     PublicIp,
-    Nat,
     FakeIp,
     FullCheck,
 }
 impl Kind {
-    pub const ALL: [Kind; 9] = [
+    pub const ALL: [Kind; 8] = [
         Kind::Icmp,
         Kind::Tcp,
         Kind::Dns,
         Kind::Trace,
         Kind::Http,
         Kind::PublicIp,
-        Kind::Nat,
         Kind::FakeIp,
         Kind::FullCheck,
     ];
@@ -57,7 +54,6 @@ impl Kind {
             Kind::Trace => "逐跳路径",
             Kind::Http => "HTTP(S)",
             Kind::PublicIp => "公网 IP",
-            Kind::Nat => "NAT 类型",
             Kind::FakeIp => "Fake-IP",
             Kind::FullCheck => "完整检查",
         }
@@ -74,13 +70,9 @@ pub enum Field {
     Count,
     HttpMethod,
     Hops,
-    PhysicalInterface,
-    Family,
-    NatAdvanced,
     Comparison,
     CompareRounds,
     DualStack,
-    IncludeNat,
 }
 
 pub struct View {
@@ -100,15 +92,10 @@ pub struct View {
     pub numeric_fresh: bool,
     pub http_method: String,
     pub trace_hops: u8,
-    /// NAT only: manually selected physical interface, cleared after each run.
-    pub nat_interface: Option<String>,
-    pub family: astra_model::nettool::AddressFamily,
-    pub nat_advanced: bool,
     /// Full check: optional comparison egress index.
     pub comparison: Option<usize>,
     pub compare_rounds: bool,
     pub dual_stack: bool,
-    pub include_nat: bool,
     pub field: Field,
     pub task: Option<JoinHandle<()>>,
     pub note: Option<String>,
@@ -166,13 +153,9 @@ impl View {
             numeric_fresh: true,
             http_method: "GET".into(),
             trace_hops: 30,
-            nat_interface: None,
-            family: astra_model::nettool::AddressFamily::Ipv4,
-            nat_advanced: true,
             comparison: None,
             compare_rounds: false,
             dual_stack: false,
-            include_nat: false,
             field: Field::Kind,
             task: None,
             note: None,
@@ -281,10 +264,6 @@ impl View {
             }
         };
         self.reset_result();
-        if self.kind == Kind::Nat {
-            // A NAT interface choice is never carried over to another run.
-            self.nat_interface = None;
-        }
         let (sender, receiver) = mpsc::channel(32);
         let (cancel, control) = tokio::sync::watch::channel(false);
         let client = self.client.clone();
@@ -382,7 +361,6 @@ impl View {
                         'r' | 'j' => Some(Kind::Trace),
                         'h' => Some(Kind::Http),
                         'a' => Some(Kind::PublicIp),
-                        'n' => Some(Kind::Nat),
                         'f' => Some(Kind::FakeIp),
                         'c' => Some(Kind::FullCheck),
                         _ => None,

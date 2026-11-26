@@ -48,16 +48,17 @@ async fn tun_direct_keeps_loopback_and_rejects_unscoped_link_local() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn tun_rejects_recaptured_proxy_connections_even_in_standalone_mode() {
-    let app = App::from_text(
+async fn tun_rejects_recaptured_proxy_connections() {
+    let app = App::from_texts(
             std::path::Path::new("recapture.toml"),
-            "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='edge'\nserver='127.0.0.1:1081'\n".into(),
+            "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='edge'\nserver='127.0.0.1:1081'\n".into(),
+            Some("default_action='proxy:edge'\n".into()),
         ).unwrap();
     let target = Target {
         host: "fe80::123".into(),
         port: 53,
     };
-    // Exercise OS ownership lookup too: standalone TUN must not skip it.
+    // Exercise OS ownership lookup too: TUN must not skip it.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let destination = listener.local_addr().unwrap();
     let client = tokio::net::TcpStream::connect(destination).await.unwrap();

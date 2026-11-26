@@ -71,7 +71,7 @@ async fn revalidation_refuses_reload_restart_and_selection_switch_before_probe()
         nettool::{Probe, Request},
         runtime::{Group, Member, Snapshot as Runtime},
     };
-    const CONFIG: &str = "standalone=true\n[[outbounds]]\nkind='socks5'\ntag='a'\nserver='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='b'\nserver='127.0.0.1:1081'\n[proxy_groups.outer]\nmembers=['a','b']\n";
+    const CONFIG: &str = "[[outbounds]]\nkind='socks5'\ntag='a'\nserver='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='b'\nserver='127.0.0.1:1081'\n[proxy_groups.outer]\nmembers=['a','b']\n";
     for change in ["stable", "restart", "reload", "switch"] {
         let root = tempfile::Builder::new()
             .prefix("pin-")
@@ -163,6 +163,7 @@ async fn revalidation_refuses_reload_restart_and_selection_switch_before_probe()
             runtime_dir: root.path().into(),
             log_path: root.path().join("log"),
             executable: root.path().join("unused"),
+            diagnostic_executable: root.path().join("unused-manager"),
             config_path: path,
             text: CONFIG.into(),
             running: true,
@@ -179,16 +180,7 @@ async fn revalidation_refuses_reload_restart_and_selection_switch_before_probe()
             interval_ms: 0,
             timeout_ms: 100,
         };
-        let mut context = plan
-            .diagnostic_context(
-                &request,
-                astra_platform::program_info::ProgramInfo::collect(
-                    astra_platform::build_info!(),
-                    vec![],
-                ),
-                super::super::StreamMode::Detailed,
-            )
-            .await;
+        let mut context = plan.diagnostic_context(&request).await;
         context.running_core = Some(captured);
         plan.control = Some((socket, Some(std::process::id())));
         let mut request: DetailedRequest = request.into();

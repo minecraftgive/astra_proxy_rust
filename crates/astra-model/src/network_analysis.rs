@@ -19,13 +19,9 @@ pub enum FindingKind {
     PlaintextDns,
     PlaintextProxySegment,
     CertificateVerificationDisabled,
-    TlsVerificationFailed,
-    TrustStoreDifference,
     DnsDifference,
-    CertificateDifference,
     ResolutionPathMismatch,
     Ipv4Ipv6EgressDifference,
-    HttpsStunEgressDifference,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -123,50 +123,13 @@ async fn egress_choices_follow_what_each_tool_can_honour() {
 }
 
 #[tokio::test]
-async fn nat_requires_a_fresh_physical_interface_choice() {
-    let mut view = view();
-    view.set_kind(Kind::Nat);
-    assert!(!view.fields().contains(&Field::Egress));
-    assert!(view.request().is_err(), "no interface selected");
-    view.field = Field::PhysicalInterface;
-    view.key(key(KeyCode::Right));
-    assert_eq!(view.nat_interface.as_deref(), Some("Wi-Fi"));
-    let request = view.request().unwrap();
-    assert_eq!(request.egress, Egress::Interface("Wi-Fi".into()));
-    match &request.probe {
-        Probe::Nat { request } => {
-            assert_eq!(request.agent_id, "agent-1");
-            assert!(request.advanced);
-            assert_eq!(request.servers.len(), 2);
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-    view.field = Field::Family;
-    view.key(key(KeyCode::Right));
-    assert!(
-        view.nat_interface.is_none(),
-        "changing family clears the choice"
-    );
-}
-
-#[tokio::test]
 async fn full_check_builds_a_fixed_batch_for_the_analysis_rules() {
     let mut view = view();
     view.set_kind(Kind::FullCheck);
     let batch = view.full_check_request().unwrap();
     assert!(!batch.comparison);
     let ids: Vec<_> = batch.projects.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(
-        ids,
-        [
-            "a-dns-tcp",
-            "a-dns-doh",
-            "a-tls",
-            "a-http",
-            "a-ip4",
-            "a-stun"
-        ]
-    );
+    assert_eq!(ids, ["a-dns-tcp", "a-dns-doh", "a-http", "a-ip4"]);
     assert!(batch.projects.iter().all(|p| p.path_id == "path-a"));
 
     view.compare_rounds = true;
@@ -174,29 +137,17 @@ async fn full_check_builds_a_fixed_batch_for_the_analysis_rules() {
     view.field = Field::Comparison;
     view.key(key(KeyCode::Right));
     assert_eq!(view.comparison, Some(1));
-    view.include_nat = true;
-    view.field = Field::PhysicalInterface;
-    view.key(key(KeyCode::Right));
     let batch = view.full_check_request().unwrap();
     assert!(batch.comparison);
     let paths: std::collections::BTreeSet<_> =
         batch.projects.iter().map(|p| p.path_id.as_str()).collect();
-    assert_eq!(paths, ["path-a", "path-b", "path-nat"].into());
+    assert_eq!(paths, ["path-a", "path-b"].into());
     assert!(batch.projects.iter().any(|p| p.id == "b-ip6"));
-    assert_eq!(
-        batch
-            .projects
-            .iter()
-            .filter(|p| matches!(p.request.probe, Probe::Nat { .. }))
-            .count(),
-        1
-    );
     assert!(full_check::build(
         &Egress::System,
         Some(&Egress::System),
         None,
         &Default::default(),
-        None
     )
     .is_err());
 }
@@ -221,47 +172,6 @@ fn live_chain_matches_shared_cases() {
     }
 }
 
-#[derive(serde::Deserialize)]
-struct NatCase {
-    name: String,
-    report: serde_json::Value,
-    expected: String,
-}
-
-/// Shared with the web implementation (`networkNat.test.ts`).
-#[test]
-fn nat_type_matches_shared_cases() {
-    let cases: Vec<NatCase> =
-        serde_json::from_str(include_str!("fixtures/network_nat_cases.json")).unwrap();
-    for case in cases {
-        let kind = nat::nat_type(&case.report);
-        let name = match &kind {
-            nat::NatType::Classified(kind) => serde_json::to_value(kind)
-                .unwrap()
-                .as_str()
-                .unwrap()
-                .to_owned(),
-            nat::NatType::NoTranslation => "no_translation".into(),
-            nat::NatType::Undetermined(_) => "undetermined".into(),
-        };
-        assert_eq!(name, case.expected, "{}", case.name);
-    }
-}
-
-#[test]
-fn nat_rows_mark_only_the_detected_category() {
-    let cases: Vec<NatCase> =
-        serde_json::from_str(include_str!("fixtures/network_nat_cases.json")).unwrap();
-    let rows = nat_rows(&cases[2].report);
-    assert!(rows[0].text.contains("端口受限锥型"));
-    let marked: Vec<_> = rows.iter().filter(|r| r.text.starts_with('▶')).collect();
-    assert_eq!(marked.len(), 1);
-    assert!(marked[0].text.contains("仅已联系的 IP+端口") && marked[0].text.contains("一般"));
-    let rows = nat_rows(&cases[5].report);
-    assert!(rows.iter().all(|r| !r.text.starts_with('▶')));
-    assert!(rows[0].text.contains("未能确定"));
-}
-
 #[test]
 fn results_are_one_column_and_skip_unknown_events() {
     let mut view = view();
@@ -278,8 +188,6 @@ fn results_are_one_column_and_skip_unknown_events() {
             "service": "https://example.com", "method": "GET", "status": 200, "version": "HTTP/2",
             "timings": {"dns_ms": 1.0, "transport_connect_ms": 2.0, "tls_ms": 3.0,
                 "response_headers_ms": 4.0, "total_ms": 10.0}}}),
-        json!({"event": "tls", "seq": 1, "detail": {"kind": "handshake", "server_name": "example.com",
-            "protocol": "TLSv1.3", "verified": true}}),
         json!({"event": "trace", "seq": 1, "sample": {"hop": 2, "address": "10.0.0.1", "rtt_ms": 5.0}}),
         json!({"event": "trace", "seq": 2, "sample": {"hop": 1, "address": null, "rtt_ms": null}}),
         json!({"event": "trace", "seq": 3, "sample": {"hop": 2, "address": "10.0.0.1", "rtt_ms": 4.0}}),
@@ -297,7 +205,6 @@ fn results_are_one_column_and_skip_unknown_events() {
         text.contains("TLS 1.0 · 连接 2.0 · TLS 3.0")
             || text.contains("DNS 1.0 · 连接 2.0 · TLS 3.0")
     );
-    assert!(text.contains("TLSv1.3 · 证书验证通过"));
     let hop1 = text.find("跳  1").unwrap();
     let hop2 = text.find("跳  2").unwrap();
     assert!(hop1 < hop2 && text.contains("4.00 ms") && !text.contains("5.00 ms"));

@@ -13,7 +13,7 @@ async fn fixture(root: &std::path::Path) -> (Arc<Hub>, Arc<crate::network::Sched
     .unwrap();
     fs::create_dir_all(&manager.bin).unwrap();
     let config = root.join("profile.toml");
-    fs::write(&config, "standalone=true").unwrap();
+    fs::write(&config, "socks5_listen='127.0.0.1:1080'\n").unwrap();
     manager.registry.instances.push(SupervisedInstance {
         name: "proxy".into(),
         kind: CoreKind::Core,

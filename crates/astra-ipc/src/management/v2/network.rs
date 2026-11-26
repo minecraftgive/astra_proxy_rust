@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 
 /// One accepted, cancellable batch. Its 180-second deadline includes admission
-/// and NAT scheduling. No comparison traffic is implicit.
+/// and scheduling. No comparison traffic is implicit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkBatchRequest {

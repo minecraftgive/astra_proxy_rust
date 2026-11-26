@@ -45,11 +45,12 @@ def main():
         log_path = directory/'core.log'
         port = free_port()
         url = f'http://127.0.0.1:{server.server_address[1]}'
-        base = f'standalone=true\nsocks5_listen="127.0.0.1:{port}"\nshutdown_timeout_secs=1\nwatch_config=true\n'
+        base = f'socks5_listen="127.0.0.1:{port}"\nshutdown_timeout_secs=1\nwatch_config=true\n'
         base += '[proxy_groups.one]\nsubscription="one"\ninclude_in_proxy=false\n'
         def source(name, path):
             return f'[subscriptions.{name}]\nproxy="DIRECT"\nurl={json.dumps(url+path)}\ninterval=3600\n'
         config.write_text(base+source('one', '/a')+source('two', '/b'), encoding='utf-8')
+        (directory/'proxy.routing.toml').write_text('default_action="direct"\n', encoding='utf-8')
         with log_path.open('w', encoding='utf-8') as log:
             child = subprocess.Popen([binary, str(config)], stdout=log, stderr=subprocess.STDOUT,
                 env=dict(os.environ, ASTRA_CONTROL_SOCKET=str(control), ASTRA_RUNTIME_DIR=str(runtime)), **process_flags())

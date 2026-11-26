@@ -28,9 +28,10 @@ async fn mihomo_download_follows_long_redirect_chain_and_decodes_gzip() {
             }
         }
     });
-    let app = App::from_text(
+    let app = App::from_texts(
             Path::new("gzip-download.toml"),
-            "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:9'\n".into(),
+            "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:9'\n".into(),
+            Some("default_action='direct'\n".into()),
         )
         .unwrap();
     assert_eq!(
@@ -75,9 +76,9 @@ async fn download_uses_selected_proxy_group_and_rejects_missing_groups() {
             .await
             .unwrap();
     });
-    let app = App::from_text(Path::new("proxy-download.toml"), format!(
-            "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='http'\ntag='node'\nserver='{address}'\n[proxy_groups.custom]\nmembers=['node']\n"
-        )).unwrap();
+    let app = App::from_texts(Path::new("proxy-download.toml"), format!(
+            "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='http'\ntag='node'\nserver='{address}'\n[proxy_groups.custom]\nmembers=['node']\n"
+        ), Some("default_action='direct'\n".into())).unwrap();
     assert_eq!(
         download(&app, "http://example.com/sub", "astra-test", "custom")
             .await
@@ -123,25 +124,33 @@ async fn stopped_refresh_updates_cache_and_preserves_saved_config_and_last_good_
                 .unwrap();
         }
     });
-    let text = format!("standalone=true\nsocks5_listen='127.0.0.1:1080'\n[subscriptions.remote]\nurl='http://{address}/sub'\nproxy='DIRECT'\n");
+    let text = format!("socks5_listen='127.0.0.1:1080'\n[subscriptions.remote]\nurl='http://{address}/sub'\nproxy='DIRECT'\n");
+    let routing = Some("default_action='direct'\n".to_owned());
     std::fs::write(&path, &text).unwrap();
-    assert!(
-        refresh_once(&path, App::from_text(&path, text.clone()).unwrap())
-            .await
-            .unwrap()
-            .contains("Updated 1")
-    );
+    assert!(refresh_once(
+        &path,
+        App::from_texts(&path, text.clone(), routing.clone()).unwrap()
+    )
+    .await
+    .unwrap()
+    .contains("Updated 1"));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-    let cached = cached_app(&path, App::from_text(&path, text.clone()).unwrap());
-    assert_eq!(cached.config.proxy_groups["remote"].members, ["imported"]);
-    assert!(
-        refresh_once(&path, App::from_text(&path, text.clone()).unwrap())
-            .await
-            .is_err()
+    let cached = cached_app(
+        &path,
+        App::from_texts(&path, text.clone(), routing.clone()).unwrap(),
     );
-    assert!(cached_app(&path, App::from_text(&path, text).unwrap())
-        .outbounds
-        .contains_key("imported"));
+    assert_eq!(cached.config.proxy_groups["remote"].members, ["imported"]);
+    assert!(refresh_once(
+        &path,
+        App::from_texts(&path, text.clone(), routing.clone()).unwrap()
+    )
+    .await
+    .is_err());
+    assert!(
+        cached_app(&path, App::from_texts(&path, text, routing).unwrap())
+            .outbounds
+            .contains_key("imported")
+    );
     server.await.unwrap();
     std::fs::remove_file(super::path(&path).unwrap()).unwrap();
     std::fs::remove_file(path).unwrap();
@@ -178,8 +187,8 @@ async fn protected_download_follows_relative_redirect_and_checks_status() {
             stream.write_all(response.as_bytes()).await.unwrap();
         }
     });
-    let app = App::from_text(std::path::Path::new("download.toml"),
-            "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:1'\n".into()).unwrap();
+    let app = App::from_texts(std::path::Path::new("download.toml"),
+            "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:1'\n".into(), Some("default_action='direct'\n".into())).unwrap();
     assert_eq!(
         download(
             &app,
@@ -213,7 +222,8 @@ fn cache_survives_replacement_and_is_ignored_after_config_changes_or_corruption(
         std::env::temp_dir().join(format!("astra-node-cache-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
     let config = directory.join("proxy.toml");
-    let base = "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[subscriptions.feed]\nurl='http://127.0.0.1:1/config'\n";
+    let base =
+        "socks5_listen='127.0.0.1:1080'\n[subscriptions.feed]\nurl='http://127.0.0.1:1/config'\n";
     let settings = Subscription {
         url: "http://127.0.0.1:1/config".into(),
         managed_nodes: vec!["cached-node".into()],
@@ -230,19 +240,19 @@ fn cache_survives_replacement_and_is_ignored_after_config_changes_or_corruption(
     save(&config, &cache).unwrap();
     save(&config, &cache).unwrap();
     assert_eq!(read(&config, base).unwrap().effective, effective);
-    let original = App::from_text(&config, base.into()).unwrap();
+    let routing = Some("default_action='direct'\n".to_owned());
+    let original = App::from_texts(&config, base.into(), routing.clone()).unwrap();
     let app = cached_app(&config, original);
     assert!(app.outbounds.contains_key("cached-node"));
-    assert_eq!(
-        app.rules.standalone_action,
-        Some(astra_model::RouteAction::Proxy("PROXY".into()))
-    );
     assert_eq!(app.config.proxy_groups["feed"].members, ["cached-node"]);
     assert_eq!(app.config.proxy_groups["PROXY"].members, ["feed"]);
     assert_eq!(app.source_text, base);
     assert!(read(&config, &format!("{base}\n# changed")).is_none());
     std::fs::write(path(&config).unwrap(), b"invalid").unwrap();
-    let app = cached_app(&config, App::from_text(&config, base.into()).unwrap());
+    let app = cached_app(
+        &config,
+        App::from_texts(&config, base.into(), routing).unwrap(),
+    );
     assert!(app.outbounds.is_empty());
     std::fs::remove_file(path(&config).unwrap()).unwrap();
     std::fs::remove_dir(directory).unwrap();

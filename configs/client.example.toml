@@ -1,12 +1,11 @@
 # CLIENT ONLY：客户端完整示例；不能交给 astra-server-core。
 # 校验：astra-core --check client.example.toml
 # 运行：astra-core client.example.toml；交互管理：astra-tui
-# 默认独立模式；节点为占位数据，运行前替换。
-# 同目录 companion 文件 client.example.routing.toml 收录完整规则示例；将 standalone 设为 false 后生效。
+# 规则见同目录 companion 文件 client.example.routing.toml；节点为占位数据，运行前替换。
 # 所有服务器、UUID、密码、公钥和 pin 都是占位数据，使用前替换。
 # 配置检查不会连接服务器；通过检查不代表每个组合已有互通验证。
 # 已实测组合与服务端边界见 docs/COMPATIBILITY.md。
-# 本文件同时注册多个出站；规则模式按 tag 选用，独立模式用 standalone_outbound 固定选择。
+# 本文件同时注册多个出站；在 client.example.routing.toml 中按 tag 选用。
 # 不会自动测速、负载均衡或故障切换。启用系统接管前删除未用占位节点并填写真实参数。
 # 运行时按当前平台选择配置，不要一次取消所有可选模式的注释。
 # Direct/Block 是规则 action，不是 [[outbounds]] 的 kind。
@@ -14,11 +13,6 @@
 # ---------- 全部顶层设置（标出的运行数值为默认值；监听与 socket 需按实例配置） ----------
 auto_start = false
 watch_config = false              # true：每秒监测当前核心配置与对应 .routing.toml，校验/资源准备成功后热重载；支持原子替换
-standalone = true                 # true：全部入站流量使用固定出站，不读取/启用 client.example.routing.toml 规则匹配
-standalone_outbound = "vless-tls" # 仅 standalone=true 时可设置；多节点必填，单节点可省略
-# 本文件默认固定 vless-tls；切换节点时修改 standalone_outbound。
-# 独立模式仅运行单一 Astra Core，TCP/UDP 全部使用选定节点；UDP 能力取决于节点协议。
-# 无节点、标签不存在或多节点未选择会拒绝启动；上游故障不会回退直连。
 socks5_listen = "127.0.0.1:1080"    # TCP CONNECT + UDP ASSOCIATE；无入站认证
 http_listen = "127.0.0.1:8080"      # 仅 HTTP CONNECT；无普通 HTTP 转发
 # 可只保留一个监听；也可移除两个监听，仅启用 TUN/TPROXY/REDIRECT 中至少一种。
@@ -1431,7 +1425,7 @@ kind = "xhttp"
 path = "/your-path"
 mode = "auto"
 
-# 规则分流示例已独立拆分为同目录 client.example.routing.toml；将上方 standalone 设为 false 并注释掉 standalone_outbound 即可启用。
+# 规则分流示例已独立拆分为同目录 client.example.routing.toml。
 
 # 代理组（取消注释后，将成员改为本文件定义的节点标签）
 # [proxy_groups.main]
@@ -1442,7 +1436,7 @@ mode = "auto"
 # interval = 300
 # timeout_ms = 5000
 # tolerance_ms = 50
-# 规则动作可用 proxy:main；独立模式可将 standalone_outbound 设为 main。
+# 规则动作可用 proxy:main。
 
 # 各代理组可选的切换断连策略，均默认 false（写在对应 [proxy_groups.名称] 下）
 # disconnect_on_manual = false        # 手动选择改变

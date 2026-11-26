@@ -385,7 +385,6 @@ pub(super) async fn run(
     seq: u32,
     url: &str,
     method: &str,
-    compare: bool,
     observe_ip: bool,
     emit: &impl Fn(Event) -> Result<()>,
 ) -> Result<String> {
@@ -432,11 +431,7 @@ pub(super) async fn run(
         let connect_ms = connecting.elapsed().as_secs_f64() * 1000.;
         let (stream, tls_ms): (Stream, Option<f64>) = if endpoint.url.scheme() == "https" {
             let start = Instant::now();
-            let tls = match route
-                .tls
-                .connect_http(seq, host, stream, compare, emit)
-                .await
-            {
+            let tls = match route.tls_connect_http(host, stream).await {
                 Ok(value) => value,
                 Err(error) => {
                     emit_detail(

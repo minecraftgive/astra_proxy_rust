@@ -432,36 +432,17 @@ impl Editor {
                     .unwrap_or_default(),
             );
         }
-        let action =
-            (key == "default_action" && self.scope == EditorScope::Routing && path.is_empty())
-                || (key == "action" && last_key(path) == Some("rules"));
-        if action || (key == "standalone_outbound" && path.is_empty() && self.is_core(doc)) {
+        if (key == "default_action" && self.scope == EditorScope::Routing && path.is_empty())
+            || (key == "action" && last_key(path) == Some("rules"))
+        {
             let mut tags = std::collections::BTreeSet::new();
-            if self.is_core(doc) {
-                tags.extend(proxy_targets(doc));
-                if let Some(nodes) = doc.get("outbounds").and_then(Item::as_array_of_tables) {
-                    tags.extend(
-                        nodes
-                            .iter()
-                            .filter_map(|node| node.get("tag").and_then(Item::as_str))
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned),
-                    );
-                }
-            }
-            if action {
-                tags.extend(self.node_tags.iter().cloned());
-            }
-            let mut values = if action {
-                vec!["direct".into(), "block".into()]
-            } else {
-                vec![String::new()]
-            };
+            tags.extend(self.node_tags.iter().cloned());
+            let mut values = vec!["direct".into(), "block".into()];
             values.extend(
                 tags.into_iter()
                     // direct / block already stand for the built-in DIRECT / REJECT groups.
-                    .filter(|tag| !(action && astra_model::groups::builtin(tag)))
-                    .map(|tag| if action { format!("proxy:{tag}") } else { tag }),
+                    .filter(|tag| !astra_model::groups::builtin(tag))
+                    .map(|tag| format!("proxy:{tag}")),
             );
             return Some(values);
         }

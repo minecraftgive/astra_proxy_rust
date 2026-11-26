@@ -767,16 +767,24 @@ mod command_tests {
     #[test]
     fn document_undo_does_not_replace_an_open_search_input() {
         let mut client = Client::new(Kind::Core);
-        let mut editor = Editor::new("proxy".into(), "standalone=true\n".into());
-        editor.import("standalone=false\n".into()).unwrap();
+        let mut editor = Editor::new("proxy".into(), "socks5_listen='127.0.0.1:1080'\n".into());
+        editor
+            .import("socks5_listen='127.0.0.1:1081'\n".into())
+            .unwrap();
         editor.begin_search();
         client.editor = Some(editor);
         client.run_command(crate::commands::Id::Undo);
-        assert_eq!(client.editor.as_ref().unwrap().text(), "standalone=false\n");
+        assert_eq!(
+            client.editor.as_ref().unwrap().text(),
+            "socks5_listen='127.0.0.1:1081'\n"
+        );
         assert!(!client.editor.as_ref().unwrap().browsing());
         client.editor.as_mut().unwrap().cancel_input();
         client.run_command(crate::commands::Id::Undo);
-        assert_eq!(client.editor.as_ref().unwrap().text(), "standalone=true\n");
+        assert_eq!(
+            client.editor.as_ref().unwrap().text(),
+            "socks5_listen='127.0.0.1:1080'\n"
+        );
     }
 }
 
@@ -811,18 +819,7 @@ impl Client {
         let Some(core) = self.active_core() else {
             return t("No profile yet").into();
         };
-        if self
-            .details
-            .get(&core.instance.name)
-            .is_some_and(|d| d.modes.iter().any(|m| m == "Standalone"))
-        {
-            tr!(
-                "{} runs in standalone mode: every connection uses one outbound without routing rules.",
-                core.instance.name
-            )
-        } else {
-            tr!("{} has no routing rules configured.", core.instance.name)
-        }
+        tr!("{} has no routing rules configured.", core.instance.name)
     }
     pub fn select_instance(&mut self, kind: Kind, name: &str) -> bool {
         let Some(index) = self

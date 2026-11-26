@@ -64,10 +64,8 @@ def main():
         config = d / 'core.toml'
         control = d / 'core-control.sock'
 
-        def text(selected='a', port=sp, watch=False):
-            return f'''standalone=true
-standalone_outbound="{selected}"
-socks5_listen="127.0.0.1:{port}"
+        def write_pair(target, selected='a', port=sp, watch=False):
+            target.write_text(f'''socks5_listen="127.0.0.1:{port}"
 watch_config={str(watch).lower()}
 shutdown_timeout_secs=1
 [[outbounds]]
@@ -78,7 +76,11 @@ server="127.0.0.1:{meters[0].server_address[1]}"
 kind="socks5"
 tag="b"
 server="127.0.0.1:{meters[1].server_address[1]}"
-'''
+''', encoding='utf-8')
+            target.with_name(f'{target.stem}.routing.toml').write_text(
+                f'default_action="proxy:{selected}"\n',
+                encoding='utf-8',
+            )
 
         def reload(path=None, ok=True, sock=control):
             command = [str(core_bin), '--switch' if path else '--reload', str(sock)] + ([str(path)] if path else [])
@@ -95,8 +97,8 @@ server="127.0.0.1:{meters[1].server_address[1]}"
 
         env = dict(os.environ, ASTRA_CONTROL_SOCKET=str(control))
         stop_policy = StopPolicy(mode='control', timeout=10, command=(str(core_bin), '--stop', str(control)))
-        config.write_text(text(), encoding='utf-8')
-        with process([str(core_bin), str(config)], d, 'core-standalone', env=env, stop=stop_policy) as (app, log):
+        write_pair(config)
+        with process([str(core_bin), str(config)], d, 'core-routed', env=env, stop=stop_policy) as (app, log):
             wait_port(sp, app, log)
             wait_socket(control, app, log)
             old, status = socks(sp, destination)
@@ -105,7 +107,7 @@ server="127.0.0.1:{meters[1].server_address[1]}"
                 old.sendall(b'old1')
                 assert exact(old, 4) == b'old1'
                 replacement = d / 'selected-b.toml'
-                replacement.write_text(text('b'), encoding='utf-8')
+                write_pair(replacement, 'b')
                 reload(path=replacement)
                 probe()
                 assert meters[1].connections == 1
@@ -118,12 +120,12 @@ server="127.0.0.1:{meters[1].server_address[1]}"
                 blocked.bind(('127.0.0.1', 0))
                 blocked.listen()
                 with blocked:
-                    replacement.write_text(text('a', blocked.getsockname()[1]), encoding='utf-8')
+                    write_pair(replacement, 'a', blocked.getsockname()[1])
                     reload(ok=False)
                     probe()
                 # A successful switch keeps the switched file as its active path.
                 if hasattr(signal, 'SIGHUP'):
-                    replacement.write_text(text('a'), encoding='utf-8')
+                    write_pair(replacement, 'a')
                     app.send_signal(signal.SIGHUP)
                     for _ in range(50):
                         count = meters[0].connections
@@ -133,21 +135,22 @@ server="127.0.0.1:{meters[1].server_address[1]}"
                         time.sleep(.02)
                     else:
                         raise AssertionError('SIGHUP did not reload switched path')
-                replacement.write_text(text('a', watch=True), encoding='utf-8')
+                write_pair(replacement, 'a', watch=True)
                 reload()
-                replacement.write_text(text('b', watch=True), encoding='utf-8')
+                write_pair(replacement, 'b', watch=True)
                 time.sleep(1.2)
                 count = meters[1].connections
                 probe()
                 assert meters[1].connections == count + 1
                 new_port = free_port()
-                replacement.write_text(text('b', new_port), encoding='utf-8')
+                write_pair(replacement, 'b', new_port)
                 reload()
                 probe(new_port)
                 with contextlib.suppress(ConnectionRefusedError):
                     socket.create_connection(('127.0.0.1', sp), timeout=5).close()
                     raise AssertionError('old listener still accepting')
-                replacement.write_text(text('b', new_port).replace('socks5_listen', 'http_listen'), encoding='utf-8')
+                write_pair(replacement, 'b', new_port)
+                replacement.write_text(replacement.read_text(encoding='utf-8').replace('socks5_listen', 'http_listen'), encoding='utf-8')
                 reload()
                 with socket.create_connection(('127.0.0.1', new_port), timeout=3) as http:
                     http.sendall(f'CONNECT 127.0.0.1:{destination} HTTP/1.1\r\n\r\n'.encode())
@@ -159,7 +162,7 @@ server="127.0.0.1:{meters[1].server_address[1]}"
                     assert exact(http, 4) == b'role'
                 old.sendall(b'old3')
                 assert exact(old, 4) == b'old3'
-            print('PASS standalone core: switch path/node/listener, SIGHUP, file watch, parse/bind rollback, old TCP retained', flush=True)
+            print('PASS core reload: switch path/node/listener, SIGHUP, file watch, parse/bind rollback, old TCP retained', flush=True)
         assert not control.exists()
 
         # Exercise companion .routing.toml reload/switch/rollback and 600s decision-cache invalidation.

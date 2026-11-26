@@ -606,17 +606,6 @@ fn truncated_evidence(event: &CoreEvent) -> bool {
             }
             _ => false,
         },
-        CoreEvent::Tls { detail, .. } => match detail.as_ref() {
-            astra_model::network_tls::TlsDetail::Trust {
-                load_errors_truncated,
-                ..
-            } => *load_errors_truncated,
-            astra_model::network_tls::TlsDetail::Handshake { truncated, .. } => *truncated,
-            astra_model::network_tls::TlsDetail::Certificate {
-                metadata_truncated, ..
-            } => *metadata_truncated,
-            _ => false,
-        },
         CoreEvent::Http { detail, .. } => matches!(
             detail.as_ref(),
             astra_model::network_tls::HttpDetail::Response {
@@ -631,7 +620,6 @@ fn truncated_evidence(event: &CoreEvent) -> bool {
 fn partial_evidence(event: &CoreEvent) -> bool {
     matches!(event, CoreEvent::Project { detail, .. } if partial_evidence(detail))
         || matches!(event, CoreEvent::ProjectStatus { state, .. } if matches!(state.as_str(), "failed" | "skipped"))
-        || matches!(event, CoreEvent::Nat(astra_model::network_nat::Event::Report { report }) if report.partial)
         || matches!(event, CoreEvent::TraceSummary(summary) if !summary.completed)
 }
 
@@ -728,18 +716,7 @@ pub(crate) fn validate(request: &NetworkDiagnosticsRequest) -> Result<()> {
                 "TCP requires 1–16 unique nonzero ports"
             )
         ),
-        Probe::Tls {
-            host,
-            port,
-            server_name,
-            ..
-        } => anyhow::ensure!(
-            valid_text(host)
-                && *port != 0
-                && server_name.as_ref().is_none_or(|name| valid_text(name)),
-            crate::error::message(ErrorCode::InvalidRequest, "Invalid TLS target")
-        ),
-        Probe::Http { url, method, .. } => {
+        Probe::Http { url, method } => {
             anyhow::ensure!(
                 valid_endpoint(url) && (url.starts_with("https://") || url.starts_with("http://")),
                 crate::error::message(
@@ -755,42 +732,13 @@ pub(crate) fn validate(request: &NetworkDiagnosticsRequest) -> Result<()> {
                 )
             );
         }
-        Probe::HttpsIp { url, .. } => anyhow::ensure!(
+        Probe::HttpsIp { url } => anyhow::ensure!(
             valid_endpoint(url) && url.starts_with("https://"),
             crate::error::message(
                 ErrorCode::InvalidRequest,
                 "Public IP observation requires HTTPS without URL credentials"
             )
         ),
-        Probe::Stun { server } => anyhow::ensure!(
-            valid_text(server) && !server.contains(['@', '?', '#']),
-            crate::error::message(ErrorCode::InvalidRequest, "Invalid STUN endpoint")
-        ),
-        Probe::Nat { request: nat } => {
-            nat.validate()
-                .map_err(|message| crate::error::message(ErrorCode::InvalidRequest, message))?;
-            anyhow::ensure!(
-                request.count == 1,
-                crate::error::message(
-                    ErrorCode::InvalidRequest,
-                    "NAT is one bounded session; count must be 1"
-                )
-            );
-            anyhow::ensure!(
-                request.egress == Egress::Interface(nat.interface_id.clone()),
-                crate::error::message(
-                    ErrorCode::InvalidRequest,
-                    "NAT must use its separately selected physical interface"
-                )
-            );
-            anyhow::ensure!(
-                request.family.is_none_or(|family| family == nat.family),
-                crate::error::message(
-                    ErrorCode::InvalidRequest,
-                    "NAT address family differs from the physical selection"
-                )
-            );
-        }
         Probe::Trace {
             host,
             max_hops,

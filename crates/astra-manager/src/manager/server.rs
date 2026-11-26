@@ -232,6 +232,7 @@ impl Hub {
             runtime_dir: self.runtime_dir.clone(),
             log_path: astra_platform::log_sessions::latest_or_new(&self.home, name)?,
             executable: self.bin.join(CoreKind::Core.binary()),
+            diagnostic_executable: crate::manager::default_diagnostic_executable(&self.bin)?,
             config_path: route.instance.config.clone(),
             text: if route.pid.is_some() {
                 String::new()

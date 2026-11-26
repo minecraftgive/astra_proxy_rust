@@ -9,7 +9,6 @@ mimalloc = "0.1"
 astra-model = { path = "../astra-model" }
 astra-platform = { path = "../astra-platform" }
 astra-dns = { path = "../astra-dns" }
-astra-nettool = { path = "../astra-nettool" }
 hickory-proto = { version = "0.26.3", default-features = false, features = ["std"] }
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -67,10 +66,6 @@ system-configuration = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Networking_WinInet", "Win32_System_IO", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes"] }
-
-[[test]]
-name = "nettool_environment"
-path = "src/test/nettool_environment_test.rs"
 
 [[test]]
 name = "outbound_binding"

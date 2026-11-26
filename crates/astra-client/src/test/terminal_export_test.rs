@@ -73,7 +73,7 @@ fn terminal_export_reports_clipboard_errors_without_claiming_success() {
 #[test]
 fn terminal_export_rejects_invalid_config_before_touching_clipboard() {
     crate::i18n::with_language(crate::i18n::Language::English, || {
-        let config = Config::new("invalid", "standalone = true\n");
+        let config = Config::new("invalid", "auto_start = true\n");
         let mut ui = config.ui();
         ui.copy_terminal_commands_with(|_| panic!("must not replace clipboard"));
         assert!(ui.overlays.operation_failed);

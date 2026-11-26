@@ -7,6 +7,35 @@ use std::{sync::Arc, time::Duration};
 
 pub async fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
+    let first = args.next();
+    if first.as_deref() == Some("--network-diagnostics-stream") {
+        use std::io::{Read, Write};
+        // Keep the command shape compatible with isolated diagnostic launchers.
+        let _path = args.next().context("expected config path")?;
+        let mut input = String::new();
+        std::io::stdin()
+            .take(512 * 1024 + 1)
+            .read_to_string(&mut input)?;
+        anyhow::ensure!(
+            input.len() <= 512 * 1024,
+            "Network diagnostic request exceeds limit"
+        );
+        let request: astra_model::nettool::DetailedRequest = serde_json::from_str(&input)?;
+        anyhow::ensure!(
+            request.config.is_empty(),
+            "Detailed diagnostics do not initialize a profile"
+        );
+        astra_nettool::run_detailed_context(&request, |event| {
+            let mut output = std::io::stdout().lock();
+            serde_json::to_writer(&mut output, &event)?;
+            writeln!(output)?;
+            output.flush()?;
+            Ok(())
+        })
+        .await?;
+        return Ok(());
+    }
+    let mut args = first.into_iter().chain(args);
     let mut shutdown = false;
     let mut status = false;
     let home = astra_platform::platform::home_dir()?;

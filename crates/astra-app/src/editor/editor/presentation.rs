@@ -274,8 +274,8 @@ mod tests {
     }
     #[test]
     fn native_field_edit_validates_the_supplied_path_and_retains_invalid_input() {
-        let mut editor = Editor::new("core".into(), "standalone=true\n[tun]\nmtu=1500\n".into())
-            .with_kind(CoreKind::Core);
+        let mut editor =
+            Editor::new("core".into(), "[tun]\nmtu=1500\n".into()).with_kind(CoreKind::Core);
         let path = vec![Part::Key("tun".into())];
         assert!(editor
             .set_field(path.clone(), "mtu".into(), "invalid".into())
@@ -298,7 +298,7 @@ mod tests {
     }
     #[test]
     fn semantic_drag_preserves_fold_identity_and_is_undoable() {
-        let source = "standalone=true\n[[outbounds]]\ntag='first'\nkind='socks5'\nserver='127.0.0.1:1080'\n[[outbounds]]\ntag='second'\nkind='http'\nserver='127.0.0.1:8080'\n[[outbounds]]\ntag='third'\nkind='http'\nserver='127.0.0.1:8081'\n";
+        let source = "[[outbounds]]\ntag='first'\nkind='socks5'\nserver='127.0.0.1:1080'\n[[outbounds]]\ntag='second'\nkind='http'\nserver='127.0.0.1:8080'\n[[outbounds]]\ntag='third'\nkind='http'\nserver='127.0.0.1:8081'\n";
         let mut editor = Editor::new("core".into(), source.into()).with_kind(CoreKind::Core);
         editor.form.expanded_nodes.push(2);
         let rows = editor.visible_rows(&editor.document().unwrap());

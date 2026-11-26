@@ -81,9 +81,12 @@ async fn proxy() -> (Current, JoinHandle<()>) {
         }
     });
     let path = std::env::temp_dir().join(format!("astra-stack-{}-{port}.toml", std::process::id()));
-    std::fs::write(&path,format!("standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='selected'\nserver='127.0.0.1:{port}'\n")).unwrap();
+    let routing_path = astra_model::config::routing::routing_path_for(&path);
+    std::fs::write(&path,format!("socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='selected'\nserver='127.0.0.1:{port}'\n")).unwrap();
+    std::fs::write(&routing_path, "default_action='proxy:selected'\n").unwrap();
     let app = crate::App::load(&path).unwrap();
     std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(routing_path).unwrap();
     (Arc::new(arc_swap::ArcSwap::from_pointee(app)), task)
 }
 #[tokio::test]
@@ -150,8 +153,12 @@ async fn tcp_round_trip(fake: bool, payload: &[u8]) {
             "{}\n[dns]\nlisten=[]\nfake_ip=true\n",
             current.load().source_text
         );
-        let app =
-            crate::App::from_text(&std::env::temp_dir().join("astra-fake-tcp.toml"), text).unwrap();
+        let app = crate::App::from_texts(
+            &std::env::temp_dir().join("astra-fake-tcp.toml"),
+            text,
+            Some("default_action='proxy:selected'\n".into()),
+        )
+        .unwrap();
         let query = astra_dns::wire::query("fake.example", hickory_proto::rr::RecordType::A)
             .unwrap()
             .to_vec()

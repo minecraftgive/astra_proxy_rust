@@ -109,7 +109,14 @@ async fn restart_adopts_verified_boot_and_rejects_changed_boot_without_killing_i
     let config_home = root.path().join("config");
     let runtime = root.path().join("runtime");
     let config = root.path().join("proxy.toml");
-    fs::write(&config, "standalone=true\nmixed_listen='127.0.0.1:0'\n").unwrap();
+    let core_text = "mixed_listen='127.0.0.1:0'\n";
+    let routing_text = "default_action='direct'\n";
+    fs::write(&config, core_text).unwrap();
+    fs::write(
+        astra_model::config::routing::routing_path_for(&config),
+        routing_text,
+    )
+    .unwrap();
     let config = fs::canonicalize(config).unwrap();
     let mut manager = Manager::load_with_runtime(
         home.clone(),
@@ -129,7 +136,7 @@ async fn restart_adopts_verified_boot_and_rejects_changed_boot_without_killing_i
         .unwrap();
     let socket = manager.socket("proxy");
     let control = control::Control::bind(Some(socket.clone())).unwrap();
-    control::applied(&config, "standalone=true");
+    control::applied_with_routing(&config, core_text, Some(routing_text));
     let config2 = config.clone();
     let task = tokio::spawn(async move {
         control
@@ -142,7 +149,7 @@ async fn restart_adopts_verified_boot_and_rejects_changed_boot_without_killing_i
                             api_version: astra_ipc::API_VERSION,
                             pid: std::process::id(),
                             path,
-                            text: "standalone=true".into(),
+                            text: core_text.into(),
                         })
                     }
                 },

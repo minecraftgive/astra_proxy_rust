@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn diagnostic_connect_timeout_defaults_and_rejects_invalid_values() {
     use astra_model::config::proxy::ProxyConfig;
-    let source = "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:1081'\n";
+    let source = "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:1081'\n";
     let document = Document::parse(CoreKind::Core, source).unwrap();
     document.validate_structure().unwrap();
     let parse = |text: &str| toml::from_str::<ProxyConfig>(text).unwrap();

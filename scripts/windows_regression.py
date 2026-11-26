@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native local regression: IPC, TCP/UDP, reload, standalone and graceful exit."""
+"""Native local regression: IPC, TCP/UDP, reload, single-core and graceful exit."""
 import argparse
 import contextlib
 import json
@@ -92,14 +92,15 @@ def main():
                 client.sendall(b'http-echo')
                 assert exact(client, 9) == b'http-echo'
             udp_probe(sp, udp.server_address[1], sizes=[0, 1, 4096, 8192], hosts=['127.0.0.1', 'localhost'])
-            # A standalone core must start with only astra-core present.
+            # A single core with companion routing must start with only astra-core present.
             only_core = directory / 'only core'
             only_core.mkdir()
             shutil.copy2(binaries / executable('astra-core'), only_core / executable('astra-core'))
-            standalone = directory / 'standalone.toml'
+            isolated = directory / 'isolated.toml'
             port = free_port()
-            standalone.write_text(f'standalone=true\nsocks5_listen="127.0.0.1:{port}"\nshutdown_timeout_secs=1\n[[outbounds]]\nkind="socks5"\ntag="upstream"\nserver="127.0.0.1:{sp}"\n', encoding='utf-8')
-            launcher = [sys.executable, str(ROOT / 'scripts/astra.py'), '--bin-dir', str(only_core), '--config', str(standalone)]
+            isolated.write_text(f'socks5_listen="127.0.0.1:{port}"\nshutdown_timeout_secs=1\n[[outbounds]]\nkind="socks5"\ntag="upstream"\nserver="127.0.0.1:{sp}"\n', encoding='utf-8')
+            (directory / 'isolated.routing.toml').write_text('default_action="proxy:upstream"\n', encoding='utf-8')
+            launcher = [sys.executable, str(ROOT / 'scripts/astra.py'), '--bin-dir', str(only_core), '--config', str(isolated)]
             subprocess.run(launcher + ['--check'], check=True, timeout=15)
             with (directory / 'launcher.log').open('w', encoding='utf-8') as output:
                 child = subprocess.Popen(launcher, stdout=output, stderr=subprocess.STDOUT, **process_flags())
@@ -108,8 +109,8 @@ def main():
                     client, status = socks_connect(port, '127.0.0.1', echo.server_address[1])
                     with client:
                         assert status == 0
-                        client.sendall(b'standalone')
-                        assert exact(client, 10) == b'standalone'
+                        client.sendall(b'isolated-echo')
+                        assert exact(client, 13) == b'isolated-echo'
                     udp_probe(port, udp.server_address[1], sizes=[1, 4096], hosts=['127.0.0.1'])
                 finally:
                     if child.poll() is None:
@@ -146,7 +147,7 @@ def main():
             assert result.returncode != 0
             assert app.poll() is None
             expect_local_status(2, 'failed core reload changed the active policy')
-    print('PASS native Windows IPC, Unicode/long paths, SOCKS/HTTP, 64 KiB TCP+EOF, UDP 0..8192, standalone launcher+shutdown, local DIRECT+explicit block+opt-out, reload+rollback')
+    print('PASS native Windows IPC, Unicode/long paths, SOCKS/HTTP, 64 KiB TCP+EOF, UDP 0..8192, isolated launcher+shutdown, local DIRECT+explicit block+opt-out, reload+rollback')
 
 
 if __name__ == '__main__':

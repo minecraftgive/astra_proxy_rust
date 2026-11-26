@@ -5,18 +5,13 @@
 # 所有服务器、UUID、密码、公钥和 pin 都是占位数据，使用前替换。
 # 配置检查不会连接服务器；通过检查不代表每个组合已有互通验证。
 # 已实测组合与服务端边界见 docs/COMPATIBILITY.md。
-# 本文件同时注册多个出站；规则模式按 tag 选用，独立模式用 standalone_outbound 固定选择。
+# 本文件同时注册多个出站；规则在 example_core.routing.toml 中按 tag 选用。
 # 可使用 proxy_groups 的 select / auto / fallback / load_balance 模式。启用系统接管前删除未用占位节点并填写真实参数。
 # 运行时按当前平台选择配置，不要一次取消所有可选模式的注释。
 # Direct/Block 是规则 action，不是 [[outbounds]] 的 kind。
 
 # ---------- 全部顶层设置（标出的运行数值为默认值；监听与 socket 需按实例配置） ----------
 watch_config = false              # true：每秒监测当前核心配置与对应 .routing.toml，校验/资源准备成功后热重载；支持原子替换
-standalone = false                # true：全部入站流量使用固定出站，不读取/启用 example_core.routing.toml 规则匹配
-# standalone_outbound = "vless-tls" # 仅 standalone=true 时可设置；多节点必填，单节点可省略
-# 本文件含多个节点：开启 standalone 时必须同时取消上述选择项的注释。
-# 独立模式仅使用选定出站转发 TCP/UDP；UDP 能力取决于节点协议。
-# 无节点、标签不存在或多节点未选择会拒绝启动；上游故障不会回退直连。
 socks5_listen = "127.0.0.1:1080"    # TCP CONNECT + UDP ASSOCIATE
 http_listen = "127.0.0.1:8080"      # HTTP CONNECT + 普通 HTTP 流式转发
 # mixed_listen = "127.0.0.1:7890"   # 同一端口自动识别 SOCKS5 与 HTTP，含 SOCKS5 UDP

@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[tokio::test]
 async fn poisoned_selection_discards_partial_route_and_cancels_old_sessions() {
-    let app = App::from_text(std::path::Path::new("poisoned-groups.toml"),
-            "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:1234'\n[proxy_groups.main]\nmode='url-test'\nmembers=['node']\n".into()).unwrap();
+    let app = App::from_texts(std::path::Path::new("poisoned-groups.toml"),
+            "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:1234'\n[proxy_groups.main]\nmode='url-test'\nmembers=['node']\n".into(), Some("default_action='proxy:node'\n".into())).unwrap();
     let old = app.groups.sessions.lease(&["main".into()]);
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut selections = app.groups.selections.write().unwrap();
@@ -33,8 +33,8 @@ async fn poisoned_selection_discards_partial_route_and_cancels_old_sessions() {
 }
 #[tokio::test]
 async fn poisoned_group_test_slot_is_aborted_without_a_second_panic() {
-    let app = App::from_text(std::path::Path::new("test-slot.toml"),
-            "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:1234'\n".into()).unwrap();
+    let app = App::from_texts(std::path::Path::new("test-slot.toml"),
+            "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:1234'\n".into(), Some("default_action='proxy:node'\n".into())).unwrap();
     let task = tokio::spawn(std::future::pending::<()>());
     let aborted = task.abort_handle();
     *app.groups.test_slot() = Some(task);
@@ -52,8 +52,8 @@ async fn poisoned_group_test_slot_is_aborted_without_a_second_panic() {
 }
 #[tokio::test]
 async fn cancelled_old_test_cannot_clear_replacement_running_flag() {
-    let app = Arc::new(App::from_text(std::path::Path::new("test-lifetime.toml"),
-            "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:1234'\n".into()).unwrap());
+    let app = Arc::new(App::from_texts(std::path::Path::new("test-lifetime.toml"),
+            "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:1234'\n".into(), Some("default_action='proxy:node'\n".into())).unwrap());
     let spawn = |app: Arc<App>| {
         let (started, ready) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
@@ -117,8 +117,13 @@ fn group_bindings_round_trip_and_reject_empty_names() {
 
 #[tokio::test]
 async fn nested_groups_pin_the_outer_interface_and_isolate_pools() {
-    let text = "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:1234'\n[proxy_groups.outer]\nmembers=['child']\ninterface='Ethernet'\n[proxy_groups.child]\nmembers=['node']\ninterface='虚拟网卡 VPN'\n[proxy_groups.inherit]\nmembers=['child']\n";
-    let app = App::from_text(std::path::Path::new("group-bindings.toml"), text.into()).unwrap();
+    let text = "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:1234'\n[proxy_groups.outer]\nmembers=['child']\ninterface='Ethernet'\n[proxy_groups.child]\nmembers=['node']\ninterface='虚拟网卡 VPN'\n[proxy_groups.inherit]\nmembers=['child']\n";
+    let app = App::from_texts(
+        std::path::Path::new("group-bindings.toml"),
+        text.into(),
+        Some("default_action='proxy:node'\n".into()),
+    )
+    .unwrap();
     for (name, expected) in [
         ("outer", "Ethernet"),
         ("child", "虚拟网卡 VPN"),
@@ -146,9 +151,10 @@ async fn nested_groups_pin_the_outer_interface_and_isolate_pools() {
 
 #[tokio::test]
 async fn direct_and_block_route_through_their_builtin_groups() {
-    let defaults = App::from_text(
+    let defaults = App::from_texts(
             std::path::Path::new("builtin-groups.toml"),
-            "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:1234'\n".into(),
+            "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:1234'\n".into(),
+            Some("default_action='proxy:node'\n".into()),
         )
         .unwrap();
     for (action, expected) in [
@@ -160,8 +166,13 @@ async fn direct_and_block_route_through_their_builtin_groups() {
         assert_eq!(resolved, expected);
     }
     // Rerouting the DIRECT group moves every direct decision, including other groups' DIRECT members.
-    let text = "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:1234'\n[proxy_groups.DIRECT]\nmembers=['DIRECT','node']\nselected='node'\ninterface='Ethernet'\n[proxy_groups.main]\nmembers=['DIRECT']\n";
-    let app = App::from_text(std::path::Path::new("builtin-groups.toml"), text.into()).unwrap();
+    let text = "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:1234'\n[proxy_groups.DIRECT]\nmembers=['DIRECT','node']\nselected='node'\ninterface='Ethernet'\n[proxy_groups.main]\nmembers=['DIRECT']\n";
+    let app = App::from_texts(
+        std::path::Path::new("builtin-groups.toml"),
+        text.into(),
+        Some("default_action='proxy:node'\n".into()),
+    )
+    .unwrap();
     for action in [RouteAction::Direct, RouteAction::Proxy("main".into())] {
         let (resolved, lease) = app.resolve_session(&action).await.unwrap();
         assert_eq!(resolved, RouteAction::Proxy("node".into()));
@@ -178,8 +189,13 @@ async fn direct_and_block_route_through_their_builtin_groups() {
 
 #[tokio::test]
 async fn missing_group_adapter_fails_closed_for_tcp_and_udp() {
-    let text = "standalone=true\nstandalone_outbound='bound'\nsocks5_listen='127.0.0.1:1080'\n[proxy_groups.bound]\nmembers=['DIRECT']\ninterface='no-such-iface-zz9'\n";
-    let app = App::from_text(std::path::Path::new("group-bindings.toml"), text.into()).unwrap();
+    let text = "socks5_listen='127.0.0.1:1080'\n[proxy_groups.bound]\nmembers=['DIRECT']\ninterface='no-such-iface-zz9'\n";
+    let app = App::from_texts(
+        std::path::Path::new("group-bindings.toml"),
+        text.into(),
+        Some("default_action='proxy:bound'\n".into()),
+    )
+    .unwrap();
     let action = RouteAction::Proxy("bound".into());
     let target = Target {
         host: "127.0.0.1".into(),
@@ -282,7 +298,7 @@ fn expire(app: &App) {
     }
 }
 fn app(a: &Stub, b: &Stub, mode: &str, selected: &str, tolerance: u64) -> App {
-    App::from_text(std::path::Path::new("groups.toml"), format!("standalone=true\nstandalone_outbound='main'\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='http'\ntag='a'\nserver='{}'\n[[outbounds]]\nkind='http'\ntag='b'\nserver='{}'\n[proxy_groups.speed]\nmode='{mode}'\nmembers=['a','b']\nselected='{selected}'\nurl='http://example.test/204'\ninterval=1\ntimeout_ms=1000\ntolerance_ms={tolerance}\n[proxy_groups.main]\nmode='select'\nmembers=['speed','DIRECT']\nselected='speed'\n",a.address,b.address)).unwrap()
+    App::from_texts(std::path::Path::new("groups.toml"), format!("socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='http'\ntag='a'\nserver='{}'\n[[outbounds]]\nkind='http'\ntag='b'\nserver='{}'\n[proxy_groups.speed]\nmode='{mode}'\nmembers=['a','b']\nselected='{selected}'\nurl='http://example.test/204'\ninterval=1\ntimeout_ms=1000\ntolerance_ms={tolerance}\n[proxy_groups.main]\nmode='select'\nmembers=['speed','DIRECT']\nselected='speed'\n",a.address,b.address), Some("default_action='proxy:main'\n".into())).unwrap()
 }
 #[tokio::test]
 async fn fallback_uses_priority_and_load_balance_rotates_only_healthy_members() {
@@ -334,7 +350,12 @@ async fn parent_pins_descendant_without_changing_shared_child_selection() {
     let text = original
         .source_text
         .replace("selected='speed'", "selected='a'");
-    let app = App::from_text(std::path::Path::new("groups.toml"), text).unwrap();
+    let app = App::from_texts(
+        std::path::Path::new("groups.toml"),
+        text,
+        Some("default_action='proxy:main'\n".into()),
+    )
+    .unwrap();
     let parent = RouteAction::Proxy("main".into());
     let child = RouteAction::Proxy("speed".into());
     assert_eq!(
@@ -355,7 +376,12 @@ async fn parent_pins_descendant_without_changing_shared_child_selection() {
     let invalid = app
         .source_text
         .replace("selected='a'", "selected='missing'");
-    assert!(App::from_text(std::path::Path::new("groups.toml"), invalid).is_err());
+    assert!(App::from_texts(
+        std::path::Path::new("groups.toml"),
+        invalid,
+        Some("default_action='proxy:main'\n".into()),
+    )
+    .is_err());
 }
 #[tokio::test]
 async fn automatic_groups_measure_switch_retain_tolerance_and_fail_closed() {
@@ -532,16 +558,26 @@ async fn reload_cancels_only_configured_reasons_and_preserves_unrelated_connecti
 #[tokio::test]
 async fn default_dynamic_group_reloads_members_and_never_falls_back_to_direct_when_empty() {
     let settings = |tag: &str| {
-        format!("standalone=true\nstandalone_outbound='PROXY'\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='{tag}'\nserver='127.0.0.1:1081'")
+        format!("socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='{tag}'\nserver='127.0.0.1:1081'")
     };
-    let old = App::from_text(std::path::Path::new("dynamic.toml"), settings("a")).unwrap();
+    let old = App::from_texts(
+        std::path::Path::new("dynamic.toml"),
+        settings("a"),
+        Some("default_action='proxy:PROXY'\n".into()),
+    )
+    .unwrap();
     let action = RouteAction::Proxy("PROXY".into());
     assert_eq!(
         old.resolve_action(&action).await.unwrap(),
         RouteAction::Proxy("a".into())
     );
     assert!(!old.source_text.contains("proxy_groups"));
-    let mut next = App::from_text(std::path::Path::new("dynamic.toml"), settings("b")).unwrap();
+    let mut next = App::from_texts(
+        std::path::Path::new("dynamic.toml"),
+        settings("b"),
+        Some("default_action='proxy:PROXY'\n".into()),
+    )
+    .unwrap();
     let (_, lease) = old.resolve_session(&action).await.unwrap();
     next.config
         .proxy_groups
@@ -560,9 +596,10 @@ async fn default_dynamic_group_reloads_members_and_never_falls_back_to_direct_wh
     tokio::time::timeout(Duration::from_secs(1), lease.cancelled())
         .await
         .unwrap();
-    let empty = App::from_text(
+    let empty = App::from_texts(
         std::path::Path::new("dynamic.toml"),
-        "standalone=true\nstandalone_outbound='PROXY'\nsocks5_listen='127.0.0.1:1080'".into(),
+        "socks5_listen='127.0.0.1:1080'".into(),
+        Some("default_action='direct'\n".into()),
     )
     .unwrap();
     assert!(empty.resolve_action(&action).await.is_err());
@@ -598,8 +635,8 @@ async fn manual_group_connects_selected_member_and_existing_stream_survives_new_
 
 #[test]
 fn chain_preview_never_advances_load_balance_selection() {
-    let app = App::from_text(std::path::Path::new("preview-chain.toml"),
-        "standalone=true\nstandalone_outbound='exit'\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='entry'\nserver='127.0.0.1:1'\n[[outbounds]]\nkind='socks5'\ntag='exit'\nserver='127.0.0.1:2'\ndialer_proxy='front'\n[proxy_groups.front]\nmode='load_balance'\nmembers=['entry']\n".into()).unwrap();
+    let app = App::from_texts(std::path::Path::new("preview-chain.toml"),
+        "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='entry'\nserver='127.0.0.1:1'\n[[outbounds]]\nkind='socks5'\ntag='exit'\nserver='127.0.0.1:2'\ndialer_proxy='front'\n[proxy_groups.front]\nmode='load_balance'\nmembers=['entry']\n".into(), Some("default_action='proxy:exit'\n".into())).unwrap();
     app.groups.write_selections().insert(
         "front".into(),
         Selection {
@@ -627,12 +664,13 @@ async fn unhealthy_group_retries_quickly_instead_of_blackholing_for_full_interva
     let b = stub(0, "b").await;
     a.healthy.store(false, Ordering::SeqCst);
     b.healthy.store(false, Ordering::SeqCst);
-    let app = App::from_text(
+    let app = App::from_texts(
         std::path::Path::new("fast-retry.toml"),
         format!(
-            "standalone=true\nstandalone_outbound='main'\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='http'\ntag='a'\nserver='{}'\n[[outbounds]]\nkind='http'\ntag='b'\nserver='{}'\n[proxy_groups.main]\nmode='fallback'\nmembers=['a','b']\nurl='http://example.test/204'\ninterval=300\ntimeout_ms=500\n",
+            "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='http'\ntag='a'\nserver='{}'\n[[outbounds]]\nkind='http'\ntag='b'\nserver='{}'\n[proxy_groups.main]\nmode='fallback'\nmembers=['a','b']\nurl='http://example.test/204'\ninterval=300\ntimeout_ms=500\n",
             a.address, b.address
         ),
+        Some("default_action='proxy:main'\n".into()),
     )
     .unwrap();
     let action = RouteAction::Proxy("main".into());

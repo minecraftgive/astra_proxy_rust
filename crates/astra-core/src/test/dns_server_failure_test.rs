@@ -1,8 +1,12 @@
 use super::*;
 #[tokio::test]
 async fn dead_dns_listener_is_reported_with_transport_and_address() {
-    let app = App::from_text(&std::env::temp_dir().join("astra-dns-task-test.toml"),
-            "standalone=true\nstandalone_outbound='direct'\nsocks5_listen='127.0.0.1:1080'\n[proxy_groups.direct]\nmembers=['DIRECT']\n".into()).unwrap();
+    let app = App::from_texts(
+        &std::env::temp_dir().join("astra-dns-task-test.toml"),
+        "socks5_listen='127.0.0.1:1080'\n[proxy_groups.direct]\nmembers=['DIRECT']\n".into(),
+        Some("default_action='proxy:direct'\n".into()),
+    )
+    .unwrap();
     let current = Arc::new(arc_swap::ArcSwap::from_pointee(app));
     let prepared = Prepared::bind(&["127.0.0.1:0".parse().unwrap()], None)
         .await

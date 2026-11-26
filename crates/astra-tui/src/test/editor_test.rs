@@ -12,17 +12,16 @@ mod node_selection_tests {
     fn editor() -> Editor {
         Editor::new(
             "proxy".into(),
-            format!(
-                "standalone=true\n{}",
-                ["first", "second", "third"]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, tag)| format!(
+            ["first", "second", "third"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, tag)| {
+                    format!(
                         "[[outbounds]]\ntag='{tag}'\nkind='socks5'\nserver='127.0.0.1:{}'\n",
                         1234 + index
-                    ))
-                    .collect::<String>()
-            ),
+                    )
+                })
+                .collect::<String>(),
         )
     }
 
@@ -275,7 +274,7 @@ fn open_field(editor: &mut Editor, name: &str) {
 }
 #[test]
 fn proxy_group_picker_selection_renaming_and_references_survive_draft_restore() {
-    let mut e = Editor::new("p".into(), "standalone=true\nstandalone_outbound='main'\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\ntag='a'\nkind='socks5'\nserver='127.0.0.1:1081'\n[[outbounds]]\ntag='b'\nkind='socks5'\nserver='127.0.0.1:1082'\n[proxy_groups.main]\nmode='select'\nmembers=['a','b']\nselected='b'".into());
+    let mut e = Editor::new("p".into(), "socks5_listen='127.0.0.1:1080'\n[process_bindings.'C:\\app.exe']\nkind='proxy'\ntag='main'\n[[outbounds]]\ntag='a'\nkind='socks5'\nserver='127.0.0.1:1081'\n[[outbounds]]\ntag='b'\nkind='socks5'\nserver='127.0.0.1:1082'\n[proxy_groups.main]\nmode='select'\nmembers=['a','b']\nselected='b'".into());
     e.form.path = vec![Part::Key("proxy_groups".into()), Part::Key("main".into())];
     for flag in [
         "disconnect_on_manual",
@@ -326,7 +325,7 @@ fn proxy_group_picker_selection_renaming_and_references_survive_draft_restore() 
     e.paste("renamed");
     press(&mut e, KeyCode::Enter);
     assert_eq!(
-        e.document().unwrap()["standalone_outbound"].as_str(),
+        e.document().unwrap()["process_bindings"]["C:\\app.exe"]["tag"].as_str(),
         Some("renamed")
     );
     assert!(e.document().unwrap()["proxy_groups"].get("main").is_none());
@@ -601,8 +600,7 @@ mod runtime_profile_tests {
     use super::*;
     #[test]
     fn saving_keeps_network_parameters_and_conflict_base() {
-        let source =
-            "standalone=true\nhttp_listen='127.0.0.1:8080'\n[system_proxy]\n[tun]\nmtu=1400\n";
+        let source = "http_listen='127.0.0.1:8080'\n[system_proxy]\n[tun]\nmtu=1400\n";
         let mut editor = Editor::new("proxy".into(), source.into()).with_kind(CoreKind::Core);
         let doc = editor.document().unwrap();
         assert!(!editor
@@ -698,11 +696,8 @@ mod interaction_tests {
     }
     #[test]
     fn modal_core_editor_omits_routing_and_rejects_routing_table() {
-        let mut e = Editor::new(
-            "core".into(),
-            "standalone=false\nsocks5_listen='127.0.0.1:1080'\n".into(),
-        )
-        .with_kind(CoreKind::Core);
+        let mut e = Editor::new("core".into(), "socks5_listen='127.0.0.1:1080'\n".into())
+            .with_kind(CoreKind::Core);
         let doc = e.document().unwrap();
         assert!(!e.visible_rows(&doc).iter().any(|row| {
             matches!(
@@ -715,7 +710,7 @@ mod interaction_tests {
         assert!(!text.contains("default_action"));
         assert!(!text.contains("rule_sets"));
         assert!(e
-            .import("standalone=false\n[routing]\ndefault_action='direct'\n".into())
+            .import("[routing]\ndefault_action='direct'\n".into())
             .is_err());
     }
     #[test]

@@ -15,8 +15,9 @@ pub(crate) struct Route<'a> {
     pub interface: Option<String>,
     resolver_interface: Option<String>,
     proxy: Option<&'a OutboundConfig>,
-    pub(crate) tls: super::super::tls::TlsState,
     physical: Option<&'a astra_platform::diagnostic_path::PhysicalGuard>,
+    #[cfg(test)]
+    test_roots: std::sync::OnceLock<std::sync::Arc<tokio_rustls::rustls::RootCertStore>>,
 }
 impl<'a> Route<'a> {
     pub fn new(request: &'a DetailedRequest) -> Result<Self> {
@@ -79,16 +80,55 @@ impl<'a> Route<'a> {
         }
         let resolver_interface = interface.clone();
         let interface = interface
-            .map(|name| icmp::interface_name(&name))
+            .map(|name| astra_platform::egress_os::interface_alias(&name))
             .transpose()?;
         Ok(Self {
             request,
             interface,
             resolver_interface,
             proxy,
-            tls: Default::default(),
             physical: None,
+            #[cfg(test)]
+            test_roots: std::sync::OnceLock::new(),
         })
+    }
+    #[cfg(test)]
+    pub(crate) fn set_test_roots(&self, roots: tokio_rustls::rustls::RootCertStore) {
+        let _ = self.test_roots.set(std::sync::Arc::new(roots));
+    }
+    pub(crate) async fn tls_connect<S>(
+        &self,
+        name: &str,
+        stream: S,
+    ) -> Result<tokio_rustls::client::TlsStream<S>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        connect_tls(
+            name,
+            stream,
+            false,
+            #[cfg(test)]
+            self.test_roots.get(),
+        )
+        .await
+    }
+    pub(crate) async fn tls_connect_http<S>(
+        &self,
+        name: &str,
+        stream: S,
+    ) -> Result<tokio_rustls::client::TlsStream<S>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        connect_tls(
+            name,
+            stream,
+            true,
+            #[cfg(test)]
+            self.test_roots.get(),
+        )
+        .await
     }
     pub(crate) fn with_physical_guard(
         mut self,
@@ -339,14 +379,12 @@ impl<'a> Route<'a> {
                 let reply = loop {
                     self.check_physical(address).await?;
                     let raw = exchange_recorded(
-                        &self.tls,
+                        self,
                         seq,
-                        false,
                         emit,
                         protocol,
                         endpoint,
                         address,
-                        self.interface.as_deref(),
                         &query.to_vec()?,
                     )
                     .await?;
@@ -608,13 +646,9 @@ impl<'a> Route<'a> {
                 astra_dns::wire::framed(stream, query).await?
             } else {
                 let stream = if protocol == Protocol::Doh {
-                    self.tls
-                        .connect_http(seq, &endpoint.host, stream, false, emit)
-                        .await?
+                    self.tls_connect_http(&endpoint.host, stream).await?
                 } else {
-                    self.tls
-                        .connect(seq, &endpoint.host, stream, false, emit)
-                        .await?
+                    self.tls_connect(&endpoint.host, stream).await?
                 };
                 encrypted_dns(protocol, endpoint, stream, query).await?
             };
@@ -639,18 +673,7 @@ impl<'a> Route<'a> {
                 )
                 .await?;
             Ok((
-                exchange_recorded(
-                    &self.tls,
-                    seq,
-                    false,
-                    emit,
-                    protocol,
-                    endpoint,
-                    address,
-                    self.interface.as_deref(),
-                    query,
-                )
-                .await?,
+                exchange_recorded(self, seq, emit, protocol, endpoint, address, query).await?,
                 address.to_string(),
             ))
         }

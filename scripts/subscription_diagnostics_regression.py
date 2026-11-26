@@ -40,8 +40,9 @@ def main():
         try:
             config = directory/'proxy.toml'
             control = directory/'proxy.ctl'
-            text = f"standalone=true\nsocks5_listen='127.0.0.1:{free_port()}'\nshutdown_timeout_secs=1\n[subscriptions.no]\nproxy='DIRECT'\nurl='http://127.0.0.1:{server.server_port}/private-secret?token=query-secret'\ninterval=60\n"
+            text = f"socks5_listen='127.0.0.1:{free_port()}'\nshutdown_timeout_secs=1\n[subscriptions.no]\nproxy='DIRECT'\nurl='http://127.0.0.1:{server.server_port}/private-secret?token=query-secret'\ninterval=60\n"
             config.write_text(text, encoding='utf-8')
+            (directory/'proxy.routing.toml').write_text('default_action="direct"\n', encoding='utf-8')
             log_path = directory/'proxy.log'
             with log_path.open('w', encoding='utf-8') as log:
                 child = subprocess.Popen([binary, str(config)], env=dict(env, ASTRA_CONTROL_SOCKET=str(control)), stdout=log, stderr=subprocess.STDOUT, **process_flags())

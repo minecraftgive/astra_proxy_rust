@@ -79,8 +79,13 @@ impl Core {
         } else {
             ""
         };
-        let source = format!("standalone=true\nstandalone_outbound='main'\nmixed_listen='{address}'\n{auth}[[outbounds]]\nkind='http'\ntag='a'\nserver='{a}'\n[[outbounds]]\nkind='http'\ntag='b'\nserver='{b}'\n[proxy_groups.main]\nmode='select'\nmembers=['a','b']\nselected='a'\n[proxy_groups.PROXY]\nmode='select'\nmembers=['a','b']\nselected='b'\n");
+        let source = format!("mixed_listen='{address}'\n{auth}[[outbounds]]\nkind='http'\ntag='a'\nserver='{a}'\n[[outbounds]]\nkind='http'\ntag='b'\nserver='{b}'\n[proxy_groups.main]\nmode='select'\nmembers=['a','b']\nselected='a'\n[proxy_groups.PROXY]\nmode='select'\nmembers=['a','b']\nselected='b'\n");
         std::fs::write(root.join("config/proxy.toml"), &source).unwrap();
+        std::fs::write(
+            root.join("config/proxy.routing.toml"),
+            "default_action='proxy:main'\ndirect_local=false\n",
+        )
+        .unwrap();
         let socket = root.join("state/core.sock");
         let child = Self::spawn(&root, &socket);
         let core = Self {
@@ -131,8 +136,12 @@ impl Core {
             self.source
         );
         assert_eq!(
+            std::fs::read_to_string(self.root.join("config/proxy.routing.toml")).unwrap(),
+            "default_action='proxy:main'\ndirect_local=false\n"
+        );
+        assert_eq!(
             std::fs::read_dir(self.root.join("config")).unwrap().count(),
-            1
+            2
         );
     }
 }
@@ -385,6 +394,11 @@ async fn modes_selection_traffic_disconnect_and_restart_never_modify_profile() {
     let second_path = core.root.join("config/second.toml");
     let second_source = core.source.replace("selected='a'", "selected='b'");
     std::fs::write(&second_path, &second_source).unwrap();
+    std::fs::write(
+        core.root.join("config/second.routing.toml"),
+        "default_action='proxy:main'\ndirect_local=false\n",
+    )
+    .unwrap();
     control::request(
         &core.socket,
         astra_model::control::Command::Reload {

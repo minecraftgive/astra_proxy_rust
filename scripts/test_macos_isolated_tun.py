@@ -106,31 +106,21 @@ def diagnostic(binary, env, snapshot, egress, probe, *, expected_system_trace_re
     return {'exit_code': child.returncode, 'events': events, 'stderr': error}
 
 
-def nat_probe(binary, env, snapshot, interface, server):
-    return diagnostic(binary, env, snapshot, {'kind': 'interface', 'name': interface}, {
-        'kind': 'nat', 'request': {'agent_id': 'isolated-macos-tun-test', 'interface_id': interface,
-                                 'family': 'ipv4', 'servers': [server], 'advanced': False}})
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', required=True)
+    parser.add_argument('--manager-binary', help='Path to astra-manager (defaults to sibling of --binary)')
     parser.add_argument('--interface', required=True, help='Explicit physical egress, e.g. en0')
-    parser.add_argument('--stun-server', required=True, help='Explicit private IPv4 fixture IP:port')
     parser.add_argument('--protected-control', required=True, help='Existing m1 socket: read-only snapshots only')
     parser.add_argument('--protected-pid', type=int, required=True)
     parser.add_argument('--local-echo-control', action='store_true', help='Own only 198.19.254.2/32 and run one local ping')
     parser.add_argument('--execute', action='store_true', help='Run only after a separate manual root authorization')
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
-    host, port = args.stun_server.rsplit(':', 1)
-    address = ipaddress.IPv4Address(host)
-    if not address.is_private or address.is_loopback or address.is_unspecified or address.is_multicast or not 1 <= int(port) <= 65535:
-        parser.error('Use a specified private-network fixture IPv4 address and port')
+    manager_binary = str(Path(args.manager_binary).resolve()) if args.manager_binary else str(Path(binary).with_name('astra-manager'))
     explicit_routes = [HOST_ROUTE] if args.local_echo_control else []
-    plan = {'scenario': 'macos_isolated_tun', 'binary': binary, 'physical_interface': args.interface,
-            'stun_fixture': args.stun_server, 'tun_address': LOCAL + '/30', 'explicit_routes': explicit_routes,
-            'fixture_preflight': 'Require two physical STUN replies before creating the temporary core or TUN',
+    plan = {'scenario': 'macos_isolated_tun', 'binary': binary, 'manager_binary': manager_binary, 'physical_interface': args.interface,
+            'tun_address': LOCAL + '/30', 'explicit_routes': explicit_routes,
             'protected_control_read_only': args.protected_control, 'protected_pid': args.protected_pid,
             'system_proxy_changes': False, 'default_route_changes': False,
             'temporary_state': '/private/tmp/astra-macos-tun-*/{config,runtime,core.sock,core.log}',
@@ -166,9 +156,7 @@ def main():
             listener.bind(('127.0.0.1', 0))
             port = listener.getsockname()[1]
         config = root / 'proxy.toml'
-        config.write_text(f'''standalone=true
-standalone_outbound="ISOLATED"
-socks5_listen="127.0.0.1:{port}"
+        config.write_text(f'''socks5_listen="127.0.0.1:{port}"
 shutdown_timeout_secs=1
 [proxy_groups.ISOLATED]
 mode="select"
@@ -186,15 +174,8 @@ sniff=false
 routes={json.dumps(explicit_routes)}
 bypass=[]
 ''')
+        (root / 'proxy.routing.toml').write_text('default_action="proxy:ISOLATED"\n')
         run([binary, '--check', str(config)], env=env)
-        baseline = nat_probe(binary, env, {'tun': False}, args.interface, args.stun_server)
-        report['checks']['physical_nat_before_tun'] = baseline
-        baseline_report = next(e['report'] for e in baseline['events'] if e.get('kind') == 'report')
-        assert (not baseline_report['partial'] and len(baseline_report['observations']) == 2
-                and all(item['response_received'] for item in baseline_report['observations'])
-                and baseline_report['physical_path']['binding_verified']
-                and baseline_report['physical_path']['route_verified']), \
-            'STUN fixture preflight failed; no temporary core or TUN was started. Start a live fixture before retrying.'
         child = subprocess.Popen([binary, str(config)], env=env, stdout=log, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 15
         while not control.exists():
@@ -218,25 +199,15 @@ bypass=[]
             report['local_echo_control'] = {'exit_code': ping.returncode, 'reply_observed': ping.returncode == 0,
                                             'stdout': ping.stdout, 'stderr': ping.stderr,
                                             'meaning': 'One local TUN-path control; never evidence of Internet reachability'}
-        echo = diagnostic(binary, env, active, {'kind': 'system'}, {'kind': 'icmp', 'host': PEER})
+        echo = diagnostic(manager_binary, env, active, {'kind': 'system'}, {'kind': 'icmp', 'host': PEER})
         observation = next(e['observation'] for e in echo['events'] if e.get('event') == 'echo')
         assert observation['tun_local'] and not observation['proves_reachability'] and observation['rtt_ms'] is None
         assert not any(e.get('event') in ('resolution', 'connection') for e in echo['events'])
         report['checks']['system_icmp'] = echo
-        trace = diagnostic(binary, env, active, {'kind': 'system'}, {'kind': 'trace', 'host': PEER, 'max_hops': 1, 'probes_per_hop': 1}, expected_system_trace_rejection=True)
+        trace = diagnostic(manager_binary, env, active, {'kind': 'system'}, {'kind': 'trace', 'host': PEER, 'max_hops': 1, 'probes_per_hop': 1}, expected_system_trace_rejection=True)
         summary = next(e for e in trace['events'] if e.get('event') == 'trace_summary')
         assert summary['probes_sent'] == 0 and not summary['capability']['supported']
         report['checks']['system_trace'] = trace
-        virtual = nat_probe(binary, env, active, name, args.stun_server)
-        result = next(e['report'] for e in virtual['events'] if e.get('kind') == 'report')
-        assert result['partial'] and not result['observations']
-        report['checks']['virtual_nat_rejected'] = virtual
-        physical = nat_probe(binary, env, active, args.interface, args.stun_server)
-        result = next(e['report'] for e in physical['events'] if e.get('kind') == 'report')
-        assert not result['partial'] and len(result['observations']) == 2
-        assert all(item['response_received'] for item in result['observations'])
-        assert result['physical_path']['binding_verified'] and result['physical_path']['route_verified']
-        report['checks']['physical_nat'] = physical
         assert stable_runtime(runtime(binary, control, env)) == stable_runtime(active)
         assert stable_runtime(runtime(binary, args.protected_control, env)) == original_runtime
         report['passed'] = True

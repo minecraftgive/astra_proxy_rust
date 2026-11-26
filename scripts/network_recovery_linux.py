@@ -79,9 +79,7 @@ def exercise(args, root):
         return {k: run('resolvectl', k, 'audit0').strip() for k in keys}
     old_dns = resolver() if dns else {}
     conf = root / 'proxy.toml'
-    conf.write_text(f"""standalone=true
-standalone_outbound="direct"
-mixed_listen="127.0.0.1:37422"
+    conf.write_text(f"""mixed_listen="127.0.0.1:37422"
 shutdown_timeout_secs=1
 [proxy_groups.direct]
 members=["DIRECT"]
@@ -98,6 +96,7 @@ bypass=["203.0.113.71/32"]
 [experimental]
 network_recovery={str(protected).lower()}
 """)
+    (root / 'proxy.routing.toml').write_text('default_action="proxy:direct"\n')
     if dns:
         with conf.open('a') as f:
             f.write('[dns]\nenable=true\nhijack=true\nroute_system_dns=false\nlisten=["127.0.0.1:1053"]\n')

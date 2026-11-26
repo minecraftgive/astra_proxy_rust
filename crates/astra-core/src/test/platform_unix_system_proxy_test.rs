@@ -1,7 +1,7 @@
 use super::*;
 #[test]
 fn system_settings_plan_restores_original_endpoint_and_enable_states() {
-    let config: ProxyConfig = toml::from_str("standalone=true\nmixed_listen='127.0.0.1:7891'\nsocks5_listen='127.0.0.1:1080'\n[system_proxy]\nservices=['Wi-Fi']\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:7890'\n").unwrap();
+    let config: ProxyConfig = toml::from_str("mixed_listen='127.0.0.1:7891'\nsocks5_listen='127.0.0.1:1080'\n[system_proxy]\nservices=['Wi-Fi']\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:7890'\n").unwrap();
     if !cfg!(target_os = "macos") {
         return;
     }
@@ -31,7 +31,7 @@ fn system_settings_plan_restores_original_endpoint_and_enable_states() {
 #[test]
 fn macos_plan_preserves_matching_enabled_endpoint() {
     let config: ProxyConfig = toml::from_str(
-        "standalone=true\nmixed_listen='127.0.0.1:7891'\n[system_proxy]\nservices=['Wi-Fi']\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:7890'\n",
+        "mixed_listen='127.0.0.1:7891'\n[system_proxy]\nservices=['Wi-Fi']\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:7890'\n",
     )
     .unwrap();
     let plan = plan(&config, |args| {
@@ -53,7 +53,7 @@ fn macos_plan_preserves_matching_enabled_endpoint() {
 #[cfg(target_os = "linux")]
 #[test]
 fn gnome_snapshot_captures_restored_values_and_expected_overrides() {
-    let config: ProxyConfig=toml::from_str("standalone=true\nmixed_listen='127.0.0.1:7891'\n[system_proxy]\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:7890'\n").unwrap();
+    let config: ProxyConfig=toml::from_str("mixed_listen='127.0.0.1:7891'\n[system_proxy]\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:7890'\n").unwrap();
     let restored = |args: &[String]| -> Result<String> {
         Ok(match args[3].as_str() {
             "host" => "'original.proxy'",
@@ -154,7 +154,7 @@ fn macos_disposable_service_preserves_matching_proxy() -> Result<()> {
     let service =
         std::env::var("ASTRA_TEST_MACOS_SERVICE").context("set the disposable service name")?;
     ensure!(!service.is_empty(), "missing service name");
-    let mut config: ProxyConfig = toml::from_str("standalone=true\nmixed_listen='127.0.0.1:37891'\n[system_proxy]\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:9'")?;
+    let mut config: ProxyConfig = toml::from_str("mixed_listen='127.0.0.1:37891'\n[system_proxy]\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:9'")?;
     config.system_proxy.as_mut().unwrap().services = vec![service.clone()];
     let baseline = checks_with(&plan(&config, command)?, command)?;
     let http = command(&args(&["/usr/sbin/networksetup", "-getwebproxy", &service]))?;

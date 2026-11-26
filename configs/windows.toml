@@ -1,6 +1,5 @@
 # Windows template. Replace the upstream before use. Both system modes start disabled.
 auto_start = false
-standalone = true
 watch_config = true
 socks5_listen = "127.0.0.1:1080"
 http_listen = "127.0.0.1:8080"
@@ -29,4 +28,4 @@ kind = "socks5"
 tag = "edge"
 server = "203.0.113.8:1080" # Placeholder; replace with your real upstream.
 
-# Set standalone = false above to enable rule-based routing via windows.routing.toml.
+# Rule-based routing is configured in windows.routing.toml.

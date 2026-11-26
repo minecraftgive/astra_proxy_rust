@@ -113,7 +113,7 @@ async fn silent_start_rejects_tun_for_core_before_spawning() {
     .await
     .unwrap();
     let config = temp.0.join("proxy.toml");
-    fs::write(&config, "standalone=true\n").unwrap();
+    fs::write(&config, "socks5_listen='127.0.0.1:1080'\n").unwrap();
     manager
         .insert_test_instance(SupervisedInstance {
             name: "proxy".into(),
@@ -217,7 +217,7 @@ async fn node_suggestions_use_full_tags_from_core_and_never_include_credentials(
             .await
             .unwrap();
     }
-    let mut config = String::from("standalone=true\n");
+    let mut config = String::from("socks5_listen='127.0.0.1:1080'\n");
     for i in 0..9 {
         config.push_str(&format!("[[outbounds]]\nkind='socks5'\ntag='节点-{i}'\nserver='127.0.0.1:1080'\npassword='secret-should-not-leak'\n"));
     }
@@ -249,7 +249,7 @@ async fn node_suggestions_use_full_tags_from_core_and_never_include_credentials(
 async fn diagnostic_plan_freezes_saved_configuration_and_rejects_server_instances() {
     let temp = Temp::new();
     let path = temp.0.join("proxy.toml");
-    fs::write(&path, "standalone=true\n").unwrap();
+    fs::write(&path, "auto_start=false\n").unwrap();
     let mut manager = Manager::load(temp.0.clone(), PathBuf::from("unused"))
         .await
         .unwrap();
@@ -263,7 +263,7 @@ async fn diagnostic_plan_freezes_saved_configuration_and_rejects_server_instance
         .unwrap();
     let plan = manager.diagnostic_plan("proxy").unwrap();
     fs::write(&path, "changed after request").unwrap();
-    assert_eq!(plan.text, "standalone=true\n");
+    assert_eq!(plan.text, "auto_start=false\n");
     assert!(!plan.running);
     manager.registry.instances[0].kind = CoreKind::Server;
     assert!(manager.diagnostic_plan("proxy").is_err());
@@ -295,7 +295,12 @@ async fn live_diagnostics_stream_updates_early_and_cancel_closes_core() {
         }
     });
     let source = temp.0.join("proxy.toml");
-    fs::write(&source,format!("standalone=true\nstandalone_outbound='slow'\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='slow'\nserver='{address}'\n[[outbounds]]\nkind='socks5'\ntag='fast'\nserver='{fast_address}'\n")).unwrap();
+    fs::write(&source,format!("socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='slow'\nserver='{address}'\n[[outbounds]]\nkind='socks5'\ntag='fast'\nserver='{fast_address}'\n")).unwrap();
+    fs::write(
+        temp.0.join("proxy.routing.toml"),
+        "default_action='proxy:slow'\n",
+    )
+    .unwrap();
     let service = crate::agent::AgentService::new(ManagerConfig {
         state_dir: home.clone(),
         config_dir: home.join("config"),
@@ -396,8 +401,13 @@ async fn live_stopped_subscription_update_keeps_manager_responsive() {
     let source = temp.0.join("proxy.toml");
     // This fixture has no proxy nodes. Use DIRECT so the delayed server is
     // reached and the assertions actually exercise an in-flight refresh.
-    let text = format!("standalone=true\nsocks5_listen='127.0.0.1:1080'\n[subscriptions.remote]\nurl='http://{address}/sub'\nproxy='DIRECT'\n");
+    let text = format!("socks5_listen='127.0.0.1:1080'\n[subscriptions.remote]\nurl='http://{address}/sub'\nproxy='DIRECT'\n");
     fs::write(&source, &text).unwrap();
+    fs::write(
+        temp.0.join("proxy.routing.toml"),
+        "default_action='direct'\n",
+    )
+    .unwrap();
     let service = crate::agent::AgentService::new(ManagerConfig {
         state_dir: home.clone(),
         config_dir: home.join("config"),
@@ -491,7 +501,12 @@ async fn live_diagnostics_use_running_snapshot_keep_manager_responsive_and_cance
     let inbound = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = inbound.local_addr().unwrap();
     drop(inbound);
-    fs::write(&source, format!("standalone=true\nsocks5_listen='{address}'\n[[outbounds]]\nkind='socks5'\ntag='edge'\nserver='{upstream}'\n")).unwrap();
+    fs::write(&source, format!("socks5_listen='{address}'\n[[outbounds]]\nkind='socks5'\ntag='edge'\nserver='{upstream}'\n")).unwrap();
+    fs::write(
+        temp.0.join("proxy.routing.toml"),
+        "default_action='proxy:edge'\n",
+    )
+    .unwrap();
     let service = crate::agent::AgentService::new(ManagerConfig {
         state_dir: home.clone(),
         config_dir: home.join("config"),
@@ -636,7 +651,7 @@ async fn auto_start_summary_requires_an_explicit_top_level_boolean_in_readable_t
 async fn instance_summary_contains_endpoints_modes_tags_and_no_credentials() {
     let temp = Temp::new();
     let config = temp.0.join("proxy.toml");
-    fs::write(&config, "standalone=true\nhttp_listen='127.0.0.1:8080'\n[tun]\nname='Astra'\n[[outbounds]]\ntag='edge'\nkind='socks5'\nserver='127.0.0.1:1080'\npassword='do-not-expose'\n").unwrap();
+    fs::write(&config, "http_listen='127.0.0.1:8080'\n[tun]\nname='Astra'\n[[outbounds]]\ntag='edge'\nkind='socks5'\nserver='127.0.0.1:1080'\npassword='do-not-expose'\n").unwrap();
     let manager = Manager::load(temp.0.clone(), PathBuf::from("/unused"))
         .await
         .unwrap();
@@ -646,7 +661,7 @@ async fn instance_summary_contains_endpoints_modes_tags_and_no_credentials() {
         config,
     };
     let details = manager.details(&instance);
-    assert_eq!(details.modes, ["Standalone"]);
+    assert_eq!(details.modes, ["Rules"]);
     assert_eq!(details.listeners, ["HTTP 127.0.0.1:8080"]);
     assert_eq!(details.outbounds, ["edge", "PROXY [select]"]);
     assert_eq!(details.outbound_count, 2);
@@ -663,7 +678,7 @@ async fn instance_summary_contains_endpoints_modes_tags_and_no_credentials() {
     assert_eq!(rules_details.modes, ["Rules"]);
     assert_eq!(rules_details.rules, 1);
     let large = format!(
-        "standalone=true\n{}",
+        "http_listen='127.0.0.1:8080'\n{}",
         format!("[[outbounds]]\ntag='{}'\n", "a".repeat(40000)).repeat(12)
     );
     fs::write(&instance.config, large).unwrap();
@@ -1167,7 +1182,7 @@ async fn tui_log_source_streams_private_file() {
 async fn explain_route_queries_running_core_control_socket_directly() {
     let temp = Temp::new();
     let config = temp.0.join("core.toml");
-    fs::write(&config, "standalone = true\n").unwrap();
+    fs::write(&config, "socks5_listen='127.0.0.1:1080'\n").unwrap();
     let mut manager = Manager::load(temp.0.clone(), PathBuf::from("unused"))
         .await
         .unwrap();

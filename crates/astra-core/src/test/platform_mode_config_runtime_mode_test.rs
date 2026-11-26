@@ -37,6 +37,7 @@ fn explicit_fixed_tun_parameters_are_kept_only_while_enabled() {
         Some("my-device")
     );
     assert_eq!(config.tun.as_ref().unwrap().mtu, 1400);
-    let without_listener: crate::config::ProxyConfig = toml::from_str("standalone=true\n").unwrap();
+    let without_listener: crate::config::ProxyConfig =
+        toml::from_str("connect_timeout_secs=8\n").unwrap();
     assert!(system_proxy_address(&without_listener).is_err());
 }

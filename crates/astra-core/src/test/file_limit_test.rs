@@ -19,9 +19,11 @@ async fn mixed_listener_serves_beyond_inherited_file_limit() -> Result<()> {
     drop(reserved);
     let echo = TcpListener::bind("127.0.0.1:0").await?;
     let target = echo.local_addr()?;
-    std::fs::write(&config, format!(
-        "standalone=true\nstandalone_outbound='direct'\nmixed_listen='{address}'\nshutdown_timeout_secs=1\n[proxy_groups.direct]\nmembers=['DIRECT']\n"
-    ))?;
+    std::fs::write(
+        &config,
+        format!("mixed_listen='{address}'\nshutdown_timeout_secs=1\n"),
+    )?;
+    std::fs::write(root.join("core.routing.toml"), "default_action='direct'\n")?;
     let log = std::fs::File::create(root.join("core.log"))?;
     let mut command = astra_platform::platform::background_core(std::path::Path::new(env!(
         "CARGO_BIN_EXE_astra-core"

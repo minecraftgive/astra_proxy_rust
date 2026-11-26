@@ -7,8 +7,11 @@ fn old_session_migrates_once_and_dismissal_persists_atomically() {
     value.as_object_mut().unwrap().remove("session_version");
     value.as_object_mut().unwrap().remove("keymap_version");
     value.as_object_mut().unwrap().remove("drafts");
-    value["editor"] =
-        serde_json::to_value(Editor::new("legacy".into(), "standalone=true\n".into())).unwrap();
+    value["editor"] = serde_json::to_value(Editor::new(
+        "legacy".into(),
+        "[dns]\nenable = true\n".into(),
+    ))
+    .unwrap();
     std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
     let original = std::fs::read(&path).unwrap();
     let session = Session::load(&path).unwrap();
@@ -49,21 +52,21 @@ fn future_or_unknown_session_state_is_rejected_without_overwrite() {
 #[test]
 fn two_drafts_survive_navigation_and_external_conflicts() {
     let mut ui = Ui::new(Session::default());
-    ui.open_draft("a".into(), "standalone=true\n".into());
+    ui.open_draft("a".into(), "auto_start=true\n".into());
     ui.editor
         .as_mut()
         .unwrap()
-        .import("standalone=false\n".into())
+        .import("auto_start=false\n".into())
         .unwrap();
-    ui.open_draft("b".into(), "standalone=true\n".into());
+    ui.open_draft("b".into(), "auto_start=true\n".into());
     ui.editor
         .as_mut()
         .unwrap()
-        .import("standalone=false\n# b\n".into())
+        .import("auto_start=false\n# b\n".into())
         .unwrap();
-    ui.open_draft("a".into(), "standalone=true\n# external\n".into());
-    assert_eq!(ui.editor.as_ref().unwrap().text(), "standalone=false\n");
-    assert_eq!(ui.editor.as_ref().unwrap().original, "standalone=true\n");
+    ui.open_draft("a".into(), "auto_start=true\n# external\n".into());
+    assert_eq!(ui.editor.as_ref().unwrap().text(), "auto_start=false\n");
+    assert_eq!(ui.editor.as_ref().unwrap().original, "auto_start=true\n");
     assert!(ui.drafts.values().any(|d| d.conflict));
     ui.remember_draft();
     let restored: Session =

@@ -1,6 +1,5 @@
 # 代理模式与热重载示例。先替换出站地址；系统代理/TUN 的启停使用独立运行状态，由 TUI S/T 切换。
 auto_start = false
-standalone = true
 watch_config = true
 socks5_listen = "127.0.0.1:1080"
 http_listen = "127.0.0.1:8080"
@@ -35,4 +34,4 @@ kind = "socks5"
 tag = "edge"
 server = "203.0.113.8:1080"
 
-# 若需规则分流，将上方 standalone 设为 false（规则从同目录 modes.routing.toml 加载）。
+# 规则分流从同目录 modes.routing.toml 加载。

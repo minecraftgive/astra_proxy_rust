@@ -13,73 +13,6 @@ pub(super) fn event(project: &str, path: &str, round: u8, time: u64, detail: Eve
     }
 }
 #[test]
-fn no_certificate_evidence_or_network_timeout_is_not_a_tls_verification_failure() {
-    let mut collector = Collector::default();
-    collector.observe(&event(
-        "tls",
-        "p",
-        1,
-        1000,
-        Event::Tls {
-            seq: 1,
-            detail: Box::new(TlsDetail::Handshake {
-                server_name: "example.test".into(),
-                verified: false,
-                system_chain_verified: None,
-                verification_attempted: false,
-                verification_error: None,
-                handshake_error: Some("timeout".into()),
-                protocol: None,
-                cipher: None,
-                alpn: None,
-                handshake_ms: 100.,
-                received_certificates: 0,
-                retained_certificates: 0,
-                retained_der_bytes: 0,
-                truncated: false,
-                bundled_comparison: None,
-            }),
-        },
-    ));
-    let report = collector.finish(true);
-    assert!(report.findings.is_empty());
-    assert!(report.incomplete);
-}
-#[test]
-fn explicit_verifier_error_is_reported_without_claiming_interception() {
-    let mut collector = Collector::default();
-    collector.observe(&event(
-        "tls",
-        "p",
-        1,
-        1000,
-        Event::Tls {
-            seq: 1,
-            detail: Box::new(TlsDetail::Handshake {
-                server_name: "example.test".into(),
-                verified: false,
-                system_chain_verified: Some(false),
-                verification_attempted: true,
-                verification_error: Some("UnknownIssuer".into()),
-                handshake_error: Some("certificate validation failed".into()),
-                protocol: None,
-                cipher: None,
-                alpn: None,
-                handshake_ms: 10.,
-                received_certificates: 1,
-                retained_certificates: 1,
-                retained_der_bytes: 100,
-                truncated: false,
-                bundled_comparison: None,
-            }),
-        },
-    ));
-    let report = collector.finish(false);
-    assert_eq!(report.findings.len(), 1);
-    assert_eq!(report.findings[0].kind, FindingKind::TlsVerificationFailed);
-    assert_eq!(report.findings[0].severity, Severity::NeedsVerification);
-}
-#[test]
 fn topology_does_not_invent_routers_or_connected_adjacent_hops() {
     let mut collector = Collector::default();
     collector.observe(&event(
@@ -112,7 +45,7 @@ pub(super) fn context(interface: Option<&str>) -> DiagnosticContext {
         "sampled_at_ms":"1000","running_core":null,"config_digest":"fixture-config","config_observation":"matched_running",
         "actual_egress":if let Some(name)=interface {serde_json::json!({"kind":"interface","name":name})} else {serde_json::json!({"kind":"system"})},
         "egress_source":"requested","config_used":false,"selection_chain":[],"effective_interface":interface,"interface_source":null,
-        "probe_binary":{"name":"astra-core","version":"test","compiled_at":"test","target":"test","profile":"test","rustc":"test","git_revision":null,"capability_process_id":1,"executable":null,"capabilities":[]}
+        "probe_binary":{"name":"astra-manager","version":"test","compiled_at":"test","target":"test","profile":"test","rustc":"test","git_revision":null,"capability_process_id":1,"executable":null,"capabilities":[]}
     })).unwrap()
 }
 fn dns_sample(
@@ -255,123 +188,31 @@ fn incomplete_or_truncated_evidence_and_path_changes_do_not_create_dns_differenc
     );
 }
 #[test]
-fn certificate_difference_requires_actual_same_ip_and_two_rounds() {
-    let fixture = || {
-        let mut c = dns_comparison();
-        for ((id, round), project) in &mut c.projects {
-            let e = project.dns[&1].evidence.clone();
-            project.dns.clear();
-            project.tls.insert(
-                1,
-                TlsSample {
-                    name: "same.test".into(),
-                    address: Some("192.0.2.1".into()),
-                    fingerprint: Some(id.clone()),
-                    verified: true,
-                    truncated: false,
-                    accept_leaf: true,
-                    evidence: e,
-                },
-            );
-            assert!([1, 2].contains(round));
-        }
-        c
-    };
-    assert_eq!(
-        count(fixture().finish(false), FindingKind::CertificateDifference),
-        1
-    );
-    let mut c = fixture();
-    c.projects
-        .get_mut(&("b".into(), 1))
-        .unwrap()
-        .tls
-        .get_mut(&1)
-        .unwrap()
-        .address = None;
-    assert_eq!(
-        count(c.finish(false), FindingKind::CertificateDifference),
-        0
-    );
-    let mut c = fixture();
-    c.projects
-        .get_mut(&("b".into(), 2))
-        .unwrap()
-        .tls
-        .get_mut(&1)
-        .unwrap()
-        .address = Some("192.0.2.2".into());
-    assert_eq!(
-        count(c.finish(false), FindingKind::CertificateDifference),
-        0
-    );
-}
-fn ip_comparison(left: &str, right: &str, source: &str, round: u8) -> Collector {
+fn ipv4_ipv6_same_path_does_not_trigger_egress_difference() {
     let mut c = Collector::default();
-    for (id, addr, source, round) in [("https", left, "https", 1), ("other", right, source, round)]
-    {
+    for (id, address) in [("v4", "192.0.2.1"), ("v6", "2001:db8::1")] {
         c.observe(&event(
             id,
             "same",
-            round,
+            1,
             1000,
             Event::Context(Box::new(context(None))),
         ));
         c.observe(&event(
             id,
             "same",
-            round,
+            1,
             1001,
             Event::PublicIp {
                 seq: 1,
-                address: addr.into(),
-                source: source.into(),
+                address: address.into(),
+                source: "https".into(),
                 service: "fixture".into(),
             },
         ));
     }
-    c
-}
-#[test]
-fn https_stun_difference_never_crosses_family_round_or_pinned_identity() {
     assert_eq!(
-        count(
-            ip_comparison("192.0.2.1", "192.0.2.2", "stun", 1).finish(false),
-            FindingKind::HttpsStunEgressDifference
-        ),
-        1
-    );
-    assert_eq!(
-        count(
-            ip_comparison("192.0.2.1", "2001:db8::1", "stun", 1).finish(false),
-            FindingKind::HttpsStunEgressDifference
-        ),
-        0
-    );
-    assert_eq!(
-        count(
-            ip_comparison("192.0.2.1", "192.0.2.2", "stun", 2).finish(false),
-            FindingKind::HttpsStunEgressDifference
-        ),
-        0
-    );
-    let mut c = ip_comparison("192.0.2.1", "192.0.2.2", "stun", 1);
-    c.projects
-        .get_mut(&("other".into(), 1))
-        .unwrap()
-        .context
-        .as_mut()
-        .unwrap()
-        .config_digest = Some("reload".into());
-    assert_eq!(
-        count(c.finish(false), FindingKind::HttpsStunEgressDifference),
-        0
-    );
-    assert_eq!(
-        count(
-            ip_comparison("192.0.2.1", "2001:db8::1", "https", 1).finish(false),
-            FindingKind::Ipv4Ipv6EgressDifference
-        ),
+        count(c.finish(false), FindingKind::Ipv4Ipv6EgressDifference),
         0
     );
 }
@@ -450,47 +291,6 @@ fn topology_and_analysis_fit_one_report_page_with_explicit_truncation() {
     assert!(serde_json::to_vec(&report).unwrap().len() <= 52 * 1024);
 }
 
-#[test]
-fn signature_failure_is_not_a_root_store_difference() {
-    for (chain, bundled, expected) in [(true, true, 0), (true, false, 1), (false, true, 1)] {
-        let mut c = Collector::default();
-        c.observe(&event(
-            "tls",
-            "p",
-            1,
-            1000,
-            Event::Tls {
-                seq: 1,
-                detail: Box::new(TlsDetail::Handshake {
-                    server_name: "same.test".into(),
-                    verified: false,
-                    system_chain_verified: Some(chain),
-                    verification_attempted: true,
-                    verification_error: Some("Handshake signature: invalid".into()),
-                    handshake_error: Some("failed".into()),
-                    protocol: None,
-                    cipher: None,
-                    alpn: None,
-                    handshake_ms: 1.,
-                    received_certificates: 1,
-                    retained_certificates: 1,
-                    retained_der_bytes: 100,
-                    truncated: false,
-                    bundled_comparison: Some(astra_model::network_tls::TrustComparison {
-                        source: "bundled".into(),
-                        verified: bundled,
-                        error: None,
-                        offline: true,
-                    }),
-                }),
-            },
-        ));
-        assert_eq!(
-            count(c.finish(false), FindingKind::TrustStoreDifference),
-            expected
-        );
-    }
-}
 #[test]
 fn encrypted_auxiliary_dns_is_never_classified_as_plaintext() {
     for resolver in [

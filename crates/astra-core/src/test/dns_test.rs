@@ -164,10 +164,15 @@ async fn tun_dns_interception_and_fake_udp_direct_egress_preserve_virtual_source
         let (size, peer) = echo.recv_from(&mut bytes).await.unwrap();
         echo.send_to(&bytes[..size], peer).await.unwrap();
     });
-    // Use a manual DIRECT group to avoid requiring a separate rule process.
-    let source=format!("standalone=true\nstandalone_outbound='direct-group'\nsocks5_listen='127.0.0.1:1080'\n[proxy_groups.direct-group]\nmembers=['DIRECT']\n[dns]\nlisten=[]\nfake_ip=true\nfake_ip_range='10.84.9.13/28'\ndirect_nameserver=['udp://{upstream_address}']\nplaintext_bypass=true\n");
+    // Use a manual DIRECT group to avoid routing setup ambiguity.
+    let source=format!("socks5_listen='127.0.0.1:1080'\n[proxy_groups.direct-group]\nmembers=['DIRECT']\n[dns]\nlisten=[]\nfake_ip=true\nfake_ip_range='10.84.9.13/28'\ndirect_nameserver=['udp://{upstream_address}']\nplaintext_bypass=true\n");
     let source = format!("max_udp_flows=1\nudp_targets_per_association=1\n{source}");
-    let app = App::from_text(&std::env::temp_dir().join("astra-dns-udp.toml"), source).unwrap();
+    let app = App::from_texts(
+        &std::env::temp_dir().join("astra-dns-udp.toml"),
+        source,
+        Some("default_action='proxy:direct-group'\n".into()),
+    )
+    .unwrap();
     let current = Arc::new(arc_swap::ArcSwap::from_pointee(app));
     let (send, receive) = tokio::sync::mpsc::channel(4);
     let (output, mut replies) = tokio::sync::mpsc::channel(4);
@@ -218,7 +223,12 @@ async fn tun_dns_interception_and_fake_udp_direct_egress_preserve_virtual_source
         .load()
         .source_text
         .replace("fake_ip=true", "fake_ip=true\nfake_ip_filter=['+.example']");
-    let mut next = App::from_text(&std::env::temp_dir().join("astra-dns-udp.toml"), text).unwrap();
+    let mut next = App::from_texts(
+        &std::env::temp_dir().join("astra-dns-udp.toml"),
+        text,
+        Some("default_action='proxy:direct-group'\n".into()),
+    )
+    .unwrap();
     next.dns
         .as_mut()
         .unwrap()
@@ -303,7 +313,11 @@ fn local_lookups_use_the_configured_resolver_even_without_a_listener() {
 async fn proxy_dns_uses_the_selected_tunnel_and_direct_dials_use_their_own_answers() {
     let (direct, direct_queries) = udp_mock().await;
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let app = core(&format!("standalone=true\nstandalone_outbound='node'\n[[outbounds]]\nkind='http'\ntag='node'\nserver='{}'\n[dns]\nlisten=[]\nrespect_rules=true\nplaintext_bypass=true\nipv6=false\nproxy_nameserver=['tcp://192.0.2.53:53']\ndirect_nameserver=['udp://{direct}']", proxy.local_addr().unwrap()));
+    let app = App::from_texts(
+        &std::env::temp_dir().join("astra-dns-lookup-test.toml"),
+        format!("[[outbounds]]\nkind='http'\ntag='node'\nserver='{}'\n[dns]\nlisten=[]\nrespect_rules=true\nplaintext_bypass=true\nipv6=false\nproxy_nameserver=['tcp://192.0.2.53:53']\ndirect_nameserver=['udp://{direct}']", proxy.local_addr().unwrap()),
+        Some("default_action='proxy:node'\n".into()),
+    ).unwrap();
     let server = tokio::spawn(async move {
         let (mut stream, _) = proxy.accept().await.unwrap();
         let mut headers = Vec::new();
@@ -350,9 +364,14 @@ async fn proxy_server_dns_is_direct_with_unavailable_proxy_and_disabled_service(
     use meow_common::HostResolver;
     let (direct_dns, queries) = udp_mock().await;
     for enabled in [true, false] {
-        let source = format!("standalone=true\nstandalone_outbound='main'\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='Node.Direct-Dns.Example:9'\n[proxy_groups.main]\nmembers=['node']\n[dns]\nenable={enabled}\nlisten=[]\nplaintext_bypass=true\nrespect_rules=true\nquery_timeout_ms=100\nproxy_nameserver=['tcp://127.0.0.1:9']\ndirect_nameserver=['udp://{direct_dns}']\nfake_ip=true\n[dns.nameserver_policy]\n'node.direct-dns.example'=['tcp://127.0.0.1:9']\n");
+        let source = format!("socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='Node.Direct-Dns.Example:9'\n[proxy_groups.main]\nmembers=['node']\n[dns]\nenable={enabled}\nlisten=[]\nplaintext_bypass=true\nrespect_rules=true\nquery_timeout_ms=100\nproxy_nameserver=['tcp://127.0.0.1:9']\ndirect_nameserver=['udp://{direct_dns}']\nfake_ip=true\n[dns.nameserver_policy]\n'node.direct-dns.example'=['tcp://127.0.0.1:9']\n");
         let app = Arc::new(
-            App::from_text(&std::env::temp_dir().join("direct-dns-test.toml"), source).unwrap(),
+            App::from_texts(
+                &std::env::temp_dir().join("direct-dns-test.toml"),
+                source,
+                Some("default_action='proxy:main'\n".into()),
+            )
+            .unwrap(),
         );
         let hook = HostHook(Box::new({
             let app = app.clone();

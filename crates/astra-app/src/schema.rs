@@ -522,16 +522,6 @@ pub fn rows(
     let mut fields = if path.is_empty() {
         let _ = is_proxy;
         vec![
-            Spec {
-                kind: Type::Boolean,
-                ..text(
-                    "standalone",
-                    t("独立代理模式（无需 [routing] 规则表）"),
-                    "false",
-                    false,
-                )
-            },
-            text("standalone_outbound", t("独立模式出站标签"), "", false),
             text("socks5_listen", t("SOCKS5 监听地址（留空禁用）"), "", false),
             text("http_listen", t("HTTP 监听地址（留空禁用）"), "", false),
             text("mixed_listen", t("Mixed listener"), "", false),
@@ -1147,12 +1137,6 @@ pub fn rows(
             }
             "kind" => t("↑↓ 选择；切换节点类型会重置专用字段并保留标签，保存前检查凭据").into(),
             "protocol" => t("↑↓ 选择；保留可复用参数，重置不适用的协议字段，保存前检查凭据").into(),
-            "standalone" => {
-                t("true：全部 TCP/UDP 入站使用固定出站；false：使用 [routing] 规则分流").into()
-            }
-            "standalone_outbound" => {
-                t("Select an existing node; leave empty to use the only node").into()
-            }
             "port" => t("输入 1–65535 的整数").into(),
             "encryption" => {
                 t("填写完整 mlkem768x25519plus… 字符串；留空或 none 不启用；不是 cipher").into()

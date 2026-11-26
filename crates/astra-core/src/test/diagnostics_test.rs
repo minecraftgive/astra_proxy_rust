@@ -18,7 +18,7 @@ async fn fast_peer_results_stream_before_stalled_first_node_and_collected_order_
         socket.read_exact(&mut greeting).await.unwrap();
         socket.write_all(&[5, 0xff]).await.unwrap();
     });
-    let app = App::from_text(std::path::Path::new("stream.toml"),format!("standalone=true\nstandalone_outbound='slow'\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='slow'\nserver='{address}'\n[[outbounds]]\nkind='socks5'\ntag='fast'\nserver='{quick_address}'\n")).unwrap();
+    let app = App::from_texts(std::path::Path::new("stream.toml"),format!("socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='slow'\nserver='{address}'\n[[outbounds]]\nkind='socks5'\ntag='fast'\nserver='{quick_address}'\n"), Some("default_action='proxy:slow'\n".into())).unwrap();
     let events = std::sync::Mutex::new(Vec::new());
     let start = Instant::now();
     let report = selected_stream(&app, &["slow".into(), "fast".into()], |event| {
@@ -72,7 +72,7 @@ async fn configured_connect_timeout_reports_the_actual_limit_and_cancels_the_soc
         socket.read_exact(&mut greeting).await.unwrap();
         assert!(socket.read_u8().await.is_err());
     });
-    let app = App::from_text(std::path::Path::new("timeout.toml"), format!("standalone=true\ndiagnostic_connect_timeout_secs=1\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='{address}'\n")).unwrap();
+    let app = App::from_texts(std::path::Path::new("timeout.toml"), format!("diagnostic_connect_timeout_secs=1\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='{address}'\n"), Some("default_action='proxy:node'\n".into())).unwrap();
     let report = selected(&app, &["node".into()]).await.unwrap();
     let probe = &report.probes[0];
     assert!(probe.connect_ms.is_none());
@@ -113,7 +113,7 @@ async fn extended_diagnostic_budget_crosses_old_limits_without_changing_normal_c
                 .await
                 .unwrap();
         });
-        let app = App::from_text(std::path::Path::new("extended.toml"), format!("standalone=true\nconnect_timeout_secs=1\ndiagnostic_connect_timeout_secs=12\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='{address}'\n")).unwrap();
+        let app = App::from_texts(std::path::Path::new("extended.toml"), format!("connect_timeout_secs=1\ndiagnostic_connect_timeout_secs=12\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='{address}'\n"), Some("default_action='proxy:node'\n".into())).unwrap();
         let probe = if persistent {
             let requests = b"{\"outbound\":\"node\",\"ip\":false}\n";
             let mut replies = Vec::new();
@@ -165,7 +165,7 @@ async fn probe_uses_selected_proxy_and_distinguishes_connection_from_https_failu
         let path = std::env::current_dir()
             .unwrap()
             .join("diagnostic-test.toml");
-        let app = App::from_text(&path, format!("standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='edge'\nserver='127.0.0.1:{port}'\n")).unwrap();
+        let app = App::from_texts(&path, format!("socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='edge'\nserver='127.0.0.1:{port}'\n"), Some("default_action='proxy:edge'\n".into())).unwrap();
         assert!(selected(&app, &[]).await.is_err());
         assert!(selected(&app, &["missing".into()]).await.is_err());
         let report = selected(&app, &["edge".into(), "edge".into()])
@@ -251,7 +251,7 @@ async fn probe_server_times_handshakes_per_request_without_the_ip_and_ends_on_eo
                 .unwrap();
         }
     });
-    let app = App::from_text(std::path::Path::new("probe.toml"),format!("standalone=true\nstandalone_outbound='node'\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='{address}'\n")).unwrap();
+    let app = App::from_texts(std::path::Path::new("probe.toml"),format!("socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='{address}'\n"), Some("default_action='proxy:node'\n".into())).unwrap();
     let requests = b"{\"outbound\":\"node\",\"ip\":false}\n{\"outbound\":\"gone\",\"ip\":false}\n{\"outbound\":\"node\",\"ip\":false}\n";
     let mut replies = Vec::new();
     serve(&app, &requests[..], &mut replies).await.unwrap();

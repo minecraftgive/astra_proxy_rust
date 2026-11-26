@@ -24,10 +24,10 @@ pub(crate) async fn socks_server() -> Server {
     let targets = Arc::new(Mutex::new(Vec::new()));
     let log = targets.clone();
     let app = Arc::new(
-        App::from_text(
+        App::from_texts(
             std::path::Path::new("test-chain-server.toml"),
-            "standalone=true\nstandalone_outbound='DIRECT'\nsocks5_listen='127.0.0.1:1080'\n"
-                .into(),
+            "socks5_listen='127.0.0.1:1080'\n".into(),
+            Some("default_action='direct'\n".into()),
         )
         .unwrap(),
     );
@@ -74,7 +74,12 @@ pub(crate) fn node(name: &str, server: SocketAddr, front: Option<&str>) -> Strin
     )
 }
 fn app(nodes: &str, groups: &str) -> App {
-    App::from_text(std::path::Path::new("test-chain.toml"), format!("standalone=true\nstandalone_outbound='exit'\nsocks5_listen='127.0.0.1:1080'\nconnect_timeout_secs=2\n{nodes}\n{groups}")).unwrap()
+    App::from_texts(
+        std::path::Path::new("test-chain.toml"),
+        format!("socks5_listen='127.0.0.1:1080'\nconnect_timeout_secs=2\n{nodes}\n{groups}"),
+        Some("default_action='proxy:exit'\n".into()),
+    )
+    .unwrap()
 }
 #[tokio::test]
 async fn chain_four_hops_and_relay_preserve_actual_path() {
@@ -273,10 +278,8 @@ async fn chain_vless_udp_crosses_a_tcp_only_http_entry() {
 #[test]
 fn chain_rejects_quic_later_hops_and_tcp_only_udp_prefix() {
     let text = "[[outbounds]]\nkind='socks5'\ntag='entry'\nserver='127.0.0.1:1'\n[[outbounds]]\nkind='native'\ntag='exit'\n[outbounds.config]\nprotocol='tuic'\nserver='127.0.0.1'\nport=2\nuuid='00000000-0000-4000-8000-000000000001'\npassword='secret'\n[proxy_groups.chain]\nmode='relay'\nmembers=['entry','exit']\n";
-    let config: ProxyConfig = toml::from_str(&format!(
-        "standalone=true\nstandalone_outbound='exit'\nsocks5_listen='127.0.0.1:1080'\n{text}"
-    ))
-    .unwrap();
+    let config: ProxyConfig =
+        toml::from_str(&format!("socks5_listen='127.0.0.1:1080'\n{text}")).unwrap();
     assert!(config
         .validate_structure()
         .unwrap_err()

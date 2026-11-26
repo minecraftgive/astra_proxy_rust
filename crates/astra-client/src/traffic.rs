@@ -70,7 +70,7 @@ impl Client {
             .clone()
             .or_else(|| crate::live::exit_chain(snapshot).0.pop())?;
         let traffic = nodes.get(&node).or_else(|| {
-            // A standalone single-outbound configuration has no PROXY group.
+            // A configuration without groups may report single-outbound traffic under one node.
             (snapshot.groups.is_empty() && node == "PROXY" && nodes.len() == 1)
                 .then(|| nodes.values().next())
                 .flatten()

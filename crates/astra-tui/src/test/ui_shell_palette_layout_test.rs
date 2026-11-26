@@ -29,7 +29,7 @@ fn press(ui: &mut Ui, code: KeyCode) -> Input {
 fn configuration_type_control_selects_servers_without_changing_active_core() {
     let mut ui = profile_ui();
     ui.editor =
-        Some(Editor::new("core-a".into(), "standalone=true\n".into()).with_kind(Kind::Core));
+        Some(Editor::new("core-a".into(), "auto_start=true\n".into()).with_kind(Kind::Core));
     ui.key(event::KeyEvent::new(
         KeyCode::Char('p'),
         KeyModifiers::CONTROL,

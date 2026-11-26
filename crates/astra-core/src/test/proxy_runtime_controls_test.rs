@@ -57,9 +57,7 @@ fn failed_override_rollback_latches_uncertain_runtime() {
 async fn runtime_chain_reorders_new_plans_and_rejects_invalid_updates_atomically() {
     let directory = Directory::new();
     let path = directory.0.join("profile.toml");
-    let source = r#"standalone=true
-standalone_outbound='PROXY'
-[tun]
+    let source = r#"[tun]
 interface='  '
 auto_interface=false
 routes=['0.0.0.0/1']
@@ -76,7 +74,9 @@ members=['entry','exit']
 selected='exit'
 interface=''
 "#;
+    let routing_text = "default_action='proxy:PROXY'\n";
     std::fs::write(&path, source).unwrap();
+    std::fs::write(directory.0.join("profile.routing.toml"), routing_text).unwrap();
     let path = std::fs::canonicalize(path).unwrap();
     let mut app = App::load(&path).unwrap();
     assert!(app.config.tun.as_ref().unwrap().detects_interface());
@@ -87,7 +87,7 @@ interface=''
         generation: 1,
         path: path.clone(),
         text: source.into(),
-        routing_text: String::new(),
+        routing_text: routing_text.into(),
         current: Arc::new(ArcSwap::from_pointee(app)),
         listeners: Default::default(),
         takeover: Default::default(),

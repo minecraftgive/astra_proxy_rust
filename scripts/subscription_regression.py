@@ -95,7 +95,8 @@ def main():
         else:
             original = original.replace('[subscription]', '[subscription]\nproxy = "DIRECT"')
         original = re.sub(r'(?m)^socks5_listen\s*=.*$', f'socks5_listen = "127.0.0.1:{port}"', original)
-        config.write_text('standalone=true\nstandalone_outbound="PROXY"\nshutdown_timeout_secs=1\n' + original, encoding='utf-8')
+        config.write_text('shutdown_timeout_secs=1\n' + original, encoding='utf-8')
+        config.with_name(f'{config.stem}.routing.toml').write_text('default_action="proxy:PROXY"\n', encoding='utf-8')
         saved = config.read_bytes()
         log_path = directory / 'core.log'
         with log_path.open('w', encoding='utf-8') as log:
@@ -149,7 +150,7 @@ def main():
                 child.wait(timeout=15)
                 # Core can bootstrap directly from its saved URL, with no converted nodes.
                 subscription.content = content(1)
-                config.write_text(f'standalone=true\nstandalone_outbound="PROXY"\nsocks5_listen="127.0.0.1:{port}"\nshutdown_timeout_secs=1\n[subscription]\nproxy="DIRECT"\nurl={json.dumps(url)}\ninterval=60\n', encoding='utf-8')
+                config.write_text(f'socks5_listen="127.0.0.1:{port}"\nshutdown_timeout_secs=1\n[subscription]\nproxy="DIRECT"\nurl={json.dumps(url)}\ninterval=60\n', encoding='utf-8')
                 child = subprocess.Popen([core_bin, str(config)], stdout=log, stderr=subprocess.STDOUT,
                                          env=env, **process_flags())
                 wait_port(port, child, log_path)

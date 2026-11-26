@@ -35,7 +35,7 @@ fn recovery_preserves_current_draft_instead_of_replaying_a_stale_save() {
     let mut client = Client::new(Kind::Core);
     client.editor = Some(crate::editor::Editor::new(
         "proxy".into(),
-        "standalone=true\n".into(),
+        "auto_start=true\n".into(),
     ));
     client.fail(
         "permission denied",
@@ -49,7 +49,7 @@ fn recovery_preserves_current_draft_instead_of_replaying_a_stale_save() {
         client.recover(RecoveryAction::Continue),
         Input::Idle
     ));
-    assert_eq!(client.editor.as_ref().unwrap().text(), "standalone=true\n");
+    assert_eq!(client.editor.as_ref().unwrap().text(), "auto_start=true\n");
     assert!(client.recovery.is_none());
 }
 #[test]
@@ -57,7 +57,7 @@ fn recovery_back_preserves_draft_and_stops_session_retries() {
     let mut client = Client::new(Kind::Core);
     client.editor = Some(crate::editor::Editor::new(
         "proxy".into(),
-        "standalone=true\n".into(),
+        "auto_start=true\n".into(),
     ));
     client.fail("disk full", Resume::Session);
     assert!(matches!(client.recover(RecoveryAction::Back), Input::Idle));
@@ -70,7 +70,7 @@ fn recovery_back_preserves_draft_and_stops_session_retries() {
 fn picker_submit_validates_before_dismissing_and_retains_the_draft_on_error() {
     let mut client = Client::new(Kind::Core);
     client.editor = Some(
-        crate::editor::Editor::new("proxy".into(), "standalone=true\n".into())
+        crate::editor::Editor::new("proxy".into(), "auto_start=true\n".into())
             .with_kind(Kind::Core),
     );
     client
@@ -101,7 +101,7 @@ fn picker_submit_validates_before_dismissing_and_retains_the_draft_on_error() {
 fn routing_import_works_on_rule_editor_and_rules_are_rejected_in_config_modal() {
     let mut client = Client::new(Kind::Core);
     client.editor = Some(
-        crate::editor::Editor::new("proxy".into(), "standalone=false\n".into())
+        crate::editor::Editor::new("proxy".into(), "auto_start=false\n".into())
             .with_kind(Kind::Core),
     );
     assert!(matches!(

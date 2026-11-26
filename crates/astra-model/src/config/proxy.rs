@@ -133,9 +133,6 @@ pub struct ProxyConfig {
     pub process_bindings: BTreeMap<String, ProcessEgress>,
     #[serde(default)]
     pub auto_start: bool,
-    #[serde(default)]
-    pub standalone: bool,
-    pub standalone_outbound: Option<String>,
     #[serde(default = "default_shutdown_timeout")]
     pub shutdown_timeout_secs: u64,
     pub socks5_listen: Option<String>,
@@ -237,46 +234,12 @@ impl ProxyConfig {
             && !dns_rules
             && (dns_listener || !self.process_bindings.is_empty())
     }
-    /// Standalone never falls back to direct or chooses arbitrarily among nodes.
-    pub fn standalone_tag(&self) -> Result<Option<String>> {
-        if !self.standalone {
-            if self.standalone_outbound.is_some() {
-                bail!("standalone_outbound requires standalone = true");
-            }
-            return Ok(None);
-        }
-        if let Some(tag) = &self.standalone_outbound {
-            if !self.outbounds.iter().any(|outbound| outbound.tag() == tag)
-                && !self.proxy_groups.contains_key(tag)
-            {
-                bail!("standalone_outbound references undefined outbound: {tag}");
-            }
-            return Ok(Some(tag.clone()));
-        }
-        // Generated subscription groups all feed the default group. Their arrival
-        // must not turn a previously valid standalone subscription into ambiguity.
-        if !self.subscription_sources().is_empty() && self.proxy_groups.contains_key("PROXY") {
-            return Ok(Some("PROXY".into()));
-        }
-        if self.outbounds.len() != 1 && !(self.outbounds.is_empty() && self.proxy_groups.len() == 1)
-        {
-            bail!(
-                "standalone requires exactly one outbound or an explicit standalone_outbound tag"
-            );
-        }
-        Ok(Some(if let Some(node) = self.outbounds.first() {
-            node.tag().to_owned()
-        } else {
-            self.proxy_groups.keys().next().unwrap().clone()
-        }))
-    }
-
     pub fn subscription_sources(&self) -> BTreeMap<String, super::subscription::Subscription> {
         self.subscriptions.clone()
     }
 
     pub fn needs_routing(&self) -> bool {
-        !self.standalone && !self.self_routed_inbounds()
+        !self.self_routed_inbounds()
     }
 }
 
@@ -327,7 +290,6 @@ impl ProxyConfig {
             );
         }
         self.validate_modes_structure()?;
-        self.standalone_tag()?;
         if self.http_listen.is_none()
             && self.mixed_listen.is_none()
             && self.socks5_listen.is_none()
@@ -441,9 +403,8 @@ impl ProxyConfig {
     ) -> Result<std::collections::HashMap<String, super::protocol::OutboundConfig>> {
         let map = self.validate_structure()?;
         if self.needs_routing() {
-            let routing = routing.context(
-                "routing configuration (<name>.routing.toml) is required unless standalone = true",
-            )?;
+            let routing =
+                routing.context("routing configuration (<name>.routing.toml) is required")?;
             routing.validate_structure()?;
             routing.validate_actions(&self.outbounds, &self.proxy_groups)?;
         }
@@ -533,20 +494,15 @@ mod tests {
     }
 
     #[test]
-    fn missing_routing_is_rejected_unless_standalone_or_self_routed() {
+    fn missing_routing_is_rejected_unless_self_routed() {
         let base = minimal_proxy_json();
-        let cfg: ProxyConfig = serde_json::from_value(base.clone()).unwrap();
+        let cfg: ProxyConfig = serde_json::from_value(base).unwrap();
         cfg.validate_structure().unwrap();
         let err = cfg.validate_with_routing(None).unwrap_err().to_string();
         assert!(
             err.contains("routing configuration (<name>.routing.toml) is required"),
             "{err}"
         );
-
-        let mut standalone = base.clone();
-        standalone["standalone"] = true.into();
-        let cfg: ProxyConfig = serde_json::from_value(standalone).unwrap();
-        cfg.validate_with_routing(None).unwrap();
 
         let self_routed: ProxyConfig = serde_json::from_value(serde_json::json!({
             "dns": {

@@ -84,26 +84,12 @@ pub enum Probe {
         host: String,
         ports: Vec<u16>,
     },
-    Tls {
-        host: String,
-        port: u16,
-        server_name: Option<String>,
-        compare_bundled: bool,
-    },
     Http {
         url: String,
         method: String,
-        compare_bundled: bool,
     },
     HttpsIp {
         url: String,
-        compare_bundled: bool,
-    },
-    Stun {
-        server: String,
-    },
-    Nat {
-        request: crate::network_nat::Request,
     },
     Trace {
         host: String,
@@ -123,11 +109,8 @@ impl std::fmt::Display for Probe {
             Probe::Tcp { host, port } => write!(f, "TCP {host}:{port}"),
             Probe::Icmp { host } => write!(f, "ICMP {host}"),
             Probe::TcpPorts { host, ports } => write!(f, "TCP {host} · {} ports", ports.len()),
-            Probe::Tls { host, port, .. } => write!(f, "TLS {host}:{port}"),
             Probe::Http { method, .. } => write!(f, "HTTP {method}"),
             Probe::HttpsIp { .. } => f.write_str("HTTPS public IP"),
-            Probe::Stun { .. } => f.write_str("UDP/STUN egress"),
-            Probe::Nat { .. } => f.write_str("Physical-interface NAT"),
             Probe::Trace { host, .. } => write!(f, "Trace {host}"),
         }
     }
@@ -282,10 +265,6 @@ pub enum Event {
         addresses: Vec<String>,
         interface: Option<String>,
     },
-    Tls {
-        seq: u32,
-        detail: Box<crate::network_tls::TlsDetail>,
-    },
     Http {
         seq: u32,
         detail: Box<crate::network_tls::HttpDetail>,
@@ -296,8 +275,6 @@ pub enum Event {
         source: String,
         service: String,
     },
-    Nat(crate::network_nat::Event),
-    Stun(crate::network_nat::StunResult),
     Trace {
         seq: u32,
         sample: crate::network_path::TraceSample,

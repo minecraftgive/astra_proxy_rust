@@ -75,7 +75,6 @@ impl moka::Equivalent<CacheKey> for CacheKeyRef<'_> {
 pub(crate) struct Rules {
     pub(crate) embedded: Option<Arc<ArcSwap<EmbeddedState>>>,
     pub(crate) resource_watch: Option<tokio::sync::Mutex<watch::ResourceWatch>>,
-    pub(crate) standalone_action: Option<RouteAction>,
 }
 
 impl Rules {
@@ -88,9 +87,8 @@ impl Rules {
         let (embedded, resource_watch) = if self_routed {
             (None, None)
         } else {
-            let routing = routing.context(
-                "routing configuration (<name>.routing.toml) is required unless standalone = true",
-            )?;
+            let routing =
+                routing.context("routing configuration (<name>.routing.toml) is required")?;
             let canonical_routing = std::fs::canonicalize(routing_path).unwrap_or_else(|_| {
                 routing_path
                     .parent()
@@ -122,7 +120,6 @@ impl Rules {
             )
         };
         Ok(Self {
-            standalone_action: config.standalone_tag()?.map(RouteAction::Proxy),
             embedded,
             resource_watch,
         })
@@ -186,15 +183,14 @@ impl Rules {
     ) -> std::result::Result<astra_model::control::RouteExplanation, String> {
         let Some(embedded) = &self.embedded else {
             return Err(
-                "Route explanation requires routing rules (disabled in standalone or self-routed mode)"
-                    .into(),
+                "Route explanation requires routing rules (disabled in self-routed mode)".into(),
             );
         };
         let state = embedded.load();
         state.rules.explain(state.revision, request)
     }
 
-    pub(crate) async fn decide(
+    pub(crate) fn decide(
         &self,
         mode: Mode,
         cache: Option<&DecisionCache>,
@@ -208,7 +204,7 @@ impl Rules {
             destination_ip,
         } = query;
         let operation = astra_model::observe::operation!("routing", "路由决策");
-        let result = self.decide_inner(mode, cache, &query).await;
+        let result = self.decide_inner(mode, cache, &query);
         operation.finish(result.is_ok());
         match &result {
             Ok(action) => {
@@ -232,7 +228,7 @@ impl Rules {
         result
     }
 
-    async fn decide_inner(
+    fn decide_inner(
         &self,
         mode: Mode,
         cache: Option<&DecisionCache>,
@@ -255,10 +251,6 @@ impl Rules {
                 return Ok(RouteAction::Proxy("PROXY".into()));
             }
             Mode::Rule => {}
-        }
-        if let Some(action) = &self.standalone_action {
-            astra_model::observe::counter!("routing.cache_bypass", "路由缓存：绕过查询").add(1);
-            return Ok(action.clone());
         }
         let embedded = self
             .embedded
@@ -283,14 +275,11 @@ impl Rules {
         } else {
             astra_model::observe::counter!("routing.cache_bypass", "路由缓存：绕过查询").add(1);
         }
-        let req = RouteRequest {
-            destination_ip,
-            target: target.clone(),
-            network,
-            inbound,
-            process: process.cloned(),
-        };
-        let action = state.rules.engine.decision(&req).action;
+        let action = state
+            .rules
+            .engine
+            .decision_query(destination_ip, target, network, process)
+            .action;
         if let Some(cache) = cache {
             let key = CacheKey {
                 destination_ip,
@@ -312,7 +301,7 @@ impl App {
         self.route_network(target, inbound, Network::Tcp).await
     }
 
-    pub(crate) async fn policy_action(
+    pub(crate) fn policy_action(
         &self,
         target: &Target,
         inbound: Inbound,
@@ -328,7 +317,6 @@ impl App {
         };
         self.rules
             .decide(self.overrides.load().mode, self.cache.as_ref(), query)
-            .await
     }
 
     /// A policy query previews groups without advancing a balancing selector.
@@ -338,7 +326,7 @@ impl App {
         inbound: Inbound,
         network: Network,
     ) -> Result<RouteAction> {
-        let action = self.policy_action(target, inbound, network).await?;
+        let action = self.policy_action(target, inbound, network)?;
         if matches!(action, RouteAction::Proxy(_))
             && self.resolve_action(&action).await? == RouteAction::Block
         {

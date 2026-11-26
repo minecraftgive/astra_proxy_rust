@@ -1,7 +1,12 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 fn app() -> App {
-    App::from_text(&std::env::temp_dir().join("astra-egress-session.toml"),"standalone=true\nstandalone_outbound='direct'\nsocks5_listen='127.0.0.1:1080'\n[proxy_groups.direct]\nmembers=['DIRECT']\n".into()).unwrap()
+    App::from_texts(
+        &std::env::temp_dir().join("astra-egress-session.toml"),
+        "socks5_listen='127.0.0.1:1080'\n[proxy_groups.direct]\nmembers=['DIRECT']\n".into(),
+        Some("default_action='proxy:direct'\n".into()),
+    )
+    .unwrap()
 }
 #[tokio::test]
 async fn runtime_reports_a_panicked_listener_instead_of_healthy_state() {

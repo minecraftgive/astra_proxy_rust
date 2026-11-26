@@ -6,9 +6,10 @@ use tokio::{
 };
 
 fn app(settings: &str) -> Arc<crate::App> {
-    Arc::new(crate::App::from_text(
+    Arc::new(crate::App::from_texts(
         &std::env::temp_dir().join("astra-inbound-test.toml"),
-        format!("standalone=true\nstandalone_outbound='direct'\nmixed_listen='127.0.0.1:7890'\n{settings}\n[proxy_groups.direct]\nmembers=['DIRECT']\n"),
+        format!("mixed_listen='127.0.0.1:7890'\n{settings}\n[proxy_groups.direct]\nmembers=['DIRECT']\n"),
+        Some("default_action='proxy:direct'\n".into()),
     ).unwrap())
 }
 

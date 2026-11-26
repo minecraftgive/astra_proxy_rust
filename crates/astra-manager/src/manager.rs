@@ -479,10 +479,27 @@ struct DiagnosticPlan {
     runtime_dir: PathBuf,
     log_path: PathBuf,
     executable: PathBuf,
+    diagnostic_executable: PathBuf,
     config_path: PathBuf,
     text: String,
     running: bool,
     control: Option<(PathBuf, Option<u32>)>,
+}
+pub(super) fn default_diagnostic_executable(bin: &std::path::Path) -> Result<PathBuf> {
+    #[cfg(test)]
+    {
+        let candidate = bin.join(if cfg!(windows) {
+            "astra-manager.exe"
+        } else {
+            "astra-manager"
+        });
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    #[cfg(not(test))]
+    let _ = bin;
+    std::env::current_exe().context("locate current executable")
 }
 impl DiagnosticPlan {
     async fn refresh(&mut self) -> Result<()> {
@@ -880,6 +897,7 @@ impl Manager {
             runtime_dir: self.runtime_dir.clone(),
             log_path: self.log(name)?,
             executable: self.bin.join(CoreKind::Core.binary()),
+            diagnostic_executable: default_diagnostic_executable(&self.bin)?,
             config_path: running
                 .map(|r| r.config_path.clone())
                 .unwrap_or_else(|| instance.config.clone()),
@@ -2255,21 +2273,21 @@ impl Manager {
             log_level: self.level(&instance.name),
             ..InstanceDetails::default()
         };
-        let Ok(config) = read_config(&instance.config)
-            .and_then(|text| Ok(toml::from_str::<toml::Value>(&text)?))
-        else {
+        let Ok(config_text) = read_config(&instance.config) else {
+            details.config_unavailable = true;
+            return details;
+        };
+        let Ok(config) = toml::from_str::<toml::Value>(&config_text) else {
             details.config_unavailable = true;
             return details;
         };
         details.auto_start = config_auto_start(&config);
-        let standalone = config
-            .get("standalone")
-            .and_then(toml::Value::as_bool)
-            .unwrap_or(false);
+        let self_routed = toml::from_str::<astra_model::config::proxy::ProxyConfig>(&config_text)
+            .is_ok_and(|parsed| parsed.self_routed_inbounds());
         details
             .modes
-            .push(if standalone { "Standalone" } else { "Rules" }.into());
-        if !standalone {
+            .push(if self_routed { "Self-routed" } else { "Rules" }.into());
+        if !self_routed {
             let routing_path = astra_model::config::routing::routing_path_for(&instance.config);
             if let Ok(routing) = read_config(&routing_path)
                 .and_then(|text| Ok(toml::from_str::<toml::Value>(&text)?))

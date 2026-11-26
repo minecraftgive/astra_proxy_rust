@@ -43,9 +43,5 @@ impl ProxyConfigExt for ProxyConfig {
 }
 
 #[cfg(test)]
-#[path = "test/config_standalone_test.rs"]
-mod standalone_tests;
-
-#[cfg(test)]
 #[path = "test/config_inbound_acl_test.rs"]
 mod inbound_acl_tests;

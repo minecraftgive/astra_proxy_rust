@@ -36,7 +36,7 @@ impl Drop for Config {
 #[test]
 fn terminal_export_shortcut_and_palette_use_direct_copy_action() {
     crate::i18n::with_language(crate::i18n::Language::English, || {
-        let config = Config::new("shortcut", "standalone = true\n");
+        let config = Config::new("shortcut", "auto_start = true\n");
         let mut ui = config.ui();
         ui.page = shell::OVERVIEW;
         ui.key(event::KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));

@@ -3,19 +3,19 @@ use super::*;
 #[test]
 fn background_disk_observation_preserves_newer_foreground_draft_and_conflict_diff() {
     let mut ui = Ui::new(Session::default());
-    ui.open_draft("proxy".into(), "standalone=true\n".into());
+    ui.open_draft("proxy".into(), "auto_start=true\n".into());
     ui.editor
         .as_mut()
         .unwrap()
-        .import("standalone=false\n# local\n".into())
+        .import("auto_start=false\n# local\n".into())
         .unwrap();
     ui.remember_draft();
     let observed = operations::OperationInput::capture(&ui)
-        .prepare("proxy".into(), "standalone=true\n# external\n".into());
+        .prepare("proxy".into(), "auto_start=true\n# external\n".into());
     ui.editor
         .as_mut()
         .unwrap()
-        .import("standalone=false\n# newer local\n".into())
+        .import("auto_start=false\n# newer local\n".into())
         .unwrap();
     operations::merge_observation(&mut ui, &observed);
     assert!(ui.editor.as_ref().unwrap().text().contains("newer local"));
@@ -41,26 +41,26 @@ async fn slow_save_keeps_navigation_live_and_preserves_newer_draft() {
         let release=std::sync::Arc::new(tokio::sync::Notify::new());
         let (entered,finish)=(started.clone(),release.clone());
         let server=tokio::spawn(async move {
-            let (stream, request)=test_rpc::save_request(&listener,"standalone=false\n","standalone=true\n").await;
+            let (stream, request)=test_rpc::save_request(&listener,"auto_start=false\n","auto_start=true\n").await;
             entered.notify_one();finish.notified().await;
-            test_rpc::reply(stream,request,astra_ipc::management::v2::ResponseBody::Draft(test_rpc::draft("standalone=true\n","standalone=true\n","2"))).await;
+            test_rpc::reply(stream,request,astra_ipc::management::v2::ResponseBody::Draft(test_rpc::draft("auto_start=true\n","auto_start=true\n","2"))).await;
         });
         let mut ui=Ui::new(Session::default());
-        ui.editor=Some(Editor::new("proxy".into(),"standalone=true\n".into()).with_kind(Kind::Core));
+        ui.editor=Some(Editor::new("proxy".into(),"auto_start=true\n".into()).with_kind(Kind::Core));
         let mut jobs=Jobs::new(&path);
-        jobs.start(&mut ui,Action::Save{name:"proxy".into(),original:"standalone=false\n".into(),text:"standalone=true\n".into()},None);
+        jobs.start(&mut ui,Action::Save{name:"proxy".into(),original:"auto_start=false\n".into(),text:"auto_start=true\n".into()},None);
         tokio::time::timeout(Duration::from_secs(2),started.notified()).await.unwrap();
         assert!(!jobs.jobs[0].handle.is_finished());
         ui.key(event::KeyEvent::new(KeyCode::F(6),KeyModifiers::NONE));
         assert!(ui.tasks.details.is_some());
         ui.key(event::KeyEvent::new(KeyCode::Esc,KeyModifiers::NONE));
-        ui.editor.as_mut().unwrap().import("standalone=false\n".into()).unwrap();
+        ui.editor.as_mut().unwrap().import("auto_start=false\n".into()).unwrap();
         release.notify_one();server.await.unwrap();
         tokio::time::timeout(Duration::from_secs(2),async {
             while !jobs.jobs.is_empty(){jobs.poll(&mut ui).await;tokio::time::sleep(Duration::from_millis(5)).await;}
         }).await.unwrap();
-        assert!(ui.editor.as_ref().unwrap().text().contains("standalone=false"));
-        assert_eq!(ui.editor.as_ref().unwrap().original,"standalone=true\n");
+        assert!(ui.editor.as_ref().unwrap().text().contains("auto_start=false"));
+        assert_eq!(ui.editor.as_ref().unwrap().original,"auto_start=true\n");
         // The finished task's result is the status line, marked as a success.
         assert!(matches!(&ui.tasks.verdict, Some((_, false))));
         let status: String = ui.status_line(100).spans.iter().map(|s| s.content.as_ref()).collect();

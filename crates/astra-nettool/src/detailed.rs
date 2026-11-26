@@ -1,8 +1,9 @@
 //! Detailed diagnostics use an explicit resolver boundary and literal socket endpoints.
-use super::*;
+pub(super) use super::*;
 pub(super) mod path;
-use astra_model::nettool::DetailedRequest;
-use astra_model::nettool::{DnsDetail, DnsEdns, DnsFlags, DnsQuestion, DnsRecord};
+use astra_model::nettool::{
+    Attempt, DetailedRequest, DnsDetail, DnsEdns, DnsFlags, DnsQuestion, DnsRecord,
+};
 use hickory_proto::{op::ResponseCode, rr::RData};
 use http_body_util::{BodyExt, Full};
 use tokio::net::{TcpSocket, TcpStream};
@@ -159,39 +160,6 @@ async fn resolve_for_family(
         .find(|address| family.is_none_or(|family| family.matches(address.ip())))
         .context("System resolver has no address in the requested family")
 }
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Physical resolver calls explicitly carry target, guard, sequence, and evidence sink"
-)]
-pub(super) async fn resolve_physical_bound(
-    request: &DetailedRequest,
-    interface: &str,
-    host: &str,
-    port: u16,
-    family: Option<bool>,
-    seq: u32,
-    guard: &astra_platform::diagnostic_path::PhysicalGuard,
-    emit: &impl Fn(Event) -> Result<()>,
-) -> Result<SocketAddr> {
-    ensure!(
-        matches!(&request.egress,Egress::Interface(name) if name==interface),
-        "Physical resolver requires the explicitly selected interface"
-    );
-    let mut request = request.clone();
-    request.family = family.map(|v| {
-        if v {
-            astra_model::nettool::AddressFamily::Ipv6
-        } else {
-            astra_model::nettool::AddressFamily::Ipv4
-        }
-    });
-    let route = path::Route::new(&request)?.with_physical_guard(guard);
-    let address = route
-        .address(seq, "business_target", host, port, None, true, emit)
-        .await?;
-    guard.recheck(address).await?;
-    Ok(address)
-}
 async fn dial(address: SocketAddr, interface: Option<&str>) -> Result<TcpStream> {
     let address = astra_platform::egress_os::scoped_destination(address, interface)?;
     let socket = if address.is_ipv4() {
@@ -222,21 +190,16 @@ async fn udp(address: SocketAddr, interface: Option<&str>, query: &[u8]) -> Resu
         }
     }
 }
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Record the DNS exchange without hiding transport and binding constraints"
-)]
 async fn exchange_recorded(
-    tls: &super::tls::TlsState,
+    route: &path::Route<'_>,
     seq: u32,
-    compare: bool,
     emit: &impl Fn(Event) -> Result<()>,
     protocol: Protocol,
     endpoint: &Endpoint,
     address: SocketAddr,
-    interface: Option<&str>,
     query: &[u8],
 ) -> Result<Vec<u8>> {
+    let interface = route.interface.as_deref();
     if protocol == Protocol::Udp {
         return udp(address, interface, query).await;
     }
@@ -259,11 +222,9 @@ async fn exchange_recorded(
         return astra_dns::wire::framed(stream, query).await;
     }
     let stream = if protocol == Protocol::Doh {
-        tls.connect_http(seq, &endpoint.host, stream, compare, emit)
-            .await?
+        route.tls_connect_http(&endpoint.host, stream).await?
     } else {
-        tls.connect(seq, &endpoint.host, stream, compare, emit)
-            .await?
+        route.tls_connect(&endpoint.host, stream).await?
     };
     encrypted_dns(protocol, endpoint, stream, query).await
 }
@@ -572,6 +533,117 @@ fn details(
     Ok(())
 }
 
+async fn run_tcp(request: &DetailedRequest, emit: impl Fn(Event) -> Result<()>) -> Result<Summary> {
+    use astra_model::nettool::{Attempt, ConnectionOutcome, ConnectionResult};
+    use std::io::ErrorKind;
+    let request = request.clone();
+    let probe = request.probe.clone();
+    let (host, ports) = match &probe {
+        Probe::Tcp { host, port } => (host.clone(), vec![*port]),
+        Probe::TcpPorts { host, ports } => (host.clone(), ports.clone()),
+        _ => bail!("Invalid connection probe"),
+    };
+    ensure!(
+        !host.is_empty() && host.len() <= 1024 && !host.chars().any(char::is_control),
+        "Invalid connection host"
+    );
+    ensure!(
+        !ports.is_empty()
+            && ports.len() <= 16
+            && ports.iter().all(|port| *port != 0)
+            && ports.iter().collect::<std::collections::HashSet<_>>().len() == ports.len(),
+        "Select 1–16 unique nonzero TCP ports"
+    );
+    let route = path::Route::new(&request)?;
+    emit(Event::Started {
+        egress: request.egress.to_string(),
+        probe: request.probe.to_string(),
+        note: format!(
+            "{}; duration includes resolution, connection and proxy negotiation, not target RTT",
+            route.note()
+        ),
+        running_config: false,
+    })?;
+    let mut attempts = vec![];
+    let mut sequence = 0;
+    for round in 0..request.count {
+        if round > 0 {
+            tokio::time::sleep(Duration::from_millis(request.interval_ms)).await;
+        }
+        for port in &ports {
+            sequence += 1;
+            let started = Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_millis(request.timeout_ms),
+                route.connect(
+                    sequence,
+                    "business_target",
+                    host.trim_matches(['[', ']']),
+                    *port,
+                    None,
+                    &emit,
+                ),
+            )
+            .await;
+            let (outcome, duration, error) = match result {
+                Ok(Ok(_stream)) => (
+                    ConnectionOutcome::Connected,
+                    Some(millis(started.elapsed())),
+                    None,
+                ),
+                Err(_) => (
+                    ConnectionOutcome::TimedOut,
+                    None,
+                    Some("Connection timed out".to_owned()),
+                ),
+                Ok(Err(error)) => {
+                    let kind = error.chain().find_map(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .map(std::io::Error::kind)
+                    });
+                    let outcome = match kind {
+                        Some(ErrorKind::ConnectionRefused) => ConnectionOutcome::Refused,
+                        Some(ErrorKind::TimedOut) => ConnectionOutcome::TimedOut,
+                        Some(
+                            ErrorKind::NetworkUnreachable
+                            | ErrorKind::HostUnreachable
+                            | ErrorKind::AddrNotAvailable,
+                        ) => ConnectionOutcome::Unreachable,
+                        _ => ConnectionOutcome::Failed,
+                    };
+                    (outcome, None, Some(clean(&format!("{error:#}"), 1024)))
+                }
+            };
+            emit(Event::Tcp {
+                seq: sequence,
+                result: ConnectionResult {
+                    host: host.clone(),
+                    port: *port,
+                    family: request.family,
+                    outcome,
+                    connect_ms: duration,
+                    message: error.clone().unwrap_or_else(|| {
+                        "Connected; connection/handshake duration, not RTT".into()
+                    }),
+                },
+            })?;
+            let attempt = Attempt {
+                seq: sequence,
+                rtt_ms: duration,
+                detail: format!("{host}:{port} · {outcome:?} · connection/handshake duration"),
+                error,
+            };
+            emit(Event::Attempt(attempt.clone()))?;
+            attempts.push(attempt);
+        }
+    }
+    let summary = Summary::from_attempts(&attempts);
+    emit(Event::Summary(summary.clone()))?;
+    emit(Event::Done)?;
+    Ok(summary)
+}
+
 #[cfg(test)]
 async fn run(request: &Request, emit: impl Fn(Event) -> Result<()>) -> Result<Summary> {
     run_context(&request.clone().into(), emit).await
@@ -586,32 +658,7 @@ pub async fn run_context(
         "Detailed diagnostics cannot initialize a profile"
     );
     match &request.probe {
-        Probe::Tcp { .. } | Probe::TcpPorts { .. } => {
-            return super::basic::run(request, emit).await
-        }
-        Probe::Nat { request: options } => {
-            emit(Event::Started { egress: format!("iface:{}", options.interface_id), probe: request.probe.to_string(), note: "Manually selected physical interface; direct STUN services observe this network's exit IP".into(), running_config: false })?;
-            let summary = super::nat::run(request, options, &emit).await?;
-            emit(Event::Summary(summary.clone()))?;
-            emit(Event::Done)?;
-            return Ok(summary);
-        }
-        Probe::Stun { server } => {
-            let route = path::Route::new(request)?;
-            emit(Event::Started {
-                egress: request.egress.to_string(),
-                probe: request.probe.to_string(),
-                note: format!(
-                    "{}; independent UDP session, no NAT classification",
-                    route.note()
-                ),
-                running_config: false,
-            })?;
-            let summary = super::stun::run(request, server, &emit).await?;
-            emit(Event::Summary(summary.clone()))?;
-            emit(Event::Done)?;
-            return Ok(summary);
-        }
+        Probe::Tcp { .. } | Probe::TcpPorts { .. } => return run_tcp(request, emit).await,
         Probe::Trace { .. } => return super::path_probe::run_trace(request, emit).await,
         Probe::Icmp { .. } => return super::path_probe::run_icmp(request, emit).await,
         _ => {}
@@ -619,9 +666,6 @@ pub async fn run_context(
     let text_ok =
         |text: &str| !text.is_empty() && text.len() <= 1024 && !text.chars().any(char::is_control);
     match &request.probe {
-        Probe::Tcp { host, .. } => {
-            ensure!(text_ok(host), "Invalid diagnostic hostname")
-        }
         Probe::Dns {
             name,
             record,
@@ -630,23 +674,14 @@ pub async fn run_context(
             text_ok(name) && text_ok(record) && text_ok(server),
             "Invalid diagnostic DNS fields"
         ),
-        Probe::Tls {
-            host,
-            port,
-            server_name,
-            ..
-        } => ensure!(
-            text_ok(host) && *port > 0 && server_name.as_deref().is_none_or(text_ok),
-            "Invalid TLS target"
-        ),
-        Probe::Http { url, method, .. } => {
+        Probe::Http { url, method } => {
             super::http_probe::Endpoint::parse(url)?;
             ensure!(
                 method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"),
                 "HTTP diagnostic method must be GET or HEAD"
             );
         }
-        Probe::HttpsIp { url, .. } => {
+        Probe::HttpsIp { url } => {
             ensure!(
                 super::http_probe::Endpoint::parse(url)?.url.scheme() == "https",
                 "Public IP observation requires HTTPS"
@@ -660,24 +695,11 @@ pub async fn run_context(
     );
     let route = path::Route::new(request)?;
     let timeout = Duration::from_millis(request.timeout_ms);
-    let mut note = route.note();
+    let note = route.note();
     let endpoint = match &request.probe {
         Probe::Dns { server, .. } => Some(Endpoint::parse(server)?),
         _ => None,
     };
-    if matches!(request.probe, Probe::Tls { .. } | Probe::HttpsIp { .. })
-        || matches!(&request.probe,Probe::Http {url,..} if url.starts_with("https://"))
-        || endpoint
-            .as_ref()
-            .is_some_and(|e| matches!(e.protocol, Protocol::Dot | Protocol::Doh))
-        || request
-            .resolver
-            .as_deref()
-            .and_then(|r| Endpoint::parse(r).ok())
-            .is_some_and(|e| matches!(e.protocol, Protocol::Dot | Protocol::Doh))
-    {
-        note.push_str("; TLS trust: account-visible system root snapshot via rustls; not the complete OS certificate policy; no bundled fallback");
-    }
     emit(Event::Started {
         egress: request.egress.to_string(),
         probe: match (&request.probe, &endpoint) {
@@ -699,10 +721,6 @@ pub async fn run_context(
         let mut failure = "network_error";
         let result = tokio::time::timeout(timeout, async {
             match &request.probe {
-                Probe::Tcp { host, port } => {
-                    let _stream = route.connect(seq,"business_target",host.trim_matches(['[',']']),*port,None,&emit).await?;
-                    Ok::<_, anyhow::Error>(format!("connected to {host}:{port}"))
-                }
                 Probe::Dns { name, record, .. } => {
                     let endpoint = endpoint.as_ref().unwrap();
                     // Resolve once: UDP truncation must retry the exact same
@@ -715,8 +733,14 @@ pub async fn run_context(
                     let bytes = query.to_vec()?;
                     let mut protocol = endpoint.protocol;
                     loop {
-                        let (raw,address) = if let Some(address) = direct {
-                            (exchange_recorded(&route.tls,seq,false,&emit,protocol,endpoint,address,route.interface.as_deref(),&bytes).await?, address.to_string())
+                        let (raw, address) = if let Some(address) = direct {
+                            (
+                                exchange_recorded(
+                                    &route, seq, &emit, protocol, endpoint, address, &bytes,
+                                )
+                                .await?,
+                                address.to_string(),
+                            )
                         } else { route.dns_exchange(seq,protocol,endpoint,&bytes,&emit).await? };
                         received = true;
                         failure = "malformed";
@@ -737,20 +761,15 @@ pub async fn run_context(
                         return Ok(format!("{} · {}", outcome(&reply, kind), answers(&reply)));
                     }
                 }
-                Probe::Tls {host,port,server_name,compare_bundled} => {
-                    let stream=route.connect(seq,"business_target",host.trim_matches(['[',']']),*port,None,&emit).await?;
-                    let name=server_name.as_deref().unwrap_or(host).trim_matches(['[',']']);
-                    let _stream=route.tls.connect(seq,name,stream,*compare_bundled,&emit).await?;
-                    Ok(format!("TLS system-root snapshot validation succeeded for {name}"))
-                },
-                Probe::Http {url,method,compare_bundled}=>super::http_probe::run(&route,seq,url,method,*compare_bundled,false,&emit).await,
-                Probe::HttpsIp {url,compare_bundled}=>super::http_probe::run(&route,seq,url,"GET",*compare_bundled,true,&emit).await,
+                Probe::Http { url, method } => {
+                    super::http_probe::run(&route, seq, url, method, false, &emit).await
+                }
+                Probe::HttpsIp { url } => {
+                    super::http_probe::run(&route, seq, url, "GET", true, &emit).await
+                }
                 _ => unreachable!(),
             }
         }).await;
-        route
-            .tls
-            .flush(seq, "TLS handshake timed out or was interrupted", &emit)?;
         let attempt = match result {
             Ok(Ok(detail)) => Attempt {
                 seq,

@@ -2,7 +2,6 @@ use super::*;
 use astra_model::runtime::{Group, Member};
 
 const CONFIG: &str = r#"
-standalone=true
 [[outbounds]]
 kind="socks5"
 tag="node-a"

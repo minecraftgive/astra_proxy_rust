@@ -9,10 +9,10 @@ async fn association_preserves_datagrams_across_receive_buffer_reuse() {
         allow_max_datagrams(&socket).unwrap();
         let source = socket.local_addr().unwrap();
         let app = Arc::new(
-            App::from_text(
+            App::from_texts(
                 std::path::Path::new("udp-buffers.toml"),
-                "standalone=true\nstandalone_outbound='DIRECT'\nsocks5_listen='127.0.0.1:1080'\n"
-                    .into(),
+                "socks5_listen='127.0.0.1:1080'\n".into(),
+                Some("default_action='direct'\n".into()),
             )
             .unwrap(),
         );
@@ -95,9 +95,14 @@ async fn configured_group_switch_cancels_idle_udp_receive_and_prevents_more_pack
     let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let destination = remote.local_addr().unwrap();
     let settings = |selected: &str| {
-        format!("standalone=true\nstandalone_outbound='main'\nsocks5_listen='127.0.0.1:1080'\n[proxy_groups.main]\nmode='select'\nmembers=['DIRECT','REJECT']\nselected='{selected}'\ndisconnect_on_manual=true\n")
+        format!("socks5_listen='127.0.0.1:1080'\n[proxy_groups.main]\nmode='select'\nmembers=['DIRECT','REJECT']\nselected='{selected}'\ndisconnect_on_manual=true\n")
     };
-    let app = App::from_text(std::path::Path::new("udp-groups.toml"), settings("DIRECT")).unwrap();
+    let app = App::from_texts(
+        std::path::Path::new("udp-groups.toml"),
+        settings("DIRECT"),
+        Some("default_action='proxy:main'\n".into()),
+    )
+    .unwrap();
     let target = Target {
         host: destination.ip().to_string(),
         port: destination.port(),
@@ -115,8 +120,12 @@ async fn configured_group_switch_cancels_idle_udp_receive_and_prevents_more_pack
     let mut bytes = [0; 32];
     let (size, _) = remote.recv_from(&mut bytes).await.unwrap();
     assert_eq!(&bytes[..size], b"before");
-    let mut next =
-        App::from_text(std::path::Path::new("udp-groups.toml"), settings("REJECT")).unwrap();
+    let mut next = App::from_texts(
+        std::path::Path::new("udp-groups.toml"),
+        settings("REJECT"),
+        Some("default_action='proxy:main'\n".into()),
+    )
+    .unwrap();
     {
         let routing = &mut *next;
         routing.groups.inherit(&app, &routing.config);

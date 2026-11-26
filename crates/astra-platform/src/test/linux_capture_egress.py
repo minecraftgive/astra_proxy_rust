@@ -148,14 +148,13 @@ def native(cgroup, target, control):
         def cores(stack):
             for n, bind in enumerate(["0.0.0.0", "[::]"]):
                 profile = root / f"p{n}.toml"
-                profile.write_text(f'''standalone = true
-standalone_outbound = "bound"
-[tproxy]
+                profile.write_text(f'''[tproxy]
 listen = "{bind}:31440"
 [proxy_groups.bound]
 members = ["DIRECT"]
 interface = "test2"
 ''')
+                (root / f"p{n}.routing.toml").write_text('default_action = "proxy:bound"\n')
                 ctl = root / f"p{n}.sock"
                 env = {**os.environ, "ASTRA_RUNTIME_DIR": temp, "ASTRA_CONTROL_SOCKET": str(ctl)}
                 child = subprocess.Popen([os.environ["ASTRA_CAPTURE_CORE"], profile], env=env)

@@ -3,7 +3,7 @@ use super::*;
 async fn configured_runtime_directories_isolate_state_and_child_environment() {
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path().join("profile.toml");
-    fs::write(&profile, "standalone=true").unwrap();
+    fs::write(&profile, "auto_start=false\n").unwrap();
     let mut managers = Vec::new();
     for name in ["one", "two"] {
         let home = directory.path().join(format!("state-{name}"));

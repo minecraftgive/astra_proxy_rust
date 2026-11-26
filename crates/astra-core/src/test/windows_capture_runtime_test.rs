@@ -2,8 +2,14 @@ use super::*;
 
 fn group_app(socks: SocketAddr) -> App {
     let nodes = crate::chain_tests::node("node", socks, None);
-    let config = format!("standalone=true\nstandalone_outbound='REJECT'\nsocks5_listen='127.0.0.1:1081'\n{nodes}\n[proxy_groups.work]\nmembers=['node']");
-    App::from_text(Path::new("wfp-test.toml"), config).unwrap()
+    let config =
+        format!("socks5_listen='127.0.0.1:1081'\n{nodes}\n[proxy_groups.work]\nmembers=['node']");
+    App::from_texts(
+        Path::new("wfp-test.toml"),
+        config,
+        Some("default_action='block'\n".into()),
+    )
+    .unwrap()
 }
 
 #[tokio::test]

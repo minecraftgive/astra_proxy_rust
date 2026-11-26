@@ -173,6 +173,20 @@ fn lowercase(value: &str) -> Cow<'_, str> {
         Cow::Owned(value.to_lowercase())
     }
 }
+fn ascii_lowercase(value: &str) -> Cow<'_, str> {
+    if !value.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(value)
+    } else {
+        Cow::Owned(value.to_ascii_lowercase())
+    }
+}
+fn ascii_uppercase(value: &str) -> Cow<'_, str> {
+    if !value.bytes().any(|b| b.is_ascii_lowercase()) {
+        Cow::Borrowed(value)
+    } else {
+        Cow::Owned(value.to_ascii_uppercase())
+    }
+}
 fn process_path(value: &str) -> Cow<'_, str> {
     if value.contains('\\') {
         Cow::Owned(value.replace('\\', "/").to_lowercase())
@@ -710,94 +724,130 @@ impl RuleEngine {
         self.decision(req).action
     }
     pub fn decision(&self, req: &RouteRequest) -> Decision<'_> {
+        self.decision_query(
+            req.destination_ip,
+            &req.target,
+            req.network,
+            req.process.as_ref(),
+        )
+    }
+    pub(crate) fn decision_query(
+        &self,
+        destination_ip: Option<IpAddr>,
+        target: &astra_model::Target,
+        network: Network,
+        process: Option<&astra_model::ProcessInfo>,
+    ) -> Decision<'_> {
         let mut best: Option<&Entry> = None;
 
-        if let Some(process) = &req.process {
-            consider(
-                &mut best,
-                self.process_name.get(lowercase(&process.name).as_ref()),
-            );
-            consider(
-                &mut best,
-                self.process_path.get(process_path(&process.path).as_ref()),
-            );
+        if let Some(process) = process {
+            if !self.process_name.is_empty() {
+                consider(
+                    &mut best,
+                    self.process_name.get(lowercase(&process.name).as_ref()),
+                );
+            }
+            if !self.process_path.is_empty() {
+                consider(
+                    &mut best,
+                    self.process_path.get(process_path(&process.path).as_ref()),
+                );
+            }
         }
 
-        consider(&mut best, self.port.get(&req.target.port));
-        let netkey = match req.network {
-            Network::Tcp => 1,
-            Network::Udp => 2,
-        };
-        consider(&mut best, self.network.get(&netkey));
+        if !self.port.is_empty() {
+            consider(&mut best, self.port.get(&target.port));
+        }
+        if !self.network.is_empty() {
+            let netkey = match network {
+                Network::Tcp => 1,
+                Network::Udp => 2,
+            };
+            consider(&mut best, self.network.get(&netkey));
+        }
 
-        let host_ip = req.target.host.parse::<IpAddr>().ok();
-        let destination_ip = req.destination_ip.or(host_ip);
+        let host_ip = target.host.parse::<IpAddr>().ok();
+        let destination_ip = destination_ip.or(host_ip);
         if let Some(ip) = destination_ip {
-            if local_ip(ip) {
-                consider(&mut best, self.countries.get("LAN"));
-            }
-            if let Some(GeoDatabase::Dat(db)) = &self.geoip {
-                for (name, entry) in &self.countries {
-                    if name.as_ref() != "LAN" && db.matches(name, ip) {
-                        consider(&mut best, Some(entry));
+            if !self.countries.is_empty() {
+                if local_ip(ip) {
+                    consider(&mut best, self.countries.get("LAN"));
+                }
+                if let Some(GeoDatabase::Dat(db)) = &self.geoip {
+                    for (name, entry) in &self.countries {
+                        if name.as_ref() != "LAN" && db.matches(name, ip) {
+                            consider(&mut best, Some(entry));
+                        }
                     }
                 }
-            }
-            if let Some(GeoDatabase::Mmdb(reader)) = &self.geoip {
-                if let Ok(result) = reader.lookup(ip.to_canonical()) {
-                    if let Ok(Some(country)) = result.decode::<maxminddb::geoip2::Country>() {
-                        if let Some(code) = country
-                            .country
-                            .iso_code
-                            .or(country.registered_country.iso_code)
-                        {
+                if let Some(GeoDatabase::Mmdb(reader)) = &self.geoip {
+                    if let Ok(result) = reader.lookup(ip.to_canonical()) {
+                        if let Ok(Some(country)) = result.decode::<maxminddb::geoip2::Country>() {
+                            if let Some(code) = country
+                                .country
+                                .iso_code
+                                .or(country.registered_country.iso_code)
+                            {
+                                consider(
+                                    &mut best,
+                                    self.countries.get(ascii_uppercase(code).as_ref()),
+                                );
+                            }
+                        } else if let Ok(Some(code)) = result.decode::<String>() {
                             consider(
                                 &mut best,
-                                self.countries.get(code.to_ascii_uppercase().as_str()),
+                                self.countries.get(ascii_uppercase(&code).as_ref()),
                             );
-                        }
-                    } else if let Ok(Some(code)) = result.decode::<String>() {
-                        consider(
-                            &mut best,
-                            self.countries.get(code.to_ascii_uppercase().as_str()),
-                        );
-                    } else if let Ok(Some(codes)) = result.decode::<Vec<String>>() {
-                        for code in codes {
-                            consider(
-                                &mut best,
-                                self.countries.get(code.to_ascii_uppercase().as_str()),
-                            );
+                        } else if let Ok(Some(codes)) = result.decode::<Vec<String>>() {
+                            for code in codes {
+                                consider(
+                                    &mut best,
+                                    self.countries.get(ascii_uppercase(&code).as_ref()),
+                                );
+                            }
                         }
                     }
                 }
             }
             match ip {
                 IpAddr::V4(addr) => {
-                    let n = u32::from(addr);
-                    for (bits, bucket) in &self.v4 {
-                        consider(&mut best, bucket.get(&(n & mask4(*bits))));
+                    if !self.v4.is_empty() {
+                        let n = u32::from(addr);
+                        for (bits, bucket) in &self.v4 {
+                            consider(&mut best, bucket.get(&(n & mask4(*bits))));
+                        }
                     }
                 }
                 IpAddr::V6(addr) => {
-                    let n = u128::from(addr);
-                    for (bits, bucket) in &self.v6 {
-                        consider(&mut best, bucket.get(&(n & mask6(*bits))));
+                    if !self.v6.is_empty() {
+                        let n = u128::from(addr);
+                        for (bits, bucket) in &self.v6 {
+                            consider(&mut best, bucket.get(&(n & mask6(*bits))));
+                        }
                     }
                 }
             }
         }
-        if host_ip.is_none() {
-            let domain = req.target.host.trim_end_matches('.').to_ascii_lowercase();
-            consider(&mut best, self.exact.get(domain.as_str()));
+        if host_ip.is_none()
+            && (!self.exact.is_empty()
+                || self.regex_set.is_some()
+                || !self.regexes.is_empty()
+                || self.keyword_matcher.is_some()
+                || !self.patterns.is_empty()
+                || !self.suffix.is_empty()
+                || !self.subdomains.is_empty())
+        {
+            let domain = ascii_lowercase(target.host.trim_end_matches('.'));
+            consider(&mut best, self.exact.get(domain.as_ref()));
             match &self.regex_set {
                 Some(set) => {
-                    for index in set.matches(&domain).iter() {
+                    for index in set.matches(domain.as_ref()).iter() {
                         consider(&mut best, Some(&self.regexes[index].1));
                     }
                 }
                 None => {
                     for (pattern, (_, entry)) in self.regex_fallback.iter().zip(&self.regexes) {
-                        if pattern.is_match(&domain) {
+                        if pattern.is_match(domain.as_ref()) {
                             consider(&mut best, Some(entry));
                         }
                     }
@@ -825,7 +875,7 @@ impl RuleEngine {
                     }
                 }
             }
-            let mut segment = domain.as_str();
+            let mut segment = domain.as_ref();
             loop {
                 consider(&mut best, self.suffix.get(segment));
                 if let Some((_, rest)) = segment.split_once('.') {

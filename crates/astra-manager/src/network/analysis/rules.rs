@@ -103,38 +103,6 @@ impl Collector {
                         }
                     }
                 }
-                'tls: for (seq, a) in &left.tls {
-                    for (other_seq, b) in &right.tls {
-                        if !spend(&mut comparisons) {
-                            self.incomplete = true;
-                            self.collection_truncated = true;
-                            break 'pairs;
-                        }
-                        let (Some(a2), Some(b2)) = (left2.tls.get(seq), right2.tls.get(other_seq))
-                        else {
-                            continue;
-                        };
-                        let samples = [a, b, a2, b2];
-                        if !samples.iter().all(|s| {
-                            !s.truncated
-                                && !s.name.is_empty()
-                                && s.name == a.name
-                                && s.address.is_some()
-                                && s.address == a.address
-                                && s.fingerprint.is_some()
-                        }) {
-                            continue;
-                        }
-                        if a.fingerprint == b.fingerprint || a2.fingerprint == b2.fingerprint {
-                            continue;
-                        }
-                        let evidence = refs(samples.iter().flat_map(|s| s.evidence.iter()));
-                        if within_window(&evidence) {
-                            found.push(finding(FindingKind::CertificateDifference, evidence, format!("同一名称 {}、同一实际目标 IP {} 在 30 秒内的两轮路径对照中证书指纹均不同。", a.name, a.address.as_deref().unwrap_or(""))));
-                            break 'tls;
-                        }
-                    }
-                }
             }
         }
         self.findings.extend(found);
@@ -148,9 +116,9 @@ impl Collector {
     ) -> bool {
         // Address observations themselves establish successful responses. A
         // failed unrelated project does not invalidate this pair's evidence.
-        let (Some(a_path), Some(b_path)) = (left.signature(), right.signature()) else {
+        if left.signature().is_none() || right.signature().is_none() {
             return true;
-        };
+        }
         for a in &left.ips {
             for b in &right.ips {
                 if found.len() >= 128 {
@@ -162,15 +130,8 @@ impl Collector {
                 if a.evidence.round != b.evidence.round {
                     continue;
                 }
-                if a.address.is_ipv4() == b.address.is_ipv4() {
-                    if a_path == b_path
-                        && a.address != b.address
-                        && ((a.source == "https" && b.source == "stun")
-                            || (a.source == "stun" && b.source == "https"))
-                    {
-                        found.push(finding(FindingKind::HttpsStunEgressDifference, vec![a.evidence.clone(), b.evidence.clone()], format!("同轮、同地址族、同一固定出口的 HTTPS 与 STUN 服务分别观察到 {} 和 {}。", a.address, b.address)));
-                    }
-                } else if a.source == b.source
+                if a.address.is_ipv4() != b.address.is_ipv4()
+                    && a.source == b.source
                     && a.observed_path.is_some()
                     && b.observed_path.is_some()
                     && a.observed_path != b.observed_path
@@ -246,33 +207,12 @@ pub(super) fn finding(
             vec!["这是配置风险，不是监听已发生的证据。"],
             "恢复证书验证；需要自定义根时显式安装受信任证书。",
         ),
-        TlsVerificationFailed => (
-            Confidence::High,
-            Severity::NeedsVerification,
-            "TLS 验证失败",
-            vec!["证书过期、名称不匹配、证书链不完整或根证书不可用都可能导致失败。"],
-            "查看验证器错误、名称、证书链与目标 Agent 的根证书加载结果。",
-        ),
-        TrustStoreDifference => (
-            Confidence::High,
-            Severity::Information,
-            "信任库差异",
-            vec!["企业证书或用户自定义根通常会造成系统与内置根证书结果不同。"],
-            "核对目标 Agent 账户的根证书来源；此差异不构成监听结论。",
-        ),
         DnsDifference => (
             Confidence::Medium,
             Severity::NeedsVerification,
             "DNS 解析差异",
             vec!["CDN、地理调度、分域 DNS、缓存和服务更新均可能产生差异。"],
             "结合域策略、查询时间、服务器和所选出口核对结果。",
-        ),
-        CertificateDifference => (
-            Confidence::Medium,
-            Severity::NeedsVerification,
-            "证书差异",
-            vec!["证书轮换、同 IP 后端负载均衡或中间设备都可能造成差异。"],
-            "检查两轮指纹、名称、目标 IP、发行者和实际路径；联系服务维护者核对。",
         ),
         ResolutionPathMismatch => (
             Confidence::High,
@@ -287,13 +227,6 @@ pub(super) fn finding(
             "IPv4/IPv6 出口差异",
             vec!["双栈分流或不同的地址族路由策略可产生此现象。"],
             "核对双栈策略及两地址族的实际固定路径。",
-        ),
-        HttpsStunEgressDifference => (
-            Confidence::Medium,
-            Severity::Information,
-            "HTTPS/STUN 出口差异",
-            vec!["TCP/UDP 分流、服务侧 NAT 或代理出口池可产生此现象。"],
-            "核对同轮协议路径；不要据此推断本地路由器类型或监听。",
         ),
     };
     Finding {

@@ -58,7 +58,7 @@ server = "[::1]:1081"
 
 #[test]
 fn full_export_preserves_native_text() {
-    let source = "# comment\nstandalone = true\n";
+    let source = "# comment\nauto_start = true\n";
     assert_eq!(full_config(source).unwrap(), source);
     assert!(full_config(&"x".repeat(MAX_EXPORT_BYTES + 1)).is_err());
 }
@@ -237,15 +237,15 @@ fn write_new_commits_complete_content_and_never_overwrites() {
         NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_file(&path);
-    write_new(&path, "standalone = true\n").unwrap();
+    write_new(&path, "auto_start = true\n").unwrap();
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        "standalone = true\n"
+        "auto_start = true\n"
     );
     assert!(write_new(&path, "overwritten = true\n").is_err());
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        "standalone = true\n"
+        "auto_start = true\n"
     );
     let temporary_prefix = format!(
         ".{}-{}.astra-export-",
@@ -270,10 +270,10 @@ fn write_new_creates_unicode_parents_and_validates_before_creation() {
         NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
     ));
     let path = root.join("导出 文件").join("节点 links.toml");
-    write_new(&path, "standalone=true\n").unwrap();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "standalone=true\n");
+    write_new(&path, "auto_start=true\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "auto_start=true\n");
     assert!(write_new(&path, "replacement").is_err());
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "standalone=true\n");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "auto_start=true\n");
     assert_eq!(
         std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
         1
@@ -284,7 +284,7 @@ fn write_new_creates_unicode_parents_and_validates_before_creation() {
     assert!(!root.join("not created").exists());
     let error = write_new(&path.join("child.toml"), "data").unwrap_err();
     assert!(error.to_string().contains("Create export directory"));
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "standalone=true\n");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "auto_start=true\n");
     std::fs::remove_file(&path).unwrap();
     std::fs::remove_dir(path.parent().unwrap()).unwrap();
     std::fs::remove_dir(root).unwrap();
@@ -299,7 +299,7 @@ fn write_new_accepts_a_bare_relative_filename() {
     );
     let path = Path::new(&filename);
     assert_eq!(path.parent(), Some(Path::new("")));
-    write_new(path, "standalone=true\n").unwrap();
-    assert_eq!(std::fs::read_to_string(path).unwrap(), "standalone=true\n");
+    write_new(path, "auto_start=true\n").unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "auto_start=true\n");
     std::fs::remove_file(path).unwrap();
 }

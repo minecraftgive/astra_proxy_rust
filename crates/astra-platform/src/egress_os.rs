@@ -53,6 +53,12 @@ pub fn interface_alias(interface: &str) -> Result<String> {
     ))
 }
 
+#[cfg(not(windows))]
+pub fn interface_alias(interface: &str) -> Result<String> {
+    ensure!(!interface.contains('\0'), "invalid interface");
+    Ok(interface.to_owned())
+}
+
 #[cfg(windows)]
 pub fn bind_socket(socket: &impl AsRawSocket, interface: &str, ipv4: bool) -> Result<()> {
     let index = interface_index(interface)?;

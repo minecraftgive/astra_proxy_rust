@@ -213,8 +213,9 @@ async fn real_agent_and_core_batch_pages_all_tools_and_cancels_without_more_pack
             .await?;
             let config = directory.write(
                 "proxy.toml",
-                "standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='unused'\nserver='127.0.0.1:9'\n",
+                "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='unused'\nserver='127.0.0.1:9'\n",
             );
+            directory.write("proxy.routing.toml", "default_action='proxy:unused'\n");
             client
                 .request(v::RequestBody::Execute {
                     operation_id: "add-profile".into(),
@@ -231,7 +232,6 @@ async fn real_agent_and_core_batch_pages_all_tools_and_cancels_without_more_pack
             let ipv6 = fixtures.tcp("[::1]:0", false).await;
             let http = fixtures.tcp("127.0.0.1:0", true).await;
             let (tls, application) = fixtures.tls().await;
-            let stun = fixtures.stun().await;
             let dns = |server: SocketAddr| Probe::Dns {
                 name: "fixture.invalid".into(),
                 record: "A".into(),
@@ -257,22 +257,11 @@ async fn real_agent_and_core_batch_pages_all_tools_and_cancels_without_more_pack
                     },
                 ),
                 project(
-                    "tls",
-                    "path-a",
-                    Probe::Tls {
-                        host: tls.ip().to_string(),
-                        port: tls.port(),
-                        server_name: Some("localhost".into()),
-                        compare_bundled: true,
-                    },
-                ),
-                project(
                     "http",
                     "path-a",
                     Probe::Http {
                         url: format!("http://{http}/private?token=URL_SECRET"),
                         method: "GET".into(),
-                        compare_bundled: false,
                     },
                 ),
                 project(
@@ -285,14 +274,6 @@ async fn real_agent_and_core_batch_pages_all_tools_and_cancels_without_more_pack
                             tls.ip()
                         ),
                         method: "GET".into(),
-                        compare_bundled: true,
-                    },
-                ),
-                project(
-                    "stun",
-                    "path-a",
-                    Probe::Stun {
-                        server: stun.to_string(),
                     },
                 ),
             ];
@@ -325,16 +306,7 @@ async fn real_agent_and_core_batch_pages_all_tools_and_cancels_without_more_pack
             for secret in ["COOKIE_SECRET", "URL_SECRET", "TLS_URL_SECRET", "/private"] {
                 assert!(!serialized.contains(secret), "export leaked {secret}");
             }
-            for id in [
-                "dns-a",
-                "dns-b",
-                "tcp",
-                "v6",
-                "tls",
-                "http",
-                "failed-https",
-                "stun",
-            ] {
+            for id in ["dns-a", "dns-b", "tcp", "v6", "http", "failed-https"] {
                 assert!(
                     events.iter().any(|event| event["event"] == "project_status"
                         && event["project_id"] == id
@@ -349,17 +321,9 @@ async fn real_agent_and_core_batch_pages_all_tools_and_cancels_without_more_pack
                 .filter(|event| event["event"] == "project")
                 .map(|event| &event["detail"])
                 .collect::<Vec<_>>();
-            assert!(details.iter().any(|event| event["event"] == "stun"
-                && event["observation"]["response_received"] == true));
             assert!(details.iter().any(|event| event["event"] == "tcp"
                 && event["result"]["family"] == "ipv6"
                 && event["result"]["outcome"] == "connected"));
-            assert!(details
-                .iter()
-                .any(|event| event["event"] == "tls" && event["detail"]["kind"] == "certificate"));
-            assert!(details.iter().any(|event| event["event"] == "tls"
-                && event["detail"]["kind"] == "handshake"
-                && event["detail"]["bundled_comparison"]["offline"] == true));
             assert_eq!(
                 application.load(Ordering::SeqCst),
                 0,

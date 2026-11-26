@@ -120,8 +120,13 @@ async fn live_accepted_execute_survives_frontend_disconnect_and_is_not_replayed(
     .unwrap();
     let client = ManagerClient::new(endpoint.clone());
     let source = temporary.path().join("proxy.toml");
-    let text = format!("standalone=true\nsocks5_listen='127.0.0.1:1080'\n[subscriptions.remote]\nurl='http://{address}/sub'\nproxy='DIRECT'\n");
+    let text = format!("socks5_listen='127.0.0.1:1080'\n[subscriptions.remote]\nurl='http://{address}/sub'\nproxy='DIRECT'\n");
     std::fs::write(&source, &text).unwrap();
+    std::fs::write(
+        astra_model::config::routing::routing_path_for(&source),
+        "default_action='direct'\n",
+    )
+    .unwrap();
     request(
         &client,
         "register",
@@ -238,7 +243,7 @@ async fn network_job_survives_ipc_disconnect_and_reconnect_does_not_spawn_twice(
         crate::private_dir(directory).unwrap();
     }
     let source = config.config_dir.join("proxy.toml");
-    std::fs::write(&source, "standalone=true\nauto_start=false\n").unwrap();
+    std::fs::write(&source, "auto_start=false\n").unwrap();
     let gate_path = source.with_extension("toml.gate");
     let gate_name = std::ffi::CString::new(gate_path.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(gate_name.as_ptr(), 0o600) }, 0);
@@ -249,8 +254,7 @@ async fn network_job_survives_ipc_disconnect_and_reconnect_does_not_spawn_twice(
         .write(true)
         .open(&gate_path)
         .unwrap();
-    let binary = config.bin_dir.join("astra-core");
-    std::fs::write(&binary, r#"#!/bin/sh
+    let script = r#"#!/bin/sh
 set -eu
 if [ "$1" = --check-stdin ]; then cat >/dev/null; exit 0; fi
 [ "$1" = "--network-diagnostics-stream" ]
@@ -266,8 +270,12 @@ IFS= read -r release < "$2.gate"
 printf '%s\n' '{"event":"attempt","seq":2,"rtt_ms":1.0,"detail":"after reconnect","error":null}'
 printf '%s\n' '{"event":"summary","sent":2,"received":2,"min_ms":1.0,"avg_ms":1.0,"max_ms":1.0}'
 printf '%s\n' '{"event":"done"}'
-"#).unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#;
+    for name in ["astra-core", "astra-manager"] {
+        let binary = config.bin_dir.join(name);
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let endpoint = config.endpoint();
     let mut service = JoinSet::new();
     let running = service.spawn(run_config(config));

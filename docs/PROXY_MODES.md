@@ -177,7 +177,6 @@ Linux 专用透明 socket、原目的地址解析和出口绑定代码通过 x86
 
 ```sh
 python3 scripts/reload_regression.py --bin-dir target/<本机 Rust target>/release
-python3 scripts/standalone_regression.py --bin-dir target/<本机 Rust target>/release
 cargo test -p astra-core platform::tun::tests
 ```
 

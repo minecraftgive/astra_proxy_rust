@@ -2,7 +2,6 @@
 use astra_model::{
     nettool::{DiagnosticContext, DnsDetail, Event},
     network_analysis::*,
-    network_tls::TlsDetail,
 };
 use std::collections::{BTreeMap, BTreeSet};
 mod rules;
@@ -25,7 +24,6 @@ pub(super) struct Project {
     context: Option<DiagnosticContext>,
     policy: Option<(PathPolicy, EvidenceRef)>,
     pub(super) dns: BTreeMap<u32, DnsSample>,
-    pub(super) tls: BTreeMap<u32, TlsSample>,
     pub(super) ips: Vec<IpSample>,
     connected: Option<EvidenceRef>,
     connected_interface: Option<String>,
@@ -41,16 +39,6 @@ pub(super) struct DnsSample {
     retained: usize,
     valid: bool,
     truncated: bool,
-    evidence: Vec<EvidenceRef>,
-}
-#[derive(Default)]
-pub(super) struct TlsSample {
-    name: String,
-    address: Option<String>,
-    fingerprint: Option<String>,
-    verified: bool,
-    truncated: bool,
-    accept_leaf: bool,
     evidence: Vec<EvidenceRef>,
 }
 pub(super) struct IpSample {
@@ -145,25 +133,18 @@ impl Collector {
             self.collection_truncated = true;
             return;
         }
-        // Bound retained input across all projects, rather than merely limiting
-        // the final JSON. DER and HTTP bodies are not retained by this collector.
-        if !matches!(event, Event::Tls { detail, .. } if matches!(detail.as_ref(), TlsDetail::CertificateDer { .. }))
-            && matches!(
-                event,
-                Event::Context(_)
-                    | Event::Policy(_)
-                    | Event::Dns { .. }
-                    | Event::Tls { .. }
-                    | Event::Resolution { .. }
-                    | Event::Connection { .. }
-                    | Event::PublicIp { .. }
-                    | Event::Stun(_)
-                    | Event::Nat(_)
-                    | Event::Trace { .. }
-                    | Event::TraceSummary(_)
-                    | Event::Echo { .. }
-            )
-        {
+        if matches!(
+            event,
+            Event::Context(_)
+                | Event::Policy(_)
+                | Event::Dns { .. }
+                | Event::Resolution { .. }
+                | Event::Connection { .. }
+                | Event::PublicIp { .. }
+                | Event::Trace { .. }
+                | Event::TraceSummary(_)
+                | Event::Echo { .. }
+        ) {
             let mut bytes = ByteCount::default();
             if serde_json::to_writer(&mut bytes, event).is_err() {
                 self.incomplete = true;
@@ -181,12 +162,9 @@ impl Collector {
             Event::Context(_)
                 | Event::Policy(_)
                 | Event::Dns { .. }
-                | Event::Tls { .. }
                 | Event::Resolution { .. }
                 | Event::Connection { .. }
                 | Event::PublicIp { .. }
-                | Event::Stun(_)
-                | Event::Nat(_)
                 | Event::Trace { .. }
                 | Event::TraceSummary(_)
                 | Event::Echo { .. }
@@ -195,11 +173,8 @@ impl Collector {
             Event::Context(_) | Event::Policy(_) => "manager_configuration",
             Event::Dns { .. } => "dns_response",
             Event::Resolution { .. } => "resolver_boundary",
-            Event::Tls { .. } => "tls_verifier",
             Event::Connection { .. } => "connection",
             Event::PublicIp { .. } => "https_service",
-            Event::Stun(_) => "stun_response",
-            Event::Nat(_) => "nat_session",
             Event::Trace { .. } | Event::TraceSummary(_) => "native_path_probe",
             _ => "diagnostic_event",
         };
@@ -217,33 +192,11 @@ impl Collector {
             Event::Context(context) => p.context = Some((**context).clone()),
             Event::Policy(policy) => p.policy = Some((policy.clone(), evidence)),
             Event::Connection {
-                seq,
-                purpose,
-                address,
-                interface,
-                ..
+                purpose, interface, ..
             } => {
                 if purpose == "business_target" {
                     p.connected_interface = interface.clone();
                     p.connected = Some(evidence.clone());
-                }
-                if p.tls.len() < 64 || p.tls.contains_key(seq) {
-                    // Auxiliary DNS TLS, redirects and the target may share seq.
-                    // A new transport must never inherit a previous certificate.
-                    p.tls.insert(
-                        *seq,
-                        TlsSample {
-                            address: address
-                                .as_ref()
-                                .and_then(|a| endpoint_ip(a))
-                                .map(|a| a.to_string()),
-                            evidence: vec![evidence],
-                            ..Default::default()
-                        },
-                    );
-                } else {
-                    self.incomplete = true;
-                    self.collection_truncated = true;
                 }
             }
             Event::Dns { seq, detail } if p.dns.len() < 64 || p.dns.contains_key(seq) => {
@@ -313,66 +266,6 @@ impl Collector {
                 }
                 push_ref(&mut dns.evidence, evidence);
             }
-            Event::Tls { seq, detail } if p.tls.len() < 64 || p.tls.contains_key(seq) => {
-                let tls = p.tls.entry(*seq).or_default();
-                match detail.as_ref() {
-                    TlsDetail::Handshake {
-                        server_name,
-                        verified,
-                        system_chain_verified,
-                        verification_attempted,
-                        verification_error,
-                        truncated,
-                        bundled_comparison,
-                        received_certificates,
-                        retained_certificates,
-                        ..
-                    } => {
-                        // Handshake precedes its leaf certificate. Clear stale
-                        // evidence even when this handshake receives no chain.
-                        tls.fingerprint = None;
-                        tls.evidence.retain(|e| e.source == "connection");
-                        tls.accept_leaf = *received_certificates > 0 && *retained_certificates > 0;
-                        tls.name = server_name.to_ascii_lowercase();
-                        tls.verified = *verified;
-                        tls.truncated = *truncated;
-                        if *verification_attempted {
-                            if let Some(error) = verification_error {
-                                self.findings.push(rules::finding(
-                                    FindingKind::TlsVerificationFailed,
-                                    vec![evidence.clone()],
-                                    format!(
-                                        "证书或握手签名验证器明确返回错误：{}",
-                                        bounded(error, 1500)
-                                    ),
-                                ));
-                            }
-                            if let Some(other) = bundled_comparison {
-                                if !truncated
-                                    && other.offline
-                                    && system_chain_verified
-                                        .is_some_and(|system| system != other.verified)
-                                {
-                                    self.findings.push(rules::finding(FindingKind::TrustStoreDifference, vec![evidence.clone()], "同一证书链在系统根证书快照与内置根证书下的离线验证结果不同。".into()));
-                                }
-                            }
-                        }
-                    }
-                    TlsDetail::Certificate {
-                        index: 0,
-                        sha256,
-                        metadata_truncated,
-                        ..
-                    } if tls.accept_leaf => {
-                        tls.fingerprint = Some(sha256.clone());
-                        tls.truncated |= *metadata_truncated;
-                    }
-                    _ => {}
-                }
-                if !matches!(detail.as_ref(), TlsDetail::CertificateDer { .. }) {
-                    push_ref(&mut tls.evidence, evidence);
-                }
-            }
             Event::Resolution {
                 method,
                 interface,
@@ -433,29 +326,7 @@ impl Collector {
                     }
                 }
             }
-            Event::Stun(stun) => {
-                if stun.observation.response_received && stun.observation.error.is_none() {
-                    if stun.proxy_session {
-                        p.connected = Some(evidence.clone());
-                    }
-                    if let Some(address) = stun
-                        .observation
-                        .mapped_endpoint
-                        .as_ref()
-                        .and_then(|a| endpoint_ip(a))
-                    {
-                        if p.ips.len() < 64 {
-                            p.ips.push(IpSample {
-                                address,
-                                source: "stun".into(),
-                                evidence: evidence.clone(),
-                                observed_path: p.observed_path(),
-                            });
-                        }
-                    }
-                }
-            }
-            Event::Dns { .. } | Event::Tls { .. } => {
+            Event::Dns { .. } => {
                 self.incomplete = true;
                 self.collection_truncated = true;
             }

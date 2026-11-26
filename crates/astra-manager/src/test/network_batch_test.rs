@@ -71,37 +71,6 @@ fn paths_cannot_hide_different_exits_or_resolvers_but_allow_two_families() {
         ErrorCode::InvalidRequest
     ));
 }
-#[test]
-fn nat_in_batch_still_requires_manual_interface_and_matching_exit() {
-    let mut p = project("nat", "physical");
-    p.request.probe = Probe::Nat {
-        request: astra_model::network_nat::Request {
-            agent_id: "agent".into(),
-            interface_id: String::new(),
-            family: Default::default(),
-            servers: vec!["127.0.0.1:3478".into()],
-            advanced: false,
-        },
-    };
-    let mut request = NetworkBatchRequest {
-        projects: vec![p],
-        comparison: false,
-    };
-    assert!(matches!(
-        crate::error::code(&validate(&request).unwrap_err()),
-        ErrorCode::InvalidRequest
-    ));
-    if let Probe::Nat { request } = &mut request.projects[0].request.probe {
-        request.interface_id = "en0".into();
-    }
-    assert!(matches!(
-        crate::error::code(&validate(&request).unwrap_err()),
-        ErrorCode::InvalidRequest
-    ));
-    request.projects[0].request.egress = Egress::Interface("en0".into());
-    assert!(validate(&request).is_ok());
-}
-
 #[cfg(unix)]
 mod live {
     use super::*;
@@ -116,7 +85,6 @@ mod live {
             ..Default::default()
         };
         std::fs::create_dir_all(&config.bin_dir).unwrap();
-        let binary = config.bin_dir.join("astra-core");
         let pids = root.join("pids");
         let pids = pids.to_string_lossy().replace('\'', "'\\''");
         let script = format!(
@@ -134,12 +102,15 @@ esac
 printf '%s\n' '{{"event":"done"}}'
 "##
         );
-        std::fs::write(&binary, script).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["astra-core", "astra-manager"] {
+            let binary = config.bin_dir.join(name);
+            std::fs::write(&binary, &script).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let agent = AgentService::new(config).unwrap();
         let task = agent.start_native().await.unwrap();
         let source = root.join("proxy.toml");
-        std::fs::write(&source, "standalone=true\n").unwrap();
+        std::fs::write(&source, "auto_start=false\n").unwrap();
         let response = agent
             .handle(execute(
                 "add",

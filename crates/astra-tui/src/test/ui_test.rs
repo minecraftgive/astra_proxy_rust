@@ -96,7 +96,7 @@ fn press(ui: &mut Ui, code: KeyCode) -> Input {
 }
 fn import_ui() -> Ui {
     let mut ui = sample_ui(false);
-    ui.editor = Some(Editor::new("proxy".into(), "standalone=true\n".into()).with_kind(Kind::Core));
+    ui.editor = Some(Editor::new("proxy".into(), "auto_start=true\n".into()).with_kind(Kind::Core));
     ui
 }
 #[test]
@@ -232,7 +232,7 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let text = "standalone=false\nsocks5_listen='127.0.0.1:0'\n".to_string();
+    let text = "auto_start=false\nsocks5_listen='127.0.0.1:0'\n".to_string();
     let routing_text = "default_action='direct'\n[[rules]]\nkind='rule_set'\nvalue='sites'\naction='block'\n[rule_sets.sites]\nbehavior='domain'\npayload=['+.example.test']\n".to_string();
     let path = fixture.write("query-core.toml", &text);
     fixture.write("query-core.routing.toml", &routing_text);
@@ -335,7 +335,7 @@ async fn live_rule_editor_completes_a_core_node_and_saves_valid_action() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let path = fixture.write("core.toml", "standalone=false\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='east-node'\nserver='127.0.0.1:1081'\nusername='test-user'\npassword='do-not-show'\n");
+    let path = fixture.write("core.toml", "auto_start=false\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='east-node'\nserver='127.0.0.1:1081'\nusername='test-user'\npassword='do-not-show'\n");
     fixture.write("core.routing.toml", "default_action='direct'\n");
     astra_client::protocol::execute(
         &socket,
@@ -459,7 +459,7 @@ fn profiles_and_rules_pages_search() {
 #[test]
 fn editor_search_takes_every_key_until_closed() {
     let mut ui = sample_ui(false);
-    let draft = "standalone=false\n[[outbounds]]\ntag='a'\nkind='socks5'\nserver='127.0.0.1:1081'\n[[outbounds]]\ntag='b'\nkind='socks5'\nserver='127.0.0.1:1082'\n";
+    let draft = "auto_start=false\n[[outbounds]]\ntag='a'\nkind='socks5'\nserver='127.0.0.1:1081'\n[[outbounds]]\ntag='b'\nkind='socks5'\nserver='127.0.0.1:1082'\n";
     ui.editor = Some(Editor::new("proxy".into(), draft.into()).with_kind(Kind::Core));
     for open in [
         key('/'),
@@ -489,7 +489,7 @@ fn dropped_config_and_import_shortcut_replace_only_draft_then_use_normal_save() 
     let fixture = crate::import::tests::Fixture::new();
     let path = fixture.write(
         "中文 file.toml",
-        "standalone=true\nsocks5_listen='127.0.0.1:1234'\n",
+        "auto_start=true\nsocks5_listen='127.0.0.1:1234'\n",
     );
     for shortcut in [false, true] {
         let mut ui = import_ui();
@@ -506,13 +506,13 @@ fn dropped_config_and_import_shortcut_replace_only_draft_then_use_normal_save() 
         }
         assert!(ui.prompt.is_none());
         assert!(ui.editor.as_ref().unwrap().text().contains("1234"));
-        assert_eq!(ui.editor.as_ref().unwrap().original, "standalone=true\n");
+        assert_eq!(ui.editor.as_ref().unwrap().original, "auto_start=true\n");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "standalone=true\nsocks5_listen='127.0.0.1:1234'\n"
+            "auto_start=true\nsocks5_listen='127.0.0.1:1234'\n"
         );
         assert!(
-            matches!(ui.key(event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)), Input::Run(Action::Save {name, original, text}, None) if name == "proxy" && original == "standalone=true\n" && text.contains("1234"))
+            matches!(ui.key(event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)), Input::Run(Action::Save {name, original, text}, None) if name == "proxy" && original == "auto_start=true\n" && text.contains("1234"))
         );
     }
 }
@@ -521,13 +521,13 @@ fn import_failure_cancel_and_confirmation_preserve_draft_and_survive_restore() {
     let fixture = crate::import::tests::Fixture::new();
     let path = fixture.write(
         "new.toml",
-        "standalone=true\nhttp_listen='127.0.0.1:9876'\n",
+        "auto_start=true\nhttp_listen='127.0.0.1:9876'\n",
     );
     let mut ui = import_ui();
     ui.editor
         .as_mut()
         .unwrap()
-        .import("standalone=true\n# my draft\n".into())
+        .import("auto_start=true\n# my draft\n".into())
         .unwrap();
     let old = ui.editor.as_ref().unwrap().text();
     ui.paste("missing-file.toml");
@@ -556,7 +556,7 @@ fn import_failure_cancel_and_confirmation_preserve_draft_and_survive_restore() {
     assert!(restored.editor.as_ref().unwrap().text().contains("9876"));
     assert_eq!(
         restored.editor.as_ref().unwrap().original,
-        "standalone=true\n"
+        "auto_start=true\n"
     );
 }
 #[test]
@@ -597,7 +597,7 @@ fn yaml_import_review_renders_in_three_languages_and_small_windows() {
     }
     press(&mut ui, KeyCode::Tab);
     press(&mut ui, KeyCode::Enter);
-    assert_eq!(ui.editor.as_ref().unwrap().original, "standalone=true\n");
+    assert_eq!(ui.editor.as_ref().unwrap().original, "auto_start=true\n");
     assert!(ui.editor.as_ref().unwrap().text().contains("1088"));
 }
 #[tokio::test]
@@ -912,11 +912,11 @@ async fn save_conflicts_read_disk_once_and_keep_original_and_draft() {
         let fixture = crate::import::tests::Fixture::new();
         let socket = fixture.0.join(format!("conflict-{index}.sock"));
         let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
-        let disk = "standalone=true\n# external edit\n";
+        let disk = "auto_start=true\n# external edit\n";
         let server = tokio::spawn(async move {
             use astra_ipc::management::v2::*;
             let (stream, request) =
-                test_rpc::save_request(&listener, "standalone=true\n", "standalone=false\n").await;
+                test_rpc::save_request(&listener, "auto_start=true\n", "auto_start=false\n").await;
             test_rpc::error(stream, request, error).await;
             let (stream, request) = test_rpc::next(&listener).await;
             assert!(
@@ -935,8 +935,8 @@ async fn save_conflicts_read_disk_once_and_keep_original_and_draft() {
             )
             .await;
         });
-        let original = "standalone=true\n";
-        let changed = "standalone=false\n";
+        let original = "auto_start=true\n";
+        let changed = "auto_start=false\n";
         let mut ui = Ui::new(Session::default());
         ui.editor = Some(Editor::new("proxy".into(), original.into()).with_kind(Kind::Core));
         ui.editor.as_mut().unwrap().import(changed.into()).unwrap();
@@ -1067,7 +1067,7 @@ fn external_editor_roundtrip_keeps_original_and_recovers_invalid_or_conflicting_
     let home = std::env::temp_dir().join(format!("astra-external-ui-{}", std::process::id()));
     astra_platform::storage::private_dir(&home).unwrap();
     let mut ui = sample_ui(false);
-    let original = "standalone=true\nsocks5_listen='127.0.0.1:1080'\n";
+    let original = "auto_start=true\nsocks5_listen='127.0.0.1:1080'\n";
     ui.editor = Some(Editor::new("proxy".into(), original.into()));
     assert!(matches!(
         ui.run_command(commands::Id::ExternalEditor),
@@ -1403,21 +1403,6 @@ fn rules_page_renders_rule_editor_edits_reorders_searches_tests_and_saves_routin
         "{changed_screen}"
     );
     assert!(changed_screen.contains("n add rule"), "{changed_screen}");
-
-    ui.details.get_mut("proxy").unwrap().modes = vec!["Standalone".into()];
-    terminal.draw(|f| ui.render(f)).unwrap();
-    let standalone_screen: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
-    assert!(
-        standalone_screen.contains("Standalone mode is active"),
-        "{standalone_screen}"
-    );
-    ui.details.get_mut("proxy").unwrap().modes = vec!["Rule".into()];
 
     // Interactive add rule (`n`), edit field (`Enter`), reorder (`K`/`J`), delete (`d`), toggle rule_set (`e`), search (`/`).
     let editor = ui.rule_editor.as_mut().unwrap();
