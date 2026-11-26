@@ -34,10 +34,12 @@ pub trait Render {
 impl Render for Editor {
     fn render(&self, frame: &mut Frame<'_>, area: Rect) {
         let dirty = self.text() != self.original;
-        let mut title = vec![Span::raw(format!(
-            " {} ",
+        let label = if self.scope == EditorScope::Routing {
+            tr!("Rules · {}{}", self.name, "")
+        } else {
             tr!("Configuration · {}{}", self.name, "")
-        ))];
+        };
+        let mut title = vec![Span::raw(format!(" {label} "))];
         if dirty {
             title.push(Span::styled(
                 tr!("● {} ", t("unsaved")),
@@ -49,6 +51,15 @@ impl Render for Editor {
                 format!(
                     " · {} ",
                     tr!("{} nodes selected", self.form.marked_nodes.len())
+                ),
+                Style::default().fg(Color::Cyan),
+            ));
+        }
+        if !self.form.marked_rules.is_empty() {
+            title.push(Span::styled(
+                format!(
+                    " · {} ",
+                    tr!("{} rules selected", self.form.marked_rules.len())
                 ),
                 Style::default().fg(Color::Cyan),
             ));
@@ -86,8 +97,9 @@ impl Render for Editor {
         // Fields changed since the last save carry a marker in the left gutter.
         let mut saved = Editor::new(String::new(), self.original.clone());
         saved.kind = self.kind;
+        saved.scope = self.scope;
         let saved = saved.document().ok();
-        let expanded_groups = if self.is_core(doc) {
+        let expanded_groups = if self.scope == EditorScope::Config && self.is_core(doc) {
             expanded_proxy_groups(doc, &self.subscription_nodes).ok()
         } else {
             None
@@ -381,7 +393,11 @@ impl Render for Editor {
         let second = Line::styled(
             format!(
                 " {}",
-                t("/ search · u undo · Ctrl-Y redo · Ctrl-S save · ? all keys · Esc back")
+                t(if self.scope == EditorScope::Routing {
+                    "n add rule · Enter edit · d delete · K/J move · / search · t test route · Ctrl-S save"
+                } else {
+                    "/ search · u undo · Ctrl-Y redo · Ctrl-S save · ? all keys · Esc back"
+                })
             ),
             dim,
         );

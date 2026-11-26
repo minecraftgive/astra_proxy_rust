@@ -17,10 +17,10 @@ impl App {
 
 #[tokio::test]
 async fn tun_direct_keeps_loopback_and_rejects_unscoped_link_local() {
-    let app = App::from_text(
+    let app = App::from_texts(
         std::path::Path::new("tun-direct.toml"),
-        "socks5_listen='127.0.0.1:1080'\n[tun]\nname='test-only'\n[routing]\ndefault_action='direct'\n"
-            .into(),
+        "socks5_listen='127.0.0.1:1080'\n[tun]\nname='test-only'\n".into(),
+        Some("default_action='direct'\n".into()),
     )
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

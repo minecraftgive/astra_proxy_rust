@@ -48,6 +48,7 @@ def main():
         stack.callback(udp.shutdown)
         socks, http_port = free_port(), free_port()
         config = root / 'core.toml'
+        routing_config = root / 'core.routing.toml'
 
         def write_config(kind='process_name', value=None, direct=True):
             if value is None:
@@ -55,11 +56,13 @@ def main():
             config.write_text(
                 f'socks5_listen="127.0.0.1:{socks}"\n'
                 f'http_listen="127.0.0.1:{http_port}"\n'
-                'shutdown_timeout_secs=1\n'
-                '[routing]\n'
+                'shutdown_timeout_secs=1\n',
+                encoding='utf-8',
+            )
+            routing_config.write_text(
                 'default_action="block"\n'
                 f'direct_local={str(direct).lower()}\n'
-                '[[routing.rules]]\n'
+                '[[rules]]\n'
                 f'kind={json.dumps(kind)}\n'
                 f'value={json.dumps(value)}\n'
                 'action="block"\n',

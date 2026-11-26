@@ -25,9 +25,9 @@ def main():
         cfg_core = pathlib.Path(td) / 'core.toml'
         cfg_core.write_text(f'''socks5_listen = "127.0.0.1:{socks}"
 http_listen = "127.0.0.1:{http}"
-[routing]
-default_action = "direct"
-[[routing.rules]]
+''', encoding='utf-8')
+        cfg_core.with_suffix('.routing.toml').write_text('''default_action = "direct"
+[[rules]]
 kind = "domain_exact"
 value = "blocked.test"
 action = "block"

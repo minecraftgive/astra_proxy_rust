@@ -23,13 +23,29 @@ pub fn config_digest(text: &str) -> u64 {
     text.hash(&mut hasher);
     hasher.finish()
 }
-pub fn applied(path: &std::path::Path, text: &str) {
-    publish_applied(applied_state(), path, text);
+pub fn combined_config_digest(core_text: &str, routing_text: Option<&str>) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(core_text.as_bytes());
+    hasher.write_u8(0xff);
+    hasher.write(routing_text.unwrap_or("").as_bytes());
+    hasher.finish()
 }
-fn publish_applied(state: &arc_swap::ArcSwapOption<Applied>, path: &std::path::Path, text: &str) {
+pub fn applied(path: &std::path::Path, text: &str) {
+    applied_with_routing(path, text, None);
+}
+pub fn applied_with_routing(path: &std::path::Path, text: &str, routing_text: Option<&str>) {
+    publish_applied(applied_state(), path, text, routing_text);
+}
+fn publish_applied(
+    state: &arc_swap::ArcSwapOption<Applied>,
+    path: &std::path::Path,
+    text: &str,
+    routing_text: Option<&str>,
+) {
     state.store(Some(std::sync::Arc::new(Applied {
         path: path.to_owned(),
-        digest: config_digest(text),
+        digest: combined_config_digest(text, routing_text),
     })));
 }
 

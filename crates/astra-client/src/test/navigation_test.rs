@@ -64,3 +64,92 @@ fn navigation_retains_draft_and_does_not_push_history_when_returning() {
     assert_eq!(client.page, 1);
     assert_eq!(client.overlays.navigation_stack, vec![0]);
 }
+
+#[test]
+fn rules_page_stashes_routing_drafts_detects_conflicts_and_applies_metadata() {
+    let mut client = setup();
+    client.kind = Kind::Core;
+    assert!(matches!(
+        client.navigate(crate::navigation::RULES),
+        Input::Run(Action::ReadRouting(ref name), None) if name == "edge"
+    ));
+    let input = crate::operations::OperationInput::capture(&client);
+    let prepared = input.prepare_routing(
+        "edge".into(),
+        "default_action='direct'\n[[rules]]\nkind='domain_suffix'\nvalue='example.test'\naction='direct'\n"
+            .into(),
+    );
+    client.apply_operation(
+        crate::operations::JobResult::RoutingDocument { prepared },
+        &Action::ReadRouting("edge".into()),
+        crate::operations::ApplyContext {
+            same: true,
+            log_target_current: true,
+            background: false,
+        },
+    );
+    assert!(client.editing_routing());
+    let edited = "default_action='proxy:west'\n[[rules]]\nkind='domain_suffix'\nvalue='example.test'\naction='direct'\n";
+    client
+        .rule_editor
+        .as_mut()
+        .unwrap()
+        .import(edited.into())
+        .unwrap();
+    // Leaving Rules stashes the dirty routing draft separately from core.toml drafts.
+    assert!(matches!(
+        client.navigate(crate::navigation::PROXIES),
+        Input::Idle
+    ));
+    assert!(client.drafts.is_empty());
+    assert_eq!(client.routing_drafts.len(), 1);
+    // Returning to Rules reads disk; prepare_routing restores draft and detects disk conflict.
+    assert!(matches!(
+        client.navigate(crate::navigation::RULES),
+        Input::Run(Action::ReadRouting(ref name), None) if name == "edge"
+    ));
+    let input = crate::operations::OperationInput::capture(&client);
+    let conflict_disk = "default_action='block'\n".to_string();
+    let prepared = input.prepare_routing("edge".into(), conflict_disk.clone());
+    client.apply_operation(
+        crate::operations::JobResult::RoutingDocument { prepared },
+        &Action::ReadRouting("edge".into()),
+        crate::operations::ApplyContext {
+            same: true,
+            log_target_current: true,
+            background: false,
+        },
+    );
+    let (key, _) = client.routing_draft_key("edge");
+    assert!(client.routing_drafts[&key].conflict);
+    assert_eq!(
+        client.routing_drafts[&key].observed_disk.as_deref(),
+        Some(conflict_disk.as_str())
+    );
+    assert!(client
+        .rule_editor
+        .as_ref()
+        .unwrap()
+        .text()
+        .contains("proxy:west"));
+    // Saving routing updates original and clears conflict without touching drafts.
+    client.apply_operation(
+        crate::operations::JobResult::Done {
+            message: "Saved".into(),
+            rows: None,
+            quit: false,
+        },
+        &Action::SaveRouting {
+            name: "edge".into(),
+            original: client.rule_editor.as_ref().unwrap().original.clone(),
+            text: edited.into(),
+        },
+        crate::operations::ApplyContext {
+            same: true,
+            log_target_current: true,
+            background: false,
+        },
+    );
+    assert_eq!(client.rule_editor.as_ref().unwrap().original, edited);
+    assert!(!client.routing_drafts[&key].conflict);
+}

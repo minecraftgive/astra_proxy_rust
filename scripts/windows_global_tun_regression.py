@@ -67,20 +67,13 @@ def wait_for(check, timeout, message):
 
 
 def configs(root, name, port):
-    return f"""shutdown_timeout_secs=1
+    core_text = f"""shutdown_timeout_secs=1
 [[outbounds]]
 kind="socks5"
 tag="echo"
 server="127.0.0.1:{port}"
 [proxy_groups.selected]
 members=["echo"]
-[routing]
-direct_local=false
-default_action="block"
-[[routing.rules]]
-kind="domain_suffix"
-value="group.astra.test"
-action="proxy:selected"
 [tun]
 name="{name}"
 address="198.18.253.1"
@@ -103,6 +96,14 @@ domain="{SUFFIX}"
 [experimental]
 network_recovery=true
 """
+    routing_text = """direct_local=false
+default_action="block"
+[[rules]]
+kind="domain_suffix"
+value="group.astra.test"
+action="proxy:selected"
+"""
+    return core_text, routing_text
 
 
 def probe(server):
@@ -139,7 +140,8 @@ def exercise(args, report):
     runtime = root / "runtime"
     private_directory(runtime)
     with upstream(True) as server, patch.dict(os.environ, ASTRA_RUNTIME_DIR=str(runtime), ASTRA_WINTUN_DLL=str(args.wintun)):
-        profile = configs(root, name, server.server_address[1])
+        profile, routing_profile = configs(root, name, server.server_address[1])
+        (root / "global.routing.toml").write_text(routing_profile, encoding="utf-8")
         core = Core(args, root, profile, "global")
         try:
             core.ready()

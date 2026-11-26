@@ -87,7 +87,7 @@ async def samples(port, target, count, concurrency):
 
 def rules_text(count):
     # Make the fallback explicit for loopback targets so requests enter the embedded rule engine.
-    rows = ['[routing]\ndefault_action="direct"\ndirect_local=false\n']
+    rows = ['default_action="direct"\ndirect_local=false\n']
     for index in range(count):
         kind, value = [
             ('domain_exact', f'host{index}.example.invalid'),
@@ -95,7 +95,7 @@ def rules_text(count):
             ('ip_cidr', f'198.18.{(index // 256) % 256}.{index % 256}/32'),
             ('port', str(1 + index % 1024)),
         ][index % 4]
-        rows.append(f'[[routing.rules]]\nkind="{kind}"\nvalue="{value}"\naction="direct"\n')
+        rows.append(f'[[rules]]\nkind="{kind}"\nvalue="{value}"\naction="direct"\n')
     return ''.join(rows)
 
 
@@ -122,10 +122,10 @@ async def run(args):
                     port = free_port()
                     core_path = directory / f'core-{ttl}.toml'
                     core_path.write_text(
-                        f'socks5_listen="127.0.0.1:{port}"\ndecision_cache_ttl_secs={ttl}\nmax_connections=4096\nshutdown_timeout_secs=1\n'
-                        + routing,
+                        f'socks5_listen="127.0.0.1:{port}"\ndecision_cache_ttl_secs={ttl}\nmax_connections=4096\nshutdown_timeout_secs=1\n',
                         encoding='utf-8',
                     )
+                    (directory / f'core-{ttl}.routing.toml').write_text(routing, encoding='utf-8')
                     with process([str(binaries / executable('astra-core')), str(core_path)], directory, f'core-{ttl}', env=environment) as (core, core_log):
                         wait_port(port, core, core_log)
                         for concurrency in args.concurrency:

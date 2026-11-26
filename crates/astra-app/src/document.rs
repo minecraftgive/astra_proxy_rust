@@ -52,11 +52,32 @@ impl Document {
         }
         Ok(())
     }
+    pub fn parse_routing(text: &str) -> Result<astra_model::config::routing::RoutingConfig> {
+        ensure!(text.len() <= DOCUMENT_LIMIT, "configuration exceeds 1 MiB");
+        toml::from_str(text).context("invalid routing TOML configuration")
+    }
+    pub fn validate_routing_structure(text: &str) -> Result<()> {
+        Self::parse_routing(text)?.validate_structure()
+    }
     pub fn template(kind: CoreKind) -> String {
         match kind {
-            CoreKind::Core => "auto_start = false\nsocks5_listen = \"127.0.0.1:1080\"\n\n[routing]\ndefault_action = \"proxy:node\"\ndirect_local = true\nrules = []\n\n[[outbounds]]\ntag = \"node\"\nkind = \"socks5\"\nserver = \"127.0.0.1:7890\"\n",
+            CoreKind::Core => "auto_start = false\nsocks5_listen = \"127.0.0.1:1080\"\n\n[[outbounds]]\ntag = \"node\"\nkind = \"socks5\"\nserver = \"127.0.0.1:7890\"\n",
             CoreKind::Server => "auto_start = false\nmax_connections = 1024\nmax_udp_flows = 512\nallow_private_targets = false\n\n[[listeners]]\ntag = \"socks\"\nprotocol = \"socks5\"\nlisten = \"127.0.0.1:1080\"\n[[listeners.users]]\nname = \"user\"\npassword = \"change-me\"\n",
         }.into()
+    }
+    pub fn routing_template() -> String {
+        "default_action = \"proxy:PROXY\"\ndirect_local = true\nrules = []\n".into()
+    }
+    pub fn routing_template_for(core_text: &str) -> String {
+        let default_action = toml::from_str::<astra_model::config::proxy::ProxyConfig>(core_text)
+            .ok()
+            .filter(|config| {
+                config.outbounds.is_empty()
+                    && config.proxy_groups.is_empty()
+                    && config.subscriptions.is_empty()
+            })
+            .map_or("proxy:PROXY", |_| "direct");
+        format!("default_action = \"{default_action}\"\ndirect_local = true\nrules = []\n")
     }
     pub fn undo(&mut self) -> bool {
         self.restore(false)
@@ -113,9 +134,6 @@ impl Document {
             collection: collection(&doc, path).is_some()
                 || match (self.kind, path) {
                     (CoreKind::Core, [Part::Key(k)]) => k == "outbounds",
-                    (CoreKind::Core, [Part::Key(r), Part::Key(k)]) => {
-                        r == "routing" && k == "rules"
-                    }
                     (CoreKind::Server, [Part::Key(k)]) => k == "listeners",
                     (CoreKind::Server, [Part::Key(k), Part::Index(_), Part::Key(child)]) => {
                         k == "listeners" && child == "users"
@@ -150,18 +168,9 @@ impl Document {
             }
             EditCommand::AppendOutbound { .. } | EditCommand::RenameProxy { .. } => {
                 normalize_path(doc.as_table_mut(), &[Part::Key("outbounds".into())], true)?;
-                normalize_path(
-                    doc.as_table_mut(),
-                    &[Part::Key("routing".into()), Part::Key("rules".into())],
-                    true,
-                )?;
             }
             EditCommand::AppendRule { .. } | EditCommand::RenameRuleSet { .. } => {
-                normalize_path(
-                    doc.as_table_mut(),
-                    &[Part::Key("routing".into()), Part::Key("rules".into())],
-                    true,
-                )?;
+                anyhow::bail!("routing configuration is stored separately in .routing.toml");
             }
             EditCommand::ReplaceText { .. } => {}
         }
@@ -297,35 +306,8 @@ impl Document {
                 ensure!(renamed, "proxy name does not exist");
                 rename_proxy_references(&mut doc, &previous, &next);
             }
-            EditCommand::RenameRuleSet { previous, next } => {
-                ensure!(
-                    self.kind == CoreKind::Core,
-                    "rule set rename requires a core document"
-                );
-                ensure!(!next.trim().is_empty(), "rule set name is empty");
-                let routing = doc
-                    .get_mut("routing")
-                    .and_then(Item::as_table_like_mut)
-                    .context("no rule sets")?;
-                let sets = routing
-                    .get_mut("rule_sets")
-                    .and_then(Item::as_table_like_mut)
-                    .context("no rule sets")?;
-                ensure!(!sets.contains_key(&next), "rule set already exists");
-                let set = sets.remove(&previous).context("rule set does not exist")?;
-                sets.insert(&next, set);
-                if let Some(rules) = routing
-                    .get_mut("rules")
-                    .and_then(Item::as_array_of_tables_mut)
-                {
-                    for rule in rules.iter_mut() {
-                        if rule.get("kind").and_then(Item::as_str) == Some("rule_set")
-                            && rule.get("value").and_then(Item::as_str) == Some(previous.as_str())
-                        {
-                            replace_field(rule, "value", value(&next));
-                        }
-                    }
-                }
+            EditCommand::RenameRuleSet { .. } => {
+                unreachable!("handled before edit")
             }
             EditCommand::AppendOutbound { kind, tag } => {
                 ensure!(
@@ -382,36 +364,12 @@ impl Document {
                     (CoreKind::Core, [Part::Key(k)]) if k == "outbounds" => {
                         table = outbound_template("socks5", &format!("node-{}", index + 1));
                     }
-                    (CoreKind::Core, [Part::Key(r), Part::Key(k)])
-                        if r == "routing" && k == "rules" =>
-                    {
-                        table["kind"] = value("domain_suffix");
-                        table["value"] = value("example.com");
-                        table["action"] = value("direct");
-                    }
                     _ => anyhow::bail!("unsupported entry collection"),
                 }
                 collection_mut(&mut doc, &path)?.push(table);
             }
-            EditCommand::AppendRule {
-                kind,
-                value: input,
-                action,
-            } => {
-                ensure!(self.kind == CoreKind::Core, "rules require a core document");
-                ensure!(
-                    schema::RULE_KINDS.contains(&kind.as_str()),
-                    "unsupported rule kind"
-                );
-                let mut rule = Table::new();
-                rule["kind"] = value(kind);
-                rule["value"] = value(input);
-                rule["action"] = value(action);
-                collection_mut(
-                    &mut doc,
-                    &[Part::Key("routing".into()), Part::Key("rules".into())],
-                )?
-                .push(rule);
+            EditCommand::AppendRule { .. } => {
+                unreachable!("handled before edit")
             }
             EditCommand::RemoveEntry { path, index } => {
                 if last_key(&path) == Some("outbounds") {

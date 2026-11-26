@@ -113,11 +113,183 @@ pub fn rows_for(
     platform: Platform,
     t: fn(&str) -> &str,
 ) -> Vec<Row> {
+    rows_for_scope(
+        doc,
+        path,
+        kind,
+        crate::editor::EditorScope::Config,
+        platform,
+        t,
+    )
+}
+
+pub fn rows_for_scope(
+    doc: &DocumentMut,
+    path: &[Part],
+    kind: astra_model::CoreKind,
+    scope: crate::editor::EditorScope,
+    platform: Platform,
+    t: fn(&str) -> &str,
+) -> Vec<Row> {
     if kind == astra_model::CoreKind::Server {
         server_rows(doc, path, t)
+    } else if scope == crate::editor::EditorScope::Routing {
+        routing_rows(doc, path, platform, t)
     } else {
         rows(doc, path, true, platform, t)
     }
+}
+
+pub fn routing_rows(
+    doc: &DocumentMut,
+    path: &[Part],
+    platform: Platform,
+    t: fn(&str) -> &str,
+) -> Vec<Row> {
+    if path == [Part::Key("rules".into())] {
+        return collection(doc, path)
+            .map(|a| {
+                a.iter()
+                    .enumerate()
+                    .map(|(index, _)| Row::Entry { index })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    let table = table_at(doc.as_table(), path);
+    let text = Spec::text;
+    let number = Spec::number;
+    let choice = Spec::choice;
+    let (mut fields, groups): (Vec<Spec>, Vec<(&str, &str)>) = if path.is_empty() {
+        (
+            vec![
+                text("default_action", t("默认路由动作"), "direct", true),
+                Spec {
+                    kind: Type::Boolean,
+                    ..text("direct_local", t("本地 IP 直连"), "true", false)
+                },
+                text("geosite_database", t("GeoSite 数据库"), "", false),
+                text("geosite_url", t("GeoSite 下载地址"), "", false),
+                number(
+                    "geosite_interval",
+                    t("GeoSite 更新间隔（秒）"),
+                    86400,
+                    1,
+                    31536000,
+                ),
+                text("geoip_database", t("GeoIP 数据库"), "", false),
+                text("geoip_url", t("GeoIP 下载地址"), "", false),
+                number(
+                    "geoip_interval",
+                    t("GeoIP 更新间隔（秒）"),
+                    86400,
+                    1,
+                    31536000,
+                ),
+            ],
+            vec![
+                ("rules", t("路由规则（按顺序匹配）")),
+                ("rule_sets", t("规则集")),
+            ],
+        )
+    } else if matches!(path, [Part::Key(k), Part::Index(_)] if k == "rules") {
+        (
+            vec![
+                choice("kind", t("匹配类型"), "domain_suffix", RULE_KINDS, true),
+                text("value", t("匹配内容"), "example.com", true),
+                text("action", t("路由动作"), "direct", true),
+            ],
+            vec![],
+        )
+    } else if path.len() == 2 && rule_set_name(path).is_some() {
+        (
+            vec![
+                Spec {
+                    kind: Type::Boolean,
+                    ..text("enabled", t("Rule set enabled"), "true", false)
+                },
+                choice(
+                    "behavior",
+                    t("规则集类型"),
+                    "classical",
+                    &["classical", "domain", "ipcidr"],
+                    true,
+                ),
+                choice("format", t("文件格式"), "yaml", &["yaml", "text"], true),
+                text("path", t("规则集文件或缓存路径"), "", false),
+                text("url", t("规则集下载地址"), "", false),
+                number("interval", t("更新间隔（秒）"), 86400, 0, 31536000),
+                Spec {
+                    kind: Type::StringList,
+                    ..text("payload", t("内联规则列表"), "[]", false)
+                },
+            ],
+            vec![],
+        )
+    } else {
+        (vec![], vec![])
+    };
+    for field in &mut fields {
+        field.help = match field.key.as_str() {
+            "action" | "default_action" => {
+                t("Select direct / block / a proxy node; manual proxy:tag is supported").into()
+            }
+            "kind" if last_key(path) == Some("rules") => {
+                t("↑↓ 选择匹配类型；更改类型后请检查匹配内容；规则按列表顺序生效").into()
+            }
+            "kind" => t("↑↓ 选择规则集行为").into(),
+            _ if matches!(field.kind, Type::Boolean) => {
+                t("Enter / Space toggle · d reset to default").into()
+            }
+            _ if field.required => t("Enter edit · required").into(),
+            _ => t("Enter edit · d reset to default").into(),
+        };
+    }
+    let mut rows: Vec<Row> = fields
+        .into_iter()
+        .filter(|field| platform.option(last_key(path), &field.key))
+        .map(Row::Field)
+        .collect();
+    rows.extend(
+        groups
+            .into_iter()
+            .filter(|(key, _)| platform.option(last_key(path), key))
+            .map(|(key, label)| Row::Group {
+                key: key.into(),
+                label: label.into(),
+            }),
+    );
+    if let Some(table) = table {
+        for (key, item) in table.iter() {
+            if !platform.option(last_key(path), key) {
+                continue;
+            }
+            if rows.iter().any(|r| match r {
+                Row::Field(s) => s.key == key,
+                Row::Group { key: k, .. } => k == key,
+                _ => false,
+            }) {
+                continue;
+            }
+            if item.as_table_like().is_some() || item.as_array_of_tables().is_some() {
+                rows.push(Row::Group {
+                    key: key.into(),
+                    label: key.into(),
+                });
+            } else {
+                let mut spec = text(key, key, "", false);
+                if item.as_integer().is_some() {
+                    spec.kind = Type::Number(i64::MIN, i64::MAX);
+                } else if item.is_array() {
+                    spec.kind = Type::StringList;
+                } else if item.is_bool() {
+                    spec.kind = Type::Boolean;
+                }
+                rows.push(Row::Field(spec));
+            }
+        }
+    }
+    rows
 }
 
 /// Server schema uses the same field contract as client and rule documents.
@@ -326,9 +498,7 @@ pub fn rows(
     platform: Platform,
     t: fn(&str) -> &str,
 ) -> Vec<Row> {
-    if path == [Part::Key("outbounds".into())]
-        || path == [Part::Key("routing".into()), Part::Key("rules".into())]
-    {
+    if path == [Part::Key("outbounds".into())] {
         return collection(doc, path)
             .map(|a| {
                 a.iter()
@@ -434,32 +604,6 @@ pub fn rows(
                 )
             },
             auto_start(t),
-        ]
-    } else if path == [Part::Key("routing".into())] {
-        vec![
-            text("default_action", t("默认路由动作"), "direct", true),
-            text("geosite_database", t("GeoSite 数据库"), "", false),
-            text("geosite_url", t("GeoSite 下载地址"), "", false),
-            number(
-                "geosite_interval",
-                t("GeoSite 更新间隔（秒）"),
-                86400,
-                1,
-                31536000,
-            ),
-            text("geoip_database", t("GeoIP 数据库"), "", false),
-            text("geoip_url", t("GeoIP 下载地址"), "", false),
-            number(
-                "geoip_interval",
-                t("GeoIP 更新间隔（秒）"),
-                86400,
-                1,
-                31536000,
-            ),
-            Spec {
-                kind: Type::Boolean,
-                ..text("direct_local", t("本地 IP 直连"), "true", false)
-            },
         ]
     } else if matches!(path, [Part::Key(root), Part::Key(_)] if root == "process_bindings") {
         let mut fields = vec![choice(
@@ -589,28 +733,6 @@ pub fn rows(
             });
         }
         fields
-    } else if path.len() == 3 && rule_set_name(path).is_some() {
-        vec![
-            Spec {
-                kind: Type::Boolean,
-                ..text("enabled", t("Rule set enabled"), "true", false)
-            },
-            choice(
-                "behavior",
-                t("规则集类型"),
-                "classical",
-                &["classical", "domain", "ipcidr"],
-                true,
-            ),
-            choice("format", t("文件格式"), "yaml", &["yaml", "text"], true),
-            text("path", t("规则集文件或缓存路径"), "", false),
-            text("url", t("规则集下载地址"), "", false),
-            number("interval", t("更新间隔（秒）"), 86400, 0, 31536000),
-            Spec {
-                kind: Type::StringList,
-                ..text("payload", t("内联规则列表"), "[]", false)
-            },
-        ]
     } else if last_key(path) == Some("system_proxy") {
         vec![Spec {
             kind: Type::StringList,
@@ -846,13 +968,6 @@ pub fn rows(
             "0.0.0.0:7893",
             true,
         )]
-    } else if matches!(path, [Part::Key(r), Part::Key(k), Part::Index(_)] if r == "routing" && k == "rules")
-    {
-        vec![
-            choice("kind", t("匹配类型"), "domain_suffix", RULE_KINDS, true),
-            text("value", t("匹配内容"), "example.com", true),
-            text("action", t("路由动作"), "direct", true),
-        ]
     } else if matches!(path.last(), Some(Part::Index(_))) && last_key(path) == Some("outbounds") {
         let mut f = vec![
             choice(
@@ -1079,15 +1194,9 @@ pub fn rows(
             ("tproxy", "TPROXY (TCP/UDP)"),
             ("redirect", "REDIRECT (TCP)"),
             ("process_bindings", t("分应用代理")),
-            ("routing", t("Routing")),
             ("outbounds", t("出站节点")),
             ("proxy_groups", t("Proxy groups")),
             ("subscriptions", t("Subscriptions")),
-        ]
-    } else if path == [Part::Key("routing".into())] {
-        vec![
-            ("rules", t("路由规则（按顺序匹配）")),
-            ("rule_sets", t("规则集")),
         ]
     } else if get("kind") == "native" && matches!(path.last(), Some(Part::Index(_))) {
         vec![("config", t("协议参数"))]

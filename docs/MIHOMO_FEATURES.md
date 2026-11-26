@@ -1,6 +1,6 @@
 # 日常代理功能对照与运行时控制
 
-本项目使用单进程原生 Rust 核心 `astra-core`（含内建 `[routing]`）；参照 Mihomo 的[通用配置](https://wiki.metacubex.one/en/config/general/)、[入站](https://wiki.metacubex.one/en/config/inbound/)和[代理组](https://wiki.metacubex.one/en/config/proxy-groups/)划分常用能力，不启动或内嵌 Mihomo。以下是当前实现范围，不代表配置与外部 API 完全兼容。
+本项目使用单进程原生 Rust 核心 `astra-core`（配合独立伴随 `<配置名>.routing.toml` 规则文件）；参照 Mihomo 的[通用配置](https://wiki.metacubex.one/en/config/general/)、[入站](https://wiki.metacubex.one/en/config/inbound/)和[代理组](https://wiki.metacubex.one/en/config/proxy-groups/)划分常用能力，不启动或内嵌 Mihomo。以下是当前实现范围，不代表配置与外部 API 完全兼容。
 
 | 日常能力 | 当前实现 |
 |---|---|

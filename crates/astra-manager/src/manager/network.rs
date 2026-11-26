@@ -188,7 +188,10 @@ impl DiagnosticPlan {
             },
         };
         let Some((socket, pid)) = self.control.clone() else {
-            context.config_digest = Some(astra_ipc::control::config_digest(&self.text).to_string());
+            context.config_digest = Some(
+                crate::manager::best_effort_digest_for_core(&self.config_path, &self.text)
+                    .to_string(),
+            );
             return context;
         };
         // Pair the snapshot with identities on both sides. A reload/restart or
@@ -206,7 +209,7 @@ impl DiagnosticPlan {
                 Some(after.process.pid) == pid,
                 "Core process changed during context sampling"
             );
-            let digest = astra_ipc::control::config_digest(&self.text);
+            let digest = crate::manager::best_effort_digest_for_core(&self.config_path, &self.text);
             let matched = before.boot_id == after.boot_id
                 && before.process == after.process
                 && before.applied == after.applied

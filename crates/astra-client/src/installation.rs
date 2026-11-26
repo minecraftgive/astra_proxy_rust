@@ -403,6 +403,7 @@ impl Client {
             && self.prompt.is_none()
             && self.recovery.is_none()
             && self.editor.is_none()
+            && self.rule_editor.as_ref().is_none_or(|e| e.browsing())
             && !self.overlays.help_open
             && overlay_clear
         {

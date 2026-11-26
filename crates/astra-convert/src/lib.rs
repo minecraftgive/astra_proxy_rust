@@ -26,6 +26,7 @@ pub struct Options {
 
 pub struct Converted {
     pub core: String,
+    pub routing: String,
     pub warnings: Vec<String>,
     pub nodes: usize,
     pub rule_count: usize,
@@ -971,24 +972,27 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
     if !proxy_groups.is_empty() {
         core.insert("proxy_groups".into(), T::try_from(&proxy_groups)?);
     }
-    core.insert("routing".into(), T::try_from(&routing)?);
     let core_toml = toml::to_string_pretty(&core)?;
+    let routing_toml = toml::to_string_pretty(&routing)?;
     let parsed: astra_model::config::proxy::ProxyConfig = toml::from_str(&core_toml)?;
-    parsed.validate_structure()?;
+    let parsed_routing: astra_model::config::routing::RoutingConfig =
+        toml::from_str(&routing_toml)?;
+    parsed.validate_with_routing(Some(&parsed_routing))?;
     Ok(Converted {
         core: core_toml,
+        routing: routing_toml,
         nodes: node_count,
         rule_count,
         warnings,
     })
 }
 
-/// Merge legacy `proxy.toml` + `rule.toml` into a single `core.toml` document while preserving comments.
-pub fn merge_legacy(proxy_toml: &str, rule_toml: &str) -> Result<String> {
+/// Migrate legacy `proxy.toml` + `rule.toml` into `(core_toml, routing_toml)` while preserving comments.
+pub fn merge_legacy(proxy_toml: &str, rule_toml: &str) -> Result<(String, String)> {
     let mut core: toml_edit::DocumentMut = proxy_toml.parse().context("解析 proxy TOML 失败")?;
     ensure!(
         !core.contains_key("routing"),
-        "proxy 配置已包含 [routing]，无需重复合并"
+        "proxy 配置已包含 [routing]，请先移除后再迁移"
     );
     for key in [
         "rule_socket",
@@ -1017,71 +1021,22 @@ pub fn merge_legacy(proxy_toml: &str, rule_toml: &str) -> Result<String> {
         }
     }
 
-    let mut routing_table = rule.into_table();
-    routing_table.set_implicit(false);
-    let prefix = routing_table
-        .decor()
-        .prefix()
-        .and_then(|raw| raw.as_str())
-        .map(str::to_owned);
-    if !core.is_empty() {
-        match prefix {
-            Some(existing) if !existing.starts_with('\n') => {
-                routing_table
-                    .decor_mut()
-                    .set_prefix(format!("\n{existing}"));
-            }
-            None => {
-                routing_table.decor_mut().set_prefix("\n");
-            }
-            _ => {}
-        }
-    }
-    let mut next = max_table_position(core.as_table());
-    assign_table_positions(&mut routing_table, &mut next);
-    core.insert("routing", toml_edit::Item::Table(routing_table));
-
-    let out = core.to_string();
-    let parsed: astra_model::config::proxy::ProxyConfig =
-        toml::from_str(&out).context("合并后的 core 配置格式无效")?;
-    parsed
+    let core_out = core.to_string();
+    let routing_out = rule.to_string();
+    let parsed_core: astra_model::config::proxy::ProxyConfig =
+        toml::from_str(&core_out).context("迁移后的 core 配置格式无效")?;
+    let parsed_routing: astra_model::config::routing::RoutingConfig =
+        toml::from_str(&routing_out).context("迁移后的 routing 配置格式无效")?;
+    parsed_core
+        .validate_with_routing(Some(&parsed_routing))
+        .context("迁移后的配置校验失败")?;
+    parsed_routing
         .validate_structure()
-        .context("合并后的 core 配置校验失败")?;
-    Ok(out)
-}
-
-fn max_table_position(table: &toml_edit::Table) -> isize {
-    let mut max = table.position().unwrap_or(0);
-    for (_, item) in table.iter() {
-        match item {
-            toml_edit::Item::Table(sub) => {
-                max = max.max(max_table_position(sub));
-            }
-            toml_edit::Item::ArrayOfTables(array) => {
-                for sub in array.iter() {
-                    max = max.max(max_table_position(sub));
-                }
-            }
-            _ => {}
-        }
-    }
-    max
-}
-
-fn assign_table_positions(table: &mut toml_edit::Table, next: &mut isize) {
-    *next += 1;
-    table.set_position(*next);
-    for (_, item) in table.iter_mut() {
-        match item {
-            toml_edit::Item::Table(sub) => assign_table_positions(sub, next),
-            toml_edit::Item::ArrayOfTables(array) => {
-                for sub in array.iter_mut() {
-                    assign_table_positions(sub, next);
-                }
-            }
-            _ => {}
-        }
-    }
+        .context("迁移后的 routing 配置校验失败")?;
+    parsed_routing
+        .validate_actions(&parsed_core.outbounds, &parsed_core.proxy_groups)
+        .context("迁移后的 routing 配置校验失败")?;
+    Ok((core_out, routing_out))
 }
 
 fn take_key_preserving_comments(

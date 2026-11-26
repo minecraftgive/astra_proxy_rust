@@ -59,6 +59,7 @@ def main():
                     assert not control.exists(), 'management endpoint was not cleaned up'
 
         core_cfg = directory / 'core.toml'
+        core_routing = directory / 'core.routing.toml'
         sp, hp = free_port(), free_port()
 
         def write_core(routing_body):
@@ -66,13 +67,12 @@ def main():
                 f'socks5_listen="127.0.0.1:{sp}"\n'
                 f'http_listen="127.0.0.1:{hp}"\n'
                 'decision_cache_ttl_secs=0\n'
-                'shutdown_timeout_secs=1\n'
-                '[routing]\n'
-                + routing_body,
+                'shutdown_timeout_secs=1\n',
                 encoding='utf-8',
             )
+            core_routing.write_text(routing_body, encoding='utf-8')
 
-        write_core('default_action="direct"\n[[routing.rules]]\nkind="domain_exact"\nvalue="blocked.test"\naction="block"\n')
+        write_core('default_action="direct"\n[[rules]]\nkind="domain_exact"\nvalue="blocked.test"\naction="block"\n')
         with core('astra-core', core_cfg) as (app, log, core_control):
             wait_port(sp, app, log)
             client, status = socks_connect(sp, '127.0.0.1', echo.server_address[1])
@@ -136,7 +136,7 @@ def main():
             # observes the acknowledged reload immediately.
             reload_rules('')
             expect_local_status(0, 'local DIRECT default was not preserved after reload')
-            reload_rules('[[routing.rules]]\nkind="ip_cidr"\nvalue="127.0.0.0/8"\naction="block"\n')
+            reload_rules('[[rules]]\nkind="ip_cidr"\nvalue="127.0.0.0/8"\naction="block"\n')
             expect_local_status(2, 'reloaded explicit local block was not applied')
             reload_rules('direct_local=false\n')
             expect_local_status(2, 'reloaded default block with local DIRECT disabled was not applied')

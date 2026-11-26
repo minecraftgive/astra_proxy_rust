@@ -67,6 +67,7 @@ pub(super) async fn run_local(
     let mut last_notice = (ui.client.message.clone(), false);
     let mut last_health = (ui.runtime_health(), ui.runtime_rates_available());
     let mut checkpoint_at: Option<Instant> = None;
+    let mut attempted_routing: Option<String> = None;
     let shutdown = astra_platform::platform::shutdown_signal();
     tokio::pin!(shutdown);
     // Keep errors as loop outcomes so every exit reaches checkpoint and terminal restore.
@@ -80,6 +81,9 @@ pub(super) async fn run_local(
             if feeds.ready {
                 if let Some(launch) = initial.take() {
                     if let Some(action) = ui.apply_launch(&launch) {
+                        if let Action::ReadRouting(name) = &action {
+                            attempted_routing = Some(name.clone());
+                        }
                         jobs.start(&mut ui, action, None);
                     }
                 }
@@ -110,6 +114,24 @@ pub(super) async fn run_local(
                     redraw = true;
                 }
                 redraw |= recovering != ui.recovery.is_some();
+            }
+            if ui.page != shell::RULES || ui.kind != Kind::Core {
+                attempted_routing = None;
+            } else if let Some(editor) = &ui.rule_editor {
+                attempted_routing = Some(editor.name.clone());
+            } else if feeds.ready
+                && ui.editor.is_none()
+                && ui.recovery.is_none()
+                && ui.prompt.is_none()
+            {
+                let active_name = ui.active_core().map(|row| row.instance.name.clone());
+                if active_name.is_some() && active_name != attempted_routing {
+                    attempted_routing = active_name;
+                    if let Input::Run(action, origin) = ui.ensure_rule_editor() {
+                        jobs.start(&mut ui, action, origin.map(|origin| *origin));
+                        redraw = true;
+                    }
+                }
             }
             let changed = jobs.take_changed();
             redraw |= changed;

@@ -28,7 +28,7 @@ named commands. Destructive confirmations start on Cancel. Legacy `Q`, `R` and
 and shows a dismissible keyboard notice. Source files still use optimistic
 concurrency checks: an external edit is never silently overwritten.
 
-In the node editor, `v` selects the current node and `V` selects all or clears
+In the **7 Profiles** (`core.toml`) node editor, `v` selects the current node and `V` selects all or clears
 the selection. `Ctrl-E` exports selected nodes as TOML; `Ctrl-Shift-E` exports
 share links. Both offer **File or folder** and **Clipboard**, also available in
 the F2 command palette. Node file exports default to the current user's Documents
@@ -37,7 +37,7 @@ Relative export paths are resolved from that folder. File exports create missing
 existing files intact. A directory (or a path without a filename extension) uses
 `nodes.toml` or `nodes.txt`; supply a full filename to choose another name.
 
-`Ctrl-I` accepts node files, pasted TOML/YAML, or multiple share links. Multiple
+`Ctrl-I` accepts node files, pasted TOML/YAML, or multiple share links (in **5 Rules**, the interactive rule editor `Client::rule_editor` backed by `<name>.routing.toml` edits routing rules, rule sets, and GeoIP/GeoSite independently of `core.toml`: `n` add, `Enter` edit, `d` delete, `K`/`J` and `v`/`V`/`m` reorder, `e` toggle rule set, `r` rename rule set, `/` search, `t`/`Ctrl-T` test route, `Ctrl-O`/`Ctrl-I`/`Ctrl-E` import/export rules or `.routing.toml`/Mihomo YAML, and `Ctrl-S` saves `<name>.routing.toml` & hot-reloads `astra-core` without touching `core.toml`). Multiple
 file paths can be pasted together, quoting paths that contain spaces. Review the
 node list before importing: Space selects a row, `a` selects all or clears, Enter
 imports, and Esc cancels. Only selected nodes are appended to the draft; save
@@ -72,7 +72,7 @@ works.
 
 Runtime data carries the core's boot identity, sample sequence, and source time.
 Repeated cached samples do not add zero-speed points. Partial or stale samples
-are explicitly marked; management connections require matching `v2::VERSION == 3`
+are explicitly marked; management connections require matching `v2::VERSION == 4`
 and `build_id`.
 
 ## Settings information

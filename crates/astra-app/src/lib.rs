@@ -7,3 +7,4 @@ pub mod i18n;
 pub mod import;
 pub mod schema;
 pub use document::Document;
+pub use editor::EditorScope;

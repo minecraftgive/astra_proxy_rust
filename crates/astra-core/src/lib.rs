@@ -53,6 +53,7 @@ pub struct App {
     // Documents and decision caches belong to the active App, not to an
     // admitted UDP association which may need to route additional targets.
     source_text: String,
+    routing_text: String,
     runtime_chains: std::collections::BTreeMap<String, Vec<String>>,
     cache: Option<routing::DecisionCache>,
     routing: Arc<RoutingContext>,
@@ -72,6 +73,7 @@ pub struct RoutingContext {
     lookup_dns: Option<astra_dns::Resolver>,
     proxy_domains: std::collections::HashSet<String>,
     config: ProxyConfig,
+    routing_config: Option<astra_model::config::routing::RoutingConfig>,
     route_leases: Vec<Arc<tun::OwnedRoute>>,
     outbounds: HashMap<String, OutboundConfig>,
     groups: proxy::groups::Groups,
@@ -105,6 +107,7 @@ impl App {
     fn routing_view(routing: Arc<RoutingContext>) -> Self {
         Self {
             source_text: String::new(),
+            routing_text: String::new(),
             runtime_chains: Default::default(),
             cache: None,
             routing,
@@ -116,9 +119,16 @@ impl App {
     fn load(path: &std::path::Path) -> Result<Self> {
         let path = std::fs::canonicalize(path)?;
         let source_text = std::fs::read_to_string(&path)?;
-        Self::from_text(&path, source_text)
+        Self::from_texts(&path, source_text, None)
     }
     fn from_text(path: &std::path::Path, source_text: String) -> Result<Self> {
+        Self::from_texts(path, source_text, None)
+    }
+    fn from_texts(
+        path: &std::path::Path,
+        source_text: String,
+        routing_override: Option<String>,
+    ) -> Result<Self> {
         let mut config: ProxyConfig = toml::from_str(&source_text)?;
         let mut dns = config
             .dns
@@ -143,7 +153,31 @@ impl App {
             .map_err(anyhow::Error::msg)?;
         config.proxy_groups =
             astra_model::groups::expand(&config.proxy_groups, &tags).map_err(anyhow::Error::msg)?;
-        let outbounds = config.validate()?;
+        let routing_path = astra_model::config::routing::routing_path_for(path);
+        let (routing_text, routing_config) = if config.needs_routing() {
+            let routing_text = match routing_override {
+                Some(text) => text,
+                None => std::fs::read_to_string(&routing_path).with_context(|| {
+                    format!("read routing configuration {}", routing_path.display())
+                })?,
+            };
+            let routing_config: astra_model::config::routing::RoutingConfig =
+                toml::from_str(&routing_text).with_context(|| {
+                    format!("parse routing configuration {}", routing_path.display())
+                })?;
+            (routing_text, Some(routing_config))
+        } else {
+            if let Some(routing_text) = routing_override {
+                let routing_config: astra_model::config::routing::RoutingConfig =
+                    toml::from_str(&routing_text).with_context(|| {
+                        format!("parse routing configuration {}", routing_path.display())
+                    })?;
+                routing_config.validate_structure()?;
+                routing_config.validate_actions(&config.outbounds, &config.proxy_groups)?;
+            }
+            (String::new(), None)
+        };
+        let outbounds = ProxyConfigExt::validate_with_routing(&config, routing_config.as_ref())?;
         let native = native::compile(
             &config.outbounds,
             path.parent().context("configuration has no parent")?,
@@ -198,6 +232,7 @@ impl App {
         Ok(Self {
             runtime_chains: Default::default(),
             source_text,
+            routing_text,
             cache: routing::decision_cache(config.decision_cache_ttl_secs),
             routing: Arc::new(RoutingContext {
                 metrics: Arc::default(),
@@ -207,10 +242,11 @@ impl App {
                 proxy_domains,
                 dns,
                 groups: proxy::groups::Groups::new(&config)?,
-                rules: routing::Rules::new(&config, path)?,
+                rules: routing::Rules::new(&config, routing_config.as_ref(), &routing_path)?,
                 udp_permits: Arc::new(limit::Limit::new(config.max_udp_flows)),
                 permits: Arc::new(limit::Limit::new(config.max_connections)),
                 route_leases: vec![],
+                routing_config,
                 config,
                 outbounds,
                 chain_base: path
@@ -494,6 +530,32 @@ pub async fn run() -> Result<()> {
             .read_to_string(&mut text)?;
         anyhow::ensure!(text.len() <= 480 * 1024, "Configuration exceeds 480 KiB");
         App::from_text(std::path::Path::new(&path), text)?;
+        return Ok(());
+    }
+    if first.as_deref() == Some("--check-routing-stdin") {
+        use std::io::Read;
+        let path = args
+            .next()
+            .context("--check-routing-stdin requires the configuration path")?;
+        let core_path = std::path::Path::new(&path);
+        let mut core_text = String::new();
+        std::fs::File::open(core_path)
+            .with_context(|| format!("read configuration {}", core_path.display()))?
+            .take(480 * 1024 + 1)
+            .read_to_string(&mut core_text)?;
+        anyhow::ensure!(
+            core_text.len() <= 480 * 1024,
+            "Configuration exceeds 480 KiB"
+        );
+        let mut routing_text = String::new();
+        std::io::stdin()
+            .take(480 * 1024 + 1)
+            .read_to_string(&mut routing_text)?;
+        anyhow::ensure!(
+            routing_text.len() <= 480 * 1024,
+            "Routing configuration exceeds 480 KiB"
+        );
+        App::from_texts(core_path, core_text, Some(routing_text))?;
         return Ok(());
     }
     let check = first.as_deref() == Some("--check");

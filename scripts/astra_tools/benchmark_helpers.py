@@ -38,7 +38,7 @@ def save(path, value):
 
 
 def rules_text(count):
-    rows = ['[routing]\ndefault_action="direct"\ndirect_local=false\n']
+    rows = ['default_action="direct"\ndirect_local=false\n']
     for index in range(count):
         kind, value = [
             ('domain_exact', f'host{index}.example.invalid'),
@@ -46,7 +46,7 @@ def rules_text(count):
             ('ip_cidr', f'198.18.{(index // 256) % 256}.{index % 256}/32'),
             ('port', str(1 + index % 1024)),
         ][index % 4]
-        rows.append(f'[[routing.rules]]\nkind="{kind}"\nvalue="{value}"\naction="direct"\n')
+        rows.append(f'[[rules]]\nkind="{kind}"\nvalue="{value}"\naction="direct"\n')
     return ''.join(rows)
 
 
@@ -64,11 +64,8 @@ def trial_config(port, route_kind, max_connections, *, rules=0, decision_cache_t
             '[proxy_groups.bench]\nmode = "select"\nmembers = ["DIRECT"]\n'
             'selected = "DIRECT"\ndisconnect_on_manual = true'
         )
-    if rules:
-        lines.append(rules_text(rules).rstrip())
-    else:
-        lines.append(f'[routing]\ndefault_action = "{action}"\ndirect_local = false')
-    return '\n'.join(lines) + '\n'
+    routing = rules_text(rules) if rules else f'default_action = "{action}"\ndirect_local = false\n'
+    return '\n'.join(lines) + '\n', routing
 
 
 @contextlib.contextmanager

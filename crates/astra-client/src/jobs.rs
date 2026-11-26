@@ -80,13 +80,25 @@ impl Jobs {
     }
     pub fn check(&self, action: &Action) -> anyhow::Result<()> {
         anyhow::ensure!(self.jobs.len() < 8, "任务队列已满，请等待现有任务完成");
-        if let Action::Save { name, .. } = action {
-            anyhow::ensure!(
-                !self.jobs.iter().any(
-                    |j| matches!(&j.action, Action::Save { name: other, .. } if other == name)
-                ),
-                "此配置正在保存；可继续编辑，完成后再保存"
-            );
+        match action {
+            Action::Save { name, .. } => {
+                anyhow::ensure!(
+                    !self.jobs.iter().any(
+                        |j| matches!(&j.action, Action::Save { name: other, .. } if other == name)
+                    ),
+                    "此配置正在保存；可继续编辑，完成后再保存"
+                );
+            }
+            Action::SaveRouting { name, .. } => {
+                anyhow::ensure!(
+                    !self.jobs.iter().any(|j| matches!(
+                        &j.action,
+                        Action::SaveRouting { name: other, .. } if other == name
+                    )),
+                    "此配置正在保存；可继续编辑，完成后再保存"
+                );
+            }
+            _ => {}
         }
         Ok(())
     }

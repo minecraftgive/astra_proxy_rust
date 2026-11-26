@@ -35,7 +35,7 @@ def trial(directory, driver, scenario, connections, seconds):
     with tempfile.TemporaryDirectory(prefix='an-', dir='/private/tmp' if platform.system() == 'Darwin' else None) as temporary:
         root = Path(temporary)
         port = free_port()
-        core_text = trial_config(
+        core_text, routing_text = trial_config(
             port,
             route_kind,
             4096,
@@ -44,6 +44,7 @@ def trial(directory, driver, scenario, connections, seconds):
         )
         config = root / 'core.toml'
         config.write_text(core_text, encoding='utf-8')
+        (root / 'core.routing.toml').write_text(routing_text, encoding='utf-8')
         with contextlib.ExitStack() as stack:
             core, core_log = stack.enter_context(proxy_process(directory / executable('astra-core'), config, root))
             wait_port(port, core, core_log)

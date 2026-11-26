@@ -61,7 +61,7 @@ impl DiagnosticPlan {
             let after = astra_ipc::control::identity(&socket)
                 .await
                 .context("Verify pinning core identity")?;
-            let digest = astra_ipc::control::config_digest(&self.text);
+            let digest = crate::manager::best_effort_digest_for_core(&self.config_path, &self.text);
             anyhow::ensure!(unchanged(&before, &after) && runtime.pid == after.process.pid
                 && after.applied.as_ref().is_some_and(|applied| applied.digest == digest && applied.path == self.config_path),
                 "Core/configuration changed during pinning; choose a confirmed concrete node and retry");

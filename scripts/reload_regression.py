@@ -37,8 +37,10 @@ def main():
         peer_cfg = d / 'peer.toml'
         peer_cfg.write_text(
             f'socks5_listen="127.0.0.1:{peer_port}"\n'
-            'shutdown_timeout_secs=1\n'
-            '[routing]\n'
+            'shutdown_timeout_secs=1\n',
+            encoding='utf-8',
+        )
+        peer_cfg.with_suffix('.routing.toml').write_text(
             'direct_local=false\n'
             'default_action="direct"\n',
             encoding='utf-8',
@@ -160,19 +162,27 @@ server="127.0.0.1:{meters[1].server_address[1]}"
             print('PASS standalone core: switch path/node/listener, SIGHUP, file watch, parse/bind rollback, old TCP retained', flush=True)
         assert not control.exists()
 
-        # Exercise inline [routing] reload/switch/rollback and 600s decision-cache invalidation.
-        def rules_config(action='direct', watch=False, port=sp):
+        # Exercise companion .routing.toml reload/switch/rollback and 600s decision-cache invalidation.
+        def core_doc(watch=False, port=sp):
             return (
                 f'socks5_listen="127.0.0.1:{port}"\n'
                 f'watch_config={str(watch).lower()}\n'
                 'decision_cache_ttl_secs=600\n'
                 'shutdown_timeout_secs=1\n'
-                '[routing]\n'
+            )
+
+        def routing_doc(action='direct'):
+            return (
                 'direct_local=false\n'
                 f'default_action="{action}"\n'
             )
 
-        config.write_text(rules_config(), encoding='utf-8')
+        def write_rules_pair(target, action='direct', watch=False, port=sp):
+            target.write_text(core_doc(watch=watch, port=port), encoding='utf-8')
+            target.with_suffix('.routing.toml').write_text(routing_doc(action), encoding='utf-8')
+
+        config_routing = config.with_suffix('.routing.toml')
+        write_rules_pair(config)
         with process([str(core_bin), str(config)], d, 'core-rules', env=env, stop=stop_policy) as (app, log):
             wait_port(sp, app, log)
             wait_socket(control, app, log)
@@ -180,22 +190,27 @@ server="127.0.0.1:{meters[1].server_address[1]}"
             assert status == 0
             with old:
                 probe()
-                config.write_text(rules_config('block'), encoding='utf-8')
+                config_routing.write_text(routing_doc('block'), encoding='utf-8')
                 reload()
                 probe(expected=2)
                 old.sendall(b'alive')
                 assert exact(old, 5) == b'alive'
+                config_routing.write_text('broken=[', encoding='utf-8')
+                reload(ok=False)
+                probe(expected=2)
+                config_routing.write_text(routing_doc('block'), encoding='utf-8')
                 config.write_text('broken=[', encoding='utf-8')
                 reload(ok=False)
                 probe(expected=2)
+                config.write_text(core_doc(), encoding='utf-8')
                 next_file = d / 'next-rules.toml'
-                next_file.write_text(rules_config('direct', watch=True), encoding='utf-8')
+                write_rules_pair(next_file, 'direct', watch=True)
                 reload(path=next_file)
                 probe()
-                next_file.write_text(rules_config('block', watch=True), encoding='utf-8')
+                next_file.with_suffix('.routing.toml').write_text(routing_doc('block'), encoding='utf-8')
                 time.sleep(1.2)
                 probe(expected=2)
-            print('PASS routing core: inline [routing] reload, 600s cache invalidated, switch/watch, rollback, old TCP retained', flush=True)
+            print('PASS routing core: companion .routing.toml reload, 600s cache invalidated, switch/watch, rollback, old TCP retained', flush=True)
         assert not control.exists()
 
 

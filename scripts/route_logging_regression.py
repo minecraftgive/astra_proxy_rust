@@ -66,10 +66,12 @@ def main():
             config.write_text(
                 f'socks5_listen="127.0.0.1:{socks}"\n'
                 f'http_listen="127.0.0.1:{connect}"\n'
-                'shutdown_timeout_secs=1\n'
-                '[routing]\n'
+                'shutdown_timeout_secs=1\n',
+                encoding='utf-8',
+            )
+            config.with_suffix('.routing.toml').write_text(
                 'default_action="direct"\n'
-                '[[routing.rules]]\n'
+                '[[rules]]\n'
                 'kind="domain_exact"\n'
                 'value="blocked.test"\n'
                 'action="block"\n',

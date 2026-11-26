@@ -118,7 +118,19 @@ impl AgentService {
                         astra_ipc::control::identity(&endpoint).await?
                     };
                     let text = bounded_text(&instance.config)?;
-                    anyhow::ensure!(identity.applied.as_ref().is_some_and(|a| a.digest == astra_ipc::control::config_digest(&text)), "Running configuration differs from disk for {}; reload it before maintenance", instance.name);
+                    let expected_digest = if instance.kind == InstanceKind::Core {
+                        crate::manager::combined_digest_for_core(&instance.config, &text)?
+                    } else {
+                        astra_ipc::control::config_digest(&text)
+                    };
+                    anyhow::ensure!(
+                        identity
+                            .applied
+                            .as_ref()
+                            .is_some_and(|a| a.digest == expected_digest),
+                        "Running configuration differs from disk for {}; reload it before maintenance",
+                        instance.name
+                    );
                     let process = identity.process;
                     anyhow::ensure!(process.pid == pid, "Instance changed during snapshot");
                     instances.push(m::Instance {
@@ -221,11 +233,17 @@ impl AgentService {
                             .await?
                     };
                     let text = bounded_text(&instance.config)?;
+                    let expected_digest = if instance.kind == InstanceKind::Core {
+                        crate::manager::combined_digest_for_core(&instance.config, &text)?
+                    } else {
+                        astra_ipc::control::config_digest(&text)
+                    };
                     anyhow::ensure!(
                         identity.process == instance.process
-                            && identity.applied.as_ref().is_some_and(
-                                |a| a.digest == astra_ipc::control::config_digest(&text)
-                            ),
+                            && identity
+                                .applied
+                                .as_ref()
+                                .is_some_and(|a| a.digest == expected_digest),
                         "Instance {} changed before shutdown",
                         instance.name
                     );

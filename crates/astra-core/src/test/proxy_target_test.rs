@@ -2,10 +2,10 @@ use super::*;
 use tokio::io::AsyncWriteExt;
 
 fn app() -> App {
-    App::from_text(
+    App::from_texts(
         &std::env::temp_dir().join("astra-target-test.toml"),
-        "socks5_listen='127.0.0.1:1080'\n[dns]\nlisten=[]\nfake_ip=true\n[routing]\ndefault_action='direct'\n"
-            .into(),
+        "socks5_listen='127.0.0.1:1080'\n[dns]\nlisten=[]\nfake_ip=true\n".into(),
+        Some("default_action='direct'\n".into()),
     )
     .unwrap()
 }

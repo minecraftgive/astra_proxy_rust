@@ -251,7 +251,9 @@ pub(crate) fn cached_app(config: &Path, original: App) -> App {
         // Older caches kept ownership separately from the effective document.
         // Restore it before generating per-subscription groups.
         let effective = effective_text(&cache).unwrap_or(cache.effective);
-        if let Ok(mut app) = App::from_text(config, effective) {
+        let routing_override =
+            (!original.routing_text.is_empty()).then(|| original.routing_text.clone());
+        if let Ok(mut app) = App::from_texts(config, effective, routing_override) {
             app.source_text = original.source_text;
             tracing::info!("validated subscription cache loaded");
             return app;
@@ -264,6 +266,8 @@ pub(crate) async fn refresh_once(config: &Path, original: App) -> Result<String>
     use anyhow::Context;
     let started = std::time::Instant::now();
     let base = original.source_text.clone();
+    let routing_override =
+        (!original.routing_text.is_empty()).then(|| original.routing_text.clone());
     let sources = original.config.subscription_sources();
     ensure!(!sources.is_empty(), "No subscriptions configured");
     tracing::info!(
@@ -275,7 +279,7 @@ pub(crate) async fn refresh_once(config: &Path, original: App) -> Result<String>
     let mut effective = base.clone();
     if let Some(cache) = read(config, &base) {
         let text = effective_text(&cache)?;
-        if App::from_text(config, text.clone()).is_ok() {
+        if App::from_texts(config, text.clone(), routing_override.clone()).is_ok() {
             effective = text;
             ownership.extend(cache.subscriptions);
         }
@@ -287,13 +291,18 @@ pub(crate) async fn refresh_once(config: &Path, original: App) -> Result<String>
         let endpoint = astra_convert::subscription::diagnostics::endpoint(&settings.url);
         let path = config.to_owned();
         let previous = effective.clone();
+        let routing_override = routing_override.clone();
         let mut managed = ownership.get(&source).cloned().unwrap_or(settings.clone());
         let previous_nodes = managed.managed_nodes.len();
         tracing::info!(subscription = %source, %endpoint,
             proxy = %settings.proxy, import_groups = settings.import_groups,
             previous_nodes, "subscription update started");
         let name = source.clone();
-        let app = std::sync::Arc::new(App::from_text(config, previous.clone())?);
+        let app = std::sync::Arc::new(App::from_texts(
+            config,
+            previous.clone(),
+            routing_override.clone(),
+        )?);
         let runtime = tokio::runtime::Handle::current();
         let span = tracing::info_span!("subscription_update", subscription = %source);
         let result = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -323,7 +332,7 @@ pub(crate) async fn refresh_once(config: &Path, original: App) -> Result<String>
                 &name,
             )
             .context("merge subscription with local configuration")?;
-            App::from_text(&path, text.clone())
+            App::from_texts(&path, text.clone(), routing_override)
                 .context("validate merged subscription configuration")?;
             Ok((text, managed))
         })

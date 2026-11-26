@@ -3,7 +3,7 @@
 当前版本已移除运行期能力扩展矩阵（不再在核心身份后附加 `ASTRA-CAPS\0`，也不再使用旧能力位降级兼容路径）。管理层与核心、管理客户与服务端之间采用**单版本精确协议握手**：
 
 - 本地控制 IPC（`crates/astra-ipc/src/control.rs`）要求 `API_VERSION == 5`。
-- 本地管理 IPC（`crates/astra-ipc/src/management/v2.rs`）要求 `v2::VERSION == 3`，客户端同时校验 `Hello.role == "agent"` 与 `Hello.build_id == CARGO_PKG_VERSION`。
+- 本地管理 IPC（`crates/astra-ipc/src/management/v2.rs`）要求 `v2::VERSION == 4`，客户端同时校验 `Hello.role == "agent"` 与 `Hello.build_id == CARGO_PKG_VERSION`。
 - 不再支持 `--nettool-stream`、旧版 `Command::NetTool` 降级分支或部分支持的能力掩码；版本不匹配时直接拒绝连接或提示同步升级。
 
 ## 运行核心身份与 Fake-IP 只读查询

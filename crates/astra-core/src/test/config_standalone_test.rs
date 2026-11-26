@@ -16,19 +16,22 @@ fn standalone_selection_is_explicit_and_never_direct() {
     let multiple = config("standalone=true\nstandalone_outbound='node1'", 2);
     multiple.validate().unwrap();
     assert_eq!(multiple.standalone_tag().unwrap().as_deref(), Some("node1"));
+    assert!(toml::from_str::<ProxyConfig>(
+        "socks5_listen='127.0.0.1:1080'\n[routing]\ndefault_action='direct'\n"
+    )
+    .is_err());
     for invalid in [
         config("standalone=true", 0),
         config("standalone=true", 2),
         config("standalone=true\nstandalone_outbound='missing'", 1),
-        config(
-            "standalone_outbound='node0'\n[routing]\ndefault_action='direct'",
-            1,
-        ),
+        config("standalone_outbound='node0'", 1),
         config("", 1),
     ] {
         assert!(invalid.validate().is_err());
     }
-    let normal = config("[routing]\ndefault_action='direct'", 0);
-    normal.validate().unwrap();
+    let normal = config("", 0);
+    let routing: astra_model::config::routing::RoutingConfig =
+        toml::from_str("default_action='direct'\n").unwrap();
+    normal.validate_with_routing(Some(&routing)).unwrap();
     assert_eq!(normal.standalone_tag().unwrap(), None);
 }

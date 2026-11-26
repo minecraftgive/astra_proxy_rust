@@ -36,7 +36,10 @@ def main():
                 assert member.isfile() or member.isdir()
             tar.extractall(directory, filter='data')
         root, = directory.iterdir()
-        expected_files = {executable(n) for n in ('astra-core', 'astra-tui', 'astra-manager', 'astra-convert')} | {'client.example.toml', 'manifest.json'}
+        expected_files = (
+            {executable(n) for n in ('astra-core', 'astra-tui', 'astra-manager', 'astra-convert')}
+            | {'client.example.toml', 'client.example.routing.toml', 'manifest.json'}
+        )
         if os.name == 'nt':
             expected_files.add('astra-service.exe')
         if os.name == 'nt' and (root / 'wintun.dll').exists():
@@ -51,27 +54,22 @@ def main():
             subprocess.run([str(root / executable(name)), '--help'], check=True, capture_output=True, timeout=10)
         core_bin = str(root / executable('astra-core'))
         subprocess.run([core_bin, '--check', str(root / 'client.example.toml')], check=True, timeout=15)
-        # Validate the commented [routing] template inside client.example.toml.
+        # Validate pairing client.example.toml (with standalone = false) + client.example.routing.toml.
         text = (root / 'client.example.toml').read_text(encoding='utf-8')
         lines = []
-        in_routing = False
         for line in text.splitlines():
-            if line == '# BEGIN ROUTING CONFIG':
-                in_routing = True
-                continue
-            if line == '# END ROUTING CONFIG':
-                in_routing = False
-                continue
-            if in_routing:
-                line = line[2:] if line.startswith('# ') else line[1:] if line.startswith('#') else line
-            elif line.startswith('standalone = true'):
+            if line.startswith('standalone = true'):
                 line = 'standalone = false'
             elif line.startswith('standalone_outbound ='):
                 line = '# ' + line
             lines.append(line)
-        template = directory / 'routing-template.toml'
-        template.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-        subprocess.run([core_bin, '--check', str(template)], check=True, timeout=15)
+        pair = directory / 'client-routing-pair.toml'
+        pair.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        (directory / 'client-routing-pair.routing.toml').write_text(
+            (root / 'client.example.routing.toml').read_text(encoding='utf-8'),
+            encoding='utf-8',
+        )
+        subprocess.run([core_bin, '--check', str(pair)], check=True, timeout=15)
 
         manager = str(root / executable('astra-manager'))
         # A short state path fits macOS UDS limits even when extraction uses /var/folders.
@@ -88,8 +86,10 @@ def main():
         config = directory / 'core.toml'
         config.write_text(
             f'socks5_listen="127.0.0.1:{port}"\n'
-            'shutdown_timeout_secs=1\n'
-            '[routing]\n'
+            'shutdown_timeout_secs=1\n',
+            encoding='utf-8',
+        )
+        (directory / 'core.routing.toml').write_text(
             'default_action="direct"\n',
             encoding='utf-8',
         )
@@ -121,7 +121,7 @@ def main():
                 'client executable binaries',
                 'strict client file list',
                 'TUI, convert, and manager IPC shutdown',
-                'client.example.toml standalone and embedded [routing] template checks',
+                'client.example.toml standalone and client.example.routing.toml pair checks',
                 'single-process astra-core from extracted directory',
                 '65536-byte SOCKS echo and EOF',
                 'graceful exit and endpoint cleanup',

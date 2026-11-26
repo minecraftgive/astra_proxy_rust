@@ -161,13 +161,13 @@ fn instance_auto_start_schema_edits_save_and_reset_on_all_platforms() {
 #[test]
 fn edits_keep_comments_unknown_fields_and_exact_undo() {
     let source =
-        "[routing]\n# owned comment\ndefault_action = 'direct' # inline\nunknown = 'preserved'\n";
+        "# owned comment\nsocks5_listen = '127.0.0.1:1080' # inline\nunknown = 'preserved'\n";
     let mut doc = Document::parse(CoreKind::Core, source).unwrap();
     assert_eq!(doc.text(), source);
     doc.apply(EditCommand::SetField {
-        path: vec![Part::Key("routing".into())],
-        key: "default_action".into(),
-        input: "block".into(),
+        path: vec![],
+        key: "socks5_listen".into(),
+        input: "127.0.0.1:1081".into(),
     })
     .unwrap();
     assert!(doc.text().contains("# owned comment"));
@@ -204,7 +204,7 @@ fn failed_edit_is_atomic_and_does_not_discard_redo() {
 }
 #[test]
 fn rename_updates_references_and_preserves_unknown_sections() {
-    let source="standalone_outbound='old'\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\ntag='old'\nkind='socks5'\nserver='127.0.0.1:1080'\n[proxy_groups.custom]\nmode='select'\nmembers=['old']\nselected='old'\n[routing]\ndefault_action='proxy:old'\n[[routing.rules]]\nkind='domain_suffix'\nvalue='example.com'\naction='proxy:old'\n[future]\nfeature=true\n";
+    let source = "standalone_outbound='old'\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\ntag='old'\nkind='socks5'\nserver='127.0.0.1:1080'\n[proxy_groups.custom]\nmode='select'\nmembers=['old']\nselected='old'\n[future]\nfeature=true\n";
     let mut doc = Document::parse(CoreKind::Core, source).unwrap();
     doc.apply(EditCommand::RenameProxy {
         previous: "old".into(),
@@ -218,51 +218,35 @@ fn rename_updates_references_and_preserves_unknown_sections() {
         Some("new")
     );
     assert_eq!(
-        parsed["routing"]["default_action"].as_str(),
-        Some("proxy:new")
-    );
-    assert_eq!(
-        parsed["routing"]["rules"][0]["action"].as_str(),
-        Some("proxy:new")
+        parsed["proxy_groups"]["custom"]["selected"].as_str(),
+        Some("new")
     );
     assert_eq!(parsed["future"]["feature"].as_bool(), Some(true));
     assert!(doc.undo());
     assert_eq!(doc.text(), source);
 }
 #[test]
-fn rule_set_rename_and_move_keep_nested_tables_with_their_entry() {
-    let source="[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='rule_set'\nvalue='old'\naction='direct'\n[[routing.rules]]\nkind='domain_suffix'\nvalue='test'\naction='block'\n[routing.rule_sets.old]\npath='local.txt' # preserve\n";
+fn move_outbound_keeps_nested_tables_with_their_entry_and_routing_validates() {
+    let source = "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\ntag='first'\nkind='native'\n[outbounds.config]\nprotocol='vless'\nserver='first.example'\nport=443\nuuid='00000000-0000-0000-0000-000000000001'\n[[outbounds]]\ntag='second'\nkind='socks5'\nserver='127.0.0.1:1081'\n";
     let mut doc = Document::parse(CoreKind::Core, source).unwrap();
-    doc.apply(EditCommand::RenameRuleSet {
-        previous: "old".into(),
-        next: "new".into(),
-    })
-    .unwrap();
-    assert!(doc.text().contains("# preserve"));
     doc.apply(EditCommand::MoveEntry {
-        path: vec![Part::Key("routing".into()), Part::Key("rules".into())],
+        path: vec![Part::Key("outbounds".into())],
         from: 0,
         to: 1,
     })
     .unwrap();
     let parsed: toml::Value = toml::from_str(doc.text()).unwrap();
-    assert_eq!(parsed["routing"]["rules"][1]["value"].as_str(), Some("new"));
+    assert_eq!(parsed["outbounds"][0]["tag"].as_str(), Some("second"));
+    assert_eq!(parsed["outbounds"][1]["tag"].as_str(), Some("first"));
     assert_eq!(
-        parsed["routing"]["rule_sets"]["new"]["path"].as_str(),
-        Some("local.txt")
+        parsed["outbounds"][1]["config"]["server"].as_str(),
+        Some("first.example")
     );
-    doc.apply(EditCommand::AppendRule {
-        kind: "domain_exact".into(),
-        value: "added.test".into(),
-        action: "direct".into(),
-    })
-    .unwrap();
-    let parsed: toml::Value = toml::from_str(doc.text()).unwrap();
-    assert_eq!(parsed["routing"]["rules"].as_array().unwrap().len(), 3);
-    assert_eq!(
-        parsed["routing"]["rules"][2]["value"].as_str(),
-        Some("added.test")
+    assert!(Document::validate_routing_structure(&Document::routing_template()).is_ok());
+    assert!(
+        Document::routing_template_for("socks5_listen='127.0.0.1:1080'\n").contains("\"direct\"")
     );
+    assert!(Document::routing_template_for(source).contains("\"proxy:PROXY\""));
 }
 #[test]
 fn all_templates_parse_and_server_secrets_are_marked() {
@@ -315,21 +299,20 @@ fn invalid_or_oversize_replacement_preserves_original() {
 }
 #[test]
 fn schema_reports_values_and_empty_collections_without_rewriting_inline_data() {
-    let source="[routing]\ndefault_action='direct'\nrules = [{ kind = 'network', value = 'tcp', action = 'direct' }] # inline\n[extension]\nitems = [{unknown = true}]\n";
+    let source = "socks5_listen = '127.0.0.1:1080'\noutbounds = [{ kind = 'socks5', tag = 'edge', server = '127.0.0.1:1' }] # inline\n[extension]\nitems = [{unknown = true}]\n";
     let mut document = Document::parse(CoreKind::Core, source).unwrap();
-    let routing_path = vec![Part::Key("routing".into())];
-    let schema = document.schema(&routing_path, Platform::Linux).unwrap();
-    assert!(schema.rows.iter().any(|row|matches!(row,SchemaRow::Field {field} if field.key=="default_action" && field.value.as_deref()==Some("direct"))));
+    let schema = document.schema(&[], Platform::Linux).unwrap();
+    assert!(schema.rows.iter().any(|row| matches!(row, SchemaRow::Field { field } if field.key == "socks5_listen" && field.value.as_deref() == Some("127.0.0.1:1080"))));
     document
         .apply(EditCommand::SetField {
-            path: routing_path,
-            key: "default_action".into(),
-            input: "block".into(),
+            path: vec![],
+            key: "socks5_listen".into(),
+            input: "127.0.0.1:1081".into(),
         })
         .unwrap();
-    assert!(document
-        .text()
-        .contains("rules = [{ kind = 'network', value = 'tcp', action = 'direct' }] # inline"));
+    assert!(document.text().contains(
+        "outbounds = [{ kind = 'socks5', tag = 'edge', server = '127.0.0.1:1' }] # inline"
+    ));
     assert!(document.text().contains("items = [{unknown = true}]"));
     let mut server = Document::parse(CoreKind::Server, "listeners=[]\n").unwrap();
     let listeners = vec![Part::Key("listeners".into())];
@@ -357,12 +340,16 @@ fn schema_reports_values_and_empty_collections_without_rewriting_inline_data() {
 fn structure_validation_runs_without_resource_or_host_access() {
     let server=Document::parse(CoreKind::Server,"[[listeners]]\ntag='tls'\nprotocol='trojan'\nlisten='127.0.0.1:443'\n[[listeners.users]]\nname='owner'\npassword='secret'\n[listeners.tls]\ncertificate='missing-cert.pem'\nprivate_key='missing-key.pem'\n").unwrap();
     server.validate_structure().unwrap();
-    let invalid = Document::parse(
+    let inline_routing = Document::parse(
         CoreKind::Core,
-        "socks5_listen='127.0.0.1:1080'\n[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='port'\nvalue='0'\naction='direct'\n",
+        "socks5_listen='127.0.0.1:1080'\n[routing]\ndefault_action='direct'\n",
     )
     .unwrap();
-    assert!(invalid.validate_structure().is_err());
+    assert!(inline_routing.validate_structure().is_err());
+    assert!(Document::validate_routing_structure(
+        "default_action='direct'\n[[rules]]\nkind='port'\nvalue='0'\naction='direct'\n",
+    )
+    .is_err());
 }
 
 #[test]

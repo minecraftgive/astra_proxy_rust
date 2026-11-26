@@ -653,9 +653,10 @@ async fn instance_summary_contains_endpoints_modes_tags_and_no_credentials() {
     assert!(!serde_json::to_string(&details)
         .unwrap()
         .contains("do-not-expose"));
+    fs::write(&instance.config, "socks5_listen='127.0.0.1:1080'\n").unwrap();
     fs::write(
-        &instance.config,
-        "[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='port'\nvalue='25'\naction='block'\n",
+        astra_model::config::routing::routing_path_for(&instance.config),
+        "default_action='direct'\n[[rules]]\nkind='port'\nvalue='25'\naction='block'\n",
     )
     .unwrap();
     let rules_details = manager.details(&instance);
@@ -691,9 +692,10 @@ async fn live_force_start_replaces_blocked_session_and_keeps_running_core() {
     .await
     .unwrap();
     let config = temp.0.join("core.toml");
+    fs::write(&config, format!("mixed_listen='{proxy_address}'\n")).unwrap();
     fs::write(
-        &config,
-        format!("mixed_listen='{proxy_address}'\n[routing]\ndefault_action='direct'\n"),
+        astra_model::config::routing::routing_path_for(&config),
+        "default_action='direct'\n",
     )
     .unwrap();
     manager
@@ -756,16 +758,34 @@ fn defaults_create_parents_are_private_and_preserve_existing_files() {
     let path = temp.0.join(CoreKind::Core.binary()).join("config.toml");
     assert!(ensure_config(CoreKind::Core, &path).unwrap());
     let document: toml::Value = toml::from_str(&read_config(&path).unwrap()).unwrap();
-    assert!(document.get("routing").is_some());
+    assert!(document.get("routing").is_none());
     assert!(document.get("outbounds").is_some());
-    #[cfg(unix)]
+    let routing_path = astra_model::config::routing::routing_path_for(&path);
+    let routing_doc: toml::Value = toml::from_str(&read_config(&routing_path).unwrap()).unwrap();
     assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
+        routing_doc
+            .get("default_action")
+            .and_then(toml::Value::as_str),
+        Some("proxy:PROXY")
     );
+    assert!(routing_doc.get("rules").is_some());
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&routing_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     fs::write(&path, "# user configuration").unwrap();
     assert!(!ensure_config(CoreKind::Core, &path).unwrap());
     assert_eq!(read_config(&path).unwrap(), "# user configuration");
+    fs::write(&routing_path, "# user routing").unwrap();
+    assert_eq!(ensure_routing_config(&path).unwrap(), routing_path);
+    assert_eq!(read_config(&routing_path).unwrap(), "# user routing");
 }
 #[test]
 fn default_creation_errors_can_be_fixed_and_retried_without_overwrite() {
@@ -833,8 +853,16 @@ async fn live_core_config_streaming_and_runtime_log_level() {
     );
     let core_config: toml::Value =
         toml::from_str(&fs::read_to_string(&rows[0].instance.config).unwrap()).unwrap();
-    assert!(core_config.get("routing").is_some());
+    assert!(core_config.get("routing").is_none());
     assert!(core_config.get("rule_socket").is_none());
+    let routing_config: toml::Value = toml::from_str(
+        &fs::read_to_string(astra_model::config::routing::routing_path_for(
+            &rows[0].instance.config,
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(routing_config.get("rules").is_some());
     assert!(supervisor
         .execute(SupervisorCommand::Create {
             name: "core".into(),
@@ -950,10 +978,13 @@ async fn live_core_and_config_lifecycle() {
     let reserve = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy_addr = reserve.local_addr().unwrap();
     drop(reserve);
-    let core_text = format!(
-        "socks5_listen = \"{proxy_addr}\"\ndecision_cache_ttl_secs = 0\n[routing]\ndefault_action = \"direct\"\n"
-    );
+    let core_text = format!("socks5_listen = \"{proxy_addr}\"\ndecision_cache_ttl_secs = 0\n");
     fs::write(&core_path, &core_text).unwrap();
+    fs::write(
+        astra_model::config::routing::routing_path_for(&core_path),
+        "default_action = \"direct\"\n",
+    )
+    .unwrap();
     let service = crate::agent::AgentService::new(ManagerConfig {
         state_dir: home.clone(),
         config_dir: home.join("config"),
@@ -1136,7 +1167,7 @@ async fn tui_log_source_streams_private_file() {
 async fn explain_route_queries_running_core_control_socket_directly() {
     let temp = Temp::new();
     let config = temp.0.join("core.toml");
-    fs::write(&config, "[routing]\ndefault_action='direct'\n").unwrap();
+    fs::write(&config, "standalone = true\n").unwrap();
     let mut manager = Manager::load(temp.0.clone(), PathBuf::from("unused"))
         .await
         .unwrap();
@@ -1219,5 +1250,101 @@ async fn explain_route_queries_running_core_control_socket_directly() {
     assert_eq!(explanation.path, "rule#0 domain_suffix example.com");
     manager.running.remove("core");
     control::request(&socket, Command::Stop).await.unwrap();
-    task.await.unwrap();
+    let _ = task.await.unwrap();
+}
+
+#[tokio::test]
+async fn clone_config_copies_routing_file_and_detects_routing_changes() {
+    let temp = Temp::new();
+    let dir = fs::canonicalize(&temp.0).unwrap();
+    let config = dir.join("core.toml");
+    let routing_path = astra_model::config::routing::routing_path_for(&config);
+    let core_text = "socks5_listen = '127.0.0.1:1080'\n[[outbounds]]\ntag = 'edge'\nkind = 'socks5'\nserver = '127.0.0.1:1081'\n";
+    let routing_text = "default_action = 'proxy:edge'\ndirect_local = true\n[[rules]]\nkind = 'domain_suffix'\nvalue = 'example.com'\naction = 'direct'\n";
+    fs::write(&config, core_text).unwrap();
+    fs::write(&routing_path, routing_text).unwrap();
+
+    let mut manager = Manager::load(dir.join("state"), PathBuf::from("unused"))
+        .await
+        .unwrap();
+    manager
+        .insert_test_instance(SupervisedInstance {
+            name: "core".into(),
+            kind: CoreKind::Core,
+            config: config.clone(),
+        })
+        .await
+        .unwrap();
+
+    let cloned = dir.join("core-copy.toml");
+    manager
+        .execute_clone_config("core".into(), cloned.clone())
+        .await
+        .unwrap();
+    assert_eq!(read_config(&cloned).unwrap(), core_text);
+    assert_eq!(
+        read_config(&astra_model::config::routing::routing_path_for(&cloned)).unwrap(),
+        routing_text
+    );
+
+    let socket = manager.socket("core");
+    let control = control::Control::bind(Some(socket.clone())).unwrap();
+    control::applied_with_routing(&config, core_text, Some(routing_text));
+    let task = tokio::spawn(async move {
+        control
+            .run_with_runtime(
+                |_| async { Ok(()) },
+                || async { Err("no config".into()) },
+                |_| async { Err("no explain".into()) },
+                || async { Ok(()) },
+                |_| async { Err("no runtime".into()) },
+            )
+            .await
+    });
+    let identity = control::identity(&socket).await.unwrap();
+    manager
+        .start_with_options(
+            "core",
+            Some(ManagedChild::Reattached(recovery::Reattached {
+                identity,
+                endpoint: socket.clone(),
+            })),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let rows = manager.list().await.unwrap();
+    assert!(!rows[0].changed);
+
+    fs::write(&routing_path, "default_action = 'direct'\n").unwrap();
+    let rows = manager.list().await.unwrap();
+    assert!(rows[0].changed);
+
+    manager.running.remove("core");
+    control::request(&socket, Command::Stop).await.unwrap();
+    let _ = task.await.unwrap();
+}
+
+#[test]
+fn ensure_routing_config_adapts_default_action_to_core_config() {
+    let temp = Temp::new();
+    let empty_core = temp.0.join("empty.toml");
+    fs::write(&empty_core, "socks5_listen = '127.0.0.1:1080'\n").unwrap();
+    let empty_routing = ensure_routing_config(&empty_core).unwrap();
+    assert!(read_config(&empty_routing)
+        .unwrap()
+        .contains("default_action = \"direct\""));
+
+    let proxied_core = temp.0.join("proxied.toml");
+    fs::write(
+        &proxied_core,
+        "socks5_listen = '127.0.0.1:1080'\n[[outbounds]]\ntag = 'edge'\nkind = 'socks5'\nserver = '127.0.0.1:1081'\n",
+    )
+    .unwrap();
+    let proxied_routing = ensure_routing_config(&proxied_core).unwrap();
+    assert!(read_config(&proxied_routing)
+        .unwrap()
+        .contains("default_action = \"proxy:PROXY\""));
 }

@@ -8,7 +8,7 @@ Astra 支持在本地对完整发布包进行 SHA-256 校验、解包暂存与�
 
 版本包以 `astra-client-<label>-<target>.tar.gz` 或 `astra-server-<label>-<target>.tar.gz`（亦支持 `.zip` / `.tgz` / 已解压目录）形式提供，内含 `manifest.json`、角色可执行文件及示例配置：
 
-- **`client` 角色包**：`astra-core`、`astra-tui`、`astra-manager`、`astra-convert`、`client.example.toml`、`manifest.json`（Windows 另含 `astra-service.exe` 与可选 `wintun.dll`）。
+- **`client` 角色包**：`astra-core`、`astra-tui`、`astra-manager`、`astra-convert`、`client.example.toml`、`client.example.routing.toml`、`manifest.json`（Windows 另含 `astra-service.exe` 与可选 `wintun.dll`）。
 - **`server` 角色包**：`astra-server-core`、`astra-server-tui`、`astra-manager`、`server.example.toml`、`manifest.json`。
 
 可通过命令行先校验并暂存，不修改当前运行进程：

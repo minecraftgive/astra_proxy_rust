@@ -97,8 +97,8 @@ impl Editor {
                     FlatRow::Collection { path, label } => {
                         item.title = label.clone();
                         if path == &[Part::Key("proxy_groups".into())]
-                            || path == &[Part::Key("routing".into()), Part::Key("rules".into())]
-                            || path == &[Part::Key("routing".into()), Part::Key("rule_sets".into())]
+                            || path == &[Part::Key("rules".into())]
+                            || path == &[Part::Key("rule_sets".into())]
                         {
                             item.expanded = Some(
                                 self.form
@@ -245,11 +245,8 @@ mod tests {
     use super::*;
     #[test]
     fn invalid_source_survives_serialization_and_prevents_save_until_corrected() {
-        let mut editor = Editor::new(
-            "core".into(),
-            "[routing]\ndefault_action = 'direct'\n".into(),
-        );
-        editor.set_source_buffer("[routing]\ndefault_action = [".into());
+        let mut editor = Editor::new_routing("core".into(), "default_action = 'direct'\n".into());
+        editor.set_source_buffer("default_action = [".into());
         assert!(editor.commit_source().is_err());
         assert!(!editor.can_close());
         assert!(editor.prepare_save().is_err());
@@ -257,9 +254,9 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&editor).unwrap()).unwrap();
         assert_eq!(
             restored.source_buffer.as_deref(),
-            Some("[routing]\ndefault_action = [")
+            Some("default_action = [")
         );
-        restored.set_source_buffer("[routing]\ndefault_action = 'block'\n".into());
+        restored.set_source_buffer("default_action = 'block'\n".into());
         restored.commit_source().unwrap();
         assert!(restored.source_buffer.is_none());
         assert!(restored.text().contains("block"));

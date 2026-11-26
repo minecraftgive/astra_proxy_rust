@@ -110,13 +110,14 @@ def run_case(case, binaries, engines, echo_port, payload_bytes=65536, trailer=Fa
             cfg = cfg.replace(f'ca_file="{(d / "ca.pem").as_posix()}"\n', '')
         elif fault == 'pin':
             cfg = cfg.replace(hashlib.sha256(der).hexdigest(), '00'*32)
-        core.write_text(f'socks5_listen="127.0.0.1:{proxy_port}"\nconnect_timeout_secs=10\nshutdown_timeout_secs=1\n[routing]\ndirect_local=false\ndefault_action="proxy:edge"\n[[outbounds]]\nkind="native"\ntag="edge"\n[outbounds.config]\n'+cfg)
+        core.write_text(f'socks5_listen="127.0.0.1:{proxy_port}"\nconnect_timeout_secs=10\nshutdown_timeout_secs=1\n[[outbounds]]\nkind="native"\ntag="edge"\n[outbounds.config]\n'+cfg)
         if case.startswith(('socks-', 'http-', 'sing-socks-')):
             kind = 'socks5' if case.startswith(('socks-', 'sing-socks-')) else 'http'
             credentials = f'username="astra"\npassword="{PASSWORD}"\n' if case.endswith('-auth') else ''
             if bad_auth:
                 credentials = credentials.replace(PASSWORD, 'incorrect-password')
-            core.write_text(f'socks5_listen="127.0.0.1:{proxy_port}"\nshutdown_timeout_secs=1\n[routing]\ndirect_local=false\ndefault_action="proxy:edge"\n[[outbounds]]\nkind="{kind}"\ntag="edge"\nserver="127.0.0.1:{peer_port}"\n'+credentials)
+            core.write_text(f'socks5_listen="127.0.0.1:{proxy_port}"\nshutdown_timeout_secs=1\n[[outbounds]]\nkind="{kind}"\ntag="edge"\nserver="127.0.0.1:{peer_port}"\n'+credentials)
+        (d / 'core.routing.toml').write_text('direct_local=false\ndefault_action="proxy:edge"\n', encoding='utf-8')
         with contextlib.ExitStack() as stack:
             if reality:
                 cover,cover_log=stack.enter_context(process([openssl_binary(),'s_server','-accept',f'127.0.0.1:{cover_port}','-cert',str(cert),'-key',str(key),'-www','-alpn','h2'],d,'cover'))

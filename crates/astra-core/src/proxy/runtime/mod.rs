@@ -31,6 +31,7 @@ pub struct State {
     generation: u64,
     path: PathBuf,
     text: String,
+    routing_text: String,
     current: Current,
     listeners: HashMap<Key, Listener>,
     takeover: inbound::takeover::Takeover,
@@ -86,8 +87,10 @@ impl State {
         }
         let path = self.path.clone();
         let text = self.text.clone();
+        let routing_text = (!self.routing_text.is_empty()).then(|| self.routing_text.clone());
         let candidate = tokio::task::spawn_blocking(move || {
-            App::from_text(&path, text).map(|app| crate::subscription::cached_app(&path, app))
+            App::from_texts(&path, text, routing_text)
+                .map(|app| crate::subscription::cached_app(&path, app))
         })
         .await??;
         self.apply(self.path.clone(), candidate).await?;
@@ -255,6 +258,7 @@ impl State {
             || (candidate.config.system_proxy.is_some()
                 && (self.listeners.is_empty() || system_listener_changed));
         let text = candidate.source_text.clone();
+        let routing_text = candidate.routing_text.clone();
         candidate.route_leases = takeover.route_leases(&old);
         // This is the last await before publishing live state.
         let mut override_checkpoint = override_checkpoint
@@ -355,8 +359,13 @@ impl State {
         }
         self.path = path;
         self.text = text;
+        self.routing_text = routing_text;
         self.generation = self.generation.wrapping_add(1);
-        astra_ipc::control::applied(&self.path, &self.text);
+        astra_ipc::control::applied_with_routing(
+            &self.path,
+            &self.text,
+            (!self.routing_text.is_empty()).then_some(self.routing_text.as_str()),
+        );
         if let Some(checkpoint) = &mut override_checkpoint {
             checkpoint.commit();
         }
@@ -449,6 +458,7 @@ async fn run_inner(
         generation: 0,
         system_journal,
         text: String::new(),
+        routing_text: String::new(),
         path: path.clone(),
         current: current.clone(),
         listeners: HashMap::new(),
@@ -479,19 +489,21 @@ async fn run_inner(
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                let (revision, path, base, settings) = {
+                let (revision, path, base, routing_base, settings) = {
                     let state = state.lock().await;
                     let settings = state.current.load().config.subscription_sources();
                     (
                         state.generation,
                         state.path.clone(),
                         state.text.clone(),
+                        state.routing_text.clone(),
                         settings,
                     )
                 };
                 if settings.is_empty() {
                     continue;
                 }
+                let routing_override = (!routing_base.is_empty()).then(|| routing_base.clone());
                 if revision != generation {
                     generation = revision;
                     effective = base.clone();
@@ -499,7 +511,8 @@ async fn run_inner(
                     if let Some(cache) = crate::subscription::read(&path, &base) {
                         let cached = crate::subscription::effective_text(&cache)
                             .unwrap_or_else(|_| cache.effective.clone());
-                        if App::from_text(&path, cached.clone()).is_ok() {
+                        if App::from_texts(&path, cached.clone(), routing_override.clone()).is_ok()
+                        {
                             effective = cached;
                             ownership = cache.subscriptions;
                         }
@@ -581,7 +594,7 @@ async fn run_inner(
                         &merge_source,
                     )
                     .context("merge subscription with local configuration")?;
-                    let mut app = App::from_text(&source_path, text.clone())
+                    let mut app = App::from_texts(&source_path, text.clone(), routing_override)
                         .context("validate merged subscription configuration")?;
                     // Management/editor snapshots describe the saved local configuration.
                     app.source_text = base.clone();
@@ -664,7 +677,7 @@ async fn run_inner(
     let mut watch = {
         let state = state.clone();
         Task::spawn("runtime watchdog", async move {
-            let mut previous_failure = String::new();
+            let mut previous_failure: Option<(String, Option<String>)> = None;
             let mut previous_egress_failure = String::new();
             let mut pending_egress = None;
             let mut egress_tick = 0u8;
@@ -699,14 +712,26 @@ async fn run_inner(
                     let mut reloaded = false;
                     if state.current.load().config.watch_config {
                         if let Ok(text) = tokio::fs::read_to_string(&state.path).await {
-                            if text != state.text && text != previous_failure {
-                                if let Err(error) = state.reload(None).await {
-                                    previous_failure = text;
-                                    tracing::warn!(%error, "automatic reload rejected; current configuration retained");
-                                } else {
-                                    previous_failure.clear();
-                                    reloaded = true;
+                            let routing_path =
+                                astra_model::config::routing::routing_path_for(&state.path);
+                            let routing_text = tokio::fs::read_to_string(&routing_path).await.ok();
+                            let core_changed = text != state.text;
+                            let routing_changed = state.current.load().config.needs_routing()
+                                && routing_text.is_some()
+                                && routing_text.as_deref() != Some(state.routing_text.as_str());
+                            if core_changed || routing_changed {
+                                let candidate_key = (text, routing_text);
+                                if previous_failure.as_ref() != Some(&candidate_key) {
+                                    if let Err(error) = state.reload(None).await {
+                                        previous_failure = Some(candidate_key);
+                                        tracing::warn!(%error, "automatic reload rejected; current configuration retained");
+                                    } else {
+                                        previous_failure = None;
+                                        reloaded = true;
+                                    }
                                 }
+                            } else {
+                                previous_failure = None;
                             }
                         }
                     }
@@ -728,7 +753,7 @@ async fn run_inner(
                     (active_app, resource_due, reloaded)
                 };
                 if !config_reloaded && resource_due {
-                    if let Some(routing) = active_app.config.routing.clone() {
+                    if let Some(routing) = active_app.routing_config.clone() {
                         let base = active_app.chain_base.clone();
                         let config_path = active_app
                             .rules

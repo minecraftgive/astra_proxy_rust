@@ -66,8 +66,9 @@ impl Client {
             }
             Operation::Activate => {
                 if row.instance.kind == Kind::Core {
-                    self.activate_profile(name.clone());
+                    let input = self.activate_profile(name.clone());
                     self.message = tr!("Active profile switched to {}", name);
+                    return input;
                 }
                 None
             }
@@ -240,23 +241,28 @@ impl Client {
     }
     pub fn edit_rules(&mut self) -> Input {
         if self.active_core().is_none() {
-            self.message = t("No profile yet · 6 then n to create one").into();
+            self.message = t("No profile yet · 7 then n to create one").into();
             return Input::Idle;
         }
-        self.overlays.focus_routing_on_open = true;
-        let input = self.core_operation(Operation::Edit);
-        self.apply_pending_routing();
-        input
+        self.suspend_editor();
+        self.kind = Kind::Core;
+        self.navigate(RULES)
     }
     pub fn rule_search(&mut self) -> Input {
         if self.active_core().is_none() {
-            self.message = t("No profile yet · 6 then n to create one").into();
+            self.message = t("No profile yet · 7 then n to create one").into();
             return Input::Idle;
         }
-        self.overlays.focus_routing_on_open = true;
+        self.suspend_editor();
+        self.kind = Kind::Core;
+        if self.page == RULES && self.editor.is_none() {
+            if let Some(editor) = self.rule_editor.as_mut() {
+                editor.begin_search();
+                return Input::Idle;
+            }
+        }
         self.overlays.search_on_open = true;
-        let input = self.core_operation(Operation::Edit);
-        self.apply_pending_routing();
+        let input = self.navigate(RULES);
         self.apply_pending_search();
         input
     }
@@ -370,7 +376,7 @@ impl Client {
 }
 
 impl Client {
-    pub fn activate_profile(&mut self, name: String) {
+    pub fn activate_profile(&mut self, name: String) -> Input {
         self.runtime.pending_proxy_selection = None;
         self.suspend_editor();
         self.active_profile = Some(name);
@@ -378,6 +384,7 @@ impl Client {
         if self.page == crate::navigation::LOGS {
             self.close_viewer();
         }
+        self.ensure_rule_editor()
     }
 }
 
@@ -491,7 +498,9 @@ impl Client {
             }
             Id::NextMatch | Id::PreviousMatch => {
                 let backwards = id == Id::PreviousMatch;
-                if page == crate::navigation::LOGS {
+                if let Some(editor) = self.active_editor_mut().filter(|e| e.browsing()) {
+                    let _ = editor.find_again(backwards);
+                } else if page == crate::navigation::LOGS {
                     if let Some(viewer) = &mut self.viewer {
                         if viewer.browsing() {
                             viewer.find_again(backwards);
@@ -529,7 +538,7 @@ impl Client {
         }
     }
     pub fn search_current(&mut self) -> Input {
-        if let Some(editor) = &mut self.editor {
+        if let Some(editor) = self.active_editor_mut() {
             editor.begin_search();
         } else if let Some(viewer) = &mut self.viewer {
             viewer.begin_search();
@@ -549,7 +558,7 @@ impl Client {
         Input::Idle
     }
     pub fn find_next(&mut self, backwards: bool) -> Input {
-        if let Some(editor) = &mut self.editor {
+        if let Some(editor) = self.active_editor_mut() {
             if editor.browsing() {
                 let _ = editor.find_again(backwards);
             }
@@ -642,14 +651,14 @@ impl Client {
     pub fn paste_content(&mut self, text: &str) {
         if self.prompt.is_some() {
             self.paste_prompt(text);
-        } else if self.editor.as_ref().is_some_and(Editor::browsing) {
+        } else if self.active_editor().is_some_and(Editor::browsing) {
             if let Err(error) = self.submit(Prompt::Import, text.to_owned()) {
                 self.fail(
                     format!("{error:#}"),
                     Resume::Prompt(Prompt::Import, text.to_owned()),
                 );
             }
-        } else if let Some(editor) = &mut self.editor {
+        } else if let Some(editor) = self.active_editor_mut() {
             editor.paste(text);
         } else if let Some(viewer) = &mut self.viewer {
             viewer.paste(text);
@@ -677,12 +686,13 @@ impl Client {
     }
     pub fn editor_action(&mut self, action: EditorAction) -> Input {
         let kind = self.kind;
-        let Some(editor) = &mut self.editor else {
+        let routing = self.editor.is_none() && self.editing_routing();
+        let Some(editor) = self.active_editor_mut() else {
             return Input::Idle;
         };
         match action {
             EditorAction::UpdateSubscriptions => {
-                if editor.is_dirty() {
+                if !routing && editor.is_dirty() {
                     self.message = t("Save subscription changes (Ctrl-S) before updating").into();
                 } else {
                     return Input::Run(Action::UpdateSubscriptions(editor.name.clone()), None);
@@ -696,27 +706,34 @@ impl Client {
                 }
             }
             EditorAction::ImportItems { rules } if editor.browsing() => {
-                self.prompt(if rules {
-                    Prompt::ImportRule(crate::import::MergeMode::Append)
+                if routing {
+                    self.prompt(Prompt::ImportRule(crate::import::MergeMode::Append));
+                } else if rules {
+                    self.message = t("Routing rules moved to the Rules page (5)").into();
                 } else {
-                    Prompt::ImportNode(crate::import::MergeMode::Append)
-                });
+                    self.prompt(Prompt::ImportNode(crate::import::MergeMode::Append));
+                }
             }
             EditorAction::ExportItems { share } if editor.browsing() => {
-                if kind == Kind::Core {
-                    if !share && editor.selected_rule_index().is_ok() {
+                if routing {
+                    if share {
+                        self.message =
+                            t("Share links export nodes from profile configuration").into();
+                    } else if editor.selected_rule_index().is_ok() {
                         match editor.export_selected_rule() {
                             Ok(text) => self.prompt(Prompt::ExportRule { text }),
                             Err(error) => self.fail(format!("{error:#}"), Resume::Editor),
                         }
                     } else {
-                        return self.start_node_export(share);
+                        self.message = t("Select a rule to export").into();
                     }
+                } else if kind == Kind::Core {
+                    return self.start_node_export(share);
                 }
             }
             EditorAction::Save => return self.run_command(crate::commands::Id::Save),
             EditorAction::Search => editor.begin_search(),
-            EditorAction::Suspend => self.suspend_editor(),
+            EditorAction::Suspend if !routing => self.suspend_editor(),
             _ => {}
         }
         Input::Idle

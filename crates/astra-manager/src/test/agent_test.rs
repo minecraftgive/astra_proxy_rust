@@ -926,3 +926,140 @@ fn maintenance_selected_overrides_keeps_only_select_groups() {
     assert_eq!(selected.len(), 1);
     assert_eq!(selected.get("PROXY").map(String::as_str), Some("Auto"));
 }
+
+#[tokio::test]
+async fn routing_document_and_save_routing_enforce_scope_conflict_and_validation() {
+    let root = tempfile::tempdir().unwrap();
+    let config_dir = root.path().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let agent = AgentService::new(ManagerConfig {
+        state_dir: root.path().join("state"),
+        config_dir: config_dir.clone(),
+        bin_dir: root.path().join("bin"),
+        ..Default::default()
+    })
+    .unwrap();
+    let server_path = config_dir.join("edge.server.toml");
+    std::fs::write(
+        &server_path,
+        astra_app::Document::template(astra_model::CoreKind::Server),
+    )
+    .unwrap();
+    agent.store.add_server("srv", &server_path).await.unwrap();
+
+    let core_config = config_dir.join("core.toml");
+    std::fs::write(
+        &core_config,
+        astra_app::Document::template(astra_model::CoreKind::Core),
+    )
+    .unwrap();
+    agent
+        .store
+        .add_instance(crate::store::StoredInstance {
+            name: "core".into(),
+            kind: astra_model::CoreKind::Core,
+            config: core_config.clone(),
+            log_level: Default::default(),
+        })
+        .await
+        .unwrap();
+
+    let task = agent.start_native().await.unwrap();
+    let supervisor = agent.supervisor().unwrap().clone();
+
+    let server_query = agent
+        .handle(Request::new(
+            "srv-routing",
+            RequestBody::Query(Query::RoutingDocument {
+                instance: "srv".into(),
+            }),
+        ))
+        .await;
+    assert!(matches!(
+        server_query.result,
+        Err(ApiError {
+            code: ErrorCode::Unsupported,
+            ..
+        })
+    ));
+
+    let server_save = agent
+        .handle(Request::new(
+            "srv-save-routing",
+            RequestBody::Execute {
+                operation_id: "srv-save-routing".into(),
+                command: Command::SaveRouting {
+                    instance: "srv".into(),
+                    original: String::new(),
+                    text: "default_action = 'direct'\n".into(),
+                },
+            },
+        ))
+        .await;
+    assert!(matches!(
+        server_save.result,
+        Err(ApiError {
+            code: ErrorCode::Unsupported,
+            ..
+        })
+    ));
+
+    let routing_path = astra_model::config::routing::routing_path_for(&core_config);
+    assert!(!routing_path.exists());
+
+    let doc_reply = agent
+        .handle(Request::new(
+            "core-routing",
+            RequestBody::Query(Query::RoutingDocument {
+                instance: "core".into(),
+            }),
+        ))
+        .await;
+    let Ok(ResponseBody::Document(doc)) = doc_reply.result else {
+        panic!("expected routing Document, got {:?}", doc_reply.result);
+    };
+    assert_eq!(doc.path, std::fs::canonicalize(&routing_path).unwrap());
+    assert!(doc.text.contains("default_action"));
+
+    let conflict_save = agent
+        .handle(Request::new(
+            "core-save-conflict",
+            RequestBody::Execute {
+                operation_id: "core-save-conflict".into(),
+                command: Command::SaveRouting {
+                    instance: "core".into(),
+                    original: "stale".into(),
+                    text: "default_action = 'direct'\n".into(),
+                },
+            },
+        ))
+        .await;
+    assert!(matches!(
+        conflict_save.result,
+        Err(ApiError {
+            code: ErrorCode::Conflict,
+            ..
+        })
+    ));
+
+    let invalid_save = agent
+        .handle(Request::new(
+            "core-save-invalid",
+            RequestBody::Execute {
+                operation_id: "core-save-invalid".into(),
+                command: Command::SaveRouting {
+                    instance: "core".into(),
+                    original: doc.text.clone(),
+                    text: "[routing]\ndefault_action = 'direct'\n".into(),
+                },
+            },
+        ))
+        .await;
+    assert!(invalid_save.result.is_err());
+
+    let task_record = agent.store.task("core-save-invalid").await.unwrap();
+    assert!(matches!(task_record.state, TaskState::Failed));
+
+    supervisor.shutdown().await.unwrap();
+    task.await.unwrap().unwrap();
+}

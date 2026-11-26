@@ -96,3 +96,87 @@ fn picker_submit_validates_before_dismissing_and_retains_the_draft_on_error() {
     assert!(client.prompt.is_none());
     assert!(client.editor.as_ref().unwrap().text().contains("edge"));
 }
+
+#[test]
+fn routing_import_works_on_rule_editor_and_rules_are_rejected_in_config_modal() {
+    let mut client = Client::new(Kind::Core);
+    client.editor = Some(
+        crate::editor::Editor::new("proxy".into(), "standalone=false\n".into())
+            .with_kind(Kind::Core),
+    );
+    assert!(matches!(
+        client.editor_action(crate::intents::EditorAction::ImportItems { rules: true }),
+        Input::Idle
+    ));
+    assert!(client.prompt.is_none());
+    assert!(client.message.contains("Rules page"));
+    client.prompt(Prompt::ImportRule(crate::import::MergeMode::Append));
+    let Err(err) = client
+        .submit_prompt("rules=[{kind='domain_exact',value='a.test',action='block'}]\n".into())
+    else {
+        panic!("expected rejection on config modal");
+    };
+    assert!(err.error.to_string().contains("Rules page"));
+
+    client.editor = None;
+    client.page = crate::navigation::RULES;
+    client.rule_editor = Some(crate::editor::Editor::new_routing(
+        "proxy".into(),
+        "default_action='direct'\n".into(),
+    ));
+    client.prompt(Prompt::ImportRule(crate::import::MergeMode::Append));
+    assert!(client
+        .submit_prompt("rules=[{kind='domain_exact',value='blocked.test',action='block'}]\n".into())
+        .is_ok());
+    assert!(client
+        .rule_editor
+        .as_ref()
+        .unwrap()
+        .text()
+        .contains("blocked.test"));
+
+    client.prompt(Prompt::Import);
+    assert!(client
+        .submit_prompt(
+            "[routing]\ndefault_action='block'\n[[routing.rules]]\nkind='domain_suffix'\nvalue='ads.test'\naction='block'\n".into(),
+        )
+        .is_ok());
+    if matches!(&client.prompt, Some(Prompt::ImportConfirm { .. })) {
+        assert!(client.submit_prompt("yes".into()).is_ok());
+    }
+    let text = client.rule_editor.as_ref().unwrap().text();
+    assert!(text.contains("ads.test"));
+    assert!(!text.contains("[routing]"));
+}
+
+#[test]
+fn save_routing_recovery_preserves_rule_draft() {
+    let mut client = Client::new(Kind::Core);
+    client.page = crate::navigation::RULES;
+    client.rule_editor = Some(crate::editor::Editor::new_routing(
+        "proxy".into(),
+        "default_action='direct'\n".into(),
+    ));
+    client
+        .rule_editor
+        .as_mut()
+        .unwrap()
+        .import("default_action='block'\n".into())
+        .unwrap();
+    client.fail(
+        "permission denied",
+        Resume::Request(Action::SaveRouting {
+            name: "proxy".into(),
+            original: "old".into(),
+            text: "stale".into(),
+        }),
+    );
+    assert!(matches!(
+        client.recover(RecoveryAction::Continue),
+        Input::Idle
+    ));
+    assert_eq!(
+        client.rule_editor.as_ref().unwrap().text(),
+        "default_action='block'\n"
+    );
+}

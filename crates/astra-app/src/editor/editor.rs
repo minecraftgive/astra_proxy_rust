@@ -75,6 +75,14 @@ pub enum Mode {
 }
 use crate::editor::text_input::TextInput;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorScope {
+    #[default]
+    Config,
+    Routing,
+}
+
 // Keep the old draft representation so existing ui-session.json files migrate without loss.
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,6 +101,8 @@ pub struct Editor {
     pub name: String,
     #[serde(default)]
     pub kind: Option<CoreKind>,
+    #[serde(default)]
+    pub scope: EditorScope,
     #[serde(default)]
     pub form: Form,
     #[serde(default)]
@@ -164,14 +174,8 @@ impl FlatRow {
             | Self::Section { path, .. }
             | Self::AddHeader { path } => path.clone(),
             Self::Node { index, .. } => vec![Part::Key("outbounds".into()), Part::Index(*index)],
-            Self::Rule { index, .. } => vec![
-                Part::Key("routing".into()),
-                Part::Key("rules".into()),
-                Part::Index(*index),
-            ],
-            Self::RuleGroup { .. } => {
-                vec![Part::Key("routing".into()), Part::Key("rules".into())]
-            }
+            Self::Rule { index, .. } => vec![Part::Key("rules".into()), Part::Index(*index)],
+            Self::RuleGroup { .. } => vec![Part::Key("rules".into())],
         }
     }
     pub fn node(&self) -> Option<usize> {
@@ -179,11 +183,7 @@ impl FlatRow {
     }
 }
 pub(super) fn collection_path(kind: &str) -> Vec<Part> {
-    if kind == "rules" {
-        vec![Part::Key("routing".into()), Part::Key("rules".into())]
-    } else {
-        vec![Part::Key(kind.into())]
-    }
+    vec![Part::Key(kind.into())]
 }
 pub fn expanded_proxy_groups(
     doc: &DocumentMut,
@@ -265,11 +265,7 @@ impl Editor {
             t("请输入规则集名称")
         );
         let mut doc = self.document()?;
-        let routing = doc
-            .get_mut("routing")
-            .and_then(Item::as_table_like_mut)
-            .context(t("规则集"))?;
-        let sets = routing
+        let sets = doc
             .get_mut("rule_sets")
             .and_then(Item::as_table_like_mut)
             .context(t("规则集"))?;
@@ -279,10 +275,7 @@ impl Editor {
         );
         let item = sets.remove(previous).context(t("规则集"))?;
         sets.insert(name, item);
-        if let Some(rules) = routing
-            .get_mut("rules")
-            .and_then(Item::as_array_of_tables_mut)
-        {
+        if let Some(rules) = doc.get_mut("rules").and_then(Item::as_array_of_tables_mut) {
             for rule in rules.iter_mut() {
                 if rule.get("kind").and_then(Item::as_str) == Some("rule_set")
                     && rule.get("value").and_then(Item::as_str) == Some(previous)
@@ -293,11 +286,7 @@ impl Editor {
         }
         self.update(doc);
         self.form.expanded_rule_sets.retain(|key| key != previous);
-        self.form.path = vec![
-            Part::Key("routing".into()),
-            Part::Key("rule_sets".into()),
-            Part::Key(name.into()),
-        ];
+        self.form.path = vec![Part::Key("rule_sets".into()), Part::Key(name.into())];
         let doc = self.document()?;
         self.focus_field(&doc, &self.form.path.clone(), "enabled");
         Ok(())
@@ -419,8 +408,9 @@ impl Editor {
                     .unwrap_or_default(),
             );
         }
-        let action = (key == "default_action" && path == [Part::Key("routing".into())])
-            || (key == "action" && last_key(path) == Some("rules"));
+        let action =
+            (key == "default_action" && self.scope == EditorScope::Routing && path.is_empty())
+                || (key == "action" && last_key(path) == Some("rules"));
         if action || (key == "standalone_outbound" && path.is_empty() && self.is_core(doc)) {
             let mut tags = std::collections::BTreeSet::new();
             if self.is_core(doc) {
@@ -458,9 +448,7 @@ impl Editor {
             {
                 Some("network") => Some(vec!["tcp".into(), "udp".into()]),
                 Some("rule_set") => Some(
-                    doc.get("routing")
-                        .and_then(Item::as_table_like)
-                        .and_then(|r| r.get("rule_sets"))
+                    doc.get("rule_sets")
                         .and_then(Item::as_table_like)
                         .map(|sets| sets.iter().map(|(name, _)| name.to_owned()).collect())
                         .unwrap_or_default(),
@@ -513,6 +501,20 @@ impl Editor {
             ..Default::default()
         }
     }
+    pub fn new_routing(name: String, text: String) -> Self {
+        let mut editor = Self::new(name, text).with_kind(CoreKind::Core);
+        editor.scope = EditorScope::Routing;
+        editor.form.expanded_collections = vec!["rules".into()];
+        if let Ok(doc) = editor.document() {
+            if let Some(array) = collection(&doc, &[Part::Key("rules".into())]) {
+                editor.form.expanded_rule_groups = rule_groups(array)
+                    .into_iter()
+                    .map(|group| group.0)
+                    .collect();
+            }
+        }
+        editor
+    }
     pub fn text(&self) -> String {
         self.lines.join("\n")
     }
@@ -530,7 +532,11 @@ impl Editor {
         let parsed: DocumentMut = text
             .parse()
             .context(t("配置格式无法解析。原草稿已保留，请修复配置后重新打开"))?;
-        crate::edit::parse_editor_document(&text, self.is_core(&parsed), t)
+        if self.scope == EditorScope::Routing {
+            crate::edit::parse_routing_editor_document(&text, t)
+        } else {
+            crate::edit::parse_editor_document(&text, self.is_core(&parsed), t)
+        }
     }
     pub fn update(&mut self, mut doc: DocumentMut) {
         self.form.marked_rules.clear();
@@ -690,12 +696,30 @@ impl Editor {
         )
     }
     pub fn import(&mut self, text: String) -> Result<()> {
-        let mut candidate = Self::new(self.name.clone(), text);
+        let mut candidate = if self.scope == EditorScope::Routing {
+            Self::new_routing(self.name.clone(), text)
+        } else {
+            Self::new(self.name.clone(), text)
+        };
         candidate.kind = self.kind;
+        candidate.scope = self.scope;
         candidate.interfaces = self.interfaces.clone();
         candidate.node_tags = self.node_tags.clone();
         candidate.subscription_nodes = self.subscription_nodes.clone();
-        candidate.form.expanded_collections = self.form.expanded_collections.clone();
+        if self.scope == EditorScope::Routing {
+            for collection in &self.form.expanded_collections {
+                if !candidate.form.expanded_collections.contains(collection) {
+                    candidate.form.expanded_collections.push(collection.clone());
+                }
+            }
+            for start in &self.form.expanded_rule_groups {
+                if !candidate.form.expanded_rule_groups.contains(start) {
+                    candidate.form.expanded_rule_groups.push(*start);
+                }
+            }
+        } else {
+            candidate.form.expanded_collections = self.form.expanded_collections.clone();
+        }
         candidate.document()?;
         candidate.original = self.original.clone();
         candidate.history = std::mem::take(&mut self.history);
@@ -710,6 +734,9 @@ impl Editor {
         self.form.rename_proxy_group = None;
     }
     pub fn can_close(&self) -> bool {
+        if self.scope == EditorScope::Routing {
+            return false;
+        }
         if self.source_buffer.is_some() {
             return false;
         }
@@ -814,11 +841,8 @@ impl Editor {
             bail!(t("Select a rule to export"));
         };
         anyhow::ensure!(
-            collection(
-                &doc,
-                &[Part::Key("routing".into()), Part::Key("rules".into())]
-            )
-            .is_some_and(|rules| *index < rules.len()),
+            collection(&doc, &[Part::Key("rules".into())])
+                .is_some_and(|rules| *index < rules.len()),
             t("Select a rule to export")
         );
         Ok(*index)
@@ -831,7 +855,7 @@ impl Editor {
     }
 
     pub fn schema_rows(&self, doc: &DocumentMut, path: &[Part]) -> Vec<Row> {
-        crate::schema::rows_for(
+        crate::schema::rows_for_scope(
             doc,
             path,
             self.kind.unwrap_or(if self.is_core(doc) {
@@ -839,6 +863,7 @@ impl Editor {
             } else {
                 CoreKind::Server
             }),
+            self.scope,
             astra_model::document::Platform::current(),
             t,
         )
@@ -873,9 +898,7 @@ impl Editor {
                 Row::Group { key, label } => {
                     let mut child = path.to_vec();
                     child.push(Part::Key(key.clone()));
-                    if (path.is_empty() && key == "outbounds")
-                        || (path == [Part::Key("routing".into())] && key == "rules")
-                    {
+                    if path.is_empty() && matches!(key.as_str(), "outbounds" | "rules") {
                         output.push(FlatRow::Collection {
                             path: child.clone(),
                             label,
@@ -975,14 +998,14 @@ impl Editor {
                             path: child.clone(),
                             label: label.clone(),
                         });
-                        if ((child.len() == 1 && key == "proxy_groups")
-                            || (path == [Part::Key("routing".into())] && key == "rule_sets"))
+                        if child.len() == 1
+                            && matches!(key.as_str(), "proxy_groups" | "rule_sets")
                             && !self.form.expanded_collections.contains(&key)
                         {
                             continue;
                         }
                         if let Some(name) = rule_set_name(&child) {
-                            if child.len() == 3
+                            if child.len() == 2
                                 && !self.form.expanded_rule_sets.iter().any(|key| key == name)
                             {
                                 continue;
@@ -1101,29 +1124,20 @@ impl Editor {
     }
     pub fn expand_rule_path(&mut self, doc: &DocumentMut, path: &[Part]) {
         if let Some(Part::Key(root)) = path.first() {
-            if root == "proxy_groups" && !self.form.expanded_collections.contains(root) {
+            if matches!(root.as_str(), "proxy_groups" | "rules" | "rule_sets")
+                && !self.form.expanded_collections.contains(root)
+            {
                 self.form.expanded_collections.push(root.clone());
-            } else if root == "routing" {
-                if let Some(Part::Key(sub)) = path.get(1) {
-                    if matches!(sub.as_str(), "rules" | "rule_sets")
-                        && !self.form.expanded_collections.contains(sub)
-                    {
-                        self.form.expanded_collections.push(sub.clone());
-                    }
-                    if sub == "rules" {
-                        if let Some(Part::Index(index)) = path.get(2) {
-                            if let Some(array) = collection(
-                                doc,
-                                &[Part::Key("routing".into()), Part::Key("rules".into())],
-                            ) {
-                                if let Some((start, _, _)) = rule_groups(array)
-                                    .into_iter()
-                                    .find(|(start, end, _)| (*start..=*end).contains(index))
-                                {
-                                    if !self.form.expanded_rule_groups.contains(&start) {
-                                        self.form.expanded_rule_groups.push(start);
-                                    }
-                                }
+            }
+            if root == "rules" {
+                if let Some(Part::Index(index)) = path.get(1) {
+                    if let Some(array) = collection(doc, &[Part::Key("rules".into())]) {
+                        if let Some((start, _, _)) = rule_groups(array)
+                            .into_iter()
+                            .find(|(start, end, _)| (*start..=*end).contains(index))
+                        {
+                            if !self.form.expanded_rule_groups.contains(&start) {
+                                self.form.expanded_rule_groups.push(start);
                             }
                         }
                     }
@@ -1169,15 +1183,15 @@ impl Editor {
                     .expanded_collections
                     .retain(|key| key != "rule_sets");
             }
-            self.form.selected = self.visible_rows(doc).iter().position(|row| matches!(row,FlatRow::Section {path,..} if if open {rule_set_name(path) == Some(name)} else {path == &vec![Part::Key("routing".into()), Part::Key("rule_sets".into())]})).unwrap_or(0);
+            self.form.selected = self.visible_rows(doc).iter().position(|row| matches!(row,FlatRow::Section {path,..} if if open {rule_set_name(path) == Some(name)} else {path == &vec![Part::Key("rule_sets".into())]})).unwrap_or(0);
             return;
         }
-        let rules_path = vec![Part::Key("routing".into()), Part::Key("rules".into())];
+        let rules_path = vec![Part::Key("rules".into())];
         if path.starts_with(&rules_path) {
             let group_start = match row {
                 FlatRow::RuleGroup { start, .. } => Some(*start),
                 _ => {
-                    if let Some(Part::Index(index)) = path.get(2) {
+                    if let Some(Part::Index(index)) = path.get(1) {
                         collection(doc, &rules_path).and_then(|array| {
                             rule_groups(array)
                                 .into_iter()
@@ -1201,7 +1215,7 @@ impl Editor {
                 return;
             }
             self.form.expanded_collections.retain(|key| key != "rules");
-        } else if path == vec![Part::Key("routing".into()), Part::Key("rule_sets".into())]
+        } else if path == vec![Part::Key("rule_sets".into())]
             || path == vec![Part::Key("proxy_groups".into())]
         {
             self.form
@@ -1210,12 +1224,7 @@ impl Editor {
         } else {
             return;
         }
-        let target_len = if path.first() == Some(&Part::Key("routing".into())) && path.len() >= 2 {
-            2
-        } else {
-            1
-        };
-        self.form.selected = self.visible_rows(doc).iter().position(|row| matches!(row,FlatRow::Collection {path:p,..} | FlatRow::Section {path:p,..} if *p == path[..target_len])).unwrap_or(0);
+        self.form.selected = self.visible_rows(doc).iter().position(|row| matches!(row,FlatRow::Collection {path:p,..} | FlatRow::Section {path:p,..} if *p == path[..1])).unwrap_or(0);
     }
     pub fn collapse_node(&mut self, doc: &DocumentMut, index: usize) {
         self.form.expanded_nodes.retain(|i| *i != index);
@@ -1422,9 +1431,7 @@ impl Editor {
         let rule_set_default =
             if key == "kind" && input == "rule_set" && last_key(&self.form.path) == Some("rules") {
                 Some(
-                    doc.get("routing")
-                        .and_then(Item::as_table_like)
-                        .and_then(|r| r.get("rule_sets"))
+                    doc.get("rule_sets")
                         .and_then(Item::as_table_like)
                         .and_then(|sets| sets.iter().next().map(|(name, _)| name.to_owned()))
                         .context(t("Create a rule set before adding a reference"))?,
@@ -1547,8 +1554,8 @@ impl Editor {
             }
             FlatRow::Collection { path, .. } | FlatRow::Section { path, .. }
                 if path == vec![Part::Key("proxy_groups".into())]
-                    || path == vec![Part::Key("routing".into()), Part::Key("rules".into())]
-                    || path == vec![Part::Key("routing".into()), Part::Key("rule_sets".into())] =>
+                    || path == vec![Part::Key("rules".into())]
+                    || path == vec![Part::Key("rule_sets".into())] =>
             {
                 let key = last_key(&path).unwrap().to_owned();
                 if self.form.expanded_collections.contains(&key) && !expand_only {
@@ -1683,16 +1690,11 @@ impl Editor {
     pub fn expand_all(&mut self, doc: &DocumentMut) {
         self.form.expanded_collections =
             vec!["rules".into(), "rule_sets".into(), "proxy_groups".into()];
-        self.form.expanded_rule_groups = collection(
-            doc,
-            &[Part::Key("routing".into()), Part::Key("rules".into())],
-        )
-        .map(|a| rule_groups(a).into_iter().map(|v| v.0).collect())
-        .unwrap_or_default();
+        self.form.expanded_rule_groups = collection(doc, &[Part::Key("rules".into())])
+            .map(|a| rule_groups(a).into_iter().map(|v| v.0).collect())
+            .unwrap_or_default();
         self.form.expanded_rule_sets = doc
-            .get("routing")
-            .and_then(Item::as_table_like)
-            .and_then(|r| r.get("rule_sets"))
+            .get("rule_sets")
             .and_then(Item::as_table_like)
             .map(|t| t.iter().map(|(name, _)| name.to_owned()).collect())
             .unwrap_or_default();
@@ -1934,12 +1936,12 @@ impl Editor {
                     t("Proxy target is referenced; change its groups or default before deleting")
                 );
             }
-            if self.form.path == vec![Part::Key("routing".into()), Part::Key("rule_sets".into())] {
+            if self.form.path == vec![Part::Key("rule_sets".into())] {
                 anyhow::ensure!(
                     rule_set_references(&doc, Some(field)) == 0,
                     t("Rule set is referenced; change its rules before deleting")
                 );
-            } else if self.form.path == vec![Part::Key("routing".into())] && field == "rule_sets" {
+            } else if self.form.path.is_empty() && field == "rule_sets" {
                 anyhow::ensure!(
                     rule_set_references(&doc, None) == 0,
                     t("Rule set is referenced; change its rules before deleting")
@@ -2376,10 +2378,7 @@ impl Editor {
     /// Reorder by original indices so non-adjacent selections keep their relative order.
     pub fn move_marked_rules(&mut self, target: Option<usize>, down: bool) -> Result<()> {
         let mut doc = self.document()?;
-        let array = collection_mut(
-            &mut doc,
-            &[Part::Key("routing".into()), Part::Key("rules".into())],
-        )?;
+        let array = collection_mut(&mut doc, &[Part::Key("rules".into())])?;
         let marked = self.form.marked_rules.clone();
         let mut order: Vec<usize> = (0..array.len()).collect();
         if let Some(target) = target {
@@ -2430,17 +2429,14 @@ impl Editor {
     pub fn depth(row: &FlatRow) -> usize {
         let depth = match row {
             FlatRow::Field { path, .. } => {
-                path.len()
-                    + usize::from(
-                        path.starts_with(&[Part::Key("routing".into()), Part::Key("rules".into())]),
-                    )
+                path.len() + usize::from(path.starts_with(&[Part::Key("rules".into())]))
             }
             FlatRow::Section { path, .. } => path.len().saturating_sub(1),
             FlatRow::Info { path, .. } | FlatRow::AddHeader { path } => path.len(),
             FlatRow::Collection { path, .. } => path.len().saturating_sub(1),
             FlatRow::Node { .. } | FlatRow::UpdateSubscriptions => 1,
-            FlatRow::RuleGroup { .. } => 2,
-            FlatRow::Rule { .. } => 3,
+            FlatRow::RuleGroup { .. } => 1,
+            FlatRow::Rule { .. } => 2,
         };
         depth.min(6)
     }

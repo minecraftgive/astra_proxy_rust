@@ -69,11 +69,14 @@ async fn every_route_explanation_and_proxy_flow_has_correlated_decision_and_audi
 
         let ctl = temp.0.join("core.ctl");
         let config = temp.0.join("core.toml");
+        let routing_config = astra_model::config::routing::routing_path_for(&config);
         let logfile = temp.0.join("core.log");
-        let text = format!(
-            "socks5_listen='127.0.0.1:{socks_port}'\nshutdown_timeout_secs=1\n[[outbounds]]\nkind='socks5'\ntag='edge'\nserver='127.0.0.1:1'\n[[outbounds]]\nkind='socks5'\ntag='later'\nserver='127.0.0.1:2'\n[routing]\ndefault_action='block'\ngeosite_database='geosite.dat'\n[[routing.rules]]\nkind='rule_set'\nvalue='empty'\naction='block'\n[[routing.rules]]\nkind='geosite'\nvalue='TEST'\naction='proxy:edge'\n[[routing.rules]]\nkind='domain_exact'\nvalue='allowed.test'\naction='direct'\n[[routing.rules]]\nkind='domain_exact'\nvalue='blocked.test'\naction='block'\n[routing.rule_sets.empty]\nbehavior='domain'\npayload=[]\n"
+        let core_text = format!(
+            "socks5_listen='127.0.0.1:{socks_port}'\nshutdown_timeout_secs=1\n[[outbounds]]\nkind='socks5'\ntag='edge'\nserver='127.0.0.1:1'\n[[outbounds]]\nkind='socks5'\ntag='later'\nserver='127.0.0.1:2'\n"
         );
-        std::fs::write(&config, &text).unwrap();
+        let routing_text = "default_action='block'\ngeosite_database='geosite.dat'\n[[rules]]\nkind='rule_set'\nvalue='empty'\naction='block'\n[[rules]]\nkind='geosite'\nvalue='TEST'\naction='proxy:edge'\n[[rules]]\nkind='domain_exact'\nvalue='allowed.test'\naction='direct'\n[[rules]]\nkind='domain_exact'\nvalue='blocked.test'\naction='block'\n[rule_sets.empty]\nbehavior='domain'\npayload=[]\n".to_owned();
+        std::fs::write(&config, &core_text).unwrap();
+        std::fs::write(&routing_config, &routing_text).unwrap();
         #[cfg(windows)]
         {
             std::fs::write(&ctl, b"").unwrap();
@@ -189,8 +192,8 @@ async fn every_route_explanation_and_proxy_flow_has_correlated_decision_and_audi
         assert_eq!(socks5_connect(socks_port, "blocked.test", 443).await, 2);
 
         std::fs::write(
-            &config,
-            text.replace("default_action='block'", "default_action='proxy:later'"),
+            &routing_config,
+            routing_text.replace("default_action='block'", "default_action='proxy:later'"),
         )
         .unwrap();
         let before_reload = control::explain_route(&ctl, request("unmatched.test"))
@@ -245,4 +248,84 @@ async fn every_route_explanation_and_proxy_flow_has_correlated_decision_and_audi
             assert!(log.contains(expected), "missing {expected}: {log}");
         }
     }
+}
+
+#[test]
+fn check_stdin_and_check_routing_stdin_validate_companion_routing() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let dir = Temp(std::env::temp_dir().join(format!(
+        "astra-check-stdin-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let core_path = dir.0.join("core.toml");
+    let routing_path = dir.0.join("core.routing.toml");
+    let core_toml = "socks5_listen = \"127.0.0.1:1080\"\n\n[[outbounds]]\nkind = \"socks5\"\ntag = \"edge\"\nserver = \"127.0.0.1:1081\"\n";
+    let valid_routing = "default_action = \"proxy:edge\"\ndirect_local = true\n";
+    std::fs::write(&core_path, core_toml).unwrap();
+    std::fs::write(&routing_path, valid_routing).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_astra-core"))
+        .args(["--check-stdin", &core_path.to_string_lossy()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(core_toml.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "check-stdin failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_astra-core"))
+        .args(["--check-routing-stdin", &core_path.to_string_lossy()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"default_action = \"proxy:missing\"\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        !out.status.success(),
+        "check-routing-stdin unexpectedly accepted missing outbound tag"
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_astra-core"))
+        .args(["--check-routing-stdin", &core_path.to_string_lossy()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(valid_routing.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "check-routing-stdin failed on valid routing: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

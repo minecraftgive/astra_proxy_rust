@@ -105,9 +105,11 @@ async fn live_manager_crash_preserves_committed_cores_and_reaps_uncommitted_cand
         let core = root.join("core.toml");
         std::fs::write(
             &core,
-            format!(
-                "socks5_listen='{proxy_addr}'\ndecision_cache_ttl_secs=0\n[routing]\ndefault_action='direct'\n"
-            ),
+            format!("socks5_listen='{proxy_addr}'\ndecision_cache_ttl_secs=0\n"),
+        )?;
+        std::fs::write(
+            astra_model::config::routing::routing_path_for(&core),
+            "default_action='direct'\n",
         )?;
         execute(
             &client,
@@ -150,9 +152,11 @@ async fn live_manager_crash_preserves_committed_cores_and_reaps_uncommitted_cand
         drop(candidate_listener);
         std::fs::write(
             &candidate_config,
-            format!(
-                "socks5_listen='{candidate_addr}'\n[routing]\ndefault_action='direct'\n"
-            ),
+            format!("socks5_listen='{candidate_addr}'\n"),
+        )?;
+        std::fs::write(
+            astra_model::config::routing::routing_path_for(&candidate_config),
+            "default_action='direct'\n",
         )?;
         let candidate_endpoint = root.join("candidate.sock");
         let log = std::fs::File::create(root.join("candidate.log"))?;

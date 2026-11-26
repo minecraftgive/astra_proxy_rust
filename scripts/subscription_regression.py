@@ -66,7 +66,8 @@ def main():
         assert parsed['subscription']['interval'] == 60
         assert parsed['subscription']['import_groups'] is False
         assert parsed['subscription']['managed_groups'] == []
-        assert parsed['routing']['rules'] == [], 'node subscription imported rules'
+        assert 'routing' not in parsed, 'node subscription embedded inline [routing]'
+        assert not (directory / 'core.routing.toml').exists(), 'node subscription generated routing file'
         groups = parsed['proxy_groups']
         owned_groups = [(name, group) for name, group in groups.items()
                         if group.get('subscription') == '__legacy__']
@@ -79,7 +80,9 @@ def main():
         full = directory / 'full'
         subprocess.run([str(binaries / executable('astra-convert')), url, '--include-config', '-o', str(full)], check=True, capture_output=True)
         full_parsed = tomllib.loads((full / 'core.toml').read_text(encoding='utf-8'))
-        assert full_parsed['routing']['default_action'] == 'proxy:PROXY'
+        full_routing = tomllib.loads((full / 'core.routing.toml').read_text(encoding='utf-8'))
+        assert 'routing' not in full_parsed
+        assert full_routing['default_action'] == 'proxy:PROXY'
         assert 'remote-only' in full_parsed['proxy_groups']
         initial_requests = subscription.requests
         port = free_port()

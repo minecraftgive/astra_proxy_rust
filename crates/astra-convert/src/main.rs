@@ -11,6 +11,7 @@ const HELP: &str = "astra-convert — 转换 Clash/Mihomo YAML 或订阅为 Astr
 用法:
   astra-convert INPUT.yaml|URL|vless://... [选项]
   astra-convert merge-legacy PROXY.toml RULE.toml -o OUT.toml [--check]
+  astra-convert migrate-legacy PROXY.toml RULE.toml -o OUT.toml [--check]
 
 转换选项:
   --subscribe URL       本地 YAML 绑定订阅 URL（URL 输入自动绑定）
@@ -27,8 +28,8 @@ const HELP: &str = "astra-convert — 转换 Clash/Mihomo YAML 或订阅为 Astr
   --check               仅转换检查，不写文件
   -h, --help            显示帮助
 
-所有输入默认输出单个 core.toml（默认仅导入节点；--include-config 内嵌 [routing] 规则段）。已有文件不会覆盖。
-merge-legacy 将旧版 proxy.toml 与 rule.toml 合并为单个 core.toml。
+默认仅导入节点并写入 core.toml；--include-config 额外写入同目录 core.routing.toml。已有文件不会覆盖。
+merge-legacy（别名 migrate-legacy）将旧版 proxy.toml 与 rule.toml 迁移为 <OUT>.toml 与 <OUT>.routing.toml。
 未支持字段/协议/规则会跳过，转换摘要写入标准错误。";
 
 fn main() {
@@ -46,7 +47,10 @@ fn main() {
 }
 fn run() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
-    if matches!(args.peek().map(String::as_str), Some("merge-legacy")) {
+    if matches!(
+        args.peek().map(String::as_str),
+        Some("merge-legacy" | "migrate-legacy")
+    ) {
         args.next();
         return run_merge_legacy(args);
     }
@@ -225,24 +229,20 @@ fn run() -> Result<()> {
     if !check {
         fs::create_dir_all(&output).context("无法创建输出目录")?;
         let core_path = output.join("core.toml");
-        let mut file = create(&core_path)?;
-        let written = (|| -> Result<()> {
-            file.write_all(result.core.as_bytes())?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        drop(file);
-        if written.is_err() {
-            let _ = fs::remove_file(&core_path);
-        }
-        written?;
         if nodes_only {
+            write_single(&core_path, &result.core)?;
             eprintln!(
                 "已写入 {}（仅导入节点；未导入源配置的组、规则、DNS 和监听设置）",
                 core_path.display()
             );
         } else {
-            eprintln!("已写入 {}", core_path.display());
+            let routing_path = astra_model::config::routing::routing_path_for(&core_path);
+            write_pair(&core_path, &result.core, &routing_path, &result.routing)?;
+            eprintln!(
+                "已写入 {} 与 {}",
+                core_path.display(),
+                routing_path.display()
+            );
         }
     }
     eprintln!(
@@ -290,27 +290,58 @@ fn run_merge_legacy(mut args: impl Iterator<Item = String>) -> Result<()> {
         .with_context(|| format!("无法读取 {}", proxy_path.display()))?;
     let rule_toml = fs::read_to_string(&rule_path)
         .with_context(|| format!("无法读取 {}", rule_path.display()))?;
-    let merged = astra_convert::merge_legacy(&proxy_toml, &rule_toml)?;
+    let (core_out, routing_out) = astra_convert::merge_legacy(&proxy_toml, &rule_toml)?;
     if let Some(out) = output.filter(|_| !check) {
         if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).context("无法创建输出目录")?;
         }
-        let mut file = create(&out)?;
-        let written = (|| -> Result<()> {
-            file.write_all(merged.as_bytes())?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        drop(file);
-        if written.is_err() {
-            let _ = fs::remove_file(&out);
-        }
-        written?;
-        eprintln!("已合并写入 {}", out.display());
+        let routing_path = astra_model::config::routing::routing_path_for(&out);
+        write_pair(&out, &core_out, &routing_path, &routing_out)?;
+        eprintln!("已迁移写入 {} 与 {}", out.display(), routing_path.display());
     } else {
         eprintln!("merge-legacy 检查通过");
     }
     Ok(())
+}
+
+fn write_single(path: &Path, text: &str) -> Result<()> {
+    let mut file = create(path)?;
+    let written = (|| -> Result<()> {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if written.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    written
+}
+
+fn write_pair(first: &Path, first_text: &str, second: &Path, second_text: &str) -> Result<()> {
+    let mut first_file = create(first)?;
+    let mut second_file = match create(second) {
+        Ok(file) => file,
+        Err(err) => {
+            drop(first_file);
+            let _ = fs::remove_file(first);
+            return Err(err);
+        }
+    };
+    let written = (|| -> Result<()> {
+        first_file.write_all(first_text.as_bytes())?;
+        first_file.sync_all()?;
+        second_file.write_all(second_text.as_bytes())?;
+        second_file.sync_all()?;
+        Ok(())
+    })();
+    drop(first_file);
+    drop(second_file);
+    if written.is_err() {
+        let _ = fs::remove_file(first);
+        let _ = fs::remove_file(second);
+    }
+    written
 }
 
 fn create(path: &Path) -> Result<std::fs::File> {

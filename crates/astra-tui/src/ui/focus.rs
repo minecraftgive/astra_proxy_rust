@@ -70,14 +70,14 @@ impl Ui {
             || self.help_scroll.is_some()
             || self.palette.is_some()
             || self.live_state.connection_filtering
-            || self.editor.as_ref().is_some_and(|e| !e.browsing())
+            || self.active_editor().is_some_and(|e| !e.browsing())
             || self.viewer.as_ref().is_some_and(|v| !v.browsing())
         {
             return None;
         }
         if self.page == OVERVIEW
             && self.overview_input()
-            && self.editor.is_none()
+            && self.active_editor().is_none()
             && key.modifiers.is_empty()
             && key.code == KeyCode::Char('b')
         {

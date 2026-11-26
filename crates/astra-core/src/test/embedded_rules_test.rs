@@ -29,26 +29,25 @@ impl Drop for TempDir {
 
 #[test]
 fn proxy_config_validation_requires_routing_unless_standalone_or_self_routed() {
-    let valid: ProxyConfig = toml::from_str(
-        "socks5_listen = '127.0.0.1:1080'\n[routing]\ndefault_action = 'direct'\nrules = []\n",
-    )
-    .unwrap();
-    assert!(valid.validate().is_ok());
+    use astra_model::config::routing::RoutingConfig;
 
-    let missing: ProxyConfig = toml::from_str("socks5_listen = '127.0.0.1:1080'\n").unwrap();
-    assert!(missing.validate().is_err());
+    let valid: ProxyConfig = toml::from_str("socks5_listen = '127.0.0.1:1080'\n").unwrap();
+    let routing: RoutingConfig = toml::from_str("default_action = 'direct'\nrules = []\n").unwrap();
+    assert!(valid.validate_with_routing(Some(&routing)).is_ok());
 
-    let unknown_target: ProxyConfig = toml::from_str(
-        "socks5_listen = '127.0.0.1:1080'\n[routing]\ndefault_action = 'proxy:missing'\n",
+    assert!(valid.validate().is_err());
+    assert!(toml::from_str::<ProxyConfig>(
+        "socks5_listen = '127.0.0.1:1080'\n[routing]\ndefault_action = 'direct'\n"
     )
-    .unwrap();
-    assert!(unknown_target.validate().is_err());
+    .is_err());
 
-    let blank_ruleset: ProxyConfig = toml::from_str(
-        "socks5_listen = '127.0.0.1:1080'\n[routing]\ndefault_action = 'direct'\n[routing.rule_sets.bad]\npath = '   '\n",
-    )
-    .unwrap();
-    assert!(blank_ruleset.validate().is_err());
+    let unknown_target: RoutingConfig =
+        toml::from_str("default_action = 'proxy:missing'\n").unwrap();
+    assert!(valid.validate_with_routing(Some(&unknown_target)).is_err());
+
+    let blank_ruleset: RoutingConfig =
+        toml::from_str("default_action = 'direct'\n[rule_sets.bad]\npath = '   '\n").unwrap();
+    assert!(valid.validate_with_routing(Some(&blank_ruleset)).is_err());
 }
 
 #[tokio::test]
@@ -58,9 +57,13 @@ async fn embedded_routing_routes_and_explains_without_ipc() {
     std::fs::write(&rules_path, "payload: ['DOMAIN,example.com']\n").unwrap();
 
     let core_path = dir.path().join("core.toml");
-    let core_text = "socks5_listen = '127.0.0.1:1080'\ndecision_cache_ttl_secs = 60\n[[outbounds]]\nkind = 'socks5'\ntag = 'edge'\nserver = '127.0.0.1:1081'\n[proxy_groups.PROXY]\nmembers = ['edge']\n[routing]\ndefault_action = 'direct'\ndirect_local = false\n[[routing.rules]]\nkind = 'rule_set'\nvalue = 'domains'\naction = 'proxy:PROXY'\n[routing.rule_sets.domains]\nbehavior = 'classical'\npath = 'domains.yaml'\n".to_owned();
+    let routing_path = dir.path().join("core.routing.toml");
+    let core_text = "socks5_listen = '127.0.0.1:1080'\ndecision_cache_ttl_secs = 60\n[[outbounds]]\nkind = 'socks5'\ntag = 'edge'\nserver = '127.0.0.1:1081'\n[proxy_groups.PROXY]\nmembers = ['edge']\n".to_owned();
+    let routing_text = "default_action = 'direct'\ndirect_local = false\n[[rules]]\nkind = 'rule_set'\nvalue = 'domains'\naction = 'proxy:PROXY'\n[rule_sets.domains]\nbehavior = 'classical'\npath = 'domains.yaml'\n".to_owned();
+    std::fs::write(&core_path, &core_text).unwrap();
+    std::fs::write(&routing_path, &routing_text).unwrap();
 
-    let app = App::from_text(&core_path, core_text).unwrap();
+    let app = App::load(&core_path).unwrap();
     assert!(app.rules.embedded.is_some());
     assert!(app.rules.resource_watch.is_some());
 
@@ -96,8 +99,14 @@ async fn embedded_routing_routes_and_explains_without_ipc() {
 async fn config_reload_increments_revision_and_invalidates_decision_cache() {
     let dir = TempDir::new("astra-reload-cache");
     let core_path = dir.path().join("core.toml");
-    let base = "socks5_listen = '127.0.0.1:1080'\ndecision_cache_ttl_secs = 60\n[[outbounds]]\nkind = 'socks5'\ntag = 'edge'\nserver = '127.0.0.1:1081'\n[proxy_groups.PROXY]\nmembers = ['edge']\n[routing]\ndefault_action = 'direct'\ndirect_local = false\n[[routing.rules]]\nkind = 'domain_exact'\nvalue = 'example.com'\n";
-    let old = App::from_text(&core_path, format!("{base}action = 'proxy:PROXY'\n")).unwrap();
+    let core_text = "socks5_listen = '127.0.0.1:1080'\ndecision_cache_ttl_secs = 60\n[[outbounds]]\nkind = 'socks5'\ntag = 'edge'\nserver = '127.0.0.1:1081'\n[proxy_groups.PROXY]\nmembers = ['edge']\n".to_owned();
+    let routing_base = "default_action = 'direct'\ndirect_local = false\n[[rules]]\nkind = 'domain_exact'\nvalue = 'example.com'\n";
+    let old = App::from_texts(
+        &core_path,
+        core_text.clone(),
+        Some(format!("{routing_base}action = 'proxy:PROXY'\n")),
+    )
+    .unwrap();
     let example = Target {
         host: "example.com".into(),
         port: 443,
@@ -122,7 +131,12 @@ async fn config_reload_increments_revision_and_invalidates_decision_cache() {
         Some(RouteAction::Proxy("PROXY".into()))
     );
 
-    let candidate = App::from_text(&core_path, format!("{base}action = 'block'\n")).unwrap();
+    let candidate = App::from_texts(
+        &core_path,
+        core_text,
+        Some(format!("{routing_base}action = 'block'\n")),
+    )
+    .unwrap();
     candidate.rules.inherit_revision(&old.rules);
     assert_eq!(old.rules.revision(), Some(1));
     assert_eq!(candidate.rules.revision(), Some(2));
@@ -155,8 +169,9 @@ async fn resource_watch_and_reload_resources_detect_local_updates_without_recrea
     std::fs::write(&rules_path, "payload: ['DOMAIN,dynamic.test']\n").unwrap();
 
     let core_path = dir.path().join("core.toml");
-    let core_text = "watch_config = true\nsocks5_listen = '127.0.0.1:1080'\ndecision_cache_ttl_secs = 60\n[[outbounds]]\nkind = 'socks5'\ntag = 'edge'\nserver = '127.0.0.1:1081'\n[proxy_groups.PROXY]\nmembers = ['edge']\n[routing]\ndefault_action = 'direct'\ndirect_local = false\n[[routing.rules]]\nkind = 'rule_set'\nvalue = 'domains'\naction = 'proxy:PROXY'\n[routing.rule_sets.domains]\nbehavior = 'classical'\npath = 'domains.yaml'\n".to_owned();
-    let app = App::from_text(&core_path, core_text).unwrap();
+    let core_text = "watch_config = true\nsocks5_listen = '127.0.0.1:1080'\ndecision_cache_ttl_secs = 60\n[[outbounds]]\nkind = 'socks5'\ntag = 'edge'\nserver = '127.0.0.1:1081'\n[proxy_groups.PROXY]\nmembers = ['edge']\n".to_owned();
+    let routing_text = "default_action = 'direct'\ndirect_local = false\n[[rules]]\nkind = 'rule_set'\nvalue = 'domains'\naction = 'proxy:PROXY'\n[rule_sets.domains]\nbehavior = 'classical'\npath = 'domains.yaml'\n".to_owned();
+    let app = App::from_texts(&core_path, core_text, Some(routing_text)).unwrap();
 
     let dynamic = Target {
         host: "dynamic.test".into(),
@@ -191,7 +206,7 @@ async fn resource_watch_and_reload_resources_detect_local_updates_without_recrea
         assert!(!guard.due(app.config.watch_config));
     }
 
-    let routing = app.config.routing.as_ref().unwrap();
+    let routing = app.routing_config.as_ref().unwrap();
     let revision = app.rules.reload_resources(dir.path(), routing).unwrap();
     assert_eq!(revision, 2);
 
@@ -252,10 +267,11 @@ async fn resource_watch_refreshes_stale_remote_cache_and_updates_decisions() {
     });
 
     let core_path = dir.path().join("core.toml");
-    let core_text = format!(
-        "socks5_listen = '127.0.0.1:1080'\ndecision_cache_ttl_secs = 60\n[[outbounds]]\nkind = 'socks5'\ntag = 'edge'\nserver = '127.0.0.1:1081'\n[proxy_groups.PROXY]\nmembers = ['edge']\n[routing]\ndefault_action = 'direct'\ndirect_local = false\n[[routing.rules]]\nkind = 'rule_set'\nvalue = 'remote'\naction = 'proxy:PROXY'\n[routing.rule_sets.remote]\nbehavior = 'classical'\npath = 'remote.yaml'\nurl = '{url}'\ninterval = 3600\n"
+    let core_text = "socks5_listen = '127.0.0.1:1080'\ndecision_cache_ttl_secs = 60\n[[outbounds]]\nkind = 'socks5'\ntag = 'edge'\nserver = '127.0.0.1:1081'\n[proxy_groups.PROXY]\nmembers = ['edge']\n".to_owned();
+    let routing_text = format!(
+        "default_action = 'direct'\ndirect_local = false\n[[rules]]\nkind = 'rule_set'\nvalue = 'remote'\naction = 'proxy:PROXY'\n[rule_sets.remote]\nbehavior = 'classical'\npath = 'remote.yaml'\nurl = '{url}'\ninterval = 3600\n"
     );
-    let app = App::from_text(&core_path, core_text).unwrap();
+    let app = App::from_texts(&core_path, core_text, Some(routing_text)).unwrap();
     let watch = app.rules.resource_watch.as_ref().unwrap();
     // Startup served the uncached/stale local seed immediately, so immediate refresh is due even with watch_config = false.
     assert!(watch.lock().await.due(false));
@@ -275,7 +291,7 @@ async fn resource_watch_refreshes_stale_remote_cache_and_updates_decisions() {
     watch.lock().await.attempted();
     let revision = app
         .rules
-        .reload_resources(dir.path(), app.config.routing.as_ref().unwrap())
+        .reload_resources(dir.path(), app.routing_config.as_ref().unwrap())
         .unwrap();
     worker.join().unwrap();
     assert_eq!(revision, 2);
@@ -309,9 +325,10 @@ async fn resource_watch_refreshes_stale_remote_cache_and_updates_decisions() {
 #[tokio::test]
 async fn routing_context_uses_original_destination_only_for_transparent_inbounds() {
     let dir = TempDir::new("astra-route-context");
-    let app = App::from_text(
+    let app = App::from_texts(
         &dir.path().join("core.toml"),
-        "socks5_listen='127.0.0.1:1080'\n[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='ip_cidr'\nvalue='203.0.113.0/24'\naction='block'\n".into(),
+        "socks5_listen='127.0.0.1:1080'\n".into(),
+        Some("default_action='direct'\n[[rules]]\nkind='ip_cidr'\nvalue='203.0.113.0/24'\naction='block'\n".into()),
     )
     .unwrap();
     let cases = [
@@ -364,8 +381,14 @@ async fn routing_context_uses_original_destination_only_for_transparent_inbounds
 #[tokio::test]
 async fn fake_ip_restores_domain_for_tcp_and_udp_routing() {
     let dir = TempDir::new("astra-dns-rule");
-    let text = "socks5_listen='127.0.0.1:1080'\n[dns]\nlisten=[]\nfake_ip=true\n[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='domain_exact'\nvalue='blocked.example'\naction='block'\n";
-    let app = App::from_text(&dir.path().join("core.toml"), text.into()).unwrap();
+    let core_text = "socks5_listen='127.0.0.1:1080'\n[dns]\nlisten=[]\nfake_ip=true\n";
+    let routing_text = "default_action='direct'\n[[rules]]\nkind='domain_exact'\nvalue='blocked.example'\naction='block'\n";
+    let app = App::from_texts(
+        &dir.path().join("core.toml"),
+        core_text.into(),
+        Some(routing_text.into()),
+    )
+    .unwrap();
     let query = astra_dns::wire::query("blocked.example", hickory_proto::rr::RecordType::A)
         .unwrap()
         .to_vec()

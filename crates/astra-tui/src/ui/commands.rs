@@ -15,7 +15,7 @@ impl Ui {
             .is_some_and(|p| !p.confirmation() && !p.picker())
             || self.live_state.connection_filtering
             || (self.page == shell::DNS && (self.dns_state.filtering || self.dns_state.query_open))
-            || self.editor.as_ref().is_some_and(|e| !e.browsing())
+            || self.active_editor().is_some_and(|e| !e.browsing())
             || self.viewer.as_ref().is_some_and(|v| !v.browsing())
             || self.palette.is_some()
     }
@@ -43,7 +43,7 @@ impl Ui {
         }
         self.live_state.connection_filtering
             || (self.page == shell::DNS && (self.dns_state.filtering || self.dns_state.query_open))
-            || self.editor.as_ref().is_some_and(Editor::accepts_text_input)
+            || self.active_editor().is_some_and(Editor::accepts_text_input)
             || self
                 .viewer
                 .as_ref()
@@ -133,8 +133,7 @@ impl Ui {
             && self.menu.is_none()
             && self.recovery.is_none()
             && self
-                .editor
-                .as_ref()
+                .active_editor()
                 .is_some_and(|e| matches!(e.form.mode, crate::editor::Mode::Field { .. }))
         {
             return None;
@@ -193,7 +192,7 @@ impl Ui {
                 }
                 KeyCode::Char('p') => return Some(self.run_command(Id::Profiles)),
                 KeyCode::Char(':') => return Some(self.run_command(Id::Palette)),
-                KeyCode::Char('Q' | 'R' | '0') if self.editor.is_none() => {
+                KeyCode::Char('Q' | 'R' | '0') if self.active_editor().is_none() => {
                     self.message =
                         t("Use Ctrl-K / F2 for restart, reset or stop-all actions").into();
                     return Some(Input::Idle);

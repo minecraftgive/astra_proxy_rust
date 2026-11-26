@@ -4,11 +4,6 @@ http_listen = "127.0.0.1:8080"
 connect_timeout_secs = 15
 shutdown_timeout_secs = 2
 
-[routing]
-default_action = "proxy:edge"
-direct_local = true
-rules = []
-
 [[outbounds]]
 kind = "native"
 tag = "edge"

@@ -34,6 +34,7 @@ def main():
         threading.Thread(target=udp.serve_forever, daemon=True).start()
         stack.callback(udp.shutdown)
         core_cfg = directory / 'core.toml'
+        core_routing = directory / 'core.routing.toml'
         port = free_port()
 
         def config(selected='speed', cycle=False, manual=False, automatic=False, failure=False, dynamic_filter=None, nested=False, default_action='proxy:main'):
@@ -41,9 +42,6 @@ def main():
                 f'socks5_listen="127.0.0.1:{port}"\n'
                 'shutdown_timeout_secs=1\n'
                 'decision_cache_ttl_secs=60\n'
-                '[routing]\n'
-                f'default_action={json.dumps(default_action)}\n'
-                'direct_local=false\n'
             )
             for server in servers:
                 text += f'[[outbounds]]\nkind="http"\ntag="{server.marker}"\nserver="127.0.0.1:{server.server_address[1]}"\n'
@@ -57,6 +55,11 @@ def main():
             if dynamic_filter is not None:
                 text += '[proxy_groups.PROXY]\nmode="select"\ninclude_all=true\nfilter=' + json.dumps(dynamic_filter) + '\n'
             core_cfg.write_text(text, encoding='utf-8')
+            core_routing.write_text(
+                f'default_action={json.dumps(default_action)}\n'
+                'direct_local=false\n',
+                encoding='utf-8',
+            )
 
         @contextlib.contextmanager
         def core(name, path):

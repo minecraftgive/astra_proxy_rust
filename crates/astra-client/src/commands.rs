@@ -322,6 +322,11 @@ pub fn help() -> String {
         text.push_str(&format!("{}  {}\n", spec.key, t(spec.label)));
     }
     text.push_str(&format!("\n{}\n{}\n", t("Logs"), t(crate::logs::KEY_HELP)));
+    text.push_str(&format!(
+        "\n{}\n{}\n",
+        t("Rules"),
+        t("n add rule · Enter edit · d delete · K/J move · v/V mark · m move · e toggle rule_set · r rename rule_set · / search · t test route · Ctrl-I import rules · Ctrl-E export rule · Ctrl-S save")
+    ));
     text.push_str(t("\nAll other actions are in the command palette. Q, R and 0 no longer execute destructive actions.\n"));
     text
 }

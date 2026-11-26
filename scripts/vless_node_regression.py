@@ -46,8 +46,6 @@ def check(binaries, wrong_pin=False, inner_tls=False):
         core.write_text(f'''socks5_listen="127.0.0.1:{proxy_port}"
 shutdown_timeout_secs=1
 connect_timeout_secs=10
-[routing]
-default_action="proxy:edge"
 [[outbounds]]
 kind="native"
 tag="edge"
@@ -67,6 +65,7 @@ kind="xhttp"
 path="/astra-test"
 mode="auto"
 ''')
+        core.with_suffix('.routing.toml').write_text('default_action="proxy:edge"\n')
         app, app_log=stack.enter_context(process([str(binaries/executable('astra-core')),str(core)],d,'core'))
         wait_port(proxy_port,app,app_log)
         try:

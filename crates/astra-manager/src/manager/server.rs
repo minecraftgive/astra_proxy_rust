@@ -132,10 +132,7 @@ impl Hub {
                     .iter()
                     .find(|r| r.instance.name == instance.name && r.pid == pid)
                     .map_or(0, |r| r.uptime),
-                changed: run.is_some_and(|r| {
-                    read_config(&instance.config).is_ok_and(|s| s != r.config)
-                        || instance.config != r.config_path
-                }),
+                changed: run.is_some_and(|r| crate::manager::instance_changed(instance, r, None)),
                 details: manager.details(instance),
             });
         }

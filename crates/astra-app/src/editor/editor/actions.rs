@@ -28,7 +28,7 @@ impl Editor {
             .as_ref()
             .and_then(|row| rule_set_name(&row.path()).map(str::to_owned))
         {
-            self.form.path = vec![Part::Key("routing".into()), Part::Key("rule_sets".into())];
+            self.form.path = vec![Part::Key("rule_sets".into())];
             self.form.rename_rule_set = Some(name.clone());
             self.form.mode = Mode::Header(TextInput::new(name));
         }
@@ -44,11 +44,7 @@ impl Editor {
             .and_then(|row| rule_set_name(&row.path()).map(str::to_owned))
         {
             let mut doc = self.document()?;
-            let path = vec![
-                Part::Key("routing".into()),
-                Part::Key("rule_sets".into()),
-                Part::Key(name),
-            ];
+            let path = vec![Part::Key("rule_sets".into()), Part::Key(name)];
             let table = table_at_mut(doc.as_table_mut(), &path)?;
             let enabled = table.get("enabled").and_then(Item::as_bool).unwrap_or(true);
             table.insert("enabled", value(!enabled));
@@ -76,7 +72,7 @@ impl Editor {
             .iter()
             .any(|part| matches!(part,Part::Key(key) if key=="rule_sets"))
         {
-            self.form.path = vec![Part::Key("routing".into()), Part::Key("rule_sets".into())];
+            self.form.path = vec![Part::Key("rule_sets".into())];
             self.form.mode = Mode::Header(TextInput::default());
         } else if last_key(&path) == Some("headers") {
             self.form.path = path;
@@ -98,8 +94,11 @@ impl Editor {
                 table["listen"] = value("127.0.0.1:1080");
                 self.append(table)?;
             }
-        } else if path.first() == Some(&Part::Key("routing".into())) {
-            self.form.path = vec![Part::Key("routing".into()), Part::Key("rules".into())];
+        } else if self.scope == super::EditorScope::Routing {
+            if !self.form.expanded_collections.iter().any(|k| k == "rules") {
+                self.form.expanded_collections.push("rules".into());
+            }
+            self.form.path = vec![Part::Key("rules".into())];
             let mut table = Table::new();
             table["kind"] = value("domain_suffix");
             table["value"] = value("example.com");
@@ -146,7 +145,7 @@ impl Editor {
                 };
             }
             Some(FlatRow::Rule { index, .. }) => {
-                self.form.path = vec![Part::Key("routing".into()), Part::Key("rules".into())];
+                self.form.path = vec![Part::Key("rules".into())];
                 self.form.mode = Mode::Delete {
                     key: None,
                     index: Some(index),
@@ -246,11 +245,7 @@ impl Editor {
         } else if let Some(("rules", index)) = item_index(&path) {
             self.form.marked_nodes.clear();
             if all {
-                let count = collection(
-                    &doc,
-                    &[Part::Key("routing".into()), Part::Key("rules".into())],
-                )
-                .map_or(0, |a| a.len());
+                let count = collection(&doc, &[Part::Key("rules".into())]).map_or(0, |a| a.len());
                 if self.form.marked_rules.len() == count {
                     self.form.marked_rules.clear();
                 } else {

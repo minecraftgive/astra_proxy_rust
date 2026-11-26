@@ -7,7 +7,7 @@
 
 ```text
 astra-tui / astra-server-tui
-        │  私有 IPC（bincode + 长度帧，v2::VERSION = 3）
+        │  私有 IPC（bincode + 长度帧，v2::VERSION = 4）
         ▼
   astra-manager (local Agent)
         ├── management.sqlite（SQLite user_version = 4）
@@ -38,10 +38,10 @@ astra-manager --shutdown
 
 ## 协议版本与单版本握手
 
-管理协议 `astra_ipc::management::v2::VERSION` 固定为 **`3`**，核心控制帧 `astra_ipc::API_VERSION` 为 **`5`**。
+管理协议 `astra_ipc::management::v2::VERSION` 固定为 **`4`**（包含按核心配置与规则配置区分的 `Query::Document` / `Query::RoutingDocument` 及 `Command::SaveDocument` / `Command::SaveRouting`），核心控制帧 `astra_ipc::API_VERSION` 为 **`5`**。
 
 - 客户端在发起业务请求或诊断提交前查询 `Query::Hello`，返回 `Hello { version, role, epoch, build_id }`。
-- `astra_client::protocol::check_hello` 执行**单版本严格匹配**：要求 `hello.version == v2::VERSION`（`3`）且 `hello.build_id == env!("CARGO_PKG_VERSION")`，且 `hello.role == "agent"`。不再使用 `Hello.capabilities` 或跨版本兼容降级；若运行中的后台 `astra-manager` 版本不一致，界面提示通过维护重启或重启后台切换到匹配版本。
+- `astra_client::protocol::check_hello` 执行**单版本严格匹配**：要求 `hello.version == v2::VERSION`（`4`）且 `hello.build_id == env!("CARGO_PKG_VERSION")`，且 `hello.role == "agent"`。不再使用 `Hello.capabilities` 或跨版本兼容降级；若运行中的后台 `astra-manager` 版本不一致，界面提示通过维护重启或重启后台切换到匹配版本。
 
 ## SQLite 存储与旧双核心数据库拒绝策略
 
@@ -50,7 +50,7 @@ Agent 的持久化数据位于状态目录下的 `management.sqlite`（独立 SQ
 - `instances` 表仅允许 `kind IN ('core', 'server')`（对应 `CoreKind::Core` 与 `CoreKind::Server`）。
 - 旧版双核心的 `instance_start_bindings` 表已被移除。
 - **旧数据库拒绝启动**：打开 `user_version` 为 `2` 或 `3` 的旧库时，若存在任何 `kind IN ('rule', 'proxy')` 的实例记录或任何 `instance_start_bindings` 行，管理器会**拒绝启动并保持原数据库完整不变**，给出明确迁移提示：
-  1. 使用 `astra-convert merge-legacy <legacy-proxy.toml> <legacy-rule.toml> -o <core.toml>` 将旧版分离配置合并为单份包含 `[routing]` 的 `core.toml`；
+  1. 使用 `astra-convert merge-legacy <legacy-proxy.toml> <legacy-rule.toml> -o <core.toml>` 将旧版分离配置迁移为 `<core.toml>` 与伴随 `<core.routing.toml>`；
   2. 备份后重置或重新注册新 `core` 实例。
 - 仅包含 `server` 实例且无绑定表的 v3 数据库会自动迁移至 `user_version = 4`。
 

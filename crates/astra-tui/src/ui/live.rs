@@ -160,7 +160,7 @@ impl Ui {
             && matches!(key.code, KeyCode::Char('h' | 'j' | 'k' | 'l' | 'g' | 'G'))
     }
     pub(super) fn live_input(&self) -> bool {
-        self.editor.is_none()
+        self.active_editor().is_none()
             && self.client.viewer.is_none()
             && self.prompt.is_none()
             && self.recovery.is_none()

@@ -193,11 +193,19 @@ impl Manager {
         let snapshot = control::config_snapshot(&record.endpoint)
             .await
             .context("Loaded configuration snapshot unavailable; retained without adoption")?;
-        anyhow::ensure!(snapshot.pid == identity.process.pid
-            && fs::canonicalize(&snapshot.path)? == record.config
-            && identity.applied.as_ref().is_some_and(|applied|
-                control::config_digest(&snapshot.text) == applied.digest),
-            "Loaded configuration snapshot does not match core identity");
+        let routing_config = read_routing_text_if_needed(&record.config, &snapshot.text)
+            .ok()
+            .flatten();
+        let expected_digest = combined_digest_for_core(&record.config, &snapshot.text)?;
+        anyhow::ensure!(
+            snapshot.pid == identity.process.pid
+                && fs::canonicalize(&snapshot.path)? == record.config
+                && identity
+                    .applied
+                    .as_ref()
+                    .is_some_and(|applied| applied.digest == expected_digest),
+            "Loaded configuration snapshot does not match core identity"
+        );
         let config = snapshot.text;
         record.identity = identity;
         astra_platform::storage::write_json(&path, &record)?;
@@ -209,6 +217,7 @@ impl Manager {
                     endpoint: record.endpoint,
                 }),
                 config,
+                routing_config,
                 config_path: record.config,
             },
         );

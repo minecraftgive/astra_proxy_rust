@@ -56,7 +56,13 @@ pub enum Action {
     Reload(String),
     SetConfig(String, PathBuf),
     Read(String),
+    ReadRouting(String),
     Save {
+        name: String,
+        original: String,
+        text: String,
+    },
+    SaveRouting {
         name: String,
         original: String,
         text: String,
@@ -116,7 +122,9 @@ impl Action {
             Self::Reload(_) => "Reload",
             Self::SetConfig(_, _) => "Config path",
             Self::Read(_) => "Read configuration",
+            Self::ReadRouting(_) => "Read routing rules",
             Self::Save { .. } => "Save",
+            Self::SaveRouting { .. } => "Save routing rules",
             Self::CloneConfig(_, _) => "Copy config",
             Self::Validate(_) => "Validate",
             Self::Logs(_) => "Logs",
@@ -394,6 +402,54 @@ pub async fn document(socket: &Path, instance: String) -> Result<String> {
     match query(socket, v::Query::Document { instance }).await? {
         v::ResponseBody::Document(doc) => Ok(doc.text),
         other => anyhow::bail!("Expected document, received {other:?}"),
+    }
+}
+
+pub async fn routing_document(socket: &Path, instance: String) -> Result<String> {
+    match query(socket, v::Query::RoutingDocument { instance }).await? {
+        v::ResponseBody::Document(doc) => Ok(doc.text),
+        other => anyhow::bail!("Expected routing document, received {other:?}"),
+    }
+}
+
+pub async fn save_routing_document(
+    p: &Path,
+    name: String,
+    original: String,
+    text: String,
+) -> Result<String> {
+    match execute(
+        p,
+        v::Command::SaveRouting {
+            instance: name,
+            original,
+            text,
+        },
+    )
+    .await?
+    {
+        v::ResponseBody::SaveOutcome(outcome) => {
+            if matches!(
+                outcome.state,
+                v::SaveState::Applied | v::SaveState::NextStart
+            ) {
+                Ok(if outcome.message.is_empty() {
+                    "Validated and saved; configuration applied where supported".into()
+                } else {
+                    outcome.message
+                })
+            } else {
+                anyhow::bail!(
+                    "{}",
+                    if outcome.message.is_empty() {
+                        "Save routing configuration failed"
+                    } else {
+                        &outcome.message
+                    }
+                )
+            }
+        }
+        other => anyhow::bail!("Expected saved routing outcome, received {other:?}"),
     }
 }
 

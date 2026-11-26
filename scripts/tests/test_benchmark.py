@@ -17,10 +17,10 @@ spec.loader.exec_module(benchmark)
 class BenchmarkConfigTests(unittest.TestCase):
     def test_rule_trial_uses_explicit_fallback_and_requested_rule_count(self):
         config = benchmark.rules_text(1000)
-        self.assertIn('[routing]\n', config)
+        self.assertNotIn('[routing]', config)
         self.assertIn('direct_local=false\n', config)
         self.assertIn('default_action="direct"\n', config)
-        self.assertEqual(config.count('[[routing.rules]]'), 1000)
+        self.assertEqual(config.count('[[rules]]'), 1000)
 
 
 class BenchmarkFailureTests(unittest.IsolatedAsyncioTestCase):

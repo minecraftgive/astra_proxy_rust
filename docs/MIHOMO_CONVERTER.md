@@ -1,6 +1,6 @@
 # Mihomo 配置转换工具
 
-`astra-convert` 是独立的原生 Rust 命令行工具和 Rust library。CLI 对本地 mihomo YAML、stdin、订阅 URL 和分享链接默认只提取节点并生成单份 `core.toml`（仅节点模式）；显式添加 `--include-config` 才采用来源的代理组、规则、DNS 和监听配置，写入同一份 `core.toml` 的 `[routing]`、`[dns]` 等区段。运行时不需要 Python、mihomo 或代理核心；URL 输入和 HTTP proxy-provider 会在转换时下载，规则集由 `astra-core` 启动后加载并按 interval 更新，转换不会连接节点。只编译此工具也不需要代理协议库、CMake 或 libclang。
+`astra-convert` 是独立的原生 Rust 命令行工具和 Rust library。CLI 对本地 mihomo YAML、stdin、订阅 URL 和分享链接默认只提取节点并生成单份 `core.toml`（仅节点模式，不生成规则文件）；显式添加 `--include-config` 才采用来源的代理组、规则、DNS 和监听配置，并将代理/DNS/监听写入 `core.toml`（不含 `[routing]`），将规则与规则集写入伴随的 `core.routing.toml`。运行时不需要 Python、mihomo 或代理核心；URL 输入和 HTTP proxy-provider 会在转换时下载，规则集由 `astra-core` 启动后加载并按 interval 更新，转换不会连接节点。只编译此工具也不需要代理协议库、CMake 或 libclang。
 
 ```sh
 cargo build --release -p astra-convert
@@ -11,7 +11,7 @@ target/<本机 Rust target>/release/astra-convert your-mihomo.yaml --include-con
 target/<本机 Rust target>/release/astra-convert your-mihomo.yaml --check
 # 标准输入：
 cat your-mihomo.yaml | target/<本机 Rust target>/release/astra-convert - -o converted-stdin
-# 合并旧双核配置为单份 core.toml：
+# 合并旧双核配置为 converted/core.toml 与伴随 converted/core.routing.toml：
 target/<本机 Rust target>/release/astra-convert merge-legacy <legacy-proxy.toml> <legacy-rule.toml> -o converted/core.toml
 ```
 
@@ -141,7 +141,7 @@ astra-convert "https://example.com/clash?token=YOUR_TOKEN" -o configs/subscribed
 
 订阅默认只生成 `core.toml`（`standalone = true` 或仅含节点与订阅信息），不采用订阅的组、规则、DNS/Fake IP、代理监听或 TUN 设置。默认 `PROXY` 仍是本地动态节点组。普通本地 YAML、stdin 和使用 `--subscribe URL` 绑定订阅的转换也默认仅节点；所有输入都需要显式 `--include-config` 才采用来源的其他配置。
 
-需要首次转换时额外采用源配置的组、规则、DNS 和监听配置，可显式使用 `--include-config`；绑定订阅时还会设置 `import_groups = true`，后续核心更新节点及订阅管理的组。定时更新始终不会覆盖本地已有 `[routing]` 规则、本地 DNS 和入站设置。只有设置 `import_groups = true` 时，订阅里的组定义才参与周期转换与校验；默认节点模式会忽略无效或不支持的远程规则、组、DNS 和监听设置。
+需要首次转换时额外采用源配置的组、规则、DNS 和监听配置，可显式使用 `--include-config`；绑定订阅时还会设置 `import_groups = true`，后续核心更新节点及订阅管理的组。定时更新始终不会覆盖本地已有 `.routing.toml` 规则、本地 DNS 和入站设置。只有设置 `import_groups = true` 时，订阅里的组定义才参与周期转换与校验；默认节点模式会忽略无效或不支持的远程规则、组、DNS 和监听设置。
 
 `--user-agent` 控制下载请求的 User-Agent，默认 `mihomo/1.19.0`，可按服务商要求覆盖；生成的订阅配置会保存该值，后续更新继续使用。URL 输入未指定输出目录时使用当前目录；本地 YAML 仍默认写到输入文件旁。已有输出文件不会覆盖，`--check` 不写配置。
 

@@ -5,11 +5,24 @@ pub use astra_protocols::config::OutboundConfig;
 
 pub use astra_model::config::proxy::ProxyConfig;
 pub trait ProxyConfigExt {
+    #[cfg(test)]
     fn validate(&self) -> Result<HashMap<String, OutboundConfig>>;
+    fn validate_with_routing(
+        &self,
+        routing: Option<&astra_model::config::routing::RoutingConfig>,
+    ) -> Result<HashMap<String, OutboundConfig>>;
 }
 impl ProxyConfigExt for ProxyConfig {
+    #[cfg(test)]
     fn validate(&self) -> Result<HashMap<String, OutboundConfig>> {
-        let map = self.validate_structure()?;
+        ProxyConfigExt::validate_with_routing(self, None)
+    }
+
+    fn validate_with_routing(
+        &self,
+        routing: Option<&astra_model::config::routing::RoutingConfig>,
+    ) -> Result<HashMap<String, OutboundConfig>> {
+        let map = ProxyConfig::validate_with_routing(self, routing)?;
         anyhow::ensure!(
             crate::platform::PROCESS_BINDINGS_SUPPORTED || self.process_bindings.is_empty(),
             "process_bindings require the Windows capture backend"

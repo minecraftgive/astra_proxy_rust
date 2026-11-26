@@ -17,7 +17,7 @@
 | Hysteria2 | TCP/UDP、证书指纹验证、Salamander；原生 QUIC 分片重组 |
 | TUIC v5 | TCP、原生 datagram/单向 stream UDP、共享连接、断线重连、证书与凭据失败测试 |
 | 连接复用 | VLESS/VMess 的 smux、yamux、h2mux、muxcool；每组合 65 TCP 流及三类地址 UDP |
-| 路由与资源 | 有序 `[routing]` 规则、决策缓存（容量 8192）、TCP/UDP 分开路由、UDP 队列/目标数/全局额度、空闲与关闭清理 |
+| 路由与资源 | 伴随 `.routing.toml` 中的有序规则与规则集、决策缓存（容量 8192）、TCP/UDP 分开路由、UDP 队列/目标数/全局额度、空闲与关闭清理 |
 
 配置允许的其他密码套件或协议组合不自动等同于已通过上述互通测试。
 
@@ -32,10 +32,10 @@
 | Hysteria2 大包 | 原生 QUIC 测试端往返 32768 字节通过；sing-box 能把 8192 字节完整发到目标，但返回只剩 4096。该参考路径验证范围为 0..4096 字节；未声称更大报文端到端可用。 |
 | Mux.Cool 域名 UDP | 使用独立原生 UDP 连接，保持远端域名解析；IP UDP 使用复用池。不是本地 DNS 回退。 |
 | 认证无显式确认的协议 | SOCKS CONNECT 成功不一定等于远端凭据已被接受。Xray SS 错误密码会静默等待；15 秒探针未收到应用数据。其他已测错误凭据/证书路径关闭或返回失败。 |
-| 规则更新 | `astra-core` 启动或热重载时重新编译 `[routing]` 规则；决策缓存默认最多保留 5 秒（容量 8192），既有 TCP/UDP 流保持已选路由。需要每次新连接重新匹配时设 `decision_cache_ttl_secs = 0`。 |
+| 规则更新 | `astra-core` 启动或热重载时重新加载并编译伴随 `.routing.toml` 中的规则；决策缓存默认最多保留 5 秒（容量 8192），既有 TCP/UDP 流保持已选路由。需要每次新连接重新匹配时设 `decision_cache_ttl_secs = 0`。 |
 | 平台与入站 | 本次可运行二进制为 macOS arm64，未签名/公证；默认入站只监听本机且没有用户认证。 |
 
-最初首版未包含 TUN、规则热加载和 Windows IPC；当前代码已合并为单进程 `astra-core`（内建 `[routing]` 规则引擎）、跨平台 TUN、规则热加载、Windows 命名管道 IPC、当前用户系统代理与 TLS/HTTP 域名嗅探（`tun.sniff`）。Windows TUN、普通 HTTP 转发及系统代理的历史验证记录见 [Windows 模式验证](history/WINDOWS_MODES_VERIFICATION.md)；系统模式边界见 [模式说明](PROXY_MODES.md)，构建及打包范围见 [安装说明](INSTALL.md)。独立 DNS 服务、DoH/DoT、TUN DNS 接管与 Fake IP 域名映射见 [DNS](DNS.md)。HTTP CONNECT 不承载 UDP；Hysteria2 暂不支持自定义 CA 文件，使用系统信任或证书指纹。XHTTP HTTP/1.1/HTTP/3、所有 CDN 和所有服务端配置组合没有经过本版验收。
+最初首版未包含 TUN、规则热加载和 Windows IPC；当前代码已合并为单进程 `astra-core`（同进程加载伴随 `.routing.toml` 规则引擎）、跨平台 TUN、规则热加载、Windows 命名管道 IPC、当前用户系统代理与 TLS/HTTP 域名嗅探（`tun.sniff`）。Windows TUN、普通 HTTP 转发及系统代理的历史验证记录见 [Windows 模式验证](history/WINDOWS_MODES_VERIFICATION.md)；系统模式边界见 [模式说明](PROXY_MODES.md)，构建及打包范围见 [安装说明](INSTALL.md)。独立 DNS 服务、DoH/DoT、TUN DNS 接管与 Fake IP 域名映射见 [DNS](DNS.md)。HTTP CONNECT 不承载 UDP；Hysteria2 暂不支持自定义 CA 文件，使用系统信任或证书指纹。XHTTP HTTP/1.1/HTTP/3、所有 CDN 和所有服务端配置组合没有经过本版验收。
 
 ## 复现与证据
 

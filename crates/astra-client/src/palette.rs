@@ -3,6 +3,7 @@ use crate::{
     commands,
     editor::Editor,
     i18n::{language, t, translate, Language},
+    intents::EditorAction,
     navigation::*,
     protocol::{Action, Kind},
     state::*,
@@ -34,6 +35,8 @@ pub enum Intent {
     ForceStart,
     NodeExport(bool),
     NodeImport,
+    RuleExport,
+    RuleImport,
     Validate,
     Update(update::Command),
     /// Opens the package installation overlay (also under Settings → Installation).
@@ -52,7 +55,10 @@ pub struct Entry {
 impl Entry {
     pub fn requires_editor(&self) -> bool {
         match &self.run {
-            Intent::NodeImport | Intent::NodeExport(_) => true,
+            Intent::NodeImport
+            | Intent::NodeExport(_)
+            | Intent::RuleImport
+            | Intent::RuleExport => true,
             Intent::Registered(id) => commands::SPECS
                 .iter()
                 .any(|spec| spec.id == *id && spec.scope == commands::Scope::Editor),
@@ -432,6 +438,23 @@ impl Client {
                 unavailable,
             );
         }
+        if self.editing_routing() && self.rule_editor.as_ref().is_some_and(Editor::browsing) {
+            add("Rules", "Import rules", "Ctrl-I", Intent::RuleImport, None);
+            let unavailable = self
+                .rule_editor
+                .as_ref()
+                .unwrap()
+                .selected_rule_index()
+                .err()
+                .map(|_| "Select a rule to export");
+            add(
+                "Rules",
+                "Export selected rule",
+                "Ctrl-E",
+                Intent::RuleExport,
+                unavailable,
+            );
+        }
         for command in update::Command::ALL {
             add(
                 "Updates",
@@ -521,10 +544,7 @@ impl Client {
                 self.navigate(RULES);
                 self.explain_active_route()
             }
-            Intent::EditRules => {
-                self.navigate(RULES);
-                self.edit_rules()
-            }
+            Intent::EditRules => self.edit_rules(),
             Intent::NewInstance => {
                 self.navigate(PROFILES);
                 self.prompt(Prompt::AddName);
@@ -540,11 +560,12 @@ impl Client {
                     .position(|r| r.instance.name == name)
                 {
                     if kind == Kind::Core {
-                        self.activate_profile(name);
+                        let input = self.activate_profile(name);
                         if self.page == PROFILES {
                             self.kind = Kind::Core;
                             self.selections[0] = index;
                         }
+                        return input;
                     } else {
                         self.navigate(PROFILES);
                         self.kind = kind;
@@ -566,6 +587,8 @@ impl Client {
                 self.prompt(Prompt::ImportNode(crate::import::MergeMode::Append));
                 Input::Idle
             }
+            Intent::RuleExport => self.editor_action(EditorAction::ExportItems { share: false }),
+            Intent::RuleImport => self.editor_action(EditorAction::ImportItems { rules: true }),
             Intent::Validate => match self.active_core() {
                 Some(row) => Input::Run(Action::Validate(row.instance.name.clone()), None),
                 None => Input::Idle,

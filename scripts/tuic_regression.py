@@ -46,9 +46,6 @@ def main():
         config = f'''socks5_listen="127.0.0.1:{proxy_port}"
 connect_timeout_secs=6
 shutdown_timeout_secs=1
-[routing]
-direct_local=false
-default_action="proxy:edge"
 [[outbounds]]
 kind="native"
 tag="edge"
@@ -63,6 +60,7 @@ server_name="localhost"
 ca_file="{directory.as_posix()}/ca.pem"
 '''
         config_path.write_text(config)
+        config_path.with_suffix('.routing.toml').write_text('direct_local=false\ndefault_action="proxy:edge"\n')
         def transfer(index):
             connection, status = socks(proxy_port,destination)
             with connection:

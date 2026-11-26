@@ -1,8 +1,10 @@
 //! Rules, Logs and Profiles pages.
 use super::dashboard::{card, Target, BLUE, MUTED};
-use super::shell::duration;
 use super::*;
-use ratatui::{layout::Rect, style::Modifier};
+use ratatui::{
+    layout::{Constraint, Layout, Rect},
+    style::Modifier,
+};
 
 impl Ui {
     pub(super) fn render_rules(&self, f: &mut Frame<'_>, area: Rect) {
@@ -15,100 +17,46 @@ impl Ui {
             );
             return;
         };
-        let bold = Style::default().add_modifier(Modifier::BOLD);
         let details = self.details.get(&core.instance.name);
         let standalone = details.is_some_and(|d| d.modes.iter().any(|m| m == "Standalone"));
-        let running = core.pid.is_some();
-        let mut lines = vec![Line::from(vec![
-            Span::styled(
-                if running { " ● " } else { " ○ " },
-                Style::default().fg(if running { Color::Green } else { MUTED }),
-            ),
-            Span::styled(core.instance.name.clone(), bold),
-            Span::styled(
-                format!(
-                    "  ·  {}{}",
-                    t(&core.state),
-                    if running {
-                        format!(" {}", duration(core.uptime))
-                    } else {
-                        String::new()
-                    }
-                ),
-                Style::default().fg(MUTED),
-            ),
-        ])];
-        if let Some(d) = details {
-            let summary = if standalone {
-                t("Standalone").to_owned()
-            } else {
-                tr!("{} rules", d.rules)
-            };
-            lines.push(Line::raw(format!(
-                "   {summary}  ·  {} {}",
-                t("Log level"),
-                d.log_level.as_str().to_uppercase()
-            )));
-        }
-        if core.changed {
-            lines.push(Line::styled(
-                t("   Changed on disk but not applied · reload it in Profiles"),
-                Style::default().fg(Color::Yellow),
-            ));
-        }
-        lines.push(Line::raw(""));
-        if standalone {
-            lines.push(Line::raw(tr!(
-                "{} runs in standalone mode: every connection uses one outbound without routing rules.",
-                core.instance.name
-            )));
+        let dirty = self
+            .rule_editor
+            .as_ref()
+            .filter(|e| e.name == core.instance.name)
+            .is_some_and(Editor::is_dirty);
+        let banner = if standalone {
+            Some(t(
+                "Standalone mode is active: connections use one fixed outbound until standalone = false",
+            ))
+        } else if core.changed && !dirty {
+            Some(t("Changed on disk but not applied · r reload"))
         } else {
-            lines.push(Line::from(vec![
-                Span::styled(" t ", Style::default().fg(Color::White).bg(BLUE)),
-                Span::raw(format!(
-                    " {}",
-                    t("Test a route: host[:port] [tcp|udp] [process]")
-                )),
-            ]));
-            lines.push(Line::styled(
-                t("   Shows the matching rule, the expanded entry and the final action. Uses the applied rules; sends no traffic."),
-                Style::default().fg(MUTED),
-            ));
-            if !running {
-                lines.push(Line::styled(
-                    t("   Route tests need the core running · c connects the profile"),
-                    Style::default().fg(Color::Yellow),
-                ));
-            }
+            None
+        };
+        let body = if let Some(warning) = banner {
+            let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).split(area);
+            f.render_widget(
+                Paragraph::new(format!(" {warning}")).style(Style::default().fg(Color::Yellow)),
+                parts[0],
+            );
+            parts[1]
+        } else {
+            area
+        };
+        if let Some(editor) = self
+            .rule_editor
+            .as_ref()
+            .filter(|e| e.name == core.instance.name)
+        {
+            editor.render(f, body);
+        } else {
+            f.render_widget(
+                Paragraph::new(t("Loading routing rules…"))
+                    .style(Style::default().fg(MUTED))
+                    .block(card("Rules")),
+                body,
+            );
         }
-        lines.push(Line::raw(""));
-        lines.push(Line::from(vec![
-            Span::styled(" / ", Style::default().fg(Color::White).bg(BLUE)),
-            Span::raw(format!(
-                " {}",
-                t("Search rules: opens the rule editor with search; Enter jumps to the next match")
-            )),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(" e ", Style::default().fg(Color::White).bg(BLUE)),
-            Span::raw(format!(
-                " {}",
-                t("Edit rules (Ctrl-T inside the editor tests a route)")
-            )),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(" 6 ", Style::default().fg(Color::White).bg(BLUE)),
-            Span::raw(format!(
-                " {}",
-                t("Logs · set capture level ROUTE for each decision")
-            )),
-        ]));
-        f.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .block(card("Rules · first match wins")),
-            area,
-        );
     }
 
     pub(super) fn render_logs_page(&self, f: &mut Frame<'_>, area: Rect) {

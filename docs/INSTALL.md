@@ -9,21 +9,21 @@
 ### 客户端（`--role client`）
 
 解压 `astra-client-<版本>-<target>.tar.gz` 后进入 `client/` 目录：
-- `astra-core`：单进程客户端核心（内置代理入站、出站、`[routing]` 分流与 DNS）
+- `astra-core`：单进程客户端核心（内置代理入站、出站、伴随 `.routing.toml` 分流与 DNS）
 - `astra-tui`：终端管理界面（自动拉起同目录 `astra-manager`）
 - `astra-manager`：本地 Agent 管理守护进程
 - `astra-convert`：Mihomo YAML / 订阅 / 分享链接转换与 `merge-legacy` 工具
-- `client.example.toml`、`manifest.json`
+- `client.example.toml`、`client.example.routing.toml`、`manifest.json`
 - Windows 另附 `astra-service.exe`（TUN 权限服务）及（若已准备）`wintun.dll`
 
-直接运行 `astra-tui` 启动管理界面；也可以命令行直接校验与运行核心：
+直接运行 `astra-tui` 启动管理界面；也可以命令行直接校验与运行核心（需确保同目录存在伴随 `client.example.routing.toml`）：
 
 ```sh
 ./astra-core --check client.example.toml
 ./astra-core client.example.toml
 ```
 
-从旧版双核心迁移已有配置时，先合并为单份配置：
+从旧版双核心迁移已有配置时，将其转换为 `core.toml` 与伴随 `core.routing.toml`：
 
 ```sh
 ./astra-convert merge-legacy <legacy-proxy.toml> <legacy-rule.toml> -o core.toml --check

@@ -64,9 +64,6 @@ def check(protocol, mux, binaries, engines):
         core = directory/'core.toml'
         core.write_text(f'''socks5_listen="127.0.0.1:{proxy_port}"
 shutdown_timeout_secs=1
-[routing]
-direct_local=false
-default_action="proxy:edge"
 [[outbounds]]
 kind="native"
 tag="edge"
@@ -80,6 +77,7 @@ mux="{mux}"
 server_name="localhost"
 ca_file="{(directory/'ca.pem').as_posix()}"
 ''')
+        (directory/'core.routing.toml').write_text('direct_local=false\ndefault_action="proxy:edge"\n', encoding='utf-8')
         app, app_log = stack.enter_context(process([str(binaries/executable('astra-core')), str(core)], directory, 'core'))
         wait_port(proxy_port, app, app_log)
         try:

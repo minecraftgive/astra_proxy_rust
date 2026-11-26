@@ -273,11 +273,11 @@ fn fragment_helpers_append_nodes_rules_and_sets_with_conflict_checks() {
     assert!(load_node(node, &imported.text).is_err());
 
     let rules = "[[rules]]\nkind='domain_suffix'\nvalue='example.com'\naction='direct'\n[rule_sets.ads]\nbehavior='domain'\n";
-    let imported = load_rules(rules, "[routing]\ndefault_action='direct'\n").unwrap();
+    let imported = load_rules(rules, "default_action='direct'\n").unwrap();
     let value: toml::Value = toml::from_str(&imported.text).unwrap();
-    assert_eq!(value["routing"]["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(value["rules"].as_array().unwrap().len(), 1);
     assert_eq!(
-        value["routing"]["rule_sets"]["ads"]["behavior"].as_str(),
+        value["rule_sets"]["ads"]["behavior"].as_str(),
         Some("domain")
     );
     assert!(load_rules(rules, &imported.text).is_err());
@@ -326,45 +326,61 @@ fn dropped_paths_handle_spaces_unicode_quotes_and_powershell_prefix_without_shel
     assert!(path("'", &directory).is_ok()); // A literal filename; never panic on one quote.
 }
 #[test]
-fn native_import_keeps_comments_and_rebases_both_rule_set_forms() {
+fn native_import_strips_routing_with_warning_and_routing_file_imports_all_formats() {
     let fixture = Fixture::new();
     for sets in [
         "[routing.rule_sets.local]\npath='lists/local.yaml'\n",
         "[routing.rule_sets]\nlocal={path='lists/local.yaml'}\n",
     ] {
         let path = fixture.write("核心 TOML.toml", format!("\u{feff}# keep me\nsocks5_listen='127.0.0.1:1080'\n[routing]\ndefault_action='direct'\ngeoip_database='Country.mmdb'\ngeosite_database='geosite.dat'\n{sets}"));
-        let imported = load(&path, Kind::Core, "").unwrap();
-        assert!(imported.text.contains("# keep me"));
-        let doc: toml::Value = toml::from_str(&imported.text).unwrap();
+        let core_imported = load(&path, Kind::Core, "").unwrap();
+        assert!(core_imported.text.contains("# keep me"));
+        let core_doc: toml::Value = toml::from_str(&core_imported.text).unwrap();
+        assert!(core_doc.get("routing").is_none());
+        assert!(core_imported
+            .warnings
+            .iter()
+            .any(|w| w.contains("Ignored [routing]")));
+
+        let routing_imported =
+            routing_file_at(path.to_str().unwrap(), &fixture.0, Some("proxy:PROXY")).unwrap();
+        let doc: toml::Value = toml::from_str(&routing_imported.text).unwrap();
         assert_eq!(
-            doc["routing"]["geoip_database"].as_str().unwrap(),
+            doc["geoip_database"].as_str().unwrap(),
             fixture.0.join("Country.mmdb").to_str().unwrap()
         );
         assert_eq!(
-            doc["routing"]["rule_sets"]["local"]["path"]
-                .as_str()
-                .unwrap(),
+            doc["rule_sets"]["local"]["path"].as_str().unwrap(),
             fixture.0.join("lists/local.yaml").to_str().unwrap()
         );
-        assert!(imported.warnings.is_empty());
     }
+
+    let legacy_rule = fixture.write(
+        "legacy.rule.toml",
+        "socket='r.sock'\nauto_start=true\nwatch_config=true\ndefault_action='direct'\n[[rules]]\nkind='domain_suffix'\nvalue='example.com'\naction='direct'\n",
+    );
+    let legacy_imported = routing_file_at(legacy_rule.to_str().unwrap(), &fixture.0, None).unwrap();
+    let legacy_doc: toml::Value = toml::from_str(&legacy_imported.text).unwrap();
+    assert!(legacy_doc.get("socket").is_none());
+    assert!(legacy_doc.get("auto_start").is_none());
+    assert!(legacy_doc.get("watch_config").is_none());
+    assert_eq!(legacy_doc["rules"].as_array().unwrap().len(), 1);
 }
 #[test]
-fn mihomo_import_creates_unified_core_and_stays_offline() {
+fn mihomo_import_splits_core_and_routing_and_stays_offline() {
     let fixture = Fixture::new();
     let path = fixture.write("配置.yml", "socks-port: 1088\nproxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080}\nrule-providers:\n  local: {type: file, behavior: domain, path: './local.yaml'}\nrules:\n  - RULE-SET,local,edge\n  - GEOSITE,cn,DIRECT\n  - MATCH,edge\n");
     let imported = load(&path, Kind::Core, "").unwrap();
     assert!(!imported.warnings.is_empty());
     let core: toml::Value = toml::from_str(&imported.text).unwrap();
     assert_eq!(core["outbounds"][0]["tag"].as_str(), Some("edge"));
+    assert!(core.get("routing").is_none());
+
+    let routing = routing_file_at(path.to_str().unwrap(), &fixture.0, None).unwrap();
+    let routing_doc: toml::Value = toml::from_str(&routing.text).unwrap();
+    assert_eq!(routing_doc["rules"][1]["kind"].as_str(), Some("geosite"));
     assert_eq!(
-        core["routing"]["rules"][1]["kind"].as_str(),
-        Some("geosite")
-    );
-    assert_eq!(
-        core["routing"]["rule_sets"]["local"]["path"]
-            .as_str()
-            .unwrap(),
+        routing_doc["rule_sets"]["local"]["path"].as_str().unwrap(),
         fixture.0.join("./local.yaml").to_str().unwrap()
     );
     assert!(!fixture.0.join("geosite").exists());
@@ -404,20 +420,19 @@ fn invalid_wrong_core_large_and_unsupported_inputs_are_rejected() {
 }
 
 #[test]
-fn merge_rules_at_imports_fragments_and_yaml_into_routing_section() {
+fn merge_rules_at_and_rules_into_routing_import_fragments_and_yaml() {
     let fixture = Fixture::new();
-    let base_core = "socks5_listen='127.0.0.1:1080'\n[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='domain_exact'\nvalue='keep.example'\naction='direct'\n";
-    let merged = merge_rules_at(
+    let base_routing = "default_action='direct'\n[[rules]]\nkind='domain_exact'\nvalue='keep.example'\naction='direct'\n";
+    let merged = rules_into_routing(
         "[[rules]]\nkind='rule_set'\nvalue='ads'\naction='block'\n[rule_sets.ads]\nbehavior='domain'\npath='ads.txt'\n",
         &fixture.0,
-        base_core,
-        MergeMode::Append,
+        base_routing,
     )
     .unwrap();
     let doc: toml::Value = toml::from_str(&merged.text).unwrap();
-    assert_eq!(doc["routing"]["rules"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["rules"].as_array().unwrap().len(), 2);
     assert_eq!(
-        doc["routing"]["rule_sets"]["ads"]["path"].as_str().unwrap(),
+        doc["rule_sets"]["ads"]["path"].as_str().unwrap(),
         fixture.0.join("ads.txt").to_str().unwrap()
     );
 
@@ -429,9 +444,6 @@ fn merge_rules_at_imports_fragments_and_yaml_into_routing_section() {
     )
     .unwrap();
     let doc: toml::Value = toml::from_str(&replaced.text).unwrap();
-    assert_eq!(doc["routing"]["rules"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        doc["routing"]["rules"][0]["value"].as_str(),
-        Some("only.example")
-    );
+    assert_eq!(doc["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["rules"][0]["value"].as_str(), Some("only.example"));
 }

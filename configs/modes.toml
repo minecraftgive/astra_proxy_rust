@@ -35,8 +35,4 @@ kind = "socks5"
 tag = "edge"
 server = "203.0.113.8:1080"
 
-# 若需规则分流，将上方 standalone 设为 false 并启用下方 [routing]：
-# [routing]
-# default_action = "proxy:edge"
-# direct_local = true
-# rules = []
+# 若需规则分流，将上方 standalone 设为 false（规则从同目录 modes.routing.toml 加载）。

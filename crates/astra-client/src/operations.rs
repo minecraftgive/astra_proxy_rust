@@ -1,5 +1,13 @@
 //! Background requests carry explicit input and typed results, never another UI.
-use crate::{drafts, editor::Editor, i18n::t, logs, protocol::*, state::*, tr, update};
+use crate::{
+    drafts,
+    editor::{Editor, EditorScope},
+    i18n::t,
+    logs,
+    protocol::*,
+    state::*,
+    tr, update,
+};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::{collections::HashMap, path::PathBuf};
@@ -10,6 +18,7 @@ pub struct OperationInput {
     rows: Vec<Row>,
     details: HashMap<String, InstanceDetails>,
     drafts: HashMap<String, drafts::Draft>,
+    routing_drafts: HashMap<String, drafts::Draft>,
     metadata_name: Option<String>,
     log_settings: HashMap<String, logs::Settings>,
     vim_keys: bool,
@@ -33,13 +42,27 @@ impl OperationInput {
             };
             drafts.insert(key, draft);
         }
+        let mut routing_drafts = ui.routing_drafts.clone();
+        if let Some(editor) = &ui.rule_editor {
+            let (key, path) = ui.routing_draft_key(&editor.name);
+            let old = routing_drafts.get(&key);
+            let draft = drafts::Draft {
+                path,
+                kind: Kind::Core,
+                editor: editor.clone(),
+                conflict: old.is_some_and(|d| d.conflict),
+                observed_disk: old.and_then(|d| d.observed_disk.clone()),
+            };
+            routing_drafts.insert(key, draft);
+        }
         Self {
             waker: ui.waker.clone(),
             kind: ui.kind,
             rows: ui.rows.clone(),
             details: ui.details.clone(),
             drafts,
-            metadata_name: ui.editor.as_ref().map(|e| e.name.clone()),
+            routing_drafts,
+            metadata_name: ui.active_editor().map(|e| e.name.clone()),
             log_settings: ui.log_settings.clone(),
             vim_keys: ui.vim_keys,
         }
@@ -99,6 +122,52 @@ impl OperationInput {
             }
         }
     }
+    pub fn prepare_routing(&self, name: String, disk: String) -> DocumentReady {
+        let target = self.target(&name);
+        let path = astra_model::config::routing::routing_path_for(&target.path);
+        let key = format!("routing:{name}\n{}", path.to_string_lossy());
+        let draft = self
+            .routing_drafts
+            .get(&key)
+            .or_else(|| self.routing_drafts.get(&format!("routing:{name}\n")));
+        if let Some(saved) = draft {
+            let mut saved = saved.clone();
+            saved.path = path;
+            if !saved.editor.is_dirty() && !saved.conflict {
+                saved.editor = Editor::new_routing(name, disk);
+                saved.conflict = false;
+                saved.observed_disk = None;
+                return DocumentReady {
+                    editor: saved.editor.clone(),
+                    kind: Kind::Core,
+                    observation: Some((key, saved)),
+                    message: String::new(),
+                };
+            }
+            saved.conflict = saved.editor.original != disk;
+            saved.observed_disk = saved.conflict.then_some(disk);
+            saved.editor.name = name;
+            let message = if saved.conflict {
+                t("Routing rules changed on disk; draft retained. Saving will not overwrite external changes.")
+            } else {
+                t("Restored routing draft")
+            }
+            .into();
+            DocumentReady {
+                editor: saved.editor.clone(),
+                kind: Kind::Core,
+                observation: Some((key, saved)),
+                message,
+            }
+        } else {
+            DocumentReady {
+                editor: Editor::new_routing(name, disk),
+                observation: None,
+                kind: Kind::Core,
+                message: String::new(),
+            }
+        }
+    }
 }
 
 pub struct DocumentReady {
@@ -110,7 +179,7 @@ pub struct DocumentReady {
 
 #[derive(Clone)]
 pub struct MetadataTarget {
-    name: String,
+    pub name: String,
     kind: Kind,
     path: PathBuf,
     details: InstanceDetails,
@@ -142,11 +211,21 @@ impl Metadata {
         {
             return;
         }
+        let mut applied = false;
         if let Some(editor) = ui.editor.as_mut().filter(|e| e.name == self.target.name) {
             self.apply_editor(editor);
-            if self.unavailable {
-                ui.message = "Node suggestions unavailable; manual entry is supported".into();
-            }
+            applied = true;
+        }
+        if let Some(editor) = ui
+            .rule_editor
+            .as_mut()
+            .filter(|e| e.name == self.target.name)
+        {
+            self.apply_editor(editor);
+            applied = true;
+        }
+        if applied && self.unavailable {
+            ui.message = "Node suggestions unavailable; manual entry is supported".into();
         }
     }
 }
@@ -175,7 +254,7 @@ pub async fn metadata(socket: &std::path::Path, target: MetadataTarget) -> Metad
     result
 }
 pub fn metadata_target(ui: &Client) -> Option<MetadataTarget> {
-    let editor = ui.editor.as_ref()?;
+    let editor = ui.active_editor()?;
     let row = ui.rows.iter().find(|row| row.instance.name == editor.name);
     Some(MetadataTarget {
         name: editor.name.clone(),
@@ -194,6 +273,9 @@ pub enum JobResult {
     Document {
         prepared: DocumentReady,
         binding: Option<RowsSnapshot>,
+    },
+    RoutingDocument {
+        prepared: DocumentReady,
     },
     Metadata {
         value: Metadata,
@@ -227,7 +309,9 @@ impl JobResult {
             | Self::Metadata { message, .. }
             | Self::Runtime { message, .. }
             | Self::Failed { message, .. } => message.clone(),
-            Self::Document { prepared, .. } => prepared.message.clone(),
+            Self::Document { prepared, .. } | Self::RoutingDocument { prepared } => {
+                prepared.message.clone()
+            }
             Self::Update(view) => view
                 .status
                 .operation
@@ -455,14 +539,22 @@ async fn profile_failure(
 ) -> JobResult {
     let mut message = format!("{error:#}");
     let mut observed = None;
-    if let Action::Save { name, .. } = &action {
-        if message.contains("File changed on disk")
-            || message.contains("File changed during validation")
-        {
-            if let Ok(text) = document(socket, name.clone()).await {
-                observed = Some(input.prepare(name.clone(), text));
-                message.push_str("\nDraft retained. Cancel this error, then F2 → Compare draft with observed disk.");
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("file changed on disk") || lower.contains("file changed during validation") {
+        match &action {
+            Action::Save { name, .. } => {
+                if let Ok(text) = document(socket, name.clone()).await {
+                    observed = Some(input.prepare(name.clone(), text));
+                    message.push_str("\nDraft retained. Cancel this error, then F2 → Compare draft with observed disk.");
+                }
             }
+            Action::SaveRouting { name, .. } => {
+                if let Ok(text) = routing_document(socket, name.clone()).await {
+                    observed = Some(input.prepare_routing(name.clone(), text));
+                    message.push_str("\nDraft retained. Cancel this error, then F2 → Compare draft with observed disk.");
+                }
+            }
+            _ => {}
         }
     }
     let resume = origin
@@ -489,6 +581,21 @@ async fn read_profile(
         prepared.message = "Node suggestions unavailable; manual entry is supported".into();
     }
     JobResult::Document { prepared, binding }
+}
+
+async fn read_routing(
+    socket: &std::path::Path,
+    input: &OperationInput,
+    name: String,
+    text: String,
+) -> JobResult {
+    let mut prepared = input.prepare_routing(name.clone(), text);
+    let metadata = metadata(socket, input.target(&name)).await;
+    metadata.apply_editor(&mut prepared.editor);
+    if metadata.unavailable {
+        prepared.message = "Node suggestions unavailable; manual entry is supported".into();
+    }
+    JobResult::RoutingDocument { prepared }
 }
 
 fn command_for_profile(action: &Action) -> Result<v2::Command> {
@@ -586,6 +693,19 @@ async fn perform_profile(
                     return profile_failure(socket, &input, Action::Read(name), origin, error).await
                 }
             },
+            Action::ReadRouting(name) => match routing_document(socket, name.clone()).await {
+                Ok(text) => return read_routing(socket, &input, name, text).await,
+                Err(error) => {
+                    return profile_failure(
+                        socket,
+                        &input,
+                        Action::ReadRouting(name),
+                        origin,
+                        error,
+                    )
+                    .await
+                }
+            },
             Action::Save {
                 name,
                 original,
@@ -613,6 +733,37 @@ async fn perform_profile(
                     .await
                 }
             },
+            Action::SaveRouting {
+                name,
+                original,
+                text,
+            } => {
+                match save_routing_document(socket, name.clone(), original.clone(), text.clone())
+                    .await
+                {
+                    Ok(message) => {
+                        return JobResult::Done {
+                            message,
+                            rows: None,
+                            quit: false,
+                        }
+                    }
+                    Err(error) => {
+                        return profile_failure(
+                            socket,
+                            &input,
+                            Action::SaveRouting {
+                                name,
+                                original,
+                                text,
+                            },
+                            origin,
+                            error,
+                        )
+                        .await
+                    }
+                }
+            }
             Action::ExplainRoute { name, request } => {
                 match explain_route(socket, name.clone(), request.clone()).await {
                     Ok(report) => {
@@ -712,20 +863,29 @@ pub fn merge_observation(ui: &mut Client, prepared: &DocumentReady) {
     let Some((key, observed)) = &prepared.observation else {
         return;
     };
-    if ui
-        .editor
-        .as_ref()
+    let routing = observed.editor.scope == EditorScope::Routing;
+    let current_editor = if routing {
+        ui.rule_editor.as_ref()
+    } else {
+        ui.editor.as_ref()
+    };
+    if current_editor
         .is_some_and(|e| e.name == observed.editor.name && e.original != observed.editor.original)
     {
         return;
     }
-    if let Some(current) = ui.drafts.get_mut(key) {
+    let drafts = if routing {
+        &mut ui.routing_drafts
+    } else {
+        &mut ui.drafts
+    };
+    if let Some(current) = drafts.get_mut(key) {
         if current.editor.original == observed.editor.original {
             current.conflict = observed.conflict;
             current.observed_disk = observed.observed_disk.clone();
         }
     } else {
-        ui.drafts.insert(key.clone(), observed.clone());
+        drafts.insert(key.clone(), observed.clone());
     }
 }
 
@@ -787,7 +947,6 @@ pub fn apply_operation<H: OperationHost>(
     let mut quit = false;
     ui.overlays.operation_failed = failed;
     if failed {
-        ui.overlays.focus_routing_on_open = false;
         ui.overlays.search_on_open = false;
     } else {
         ui.overlays.refresh_paused = false;
@@ -817,6 +976,31 @@ pub fn apply_operation<H: OperationHost>(
             }
         }
     }
+    if let Action::SaveRouting {
+        name,
+        original,
+        text,
+    } = action
+    {
+        if !failed {
+            for draft in ui
+                .routing_drafts
+                .values_mut()
+                .filter(|d| d.editor.name == *name && d.editor.original == *original)
+            {
+                draft.editor.original = text.clone();
+                draft.conflict = false;
+                draft.observed_disk = None;
+            }
+            if let Some(editor) = ui
+                .rule_editor
+                .as_mut()
+                .filter(|e| e.name == *name && (e.original == *original || e.original == *text))
+            {
+                editor.original = text.clone();
+            }
+        }
+    }
     match result {
         JobResult::Done {
             rows, quit: exit, ..
@@ -827,6 +1011,15 @@ pub fn apply_operation<H: OperationHost>(
                 if !context.background {
                     ui.update_rows(reply);
                 }
+            }
+            if let Action::Remove(name) = action {
+                if ui.active_profile.as_deref() == Some(name.as_str()) {
+                    ui.active_profile = None;
+                }
+                if ui.rule_editor.as_ref().is_some_and(|e| e.name == *name) {
+                    ui.rule_editor = None;
+                }
+                ui.routing_drafts.retain(|_, d| d.editor.name != *name);
             }
             quit = exit;
             if let Action::SetLogLevel { name, level } = action {
@@ -855,10 +1048,22 @@ pub fn apply_operation<H: OperationHost>(
                     ui.selections[kind] = index;
                 }
                 ui.editor = Some(prepared.editor);
-                ui.apply_pending_routing();
                 ui.apply_pending_search();
             } else {
                 ui.overlays.ready_editors.insert(name, prepared.editor);
+            }
+        }
+        JobResult::RoutingDocument { prepared } => {
+            merge_observation(ui, &prepared);
+            let name = prepared.editor.name.clone();
+            if context.same
+                && ui.page == crate::navigation::RULES
+                && ui.kind == Kind::Core
+                && ui.active_core().is_some_and(|r| r.instance.name == name)
+                && (ui.rule_editor.is_none() || !context.background)
+            {
+                ui.rule_editor = Some(prepared.editor);
+                ui.apply_pending_search();
             }
         }
         JobResult::Metadata { value, .. } => value.apply(ui),
@@ -904,6 +1109,7 @@ pub fn apply_operation<H: OperationHost>(
             let critical_mutation = matches!(
                 action,
                 Action::Save { .. }
+                    | Action::SaveRouting { .. }
                     | Action::Start(_)
                     | Action::ForceStart(_)
                     | Action::Restart(_)
@@ -950,7 +1156,9 @@ pub fn action_description(action: &Action) -> String {
         Action::Reload(name) => ("Reload", name.as_str()),
         Action::Validate(name) => ("Validate", name.as_str()),
         Action::Read(name) => ("Edit", name.as_str()),
+        Action::ReadRouting(name) => ("Routing rules", name.as_str()),
         Action::Save { name, .. } => ("Save", name.as_str()),
+        Action::SaveRouting { name, .. } => ("Save routing rules", name.as_str()),
         Action::UpdateSubscriptions(name) => ("Update subscriptions", name.as_str()),
         Action::UpdatePackage(_) => ("Import local update package", ""),
         Action::UpdateStatus => ("Update status", ""),

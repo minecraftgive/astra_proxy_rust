@@ -378,6 +378,7 @@ impl AgentService {
             | Query::Runtime { instance }
             | Query::Monitor { instance }
             | Query::Document { instance }
+            | Query::RoutingDocument { instance }
             | Query::Capabilities { instance }
             | Query::NodeTags { instance }
             | Query::SubscriptionNodes { instance }
@@ -465,6 +466,9 @@ impl AgentService {
                 ResponseBody::Monitor(sample)
             }
             Query::Document { instance } => ResponseBody::Document(self.document(&instance).await?),
+            Query::RoutingDocument { instance } => {
+                ResponseBody::Document(self.routing_document(&instance).await?)
+            }
             Query::Schema { kind, path } => {
                 let kind = model_kind(kind);
                 let document =
@@ -804,6 +808,44 @@ impl AgentService {
             kind,
         })
     }
+    async fn routing_document(&self, name: &str) -> Result<Document> {
+        let resolved = self.store.resolve(name).await?;
+        let name = resolved.as_str();
+        anyhow::ensure!(
+            self.server_path(name).await?.is_none(),
+            crate::error::message(
+                ErrorCode::Unsupported,
+                "Server instances do not have routing configuration"
+            )
+        );
+        let row = self
+            .supervisor()?
+            .list()
+            .await?
+            .into_iter()
+            .find(|r| r.instance.name == name)
+            .ok_or_else(|| crate::error::message(ErrorCode::NotFound, "instance not found"))?;
+        anyhow::ensure!(
+            row.instance.kind == astra_model::CoreKind::Core,
+            crate::error::message(
+                ErrorCode::Unsupported,
+                "Server instances do not have routing configuration"
+            )
+        );
+        let core_path = row.instance.config;
+        let routing_path =
+            tokio::task::spawn_blocking(move || crate::manager::ensure_routing_config(&core_path))
+                .await??;
+        let path = std::fs::canonicalize(&routing_path)?;
+        let text = bounded_text(&path)?;
+        Ok(Document {
+            instance: self.store.identity(name).await?,
+            path,
+            revision: store::revision(&text),
+            text,
+            kind: InstanceKind::Core,
+        })
+    }
     async fn submit_network(&self, id: String, command: Command) -> Result<Task> {
         if let Some(error) = self.diagnostics.outcome_failure(&id) {
             anyhow::bail!(crate::error::message(
@@ -976,7 +1018,8 @@ impl AgentService {
             | Command::ExplainRoute { instance, .. }
             | Command::SetLogLevel { instance, .. }
             | Command::CloneConfig { instance, .. }
-            | Command::SetConfig { instance, .. } => {
+            | Command::SetConfig { instance, .. }
+            | Command::SaveRouting { instance, .. } => {
                 *instance = self.store.resolve(instance).await?;
             }
             _ => {}
@@ -992,6 +1035,7 @@ impl AgentService {
             | Command::Validate { instance }
             | Command::CloneConfig { instance, .. }
             | Command::SetConfig { instance, .. }
+            | Command::SaveRouting { instance, .. }
             | Command::SetLogLevel { instance, .. }
             | Command::PrepareConfig { instance } => Some(instance.clone()),
             _ => None,
@@ -1001,6 +1045,7 @@ impl AgentService {
                 return self.server_command(&name, &path, command).await;
             }
         }
+        let is_save_routing = matches!(command, Command::SaveRouting { .. });
         let action = match command {
             Command::InstallCurrentPackage {
                 package_id,
@@ -1206,6 +1251,15 @@ impl AgentService {
                 name: instance,
                 path,
             },
+            Command::SaveRouting {
+                instance,
+                original,
+                text,
+            } => SupervisorCommand::SaveRouting {
+                name: instance,
+                original,
+                text,
+            },
             Command::Update { request } => SupervisorCommand::UpdateTransaction(request),
             Command::UpdateArtifact { artifact_id } => {
                 let root = self.config.state_dir.join("artifacts");
@@ -1259,23 +1313,31 @@ impl AgentService {
         } else {
             None
         };
-        let response = match self.supervisor()?.execute(action).await? {
-            SupervisorResult::Done(message) => {
+        let response = match self.supervisor()?.execute(action).await {
+            Ok(SupervisorResult::Done(message)) => {
                 if let Some(name) = removed {
                     self.store.forget_identity(&name).await?;
                 }
                 ResponseBody::Done { message }
             }
-            SupervisorResult::Runtime(snapshot) => {
+            Ok(SupervisorResult::Runtime(snapshot)) => {
                 ResponseBody::Runtime(RuntimeSnapshot::Client(serde_json::to_value(snapshot)?))
             }
-            SupervisorResult::RouteExplanation(explanation) => {
+            Ok(SupervisorResult::RouteExplanation(explanation)) => {
                 ResponseBody::RouteExplanation(serde_json::to_value(explanation)?)
             }
-            SupervisorResult::UpdateStatus(status) => ResponseBody::UpdateStatus(status),
-            SupervisorResult::Save(_) | SupervisorResult::ElevationOffer(_) => {
+            Ok(SupervisorResult::UpdateStatus(status)) => ResponseBody::UpdateStatus(status),
+            Ok(SupervisorResult::Save(mut outcome)) => {
+                outcome.operation_id = operation_id.into();
+                ResponseBody::SaveOutcome(outcome)
+            }
+            Ok(SupervisorResult::ElevationOffer(_)) => {
                 anyhow::bail!("Unexpected supervisor command response")
             }
+            Err(error) if is_save_routing => {
+                return Err(crate::save::for_operation(error, operation_id));
+            }
+            Err(error) => return Err(error),
         };
         Ok(response)
     }

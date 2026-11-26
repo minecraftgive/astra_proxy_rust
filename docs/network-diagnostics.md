@@ -8,9 +8,9 @@
 
 ## 协议版本与目标核对
 
-发起管理操作前读取目标 Agent 的 `Query::Hello`，校验单版本精确握手（`v2::VERSION == 3`、`role == "agent"` 且 `build_id` 与当前版本一致）：
+发起管理操作前读取目标 Agent 的 `Query::Hello`，校验单版本精确握手（`v2::VERSION == 4`、`role == "agent"` 且 `build_id` 与当前版本一致）：
 
-- 异步诊断任务与报告接口统一由 `v2::VERSION == 3` 提供，不再拆分或探测 `network_diagnostics_*`、`network_state_v1`、`core_network_v1` 等旧能力标签。
+- 异步诊断任务与报告接口统一由 `v2::VERSION == 4` 提供，不再拆分或探测 `network_diagnostics_*`、`network_state_v1`、`core_network_v1` 等旧能力标签。
 - 版本或 `build_id` 不匹配时直接拒绝提交并提示同步升级，不做静默字段裁剪或旧工具降级（包括 TUI DNS 检查器也不回退旧系统 DNS 路径）。通信失败或响应类型错误报告原错误，不误判为版本过旧。
 
 共享客户端位于 `crates/astra-client/src/network_diagnostics.rs`。`Client::new` 在创建时固定当前本地管理端点；`submit`、`task`、`report`、`cancel` 分别对应提交、通用任务查询、报告分页与取消确认。

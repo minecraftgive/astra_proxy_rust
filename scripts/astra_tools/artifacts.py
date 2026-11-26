@@ -17,11 +17,13 @@ class Role:
     binaries: tuple[str, ...]
     example: str | None = None
     windows_binaries: tuple[str, ...] = ()
+    extra_examples: tuple[str, ...] = ()
 
 
 ROLES = {
     'client': Role(('astra-core', 'astra-tui', 'astra-manager', 'astra-convert'),
-                   'client.example.toml', ('astra-service',)),
+                   'client.example.toml', ('astra-service',),
+                   ('client.example.routing.toml',)),
     'server': Role(('astra-server-core', 'astra-server-tui', 'astra-manager'),
                    'server.example.toml'),
 }
@@ -96,6 +98,8 @@ def stage(role, bin_dir, destination, *, target, versions, label, profile=None, 
         shutil.copy2(Path(bin_dir) / executable(binary), destination / executable(binary))
     if ROLES[role].example:
         shutil.copy2(ROOT / 'configs' / ROLES[role].example, destination / ROLES[role].example)
+    for extra in ROLES[role].extra_examples:
+        shutil.copy2(ROOT / 'configs' / extra, destination / extra)
     if role == 'client' and os.name == 'nt' and (Path(bin_dir) / 'wintun.dll').is_file():
         shutil.copy2(Path(bin_dir) / 'wintun.dll', destination / 'wintun.dll')
     if symbols_archive is not None:

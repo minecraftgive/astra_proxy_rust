@@ -79,25 +79,37 @@ pub(crate) struct Rules {
 }
 
 impl Rules {
-    pub(crate) fn new(config: &ProxyConfig, config_path: &Path) -> Result<Self> {
-        let self_routed = config.standalone || config.self_routed_inbounds();
+    pub(crate) fn new(
+        config: &ProxyConfig,
+        routing: Option<&RoutingConfig>,
+        routing_path: &Path,
+    ) -> Result<Self> {
+        let self_routed = !config.needs_routing();
         let (embedded, resource_watch) = if self_routed {
             (None, None)
         } else {
-            let routing = config
-                .routing
-                .as_ref()
-                .context("routing table ([routing]) is required")?;
-            let canonical_config =
-                std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
-            let base = canonical_config
+            let routing = routing.context(
+                "routing configuration (<name>.routing.toml) is required unless standalone = true",
+            )?;
+            let canonical_routing = std::fs::canonicalize(routing_path).unwrap_or_else(|_| {
+                routing_path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .and_then(|parent| std::fs::canonicalize(parent).ok())
+                    .map(|parent| match routing_path.file_name() {
+                        Some(name) => parent.join(name),
+                        None => routing_path.to_path_buf(),
+                    })
+                    .unwrap_or_else(|| routing_path.to_path_buf())
+            });
+            let base = canonical_routing
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            let mut resource_watch = watch::ResourceWatch::new(routing, &canonical_config)?;
+            let mut resource_watch = watch::ResourceWatch::new(routing, &canonical_routing)?;
             let loader = resource::ResourceLoader::new(resource::LoadPolicy::PreferCache);
             let mut rules = watch::load_embedded_from_config(base, routing, &loader)?;
-            rules.path = canonical_config;
+            rules.path = canonical_routing;
             if loader.served_stale() {
                 resource_watch.trigger_immediate();
             }

@@ -180,6 +180,8 @@ pub struct Session {
     #[serde(default)]
     pub drafts: HashMap<String, drafts::Draft>,
     #[serde(default)]
+    pub routing_drafts: HashMap<String, drafts::Draft>,
+    #[serde(default)]
     pub active_profile: Option<String>,
     #[serde(default)]
     pub searches: HashMap<usize, String>,
@@ -193,6 +195,8 @@ pub struct Session {
     #[serde(deserialize_with = "read_selections")]
     pub selections: [usize; 2],
     pub editor: Option<Editor>,
+    #[serde(default)]
+    pub rule_editor: Option<Editor>,
     pub prompt: Option<Prompt>,
     pub input: String,
     pub recovery: Option<Recovery>,
@@ -215,6 +219,7 @@ impl Default for Session {
             keymap_version: drafts::KEYMAP_VERSION,
             keymap_notice_pending: false,
             drafts: HashMap::new(),
+            routing_drafts: HashMap::new(),
             active_profile: None,
             searches: HashMap::new(),
             input_cursor: 0,
@@ -223,6 +228,7 @@ impl Default for Session {
             kind: Kind::Core,
             selections: [0; 2],
             editor: None,
+            rule_editor: None,
             prompt: None,
             input: String::new(),
             recovery: None,
@@ -315,6 +321,12 @@ impl Session {
             editor.normalize();
         }
         for draft in session.drafts.values_mut() {
+            draft.editor.normalize();
+        }
+        if let Some(editor) = &mut session.rule_editor {
+            editor.normalize();
+        }
+        for draft in session.routing_drafts.values_mut() {
             draft.editor.normalize();
         }
         if session.keymap_version < drafts::KEYMAP_VERSION {
@@ -414,7 +426,6 @@ pub struct OverlayState {
     pub notice_expiry: std::cell::Cell<Option<Instant>>,
     pub navigation_stack: Vec<usize>,
     pub ready_editors: HashMap<String, Editor>,
-    pub focus_routing_on_open: bool,
     pub search_on_open: bool,
     pub details_supported: bool,
     pub operation_failed: bool,
@@ -498,6 +509,14 @@ impl Client {
         self.overlays.details_supported = snapshot.details.is_some();
         self.details = snapshot.details.unwrap_or_default();
         self.rows = snapshot.rows;
+        if self.active_profile.as_ref().is_some_and(|name| {
+            !self
+                .rows
+                .iter()
+                .any(|r| r.instance.kind == Kind::Core && &r.instance.name == name)
+        }) {
+            self.active_profile = None;
+        }
         if self.active_profile.is_none() {
             self.active_profile = self
                 .rows
@@ -514,6 +533,15 @@ impl Client {
                 .filter(|row| row.instance.kind == kind)
                 .count();
             self.selections[index] = self.selections[index].min(count.saturating_sub(1));
+        }
+        let active_name = self.active_core().map(|r| r.instance.name.as_str());
+        if self
+            .rule_editor
+            .as_ref()
+            .is_some_and(|editor| Some(editor.name.as_str()) != active_name)
+        {
+            self.remember_routing_draft();
+            self.rule_editor = None;
         }
     }
     pub fn fail(&mut self, error: impl std::fmt::Display, resume: Resume) {
@@ -537,6 +565,28 @@ impl std::ops::DerefMut for Client {
     }
 }
 impl Client {
+    pub fn active_editor(&self) -> Option<&Editor> {
+        self.editor.as_ref().or_else(|| {
+            (self.page == crate::navigation::RULES && self.kind == Kind::Core)
+                .then_some(self.rule_editor.as_ref())
+                .flatten()
+        })
+    }
+    pub fn active_editor_mut(&mut self) -> Option<&mut Editor> {
+        if self.editor.is_some() {
+            self.editor.as_mut()
+        } else if self.page == crate::navigation::RULES && self.kind == Kind::Core {
+            self.rule_editor.as_mut()
+        } else {
+            None
+        }
+    }
+    pub fn editing_routing(&self) -> bool {
+        self.editor.is_none()
+            && self.page == crate::navigation::RULES
+            && self.kind == Kind::Core
+            && self.rule_editor.is_some()
+    }
     pub fn draft_key(&self, name: &str) -> (String, PathBuf) {
         let path = self
             .rows
@@ -547,31 +597,85 @@ impl Client {
         let key = format!("{}\n{}", name, path.to_string_lossy());
         (key, path)
     }
-    pub fn remember_draft(&mut self) {
-        let Some(editor) = self.editor.clone() else {
-            return;
-        };
-        let (key, path) = self.draft_key(&editor.name);
-        let conflict = self.drafts.get(&key).is_some_and(|draft| draft.conflict);
-        let observed_disk = self
-            .drafts
-            .get(&key)
-            .and_then(|draft| draft.observed_disk.clone());
-        let kind = self
+    pub fn routing_draft_key(&self, name: &str) -> (String, PathBuf) {
+        let path = self
             .rows
             .iter()
-            .find(|r| r.instance.name == editor.name)
-            .map_or(self.kind, |r| r.instance.kind);
-        self.drafts.insert(
+            .find(|r| r.instance.name == name)
+            .map(|r| astra_model::config::routing::routing_path_for(&r.instance.config))
+            .unwrap_or_default();
+        let key = format!("routing:{name}\n{}", path.to_string_lossy());
+        (key, path)
+    }
+    pub fn remember_routing_draft(&mut self) {
+        let Some(editor) = self.rule_editor.clone() else {
+            return;
+        };
+        let (key, path) = self.routing_draft_key(&editor.name);
+        let conflict = self
+            .routing_drafts
+            .get(&key)
+            .is_some_and(|draft| draft.conflict);
+        let observed_disk = self
+            .routing_drafts
+            .get(&key)
+            .and_then(|draft| draft.observed_disk.clone());
+        self.routing_drafts.insert(
             key,
             drafts::Draft {
                 path,
-                kind,
+                kind: Kind::Core,
                 editor,
                 conflict,
                 observed_disk,
             },
         );
+    }
+    pub fn remember_draft(&mut self) {
+        if let Some(editor) = self.editor.clone() {
+            let (key, path) = self.draft_key(&editor.name);
+            let conflict = self.drafts.get(&key).is_some_and(|draft| draft.conflict);
+            let observed_disk = self
+                .drafts
+                .get(&key)
+                .and_then(|draft| draft.observed_disk.clone());
+            let kind = self
+                .rows
+                .iter()
+                .find(|r| r.instance.name == editor.name)
+                .map_or(self.kind, |r| r.instance.kind);
+            self.drafts.insert(
+                key,
+                drafts::Draft {
+                    path,
+                    kind,
+                    editor,
+                    conflict,
+                    observed_disk,
+                },
+            );
+        }
+        self.remember_routing_draft();
+    }
+    pub fn ensure_rule_editor(&mut self) -> Input {
+        if self.page != crate::navigation::RULES || self.kind != Kind::Core {
+            return Input::Idle;
+        }
+        let Some(core) = self.active_core().cloned() else {
+            self.remember_routing_draft();
+            self.rule_editor = None;
+            return Input::Idle;
+        };
+        if self
+            .rule_editor
+            .as_ref()
+            .is_some_and(|editor| editor.name == core.instance.name)
+        {
+            return Input::Idle;
+        }
+        self.remember_routing_draft();
+        self.rule_editor = None;
+        Input::Run(Action::ReadRouting(core.instance.name), None)
     }
     pub fn suspend_editor(&mut self) {
         if self.editor.is_some() {
@@ -586,24 +690,40 @@ impl Client {
             }
         }
     }
-    pub fn discard_current_draft(&mut self) {
+    pub fn discard_current_draft(&mut self) -> Option<Action> {
         if let Some(editor) = self.editor.take() {
             let (key, _) = self.draft_key(&editor.name);
             self.drafts.remove(&key);
             self.overlays.ready_editors.remove(&editor.name);
+            return None;
         }
+        if self.editing_routing() {
+            if let Some(editor) = self.rule_editor.take() {
+                let (key, _) = self.routing_draft_key(&editor.name);
+                self.routing_drafts.remove(&key);
+                return Some(Action::ReadRouting(editor.name));
+            }
+        }
+        None
     }
     pub fn compare_draft(&mut self) {
         self.remember_draft();
-        let Some(editor) = &self.editor else {
+        let routing = self.editing_routing();
+        let Some(editor) = self.active_editor() else {
             return;
         };
-        let (key, _) = self.draft_key(&editor.name);
-        let Some(disk) = self
-            .drafts
-            .get(&key)
-            .and_then(|draft| draft.observed_disk.as_ref())
-        else {
+        let disk = if routing {
+            let (key, _) = self.routing_draft_key(&editor.name);
+            self.routing_drafts
+                .get(&key)
+                .and_then(|draft| draft.observed_disk.as_ref())
+        } else {
+            let (key, _) = self.draft_key(&editor.name);
+            self.drafts
+                .get(&key)
+                .and_then(|draft| draft.observed_disk.as_ref())
+        };
+        let Some(disk) = disk else {
             self.message = t("No external conflict was observed when this draft was opened").into();
             return;
         };
@@ -701,44 +821,13 @@ impl Client {
                 .nth(self.selections[0])
         }
     }
-    pub fn apply_pending_routing(&mut self) {
-        if !self.overlays.focus_routing_on_open {
-            return;
-        }
-        if self.editor.as_ref().is_some_and(Editor::browsing) {
-            self.overlays.focus_routing_on_open = false;
-            if let Some(editor) = self.editor.as_mut() {
-                if let Ok(doc) = editor.document() {
-                    let rows = editor.visible_rows(&doc);
-                    let rules = [
-                        astra_model::document::PathPart::Key("routing".into()),
-                        astra_model::document::PathPart::Key("rules".into()),
-                    ];
-                    if let Some(index) = rows
-                        .iter()
-                        .position(|row| row.path() == rules.as_slice())
-                        .or_else(|| {
-                            rows.iter().position(|row| {
-                                row.path().first()
-                                    == Some(&astra_model::document::PathPart::Key("routing".into()))
-                            })
-                        })
-                    {
-                        editor.form.selected = index;
-                    }
-                }
-            }
-        }
-    }
     pub fn apply_pending_search(&mut self) {
-        if !self.overlays.search_on_open {
+        if !self.overlays.search_on_open || !self.active_editor().is_some_and(Editor::browsing) {
             return;
         }
-        if self.editor.as_ref().is_some_and(Editor::browsing) {
-            self.overlays.search_on_open = false;
-            if let Some(editor) = self.editor.as_mut() {
-                editor.begin_search();
-            }
+        self.overlays.search_on_open = false;
+        if let Some(editor) = self.active_editor_mut() {
+            editor.begin_search();
         }
     }
 }
@@ -984,7 +1073,7 @@ impl Client {
             .iter()
             .find(|spec| spec.id == id)
             .map_or(Scope::Global, |spec| spec.scope);
-        if scope == Scope::Editor && self.editor.is_none() {
+        if scope == Scope::Editor && self.active_editor().is_none() {
             return Some("Open a configuration first");
         }
         if scope == Scope::Live && !matches!(self.page, 0 | 2 | 4 | crate::navigation::DNS) {
@@ -997,8 +1086,7 @@ impl Client {
             Id::CopyTerminal if self.terminal_export_profile().is_none() => Some("No profile yet"),
             Id::ReadExternal | Id::Import
                 if self
-                    .editor
-                    .as_ref()
+                    .active_editor()
                     .is_some_and(|editor| !editor.browsing()) =>
             {
                 Some("Confirm or cancel the field before importing changes")
@@ -1014,11 +1102,18 @@ impl Client {
                 Some("Update running or requires recovery; draft retained, retry save afterward")
             }
             Id::OverwriteConflict
-                if !self.editor.as_ref().is_some_and(|editor| {
-                    let (key, _) = self.draft_key(&editor.name);
-                    self.drafts
-                        .get(&key)
-                        .is_some_and(|draft| draft.conflict && draft.observed_disk.is_some())
+                if !self.active_editor().is_some_and(|editor| {
+                    if self.editor.is_some() {
+                        let (key, _) = self.draft_key(&editor.name);
+                        self.drafts
+                            .get(&key)
+                            .is_some_and(|draft| draft.conflict && draft.observed_disk.is_some())
+                    } else {
+                        let (key, _) = self.routing_draft_key(&editor.name);
+                        self.routing_drafts
+                            .get(&key)
+                            .is_some_and(|draft| draft.conflict && draft.observed_disk.is_some())
+                    }
                 }) =>
             {
                 Some("No external conflict on current draft")
@@ -1044,13 +1139,17 @@ impl Client {
         home: &std::path::Path,
     ) -> Result<(crate::external_editor::Draft, PathBuf)> {
         let editor = self
-            .editor
-            .as_mut()
+            .active_editor_mut()
             .context(t("Open a configuration first"))?;
         let text = editor.prepare_save()?;
         let name = editor.name.clone();
+        let scope = editor.scope;
         if let Some(previous) = &self.external_draft {
-            if previous.name == name && previous.base != text && previous.path.is_file() {
+            if previous.name == name
+                && previous.scope == scope
+                && previous.base != text
+                && previous.path.is_file()
+            {
                 anyhow::ensure!(
                     previous.read()? == previous.base,
                     "{}: {}",
@@ -1060,10 +1159,15 @@ impl Client {
             }
         }
         let draft = match &self.external_draft {
-            Some(draft) if draft.name == name && draft.base == text && draft.path.is_file() => {
+            Some(draft)
+                if draft.name == name
+                    && draft.scope == scope
+                    && draft.base == text
+                    && draft.path.is_file() =>
+            {
                 draft.clone()
             }
-            _ => crate::external_editor::Draft::create(home, name.clone(), text)?,
+            _ => crate::external_editor::Draft::create_scoped(home, name.clone(), scope, text)?,
         };
         self.external_draft = Some(draft.clone());
         self.message = tr!(
@@ -1086,11 +1190,10 @@ impl Client {
             .context(t("No external draft; use F2 → Open external editor"))?;
         let text = draft.read()?;
         let editor = self
-            .editor
-            .as_mut()
+            .active_editor_mut()
             .context(t("Open a configuration first"))?;
         anyhow::ensure!(
-            editor.name == draft.name,
+            editor.name == draft.name && editor.scope == draft.scope,
             t("External draft belongs to another instance")
         );
         anyhow::ensure!(
@@ -1222,13 +1325,24 @@ impl Client {
         }
         match id {
             Id::Save => {
-                let editor = self.editor.as_mut().expect("availability checks editor");
+                let routing = self.editor.is_none() && self.editing_routing();
+                let editor = self
+                    .active_editor_mut()
+                    .expect("availability checks active editor");
                 match editor.prepare_save() {
                     Ok(text) => Input::Run(
-                        Action::Save {
-                            name: editor.name.clone(),
-                            original: editor.original.clone(),
-                            text,
+                        if routing {
+                            Action::SaveRouting {
+                                name: editor.name.clone(),
+                                original: editor.original.clone(),
+                                text,
+                            }
+                        } else {
+                            Action::Save {
+                                name: editor.name.clone(),
+                                original: editor.original.clone(),
+                                text,
+                            }
                         },
                         None,
                     ),
@@ -1239,7 +1353,7 @@ impl Client {
                 }
             }
             Id::Undo | Id::Redo => {
-                if let Some(editor) = self.editor.as_mut().filter(|editor| editor.browsing()) {
+                if let Some(editor) = self.active_editor_mut().filter(|editor| editor.browsing()) {
                     if let Err(error) = editor.restore(id == Id::Redo) {
                         self.fail(format!("{error:#}"), Resume::Editor);
                     }
@@ -1267,24 +1381,41 @@ impl Client {
                 Input::Idle
             }
             Id::OverwriteConflict => {
+                let routing = self.editor.is_none() && self.editing_routing();
                 let name = self
-                    .editor
-                    .as_ref()
-                    .expect("availability checks editor")
+                    .active_editor()
+                    .expect("availability checks active editor")
                     .name
                     .clone();
-                let (key, _) = self.draft_key(&name);
-                if let Some(observed_disk) = self
-                    .drafts
-                    .get_mut(&key)
-                    .and_then(|draft| draft.observed_disk.take())
-                {
-                    if let Some(draft) = self.drafts.get_mut(&key) {
-                        draft.conflict = false;
-                        draft.editor.original = observed_disk.clone();
+                if routing {
+                    let (key, _) = self.routing_draft_key(&name);
+                    if let Some(observed_disk) = self
+                        .routing_drafts
+                        .get_mut(&key)
+                        .and_then(|draft| draft.observed_disk.take())
+                    {
+                        if let Some(draft) = self.routing_drafts.get_mut(&key) {
+                            draft.conflict = false;
+                            draft.editor.original = observed_disk.clone();
+                        }
+                        if let Some(editor) = self.rule_editor.as_mut() {
+                            editor.original = observed_disk;
+                        }
                     }
-                    if let Some(editor) = self.editor.as_mut() {
-                        editor.original = observed_disk;
+                } else {
+                    let (key, _) = self.draft_key(&name);
+                    if let Some(observed_disk) = self
+                        .drafts
+                        .get_mut(&key)
+                        .and_then(|draft| draft.observed_disk.take())
+                    {
+                        if let Some(draft) = self.drafts.get_mut(&key) {
+                            draft.conflict = false;
+                            draft.editor.original = observed_disk.clone();
+                        }
+                        if let Some(editor) = self.editor.as_mut() {
+                            editor.original = observed_disk;
+                        }
                     }
                 }
                 self.run_command(Id::Save)

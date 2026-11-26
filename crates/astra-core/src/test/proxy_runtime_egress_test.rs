@@ -12,6 +12,7 @@ async fn runtime_reports_a_panicked_listener_instead_of_healthy_state() {
         generation: 1,
         path: PathBuf::new(),
         text: String::new(),
+        routing_text: String::new(),
         current: Arc::new(ArcSwap::from_pointee(app())),
         listeners: HashMap::from([(
             Key(Inbound::Socks5, address.clone()),
@@ -138,6 +139,7 @@ async fn unchanged_subscription_keeps_generation_and_connections() {
         generation: 7,
         path: std::env::temp_dir().join("unchanged-subscription.toml"),
         text: original.source_text.clone(),
+        routing_text: String::new(),
         current,
         listeners: HashMap::new(),
         takeover: Default::default(),

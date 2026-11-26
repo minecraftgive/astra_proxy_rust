@@ -80,10 +80,11 @@ members = ["observed"]
                                           kind, value], timeout=12)
                 assert result.returncode == (0 if success else 2), (network, kind, result.returncode)
                 assert meter.connections - before == int(kind == "proxy" and success)
-        # Switch the same core from standalone to inline [routing] that blocks
+        # Switch the same core from standalone to companion core.routing.toml that blocks
         # the destination. Explicit application bindings still own their flow.
+        (root / "core.routing.toml").write_text('direct_local = false\ndefault_action = "block"\n', encoding='utf-8')
         config.write_text(config.read_text().replace('standalone = true\nstandalone_outbound = "offline"',
-                                                     '[routing]\ndirect_local = false\ndefault_action = "block"'))
+                                                     'standalone = false'))
         subprocess.run([core_bin, "--reload", root / "ctl"],
                        check=True, capture_output=True, timeout=10)
         denied, status = socks(socks_port, tcp.server_address[1])

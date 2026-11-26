@@ -216,6 +216,20 @@ class ArtifactTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'checksum'):
                 loaded.archives()
 
+    def test_stage_client_includes_companion_routing_example(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binaries = root / 'target/host/debug'
+            binaries.mkdir(parents=True)
+            for binary in ROLES['client'].binaries + (ROLES['client'].windows_binaries if os.name == 'nt' else ()):
+                (binaries / executable(binary)).write_bytes(b'client executable fixture')
+            staged = stage('client', binaries, root / 'dist/client', target='test-target',
+                           versions={pkg: '0.1.0' for pkg in role_packages(('client',))}, label='0.1.0')
+            manifest = verify_manifest(staged, 'client')
+            self.assertTrue((staged / 'client.example.toml').is_file())
+            self.assertTrue((staged / 'client.example.routing.toml').is_file())
+            self.assertIn('client.example.routing.toml', {entry['path'] for entry in manifest['files']})
+
     def test_multiple_runs_require_an_explicit_selection(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

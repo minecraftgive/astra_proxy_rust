@@ -33,8 +33,10 @@ def main():
         peer_cfg = d / 'peer.toml'
         peer_cfg.write_text(
             f'socks5_listen="127.0.0.1:{peer_port}"\n'
-            'shutdown_timeout_secs=1\n'
-            '[routing]\n'
+            'shutdown_timeout_secs=1\n',
+            encoding='utf-8',
+        )
+        (d / 'peer.routing.toml').write_text(
             'direct_local=false\n'
             'default_action="direct"\n',
             encoding='utf-8',
@@ -55,7 +57,7 @@ def main():
             threading.Thread(target=listener.serve_forever, daemon=True).start()
             stack.callback(listener.shutdown)
 
-        # A config missing both [routing] and standalone = true must fail --check.
+        # A config with standalone = false (omitted) and no <stem>.routing.toml must fail --check.
         missing_routing = d / 'missing-routing.toml'
         missing_routing.write_text(
             f'socks5_listen="127.0.0.1:{free_port()}"\n'
@@ -64,8 +66,21 @@ def main():
             encoding='utf-8',
         )
         rejected = subprocess.run([str(core_bin), '--check', str(missing_routing)], capture_output=True, text=True, timeout=10)
-        assert rejected.returncode != 0, 'config missing both [routing] and standalone=true unexpectedly passed --check'
+        assert rejected.returncode != 0, 'config missing both <stem>.routing.toml and standalone=true unexpectedly passed --check'
         assert 'routing' in rejected.stderr.lower() or 'standalone' in rejected.stderr.lower(), rejected.stderr
+
+        # A core.toml containing inline [routing] must ALSO fail --check.
+        inline_routing = d / 'inline-routing.toml'
+        inline_routing.write_text(
+            f'socks5_listen="127.0.0.1:{free_port()}"\n'
+            '[routing]\n'
+            'default_action="direct"\n',
+            encoding='utf-8',
+        )
+        (d / 'inline-routing.routing.toml').write_text('default_action="direct"\n', encoding='utf-8')
+        rejected_inline = subprocess.run([str(core_bin), '--check', str(inline_routing)], capture_output=True, text=True, timeout=10)
+        assert rejected_inline.returncode != 0, 'core.toml containing inline [routing] unexpectedly passed --check'
+        assert 'routing' in rejected_inline.stderr.lower() or 'unknown field' in rejected_inline.stderr.lower(), rejected_inline.stderr
 
         # Standalone mode with multiple outbounds requires standalone_outbound.
         ambiguous = d / 'ambiguous-standalone.toml'

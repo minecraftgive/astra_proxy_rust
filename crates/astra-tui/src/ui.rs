@@ -415,7 +415,7 @@ impl Ui {
         {
             return Input::Idle;
         }
-        if self.editor.as_ref().is_some_and(Editor::browsing)
+        if self.active_editor().is_some_and(Editor::browsing)
             || (self.page == PROFILES && self.prompt.is_none() && self.menu.is_none())
         {
             if key.code == KeyCode::Insert {
@@ -442,7 +442,7 @@ impl Ui {
             && self.runtime_picker.is_none()
             && self.terminals.picker.is_none()
             && !self.live_detail_open()
-            && self.editor.is_none()
+            && self.active_editor().is_none()
             && !(self.page == shell::CONNECTIONS && !self.live_state.connection_filter.is_empty())
         {
             let out = self.navigate_back();
@@ -498,7 +498,7 @@ impl Ui {
         if key.code == KeyCode::Char('?')
             && self.prompt.is_none()
             && self.recovery.is_none()
-            && self.editor.as_ref().is_none_or(Editor::browsing)
+            && self.active_editor().is_none_or(Editor::browsing)
             && self.viewer.as_ref().is_none_or(logs::Viewer::browsing)
         {
             self.set_help_scroll(Some(0));
@@ -550,11 +550,15 @@ impl Ui {
         } else if key.code == KeyCode::Char('t')
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && self.kind == Kind::Core
-            && self.editor.as_ref().is_some_and(Editor::browsing)
+            && self.active_editor().is_some_and(Editor::browsing)
         {
-            let name = self.editor.as_ref().unwrap().name.clone();
-            self.prompt(Prompt::Explain(name));
-        } else if self.editor.is_some() {
+            if let Some(editor) = &self.editor {
+                let name = editor.name.clone();
+                self.prompt(Prompt::Explain(name));
+            } else {
+                return self.explain_active_route();
+            }
+        } else if self.active_editor().is_some() {
             return self.key_editor_focus(key);
         } else if self.viewer.is_some() {
             return self.key_log_focus(key);
@@ -668,27 +672,45 @@ impl Ui {
 
     fn key_editor_focus(&mut self, key: event::KeyEvent) -> Input {
         use astra_client::intents::EditorAction;
-        let editor = self.editor.as_ref().unwrap();
+        let routing = self.editor.is_none() && self.editing_routing();
+        let Some(editor) = self.active_editor() else {
+            return Input::Idle;
+        };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let action = if editor.requests_subscription_update(crate::input::key(key)) {
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if routing && editor.browsing() && no_ctrl_alt {
+            match key.code {
+                KeyCode::Char('t') => return self.explain_active_route(),
+                KeyCode::Char('c') if !editor.form.vim_z => return self.toggle_active(),
+                KeyCode::Char('U') => {
+                    return self.active_operation(Operation::UpdateSubscriptions);
+                }
+                _ => {}
+            }
+        }
+        let action = if !routing && editor.requests_subscription_update(crate::input::key(key)) {
             Some(EditorAction::UpdateSubscriptions)
         } else if ctrl && key.code == KeyCode::Char('o') {
             Some(EditorAction::Import)
         } else if ctrl && matches!(key.code, KeyCode::Char('i' | 'I')) && editor.browsing() {
             Some(EditorAction::ImportItems {
-                rules: key.code == KeyCode::Char('I')
+                rules: routing
+                    || key.code == KeyCode::Char('I')
                     || key.modifiers.contains(KeyModifiers::SHIFT),
             })
         } else if ctrl && matches!(key.code, KeyCode::Char('e' | 'E')) && editor.browsing() {
             Some(EditorAction::ExportItems {
-                share: key.code == KeyCode::Char('E')
-                    || key.modifiers.contains(KeyModifiers::SHIFT),
+                share: !routing
+                    && (key.code == KeyCode::Char('E')
+                        || key.modifiers.contains(KeyModifiers::SHIFT)),
             })
         } else if ctrl && key.code == KeyCode::Char('s') {
             Some(EditorAction::Save)
         } else if ctrl && key.code == KeyCode::Char('f') && editor.browsing() {
             Some(EditorAction::Search)
-        } else if key.code == KeyCode::Esc && editor.can_close() {
+        } else if !routing && key.code == KeyCode::Esc && editor.can_close() {
             Some(EditorAction::Suspend)
         } else {
             None
@@ -696,8 +718,10 @@ impl Ui {
         if let Some(action) = action {
             return self.client.editor_action(action);
         }
-        if let Err(error) = self.editor.as_mut().unwrap().key(crate::input::key(key)) {
-            self.fail(format!("{error:#}"), Resume::Editor);
+        if let Some(editor) = self.active_editor_mut() {
+            if let Err(error) = editor.key(crate::input::key(key)) {
+                self.fail(format!("{error:#}"), Resume::Editor);
+            }
         }
         Input::Idle
     }

@@ -48,19 +48,58 @@ fn publisher_panic_cannot_poison_applied_snapshots() {
     let state = std::sync::Arc::new(arc_swap::ArcSwapOption::empty());
     let publisher = state.clone();
     assert!(std::thread::spawn(move || {
-        publish_applied(&publisher, std::path::Path::new("first.toml"), "first");
+        publish_applied(
+            &publisher,
+            std::path::Path::new("first.toml"),
+            "first",
+            None,
+        );
         panic!("injected publisher failure");
     })
     .join()
     .is_err());
     let retained = state.load_full().unwrap();
     assert_eq!(retained.path, PathBuf::from("first.toml"));
-    assert_eq!(retained.digest, config_digest("first"));
-    publish_applied(&state, std::path::Path::new("next.toml"), "next");
+    assert_eq!(retained.digest, combined_config_digest("first", None));
+    publish_applied(
+        &state,
+        std::path::Path::new("next.toml"),
+        "next",
+        Some("default_action = 'direct'"),
+    );
     let next = state.load_full().unwrap();
     assert_eq!(next.path, PathBuf::from("next.toml"));
-    assert_eq!(next.digest, config_digest("next"));
-    assert_eq!(retained.digest, config_digest("first"));
+    assert_eq!(
+        next.digest,
+        combined_config_digest("next", Some("default_action = 'direct'"))
+    );
+    assert_eq!(retained.digest, combined_config_digest("first", None));
+}
+#[test]
+fn combined_config_digest_tracks_core_and_routing_separately() {
+    assert_eq!(
+        combined_config_digest("core", None),
+        combined_config_digest("core", Some(""))
+    );
+    assert_ne!(
+        combined_config_digest("core", Some("a")),
+        combined_config_digest("core", Some("b"))
+    );
+    assert_ne!(
+        combined_config_digest("a", Some("b")),
+        combined_config_digest("ab", None)
+    );
+    applied_with_routing(
+        std::path::Path::new("profile.toml"),
+        "core",
+        Some("default_action = 'direct'"),
+    );
+    let snapshot = applied_snapshot().unwrap();
+    assert_eq!(snapshot.path, PathBuf::from("profile.toml"));
+    assert_eq!(
+        snapshot.digest,
+        combined_config_digest("core", Some("default_action = 'direct'"))
+    );
 }
 #[test]
 fn poisoned_peer_cache_is_reset_before_reuse() {

@@ -1,4 +1,4 @@
-//! Typed management v3. All counters and revisions crossing JSON are decimal strings.
+//! Typed management v4. All counters and revisions crossing JSON are decimal strings.
 use crate::management::update_json;
 pub use crate::management::updates;
 pub use astra_model::{logging::LogLevel, CoreKind, SubscriptionNodes};
@@ -13,7 +13,7 @@ pub use network::*;
 mod core_network;
 pub use core_network::*;
 
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +73,9 @@ pub enum Query {
         instance: String,
     },
     Document {
+        instance: String,
+    },
+    RoutingDocument {
         instance: String,
     },
     Schema {
@@ -235,6 +238,11 @@ pub enum Command {
     SetConfig {
         instance: String,
         path: PathBuf,
+    },
+    SaveRouting {
+        instance: String,
+        original: String,
+        text: String,
     },
     /// Accepted asynchronously; query NetworkReport for progress and the outcome.
     NetworkDiagnostics {
@@ -441,6 +449,7 @@ pub enum ResponseBody {
     Monitor(MonitorSnapshot),
     Runtime(RuntimeSnapshot),
     Document(Document),
+    SaveOutcome(SaveOutcome),
     Schema(astra_model::document::Schema),
     Capabilities(Vec<String>),
     NodeTags(Vec<String>),

@@ -29,8 +29,4 @@ kind = "socks5"
 tag = "edge"
 server = "203.0.113.8:1080" # Placeholder; replace with your real upstream.
 
-# Set standalone = false above and enable [routing] for rule-based routing:
-# [routing]
-# default_action = "proxy:edge"
-# direct_local = true
-# rules = []
+# Set standalone = false above to enable rule-based routing via windows.routing.toml.

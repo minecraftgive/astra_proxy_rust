@@ -250,9 +250,10 @@ async fn tun_dns_interception_and_fake_udp_direct_egress_preserve_virtual_source
 
 use std::net::SocketAddr;
 pub(super) fn core(extra: &str) -> App {
-    App::from_text(
+    App::from_texts(
         &std::env::temp_dir().join("astra-dns-lookup-test.toml"),
-        format!("socks5_listen='127.0.0.1:1080'\n{extra}\n[routing]\ndefault_action='direct'\n"),
+        format!("socks5_listen='127.0.0.1:1080'\n{extra}\n"),
+        Some("default_action='direct'\n".into()),
     )
     .unwrap()
 }
@@ -484,7 +485,7 @@ async fn protocol_egress_resolves_node_hostnames_through_the_host_hook() {
 #[tokio::test]
 async fn ipv6_tun_takeover_adds_split_routes_and_reserves_the_tun_dns_address() {
     let text = |extra: &str| {
-        format!("[tun]\ninterface='en0'\nipv6_address='fdfe:dcba:9876::1'\n{extra}[dns]\nlisten=[]\nfake_ip=true\n[routing]\ndefault_action='direct'\n")
+        format!("[tun]\ninterface='en0'\nipv6_address='fdfe:dcba:9876::1'\n{extra}[dns]\nlisten=[]\nfake_ip=true\n")
     };
     let app = core_text(&text(""));
     let routes = &app.config.tun.as_ref().unwrap().routes;
@@ -494,7 +495,7 @@ async fn ipv6_tun_takeover_adds_split_routes_and_reserves_the_tun_dns_address() 
     let routes = &app.config.tun.as_ref().unwrap().routes;
     assert!(routes.contains(&"2000::/3".to_owned()) && !routes.contains(&"::/1".to_owned()));
     // Opting out of both takeover parts keeps the IPv4-only default.
-    let off = "[tun]\ninterface='en0'\nipv6_address='fdfe:dcba:9876::1'\n[dns]\nlisten=[]\nsystem_takeover=false\nroute_system_dns=false\n[routing]\ndefault_action='direct'\n";
+    let off = "[tun]\ninterface='en0'\nipv6_address='fdfe:dcba:9876::1'\n[dns]\nlisten=[]\nsystem_takeover=false\nroute_system_dns=false\n";
     assert!(!core_text(off)
         .config
         .tun
@@ -520,7 +521,7 @@ async fn ipv6_tun_takeover_adds_split_routes_and_reserves_the_tun_dns_address() 
 }
 #[tokio::test]
 async fn private_pool_routes_and_restoration_use_the_canonical_prefix() {
-    let text = "[tun]\ninterface='en0'\nipv6_address='fdfe:dcba:9876::1'\n[dns]\nlisten=[]\nfake_ip=true\nfake_ip_range='192.168.73.99/25'\nfake_ip_range6='fdac:1234:5678::ff/48'\n[routing]\ndefault_action='direct'\n";
+    let text = "[tun]\ninterface='en0'\nipv6_address='fdfe:dcba:9876::1'\n[dns]\nlisten=[]\nfake_ip=true\nfake_ip_range='192.168.73.99/25'\nfake_ip_range6='fdac:1234:5678::ff/48'\n";
     let app = core_text(text);
     let routes = &app.config.tun.as_ref().unwrap().routes;
     for cidr in ["192.168.73.0/25", "fdac:1234:5678::/48"] {
@@ -559,9 +560,10 @@ async fn private_pool_routes_and_restoration_use_the_canonical_prefix() {
 }
 
 fn core_text(text: &str) -> App {
-    App::from_text(
+    App::from_texts(
         &std::env::temp_dir().join("astra-dns-takeover-test.toml"),
         text.to_owned(),
+        Some("default_action='direct'\n".into()),
     )
     .unwrap()
 }

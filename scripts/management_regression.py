@@ -132,21 +132,25 @@ def verify_client_core(bin_dir, directory, destination, passed):
     invalid = write_config(directory / 'missing-routing.toml', f'socks5_listen="127.0.0.1:{port}"\n')
     assert subprocess.run([str(core_bin), '--check', str(invalid)], capture_output=True, timeout=15).returncode != 0
 
-    def core_text(default_action):
-        return (
+    def write_pair(default_action):
+        core_cfg = write_config(
+            directory / 'core.toml',
             f'socks5_listen="127.0.0.1:{port}"\n'
             'shutdown_timeout_secs=1\n'
-            'decision_cache_ttl_secs=0\n'
-            '[routing]\n'
+            'decision_cache_ttl_secs=0\n',
+        )
+        write_config(
+            directory / 'core.routing.toml',
             'direct_local=false\n'
             f'default_action="{default_action}"\n'
-            '[[routing.rules]]\n'
+            '[[rules]]\n'
             'kind="domain_exact"\n'
             'value="blocked.test"\n'
-            'action="block"\n'
+            'action="block"\n',
         )
+        return core_cfg
 
-    config = write_config(directory / 'core.toml', core_text('direct'))
+    config = write_pair('direct')
     subprocess.run([str(core_bin), '--check', str(config)], check=True, capture_output=True, timeout=15)
     env = dict(os.environ, ASTRA_CONTROL_SOCKET=str(control))
     stop = StopPolicy(mode='control', timeout=15, command=(str(core_bin), '--stop', str(control)))
@@ -162,7 +166,7 @@ def verify_client_core(bin_dir, directory, destination, passed):
         blocked, status = socks_connect(port, 'blocked.test', 443)
         blocked.close()
         assert status == 2, f'expected block status 2, got {status}'
-        write_config(config, core_text('block'))
+        write_pair('block')
         subprocess.run([str(core_bin), '--reload', str(control)], check=True, capture_output=True, timeout=15)
         denied, status = socks_connect(port, '127.0.0.1', destination)
         denied.close()
@@ -170,7 +174,7 @@ def verify_client_core(bin_dir, directory, destination, passed):
         subprocess.run([str(core_bin), '--stop', str(control)], check=True, capture_output=True, timeout=15)
         assert child.wait(timeout=15) == 0, log.read_text(encoding='utf-8')
     assert not control.exists(), 'astra-core left stale control endpoint'
-    passed('client core: --check, inline [routing] echo/block, --reload, clean --stop')
+    passed('client core: --check, companion core.routing.toml echo/block, --reload, clean --stop')
 
 
 def verify_server_core(bin_dir, directory, destination, passed):

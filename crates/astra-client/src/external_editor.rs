@@ -15,9 +15,19 @@ pub struct Draft {
     pub name: String,
     pub path: PathBuf,
     pub base: String,
+    #[serde(default)]
+    pub scope: crate::editor::EditorScope,
 }
 impl Draft {
     pub fn create(home: &Path, name: String, text: String) -> Result<Self> {
+        Self::create_scoped(home, name, crate::editor::EditorScope::Config, text)
+    }
+    pub fn create_scoped(
+        home: &Path,
+        name: String,
+        scope: crate::editor::EditorScope,
+        text: String,
+    ) -> Result<Self> {
         ensure!(
             text.len() <= 480 * 1024,
             t("External draft exceeds 480 KiB")
@@ -27,7 +37,11 @@ impl Draft {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        let path = directory.join(format!("draft-{}-{nonce}.toml", std::process::id()));
+        let prefix = match scope {
+            crate::editor::EditorScope::Config => "draft",
+            crate::editor::EditorScope::Routing => "routing",
+        };
+        let path = directory.join(format!("{prefix}-{}-{nonce}.toml", std::process::id()));
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -39,6 +53,7 @@ impl Draft {
             name,
             path,
             base: text,
+            scope,
         })
     }
     pub fn read(&self) -> Result<String> {

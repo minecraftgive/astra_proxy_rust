@@ -351,14 +351,16 @@ impl Feeds {
             let (name, task) = self.metadata.take().unwrap();
             changed = true;
             if let Ok(metadata) = task.await {
-                if ui.editor.as_ref().is_some_and(|e| e.name == name) {
+                if ui.editor.as_ref().is_some_and(|e| e.name == name)
+                    || ui.rule_editor.as_ref().is_some_and(|e| e.name == name)
+                {
                     metadata.apply(ui);
                 }
             }
         }
         if self.metadata.is_none() && self.metadata_time.elapsed() > Duration::from_secs(2) {
             if let Some(target) = operations::metadata_target(ui) {
-                let name = ui.editor.as_ref().unwrap().name.clone();
+                let name = target.name.clone();
                 let socket = self.socket.clone();
                 let notify = self.waker.clone();
                 self.metadata = Some((

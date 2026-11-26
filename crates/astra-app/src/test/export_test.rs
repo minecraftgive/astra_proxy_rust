@@ -17,21 +17,21 @@ password = "must-not-be-in-shell"
 kind = "socks5"
 tag = "other"
 server = "127.0.0.1:1"
+"#;
 
-[routing]
-default_action = "direct"
+const ROUTING: &str = r#"default_action = "direct"
 
-[[routing.rules]]
+[[rules]]
 kind = "rule_set"
 value = "ads"
 action = "block"
 
-[[routing.rules]]
+[[rules]]
 kind = "domain_suffix"
 value = "example.com"
 action = "direct"
 
-[routing.rule_sets.ads]
+[rule_sets.ads]
 behavior = "domain"
 format = "yaml"
 payload = ["+.ads.example"]
@@ -133,21 +133,21 @@ fn share_export_bounds_expanded_output() {
 
 #[test]
 fn selected_rule_carries_rule_set_definition() {
-    let output = selected_rule(CONFIG, 0).unwrap();
+    let output = selected_rule(ROUTING, 0).unwrap();
     let value: toml::Value = toml::from_str(&output).unwrap();
     assert_eq!(value["rules"].as_array().unwrap().len(), 1);
     assert_eq!(
         value["rule_sets"]["ads"]["behavior"].as_str(),
         Some("domain")
     );
-    assert_eq!(rule_set_dependencies(CONFIG, 0).unwrap(), vec!["ads"]);
-    assert!(!selected_rule(CONFIG, 1).unwrap().contains("rule_sets"));
+    assert_eq!(rule_set_dependencies(ROUTING, 0).unwrap(), vec!["ads"]);
+    assert!(!selected_rule(ROUTING, 1).unwrap().contains("rule_sets"));
 }
 
 #[test]
 fn rule_selection_by_value_rejects_ambiguous_values() {
-    assert!(selected_rule_by_value(CONFIG, "missing").is_err());
-    assert!(selected_rule_by_value(CONFIG, "example.com")
+    assert!(selected_rule_by_value(ROUTING, "missing").is_err());
+    assert!(selected_rule_by_value(ROUTING, "example.com")
         .unwrap()
         .contains("domain_suffix"));
 }

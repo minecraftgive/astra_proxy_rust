@@ -49,7 +49,8 @@ def main():
         ports = [echo.server_address[1] for echo in echoes]
         core_path = directory/'core.toml'
         port = free_port()
-        core_path.write_text(f'socks5_listen="127.0.0.1:{port}"\nmax_udp_flows=1\nudp_targets_per_association=1\nudp_idle_timeout_secs=2\nshutdown_timeout_secs=1\n[routing]\ndirect_local=false\ndefault_action="block"\n[[routing.rules]]\nkind="network"\nvalue="udp"\naction="direct"\n')
+        core_path.write_text(f'socks5_listen="127.0.0.1:{port}"\nmax_udp_flows=1\nudp_targets_per_association=1\nudp_idle_timeout_secs=2\nshutdown_timeout_secs=1\n')
+        core_path.with_suffix('.routing.toml').write_text('direct_local=false\ndefault_action="block"\n[[rules]]\nkind="network"\nvalue="udp"\naction="direct"\n')
         core, log = stack.enter_context(process([str(binaries/executable('astra-core')),str(core_path)],directory,'core'))
         wait_port(port,core,log)
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as intruder:

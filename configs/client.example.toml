@@ -2,7 +2,7 @@
 # 校验：astra-core --check client.example.toml
 # 运行：astra-core client.example.toml；交互管理：astra-tui
 # 默认独立模式；节点为占位数据，运行前替换。
-# 文件末尾以注释收录完整 [routing] 示例，将 standalone 设为 false 并取消注释后可启用规则模式。
+# 同目录 companion 文件 client.example.routing.toml 收录完整规则示例；将 standalone 设为 false 后生效。
 # 所有服务器、UUID、密码、公钥和 pin 都是占位数据，使用前替换。
 # 配置检查不会连接服务器；通过检查不代表每个组合已有互通验证。
 # 已实测组合与服务端边界见 docs/COMPATIBILITY.md。
@@ -13,8 +13,8 @@
 
 # ---------- 全部顶层设置（标出的运行数值为默认值；监听与 socket 需按实例配置） ----------
 auto_start = false
-watch_config = false              # true：每秒监测当前文件内容，校验/资源准备成功后热重载；支持原子替换
-standalone = true                 # true：全部入站流量使用固定出站，不启用 [routing] 规则匹配
+watch_config = false              # true：每秒监测当前核心配置与对应 .routing.toml，校验/资源准备成功后热重载；支持原子替换
+standalone = true                 # true：全部入站流量使用固定出站，不读取/启用 client.example.routing.toml 规则匹配
 standalone_outbound = "vless-tls" # 仅 standalone=true 时可设置；多节点必填，单节点可省略
 # 本文件默认固定 vless-tls；切换节点时修改 standalone_outbound。
 # 独立模式仅运行单一 Astra Core，TCP/UDP 全部使用选定节点；UDP 能力取决于节点协议。
@@ -113,7 +113,7 @@ decision_cache_ttl_secs = 5
 # Mihomo YAML 离线导入（转换不自动接管系统代理/TUN；检查输出与跳过提示后再应用）：
 # ./target/release/astra-convert configs/mihomo-example.yaml --check
 # ./target/release/astra-convert configs/mihomo-example.yaml -o converted --select Proxy=vless-reality
-# 转换输出 converted/core.toml；已有文件不覆盖，代理组支持 select / auto / fallback / load_balance。
+# 转换输出 converted/core.toml 与 converted/core.routing.toml；已有文件不覆盖，代理组支持 select / auto / fallback / load_balance。
 # 完整模式操作见 docs/PROXY_MODES.md；转换见 docs/MIHOMO_CONVERTER.md。
 
 # ---------- 配置语法与协议公共字段 ----------
@@ -1431,146 +1431,7 @@ kind = "xhttp"
 path = "/your-path"
 mode = "auto"
 
-# ---------- [routing] 规则分流完整示例（注释附录；需将上方 standalone 设为 false 才生效） ----------
-# 启用规则模式：将上方 standalone 改为 false、注释掉 standalone_outbound，
-# 然后把以下 BEGIN/END 之间每行最前面的 "# " 去掉（或直接用 astra-tui 管理配置）。
-# 规则按 [routing] 中 [[routing.rules]] 出现顺序匹配，第一条命中生效。
-# BEGIN ROUTING CONFIG
-# [routing]
-# # 显式规则未命中时，本地 IP 段默认直连，再使用 default_action。设为 false 可关闭。
-# direct_local = true
-# geoip_database = "geoip/Country.mmdb"
-# geoip_url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb"
-# geoip_interval = 86400
-# # telegram 等分类可使用 geoip/geoip.dat，下载地址改为
-# # https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat
-# geosite_database = "geosite/geosite.dat"
-# geosite_url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
-# geosite_interval = 86400
-# # 全部 action：direct / block / proxy:TAG；区分大小写。
-# # TAG 为本文件中唯一出站或 proxy_groups 标签。默认使用 VLESS TLS 占位节点，运行前替换节点值。
-# default_action = "proxy:vless-tls"
-# # default_action = "direct" # 选择直连默认策略时替换上一行，不能同时重复定义
-# # default_action = "block"  # 未匹配请求全部拒绝
-#
-# # ---------- domain_exact：域名精确匹配 ----------
-# [[routing.rules]]
-# kind = "domain_exact"
-# value = "blocked.example"
-# action = "block"
-#
-# # 精确规则放在更宽的后缀前，以便覆盖。
-# [[routing.rules]]
-# kind = "domain_exact"
-# value = "direct.example.com"
-# action = "direct"
-#
-# # ---------- domain_suffix：按标签边界匹配域名及其子域 ----------
-# # example.com 与 a.example.com 命中；notexample.com 不命中。
-# # 域名会规范化大小写；国际化域名建议填写 ASCII/Punycode。
-# [[routing.rules]]
-# kind = "domain_suffix"
-# value = "example.com"
-# action = "proxy:vless-tls-xhttp-stream-one"
-#
-# # ---------- ip_cidr：IPv4 / IPv6 ----------
-# # 只对客户端明确发送的 IP 目标匹配；不会主动解析域名来匹配 CIDR。
-# [[routing.rules]]
-# kind = "ip_cidr"
-# value = "127.0.0.0/8"
-# action = "direct"
-#
-# [[routing.rules]]
-# kind = "ip_cidr"
-# value = "::1/128"
-# action = "direct"
-#
-# [[routing.rules]]
-# kind = "ip_cidr"
-# value = "192.168.0.0/16"
-# action = "direct"
-#
-# [[routing.rules]]
-# kind = "ip_cidr"
-# value = "fc00::/7"
-# action = "direct"
-#
-# # ---------- process_name / process_path：本地发起进程 ----------
-# # Windows/Linux 查询本机连接归属；远程客户端或无权限时进程未知，不匹配进程规则。
-# # 进程名不区分大小写；Windows 路径统一斜杠及大小写，Unix 路径区分大小写。
-# # 与其他类别按文件顺序匹配；不从 HTTP 请求头或客户端声明推断进程。
-# # [[routing.rules]]
-# # kind = "process_name"
-# # value = "browser.exe"
-# # action = "proxy:vless-tls"
-# # [[routing.rules]]
-# # kind = "process_path"
-# # value = 'C:\Program Files\Browser\browser.exe'
-# # action = "direct"
-#
-# # ---------- port：单个端口，以字符串填写，范围 1..65535 ----------
-# # 不接受 "80,443" 或 "1000-2000"；多个端口分别写规则。
-# # 端口规则不区分 TCP/UDP；本版没有单条规则的多条件 AND。
-# [[routing.rules]]
-# kind = "port"
-# value = "25"
-# action = "block"
-#
-# [[routing.rules]]
-# kind = "port"
-# value = "8443"
-# action = "proxy:trojan-tls"
-#
-# # ---------- network：udp / tcp ----------
-# # UDP 目标可交由 TUIC；此前域名/IP/端口规则若命中，仍优先生效。
-# [[routing.rules]]
-# kind = "network"
-# value = "udp"
-# action = "proxy:tuic-native-cubic"
-#
-# # 此处 TCP 兜底；因为 network 只有 tcp/udp，上述 UDP + 此条 TCP 覆盖所有请求，
-# # 因此当前 default_action 不会被走到。要实际使用 default_action，删除此条 TCP 兜底，
-# # 或按需要也删除 UDP 兜底。
-# [[routing.rules]]
-# kind = "network"
-# value = "tcp"
-# action = "proxy:vless-tls"
-#
-# # 其他出站只需将任一 action 的 TAG 替换成对应标签，例如：
-# # proxy:socks5-auth / proxy:http-auth / proxy:ss-aes-256-gcm
-# # proxy:vmess-chacha20-poly1305 / proxy:hysteria2-salamander / proxy:tuic-quic-bbr
-# # proxy:vless-vision-reality / proxy:vless-mux-h2mux
-# # action 不能直接写协议名；不存在的 TAG 会被 --check 拒绝。
-# # ---------- 修改规则、热重载与缓存行为 ----------
-# # watch_config=true 或 SIGHUP / TUI Ctrl-S / R / --reload / --switch 可热更新整份核心配置（含节点与规则）。
-# # 规则版本升级时决策缓存按版本隔离；已有 TCP/UDP 数据流保持原出口，新连接使用新规则。
-# # standalone=true 时完全不执行 [routing] 规则匹配，也不会下载 geoip/geosite/rule_sets 资源。
-# # TUN/TPROXY/REDIRECT 可结合 [dns] hijack / fake_ip 或显式 ip_cidr / port / network 规则分流。
-# # 规则动作仅支持 direct/block/proxy:TAG；支持 GeoIP MMDB、GeoSite .dat 与命名 rule_sets。
-# # 启动记录级别可用 ASTRA_LOG_LEVEL=info；也可在 TUI 日志页 L 动态修改，不是本文件的 TOML 字段。
-# # 更多模式、权限与验收边界见 docs/PROXY_MODES.md。
-#
-# # GeoIP: 已预设 MMDB 来源；首次使用国家规则时下载到 geoip/Country.mmdb。
-# # [[routing.rules]]
-# # kind = "geoip"
-# # value = "CN"
-# # action = "direct"
-# # [[routing.rules]]
-# # kind = "rule_set"
-# # value = "ads"
-# # action = "block"
-# # [routing.rule_sets.ads]
-# # behavior = "domain"
-# # format = "yaml"
-# # payload = ["+.ads.example"]
-# # 文件模式: 删除 payload，设置 path = "rules/ads.yaml"。
-# # HTTP 模式: 再设置 url = "https://example.com/ads.yaml" 和 interval = 86400。
-#
-# # [[routing.rules]]
-# # kind = "geosite"
-# # value = "google@cn"
-# # action = "direct"
-# END ROUTING CONFIG
+# 规则分流示例已独立拆分为同目录 client.example.routing.toml；将上方 standalone 设为 false 并注释掉 standalone_outbound 即可启用。
 
 # 代理组（取消注释后，将成员改为本文件定义的节点标签）
 # [proxy_groups.main]

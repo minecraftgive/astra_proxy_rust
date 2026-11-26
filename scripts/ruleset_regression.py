@@ -132,8 +132,9 @@ rules:
                 assert time.monotonic() < deadline, (expected, result, log.read_text(encoding='utf-8'))
                 time.sleep(.1)
 
-        def core_doc(routing_body):
-            return f'socks5_listen="127.0.0.1:{socks}"\nshutdown_timeout_secs=1\n[routing]\n{routing_body}'
+        def write_core_pair(path, routing_body):
+            path.write_text(f'socks5_listen="127.0.0.1:{socks}"\nshutdown_timeout_secs=1\n', encoding='utf-8')
+            path.with_suffix('.routing.toml').write_text(routing_body, encoding='utf-8')
 
         assert status('a.blocked.test') == 2
         assert status() == 2, 'remote provider must block before local allow'
@@ -166,7 +167,7 @@ rules:
         local.write_text('127.0.0.1/32\n', encoding='utf-8')
         until(0)
         alternate = root / 'geoip.toml'
-        alternate.write_text(core_doc(f'default_action="direct"\ngeoip_database={json.dumps(database.as_posix())}\n[[routing.rules]]\nkind="geoip"\nvalue="CN"\naction="block"\n'), encoding='utf-8')
+        write_core_pair(alternate, f'default_action="direct"\ngeoip_database={json.dumps(database.as_posix())}\n[[rules]]\nkind="geoip"\nvalue="CN"\naction="block"\n')
         run([core_bin, '--switch', str(control), str(alternate)], check=True, capture_output=True, timeout=10)
         until(2)
         database.write_bytes(b'invalid-mmdb')
@@ -183,8 +184,9 @@ rules:
         run([convert_bin, str(ip_yaml), '--include-config', '--strict', '-o', str(ip_output)], check=True, capture_output=True, timeout=10)
         assert state['requests'] == before, 'GeoIP conversion must remain offline'
         ip_config = ip_output / 'core.toml'
-        ip_text = 'shutdown_timeout_secs=1\n' + ip_config.read_text(encoding='utf-8').replace('[routing]\n', '[routing]\ngeoip_interval = 1\n', 1)
-        ip_config.write_text(ip_text, encoding='utf-8')
+        ip_config.write_text('shutdown_timeout_secs=1\n' + ip_config.read_text(encoding='utf-8'), encoding='utf-8')
+        ip_routing = ip_output / 'core.routing.toml'
+        ip_routing.write_text('geoip_interval = 1\n' + ip_routing.read_text(encoding='utf-8'), encoding='utf-8')
         result = run([core_bin, '--switch', str(control), str(ip_config)], capture_output=True, timeout=10)
         assert result.returncode == 0, result.stderr.decode(errors='replace')
         until(2)
@@ -202,7 +204,7 @@ rules:
         until(0)
         # A failed explicit local switch keeps the currently applied generation.
         broken_ip = root / 'missing-category.toml'
-        broken_ip.write_text(core_doc(f'default_action="direct"\ngeoip_database={json.dumps(ip_source.as_posix())}\n[[routing.rules]]\nkind="geoip"\nvalue="missing"\naction="block"\n'), encoding='utf-8')
+        write_core_pair(broken_ip, f'default_action="direct"\ngeoip_database={json.dumps(ip_source.as_posix())}\n[[rules]]\nkind="geoip"\nvalue="missing"\naction="block"\n')
         result = run([core_bin, '--switch', str(control), str(broken_ip)], capture_output=True, timeout=10)
         assert result.returncode != 0 and status() == 0
         site_source = source / 'geosite.dat'
@@ -211,7 +213,7 @@ rules:
         site_config = root / 'geosite.toml'
 
         def select_site(selector):
-            site_config.write_text(core_doc(f'default_action="direct"\ngeosite_database="site-cache.dat"\ngeosite_url="http://127.0.0.1:{provider_server.server_address[1]}/geosite"\ngeosite_interval=1\n[[routing.rules]]\nkind="geosite"\nvalue="{selector}"\naction="block"\n'), encoding='utf-8')
+            write_core_pair(site_config, f'default_action="direct"\ngeosite_database="site-cache.dat"\ngeosite_url="http://127.0.0.1:{provider_server.server_address[1]}/geosite"\ngeosite_interval=1\n[[rules]]\nkind="geosite"\nvalue="{selector}"\naction="block"\n')
             result = run([core_bin, '--switch', str(control), str(site_config)], capture_output=True, timeout=10)
             assert result.returncode == 0, result.stderr.decode(errors='replace')
 
@@ -244,10 +246,12 @@ rules:
         provider_server.server_close()
         result = run([core_bin, '--check', str(core_cfg)], capture_output=True, timeout=20)
         assert result.returncode == 0, result.stderr.decode(errors='replace')
+        core_routing = output / 'core.routing.toml'
         missing = output / 'missing-cache.toml'
-        missing_text, replacements = re.subn(r'rule-cache/provider-\d+\.[a-z]+', 'rule-cache/missing.text', core_cfg.read_text(encoding='utf-8'))
+        missing.write_text(core_cfg.read_text(encoding='utf-8'), encoding='utf-8')
+        missing_text, replacements = re.subn(r'rule-cache/provider-\d+\.[a-z]+', 'rule-cache/missing.text', core_routing.read_text(encoding='utf-8'))
         assert replacements == 1, 'expected one remote provider cache reference'
-        missing.write_text(missing_text, encoding='utf-8')
+        missing.with_suffix('.routing.toml').write_text(missing_text, encoding='utf-8')
         # Unavailable resources retain the existing warn-and-skip behavior; invalid
         # content is rejected above. Check in an isolated runtime without a cache.
         empty_runtime = root / 'empty-runtime'

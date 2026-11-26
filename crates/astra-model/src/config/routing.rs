@@ -41,6 +41,27 @@ fn enabled() -> bool {
     true
 }
 
+pub fn routing_path_for(config_path: &std::path::Path) -> std::path::PathBuf {
+    if config_path.extension().and_then(|e| e.to_str()) == Some("toml") {
+        if let Some(stem) = config_path.file_stem() {
+            let mut name = stem.to_os_string();
+            name.push(".routing.toml");
+            return config_path.with_file_name(name);
+        }
+    }
+    let mut name = config_path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
+    if name.is_empty() {
+        let mut full = config_path.as_os_str().to_os_string();
+        full.push(".routing.toml");
+        return std::path::PathBuf::from(full);
+    }
+    name.push(".routing.toml");
+    config_path.with_file_name(name)
+}
+
 pub fn parse_action(input: &str) -> anyhow::Result<crate::RouteAction> {
     match input {
         "direct" => Ok(crate::RouteAction::Direct),
@@ -60,7 +81,9 @@ fn validate_action_target(
     if let crate::RouteAction::Proxy(tag) = parse_action(action)? {
         anyhow::ensure!(
             !crate::groups::builtin(&tag)
-                && (outbounds.iter().any(|ob| ob.tag() == tag) || groups.contains_key(&tag)),
+                && (outbounds.iter().any(|ob| ob.tag() == tag)
+                    || groups.contains_key(&tag)
+                    || (tag == "PROXY" && (!outbounds.is_empty() || !groups.is_empty()))),
             "routing action references unknown outbound or proxy group: {tag}"
         );
     }
@@ -201,4 +224,53 @@ pub fn normalize_domain(s: &str) -> anyhow::Result<String> {
         anyhow::bail!("invalid domain rule: {s}");
     }
     Ok(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn routing_path_for_replaces_toml_extension_or_appends_suffix() {
+        assert_eq!(
+            routing_path_for(Path::new("/dir/core.toml")),
+            Path::new("/dir/core.routing.toml")
+        );
+        assert_eq!(
+            routing_path_for(Path::new("core.toml")),
+            Path::new("core.routing.toml")
+        );
+        assert_eq!(
+            routing_path_for(Path::new("/dir/example.core.toml")),
+            Path::new("/dir/example.core.routing.toml")
+        );
+        assert_eq!(
+            routing_path_for(Path::new("/dir/core")),
+            Path::new("/dir/core.routing.toml")
+        );
+    }
+
+    #[test]
+    fn validate_action_target_allows_default_proxy_only_when_targets_exist() {
+        let outbound: super::super::protocol::OutboundConfig = serde_json::from_value(
+            serde_json::json!({"tag": "edge", "kind": "socks5", "server": "127.0.0.1:1081"}),
+        )
+        .unwrap();
+        let mut groups = BTreeMap::new();
+        assert!(validate_action_target("proxy:PROXY", &[], &groups).is_err());
+        validate_action_target("proxy:PROXY", std::slice::from_ref(&outbound), &groups).unwrap();
+        groups.insert(
+            "custom".into(),
+            crate::groups::Group {
+                members: vec!["DIRECT".into()],
+                ..Default::default()
+            },
+        );
+        validate_action_target("proxy:PROXY", &[], &groups).unwrap();
+        validate_action_target("proxy:edge", &[outbound], &groups).unwrap();
+        validate_action_target("proxy:custom", &[], &groups).unwrap();
+        assert!(validate_action_target("proxy:DIRECT", &[], &groups).is_err());
+        assert!(validate_action_target("proxy:REJECT", &[], &groups).is_err());
+    }
 }

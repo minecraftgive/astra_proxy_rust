@@ -174,8 +174,6 @@ pub struct ProxyConfig {
     #[serde(default = "default_cache_ttl")]
     pub decision_cache_ttl_secs: u64,
     #[serde(default)]
-    pub routing: Option<super::routing::RoutingConfig>,
-    #[serde(default)]
     pub outbounds: Vec<OutboundConfig>,
     #[serde(default)]
     pub proxy_groups: BTreeMap<String, crate::groups::Group>,
@@ -276,10 +274,14 @@ impl ProxyConfig {
     pub fn subscription_sources(&self) -> BTreeMap<String, super::subscription::Subscription> {
         self.subscriptions.clone()
     }
+
+    pub fn needs_routing(&self) -> bool {
+        !self.standalone && !self.self_routed_inbounds()
+    }
 }
 
 impl ProxyConfig {
-    /// Pure structure/reference validation. Does not read files, bind sockets or inspect the host.
+    /// Pure structure/reference validation without routing. Does not read files, bind sockets or inspect the host.
     pub fn validate_structure(
         &self,
     ) -> Result<std::collections::HashMap<String, super::protocol::OutboundConfig>> {
@@ -326,9 +328,6 @@ impl ProxyConfig {
         }
         self.validate_modes_structure()?;
         self.standalone_tag()?;
-        if !self.standalone && !self.self_routed_inbounds() && self.routing.is_none() {
-            bail!("routing table ([routing]) is required unless standalone = true");
-        }
         if self.http_listen.is_none()
             && self.mixed_listen.is_none()
             && self.socks5_listen.is_none()
@@ -396,10 +395,6 @@ impl ProxyConfig {
         if !self.proxy_groups.is_empty() && map.keys().any(|tag| crate::groups::builtin(tag)) {
             bail!("outbound tags DIRECT and REJECT are reserved when using proxy groups");
         }
-        if let Some(routing) = &self.routing {
-            routing.validate_structure()?;
-            routing.validate_actions(&self.outbounds, &self.proxy_groups)?;
-        }
         anyhow::ensure!(
             self.process_bindings.len() <= 256,
             "too many process bindings"
@@ -435,6 +430,22 @@ impl ProxyConfig {
                 ),
                 _ => {}
             }
+        }
+        Ok(map)
+    }
+
+    /// Validate proxy structure paired with an external routing configuration when needed.
+    pub fn validate_with_routing(
+        &self,
+        routing: Option<&super::routing::RoutingConfig>,
+    ) -> Result<std::collections::HashMap<String, super::protocol::OutboundConfig>> {
+        let map = self.validate_structure()?;
+        if self.needs_routing() {
+            let routing = routing.context(
+                "routing configuration (<name>.routing.toml) is required unless standalone = true",
+            )?;
+            routing.validate_structure()?;
+            routing.validate_actions(&self.outbounds, &self.proxy_groups)?;
         }
         Ok(map)
     }
@@ -512,19 +523,30 @@ mod tests {
     }
 
     #[test]
+    fn inline_routing_is_rejected_by_proxy_config() {
+        let mut with_routing = minimal_proxy_json();
+        with_routing["routing"] = serde_json::json!({
+            "default_action": "direct",
+            "rules": []
+        });
+        assert!(serde_json::from_value::<ProxyConfig>(with_routing).is_err());
+    }
+
+    #[test]
     fn missing_routing_is_rejected_unless_standalone_or_self_routed() {
         let base = minimal_proxy_json();
         let cfg: ProxyConfig = serde_json::from_value(base.clone()).unwrap();
-        let err = cfg.validate_structure().unwrap_err().to_string();
+        cfg.validate_structure().unwrap();
+        let err = cfg.validate_with_routing(None).unwrap_err().to_string();
         assert!(
-            err.contains("routing table ([routing]) is required"),
+            err.contains("routing configuration (<name>.routing.toml) is required"),
             "{err}"
         );
 
         let mut standalone = base.clone();
         standalone["standalone"] = true.into();
         let cfg: ProxyConfig = serde_json::from_value(standalone).unwrap();
-        cfg.validate_structure().unwrap();
+        cfg.validate_with_routing(None).unwrap();
 
         let self_routed: ProxyConfig = serde_json::from_value(serde_json::json!({
             "dns": {
@@ -533,38 +555,38 @@ mod tests {
             }
         }))
         .unwrap();
-        self_routed.validate_structure().unwrap();
+        self_routed.validate_with_routing(None).unwrap();
     }
 
     #[test]
     fn routing_actions_validate_outbound_and_group_targets() {
-        let mut ok = minimal_proxy_json();
-        ok["routing"] = serde_json::json!({
+        let cfg: ProxyConfig = serde_json::from_value(minimal_proxy_json()).unwrap();
+        let ok: super::super::routing::RoutingConfig = serde_json::from_value(serde_json::json!({
             "default_action": "proxy:PROXY",
             "rules": [
                 { "kind": "domain_exact", "value": "example.com", "action": "proxy:edge" },
                 { "kind": "domain_suffix", "value": "local.test", "action": "direct" },
                 { "kind": "port", "value": "25", "action": "block" }
             ]
-        });
-        let cfg: ProxyConfig = serde_json::from_value(ok.clone()).unwrap();
-        cfg.validate_structure().unwrap();
+        }))
+        .unwrap();
+        cfg.validate_with_routing(Some(&ok)).unwrap();
 
         let mut unknown_default = ok.clone();
-        unknown_default["routing"]["default_action"] = "proxy:missing".into();
-        let cfg: ProxyConfig = serde_json::from_value(unknown_default).unwrap();
-        assert!(cfg.validate_structure().is_err());
+        unknown_default.default_action = "proxy:missing".into();
+        assert!(cfg.validate_with_routing(Some(&unknown_default)).is_err());
 
         let mut unknown_rule = ok.clone();
-        unknown_rule["routing"]["rules"][0]["action"] = "proxy:missing".into();
-        let cfg: ProxyConfig = serde_json::from_value(unknown_rule).unwrap();
-        assert!(cfg.validate_structure().is_err());
+        unknown_rule.rules[0].action = "proxy:missing".into();
+        assert!(cfg.validate_with_routing(Some(&unknown_rule)).is_err());
 
         for builtin in ["proxy:DIRECT", "proxy:REJECT", "DIRECT", "REJECT"] {
             let mut bad_builtin = ok.clone();
-            bad_builtin["routing"]["rules"][0]["action"] = builtin.into();
-            let cfg: ProxyConfig = serde_json::from_value(bad_builtin).unwrap();
-            assert!(cfg.validate_structure().is_err(), "{builtin}");
+            bad_builtin.rules[0].action = builtin.into();
+            assert!(
+                cfg.validate_with_routing(Some(&bad_builtin)).is_err(),
+                "{builtin}"
+            );
         }
     }
 }

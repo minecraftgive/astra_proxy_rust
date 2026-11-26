@@ -227,6 +227,11 @@ pub(crate) enum SupervisorCommand {
         original: String,
         text: String,
     },
+    SaveRouting {
+        name: String,
+        original: String,
+        text: String,
+    },
     MaintenanceRestore(Vec<String>),
     UpdateTransaction(astra_ipc::management::updates::UpdateRequest),
     Shutdown,
@@ -257,6 +262,7 @@ impl SupervisorCommand {
             Self::PrepareElevation { name, .. } => format!("Prepare elevation for {name}"),
             Self::CancelElevation { name, .. } => format!("Cancel elevation for {name}"),
             Self::Save { name, .. } => format!("Save configuration for {name}"),
+            Self::SaveRouting { name, .. } => format!("Save routing configuration for {name}"),
             Self::MaintenanceRestore(_) => "Restore maintenance instances".into(),
             Self::UpdateTransaction(_) => "Update transaction".into(),
             Self::Shutdown => "Shutdown manager".into(),
@@ -298,9 +304,10 @@ struct Registry {
 struct RuntimeState {
     log_levels: HashMap<String, LogLevel>,
 }
-struct Running {
+pub(super) struct Running {
     child: ManagedChild,
     config: String,
+    routing_config: Option<String>,
     config_path: PathBuf,
 }
 struct OwnedChild {
@@ -713,7 +720,126 @@ fn ensure_config(kind: CoreKind, path: &Path) -> Result<bool> {
         let _ = fs::remove_file(path);
         return Err(error).context("Write default configuration");
     }
+    if kind == CoreKind::Core {
+        if let Err(error) = ensure_routing_config(path) {
+            let _ = fs::remove_file(path);
+            return Err(error);
+        }
+    }
     Ok(true)
+}
+
+pub(crate) fn ensure_routing_config(core_path: &Path) -> Result<PathBuf> {
+    let routing_path = astra_model::config::routing::routing_path_for(core_path);
+    match fs::symlink_metadata(&routing_path) {
+        Ok(_) => return Ok(routing_path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("Inspect routing configuration {}", routing_path.display())
+            })
+        }
+    }
+    let parent = routing_path
+        .parent()
+        .context("Routing configuration needs a parent directory")?;
+    let parent_existed = parent.exists();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .with_context(|| format!("Create configuration directory {}", parent.display()))?;
+    let mut file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&routing_path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(routing_path),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Create default routing configuration {}",
+                    routing_path.display()
+                )
+            })
+        }
+    };
+    if !parent_existed {
+        set_private(parent, 0o700)?;
+    }
+    set_private(&routing_path, 0o600)?;
+    let template = match read_config(core_path) {
+        Ok(core_text) => astra_app::Document::routing_template_for(&core_text),
+        Err(_) => astra_app::Document::routing_template(),
+    };
+    if let Err(error) = file
+        .write_all(template.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = fs::remove_file(&routing_path);
+        return Err(error).context("Write default routing configuration");
+    }
+    Ok(routing_path)
+}
+
+pub(crate) fn read_routing_text_if_needed(
+    core_path: &Path,
+    core_text: &str,
+) -> Result<Option<String>> {
+    let config: astra_model::config::proxy::ProxyConfig = toml::from_str(core_text)?;
+    if config.needs_routing() {
+        Ok(Some(read_config(
+            &astra_model::config::routing::routing_path_for(core_path),
+        )?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn combined_digest_for_core(core_path: &Path, core_text: &str) -> Result<u64> {
+    let routing = read_routing_text_if_needed(core_path, core_text)?;
+    Ok(control::combined_config_digest(
+        core_text,
+        routing.as_deref(),
+    ))
+}
+
+pub(crate) fn best_effort_digest_for_core(core_path: &Path, core_text: &str) -> u64 {
+    combined_digest_for_core(core_path, core_text)
+        .unwrap_or_else(|_| control::config_digest(core_text))
+}
+
+pub(super) fn instance_changed(
+    instance: &SupervisedInstance,
+    running: &Running,
+    applied: Option<&astra_model::control::Applied>,
+) -> bool {
+    if instance.config != running.config_path {
+        return true;
+    }
+    let Ok(core_text) = read_config(&instance.config) else {
+        return true;
+    };
+    let routing_text = match instance.kind {
+        CoreKind::Core => match read_routing_text_if_needed(&instance.config, &core_text) {
+            Ok(routing) => routing,
+            Err(_) => return true,
+        },
+        CoreKind::Server => None,
+    };
+    if let Some(applied) = applied {
+        let canonical =
+            fs::canonicalize(&instance.config).unwrap_or_else(|_| instance.config.clone());
+        let digest = match instance.kind {
+            CoreKind::Core => control::combined_config_digest(&core_text, routing_text.as_deref()),
+            CoreKind::Server => control::config_digest(&core_text),
+        };
+        applied.path != canonical || applied.digest != digest
+    } else {
+        core_text != running.config || routing_text != running.routing_config
+    }
 }
 
 impl Manager {
@@ -942,6 +1068,40 @@ impl Manager {
         );
         Ok(())
     }
+    async fn validate_routing_text(&self, core_path: &Path, text: &str) -> Result<()> {
+        astra_ipc::progress::report(
+            "Validate routing configuration",
+            core_path.display().to_string(),
+        );
+        use tokio::io::AsyncWriteExt;
+        let output = timeout(Duration::from_secs(20), async {
+            let mut child = core_process(self.bin.join(CoreKind::Core.binary()), &self.runtime_dir)
+                .arg("--check-routing-stdin")
+                .arg(core_path)
+                .env_remove("ASTRA_CONTROL_SOCKET")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            let mut stdin = child.stdin.take().context("Missing validation input")?;
+            stdin.write_all(text.as_bytes()).await?;
+            drop(stdin);
+            child
+                .wait_with_output()
+                .await
+                .context("Routing configuration check failed")
+        })
+        .await
+        .context("Routing configuration check timed out")??;
+        anyhow::ensure!(
+            output.status.success(),
+            "Routing configuration invalid:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
     async fn start(&mut self, name: &str) -> Result<()> {
         self.start_with_recovery(name, false).await
     }
@@ -1137,11 +1297,19 @@ impl Manager {
                     .spawn()?,
             )))
         };
+        let routing_config = if instance.kind == CoreKind::Core {
+            read_routing_text_if_needed(&instance.config, &config)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         self.running.insert(
             name.to_owned(),
             Running {
                 child,
                 config,
+                routing_config,
                 config_path: instance.config.clone(),
             },
         );
@@ -1189,12 +1357,19 @@ impl Manager {
             },
         )
         .await?;
+        let core_text = read_config(path)?;
+        let routing_config = if i.kind == CoreKind::Core {
+            read_routing_text_if_needed(path, &core_text).ok().flatten()
+        } else {
+            None
+        };
         let run = self
             .running
             .get_mut(name)
             .context("Instance is not running")?;
         anyhow::ensure!(run.child.id() == Some(status.pid), "Core PID mismatch");
-        run.config = read_config(path)?;
+        run.config = core_text;
+        run.routing_config = routing_config;
         run.config_path = path.to_owned();
         self.commit_process(name).await?;
         Ok(())
@@ -1254,10 +1429,18 @@ impl Manager {
             .get(name)
             .and_then(|running| running.child.id());
         let instance = self.instance(name)?;
-        let active = control::config_snapshot(&self.socket(name)).await?;
+        let socket = self.socket(name);
+        let active = control::config_snapshot(&socket).await?;
+        let identity = control::identity(&socket).await?;
+        let core_text = read_config(&instance.config)?;
+        let expected_digest = combined_digest_for_core(&instance.config, &core_text)?;
         anyhow::ensure!(
             active.path == fs::canonicalize(&instance.config)?
-                && active.text == read_config(&instance.config)?,
+                && active.text == core_text
+                && identity
+                    .applied
+                    .as_ref()
+                    .is_some_and(|applied| applied.digest == expected_digest),
             "Configuration changed on disk; reload it before requesting an elevated TUN restart"
         );
         let previous =
@@ -1503,8 +1686,6 @@ impl Manager {
         original: String,
         text: String,
     ) -> Result<astra_ipc::management::v2::SaveOutcome> {
-        use crate::save::{failed, outcome};
-        use astra_ipc::management::v2::SaveState;
         anyhow::ensure!(text.len() <= CONFIG_LIMIT, "Configuration exceeds 480 KiB");
         let instance = self.instance(&name)?;
         anyhow::ensure!(
@@ -1534,13 +1715,71 @@ impl Manager {
             original.as_bytes(),
         )?;
         atomic_write(&instance.config, text.as_bytes())?;
-        let running = self.running.contains_key(&name);
+        self.reload_or_rollback(&name, &instance.config, &instance.config, &original)
+            .await
+    }
+    async fn save_routing(
+        &mut self,
+        name: String,
+        original: String,
+        text: String,
+    ) -> Result<astra_ipc::management::v2::SaveOutcome> {
+        anyhow::ensure!(text.len() <= CONFIG_LIMIT, "Configuration exceeds 480 KiB");
+        let instance = self.instance(&name)?;
+        anyhow::ensure!(
+            instance.kind == CoreKind::Core,
+            crate::error::message(
+                astra_ipc::management::v2::ErrorCode::Unsupported,
+                "Server instances do not have routing configuration"
+            )
+        );
+        let routing_path = astra_model::config::routing::routing_path_for(&instance.config);
+        anyhow::ensure!(
+            read_config(&routing_path)? == original,
+            crate::error::message(
+                astra_ipc::management::v2::ErrorCode::Conflict,
+                "Conflict: file changed on disk; reopen before editing"
+            )
+        );
+        astra_app::Document::validate_routing_structure(&text)?;
+        self.validate_routing_text(&instance.config, &text).await?;
+        anyhow::ensure!(
+            read_config(&routing_path)? == original,
+            crate::error::message(
+                astra_ipc::management::v2::ErrorCode::Conflict,
+                "Conflict: file changed during validation; reopen before editing"
+            )
+        );
+        astra_ipc::progress::report(
+            "Save routing configuration",
+            "Validation passed; writing private backup and atomic replacement",
+        );
+        let backups = self.home.join("backups");
+        private_dir(&backups)?;
+        atomic_write(
+            &backups.join(format!("{name}.routing.toml.bak")),
+            original.as_bytes(),
+        )?;
+        atomic_write(&routing_path, text.as_bytes())?;
+        self.reload_or_rollback(&name, &instance.config, &routing_path, &original)
+            .await
+    }
+    async fn reload_or_rollback(
+        &mut self,
+        name: &str,
+        core_path: &Path,
+        write_path: &Path,
+        original: &str,
+    ) -> Result<astra_ipc::management::v2::SaveOutcome> {
+        use crate::save::{failed, outcome};
+        use astra_ipc::management::v2::SaveState;
+        let running = self.running.contains_key(name);
         if running {
-            if let Err(error) = self.reload(&name, &instance.config).await {
-                if let Err(restore) = atomic_write(&instance.config, original.as_bytes()) {
+            if let Err(error) = self.reload(name, core_path).await {
+                if let Err(restore) = atomic_write(write_path, original.as_bytes()) {
                     return Err(failed(SaveState::RecoveryFailed,None,None,format!("Reload failed: {error:#}; source restoration failed: {restore:#}. Draft and backup retained")));
                 }
-                if let Err(restore) = self.reload(&name, &instance.config).await {
+                if let Err(restore) = self.reload(name, core_path).await {
                     return Err(failed(SaveState::OutcomeUnknown,Some(false),None,format!("Reload failed: {error:#}; original file restored, but runtime restoration could not be confirmed: {restore:#}. Draft retained")));
                 }
                 let mut failure=outcome(SaveState::Restored,Some(false),Some(false),format!("Reload failed: {error:#}; original file and runtime restored; draft retained"));
@@ -1552,6 +1791,7 @@ impl Manager {
                 .into());
             }
         }
+        self.notify();
         let message = if !running {
             "Validated and saved; instance stopped; configuration applies on next start. Previous file: state directory backups/"
         } else {
@@ -1704,6 +1944,13 @@ impl Manager {
             } => Ok(SupervisorResult::Save(
                 self.save_typed(name, original, text).await?,
             )),
+            SupervisorCommand::SaveRouting {
+                name,
+                original,
+                text,
+            } => Ok(SupervisorResult::Save(
+                self.save_routing(name, original, text).await?,
+            )),
             SupervisorCommand::CloneConfig { name, destination } => Ok(SupervisorResult::Done(
                 self.execute_clone_config(name, destination).await?,
             )),
@@ -1818,24 +2065,9 @@ impl Manager {
                     self.exits.get(&i.name).cloned().unwrap_or("Stopped".into())
                 },
                 uptime: status.as_ref().map(|s| s.uptime_secs).unwrap_or(0),
-                changed: run
-                    .map(|r| {
-                        read_config(&i.config)
-                            .map(|text| {
-                                if let Some(applied) =
-                                    status.as_ref().and_then(|s| s.applied.as_ref())
-                                {
-                                    applied.path
-                                        != fs::canonicalize(&i.config)
-                                            .unwrap_or_else(|_| i.config.clone())
-                                        || applied.digest != control::config_digest(&text)
-                                } else {
-                                    text != r.config || i.config != r.config_path
-                                }
-                            })
-                            .unwrap_or(true)
-                    })
-                    .unwrap_or(false),
+                changed: run.is_some_and(|r| {
+                    instance_changed(i, r, status.as_ref().and_then(|s| s.applied.as_ref()))
+                }),
                 details,
             });
         }
@@ -2002,17 +2234,36 @@ impl Manager {
                 .parent()
                 .context("Missing destination directory")?,
         )?;
+        let source_parent =
+            fs::canonicalize(i.config.parent().context("Missing source directory")?)?;
         anyhow::ensure!(
-            Some(parent.as_path()) == i.config.parent(),
+            parent == source_parent,
             "Clone into the same directory to preserve relative asset paths"
         );
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
-            .open(destination)?;
+            .open(&destination)?;
         file.write_all(read_config(&i.config)?.as_bytes())?;
         file.sync_all()?;
+        if i.kind == CoreKind::Core {
+            let src_routing = astra_model::config::routing::routing_path_for(&i.config);
+            match fs::symlink_metadata(&src_routing) {
+                Ok(_) => {
+                    let dst_routing = astra_model::config::routing::routing_path_for(&destination);
+                    let mut routing_file = OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(&dst_routing)?;
+                    routing_file.write_all(read_config(&src_routing)?.as_bytes())?;
+                    routing_file.sync_all()?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         Ok("Configuration copied; use c to select it".into())
     }
 
@@ -2095,11 +2346,15 @@ impl Manager {
             .modes
             .push(if standalone { "Standalone" } else { "Rules" }.into());
         if !standalone {
-            details.rules = config
-                .get("routing")
-                .and_then(|routing| routing.get("rules"))
-                .and_then(toml::Value::as_array)
-                .map_or(0, Vec::len);
+            let routing_path = astra_model::config::routing::routing_path_for(&instance.config);
+            if let Ok(routing) = read_config(&routing_path)
+                .and_then(|text| Ok(toml::from_str::<toml::Value>(&text)?))
+            {
+                details.rules = routing
+                    .get("rules")
+                    .and_then(toml::Value::as_array)
+                    .map_or(0, Vec::len);
+            }
         }
         for (key, label) in [
             ("socks5_listen", "SOCKS5"),

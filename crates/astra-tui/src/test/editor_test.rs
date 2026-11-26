@@ -176,16 +176,12 @@ mod node_selection_tests {
 
 #[test]
 fn rule_set_management_renames_references_toggles_and_blocks_dangling_deletion() {
-    let mut editor = Editor::new("core".into(), "standalone=false\n[routing]\ndefault_action='direct'\nrules=[{kind='rule_set',value='ads',action='block'},{kind='rule_set',value='ads',action='direct'}]\n[routing.rule_sets.ads]\nbehavior='domain'\npayload=['+.ads.test']\n[routing.rule_sets.other]\npayload=[]\n".into());
+    let mut editor = Editor::new_routing("core".into(), "default_action='direct'\nrules=[{kind='rule_set',value='ads',action='block'},{kind='rule_set',value='ads',action='direct'}]\n[rule_sets.ads]\nbehavior='domain'\npayload=['+.ads.test']\n[rule_sets.other]\npayload=[]\n".into());
     let original = editor.text();
     assert!(editor.rename_rule_set("ads", "other").is_err());
     assert_eq!(editor.text(), original);
     let doc = editor.document().unwrap();
-    let set_path = vec![
-        Part::Key("routing".into()),
-        Part::Key("rule_sets".into()),
-        Part::Key("ads".into()),
-    ];
+    let set_path = vec![Part::Key("rule_sets".into()), Part::Key("ads".into())];
     editor.focus_field(&doc, &set_path, "enabled");
     press(&mut editor, KeyCode::Char('r'));
     editor.paste("renamed");
@@ -193,16 +189,22 @@ fn rule_set_management_renames_references_toggles_and_blocks_dangling_deletion()
     editor = serde_json::from_str(&saved).unwrap();
     press(&mut editor, KeyCode::Enter);
     let doc = editor.document().unwrap();
-    assert!(doc["routing"]["rule_sets"].get("ads").is_none());
+    assert!(doc["rule_sets"].get("ads").is_none());
     assert_eq!(rule_set_references(&doc, Some("renamed")), 2);
-    assert_eq!(doc["routing"]["rules"][0]["action"].as_str(), Some("block"));
+    assert_eq!(doc["rules"][0]["action"].as_str(), Some("block"));
     press(&mut editor, KeyCode::Char('e'));
     assert_eq!(
-        editor.document().unwrap()["routing"]["rule_sets"]["renamed"]["enabled"].as_bool(),
+        editor.document().unwrap()["rule_sets"]["renamed"]["enabled"].as_bool(),
         Some(false)
     );
     let doc = editor.document().unwrap();
-    editor.form.selected = editor.visible_rows(&doc).iter().position(|row| matches!(row, FlatRow::Section { path, .. } if rule_set_name(path) == Some("renamed"))).unwrap();
+    editor.form.selected = editor
+        .visible_rows(&doc)
+        .iter()
+        .position(
+            |row| matches!(row, FlatRow::Section { path, .. } if rule_set_name(path) == Some("renamed")),
+        )
+        .unwrap();
     assert!(editor.key(key(KeyCode::Char('d'))).is_err());
     assert_eq!(
         rule_set_references(&editor.document().unwrap(), Some("renamed")),
@@ -211,7 +213,7 @@ fn rule_set_management_renames_references_toggles_and_blocks_dangling_deletion()
     press(&mut editor, KeyCode::Char('r'));
     editor.paste("cancelled");
     press(&mut editor, KeyCode::Esc);
-    assert!(editor.document().unwrap()["routing"]["rule_sets"]
+    assert!(editor.document().unwrap()["rule_sets"]
         .get("renamed")
         .is_some());
     for language in [
@@ -374,12 +376,8 @@ fn proxy_group_picker_selection_renaming_and_references_survive_draft_restore() 
 }
 #[test]
 fn reference_popup_keeps_selected_candidate_visible_in_all_locales() {
-    let mut e = Editor::new(
-        "core".into(),
-        "standalone=false\n[routing]\ndefault_action='direct'\n".into(),
-    )
-    .with_kind(CoreKind::Core);
-    e.form.path = vec![Part::Key("routing".into())];
+    let mut e = Editor::new_routing("core".into(), "default_action='direct'\n".into());
+    e.form.path = vec![];
     e.set_node_tags((0..30).map(|i| format!("node-{i:02}")).collect());
     open_field(&mut e, "default_action");
     for _ in 0..25 {
@@ -690,12 +688,35 @@ mod interaction_tests {
         press(&mut e, KeyCode::Char('u'));
         assert_eq!(e.text(), original);
         // A blocked delete leaves no confirmation dialog behind.
-        let doc = e.document().unwrap();
-        e.focus_field(&doc, &[Part::Key("routing".into())], "default_action");
-        assert!(e
+        let mut routing = Editor::new_routing("core".into(), "default_action='direct'\n".into());
+        let doc = routing.document().unwrap();
+        routing.focus_field(&doc, &[], "default_action");
+        assert!(routing
             .key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE))
             .is_err());
-        assert!(matches!(e.form.mode, Mode::Browse));
+        assert!(matches!(routing.form.mode, Mode::Browse));
+    }
+    #[test]
+    fn modal_core_editor_omits_routing_and_rejects_routing_table() {
+        let mut e = Editor::new(
+            "core".into(),
+            "standalone=false\nsocks5_listen='127.0.0.1:1080'\n".into(),
+        )
+        .with_kind(CoreKind::Core);
+        let doc = e.document().unwrap();
+        assert!(!e.visible_rows(&doc).iter().any(|row| {
+            matches!(
+                row,
+                FlatRow::Section { path, .. }
+                    if path.iter().any(|p| matches!(p, Part::Key(k) if k == "routing"))
+            )
+        }));
+        let text = screen(&e, 100, 30);
+        assert!(!text.contains("default_action"));
+        assert!(!text.contains("rule_sets"));
+        assert!(e
+            .import("standalone=false\n[routing]\ndefault_action='direct'\n".into())
+            .is_err());
     }
     #[test]
     fn new_node_walks_through_template_values_then_stops() {
@@ -746,13 +767,9 @@ mod interaction_tests {
     }
     #[test]
     fn new_rule_opens_kind_value_and_action_in_turn() {
-        let mut e = Editor::new(
-            "core".into(),
-            "standalone=false\n[routing]\ndefault_action='direct'\n".into(),
-        )
-        .with_kind(CoreKind::Core);
+        let mut e = Editor::new_routing("core".into(), "default_action='direct'\n".into());
         let doc = e.document().unwrap();
-        e.focus_field(&doc, &[Part::Key("routing".into())], "default_action");
+        e.focus_field(&doc, &[], "default_action");
         press(&mut e, KeyCode::Char('n'));
         press(&mut e, KeyCode::Enter);
         e.paste("video.example");
@@ -761,7 +778,7 @@ mod interaction_tests {
         press(&mut e, KeyCode::Enter);
         assert!(matches!(e.form.mode, Mode::Browse));
         let doc = e.document().unwrap();
-        let rules = doc["routing"]["rules"].as_array_of_tables().unwrap();
+        let rules = doc["rules"].as_array_of_tables().unwrap();
         let rule = rules.get(rules.len() - 1).unwrap();
         assert_eq!(rule["kind"].as_str(), Some("domain_suffix"));
         assert_eq!(rule["value"].as_str(), Some("video.example"));
@@ -790,11 +807,10 @@ mod interaction_tests {
     #[test]
     fn field_values_and_the_input_line_are_highlighted() {
         use ratatui::style::Color;
-        let mut e = Editor::new(
+        let mut e = Editor::new_routing(
             "core".into(),
-            "standalone=false\n[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='ip_cidr'\nvalue='10.0.0.0/8'\naction='proxy:PROXY'\n".into(),
-        )
-        .with_kind(CoreKind::Core);
+            "default_action='direct'\n[[rules]]\nkind='ip_cidr'\nvalue='10.0.0.0/8'\naction='proxy:PROXY'\n".into(),
+        );
         let line_colors = |e: &Editor, needle: &str| {
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
@@ -839,12 +855,12 @@ mod interaction_tests {
     }
     #[test]
     fn search_reaches_fields_inside_collapsed_entries_and_wraps() {
-        let mut e = Editor::new(
+        let mut e = Editor::new_routing(
             "core".into(),
-            "standalone=false\n[routing]\ndefault_action='direct'\n[[routing.rules]]\nkind='domain_suffix'\nvalue='allowed.test'\naction='direct'\n[[routing.rules]]\nkind='domain_exact'\nvalue='blocked.test'\naction='block'\n".into(),
-        )
-        .with_kind(CoreKind::Core);
-        assert!(!e.form.expanded_collections.contains(&"rules".into()));
+            "default_action='direct'\n[[rules]]\nkind='domain_suffix'\nvalue='allowed.test'\naction='direct'\n[[rules]]\nkind='domain_exact'\nvalue='blocked.test'\naction='block'\n".into(),
+        );
+        assert!(e.form.expanded_collections.contains(&"rules".into()));
+        e.form.expanded_collections.clear();
         press(&mut e, KeyCode::Char('/'));
         e.paste("blocked.test");
         press(&mut e, KeyCode::Enter);

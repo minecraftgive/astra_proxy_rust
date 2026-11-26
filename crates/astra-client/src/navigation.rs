@@ -43,6 +43,13 @@ impl Client {
     pub fn navigate(&mut self, page: usize) -> Input {
         self.suspend_editor();
         let page = page.min(DNS);
+        if self.page != page {
+            self.overlays.search_on_open = false;
+        }
+        if self.page == RULES && page != RULES {
+            self.remember_routing_draft();
+            self.rule_editor = None;
+        }
         if self.page == LOGS && page != LOGS {
             self.close_viewer();
         }
@@ -64,6 +71,9 @@ impl Client {
                 return self.open_logs(name);
             }
         }
+        if page == RULES {
+            return self.ensure_rule_editor();
+        }
         Input::Idle
     }
 }
@@ -79,14 +89,22 @@ impl Client {
             }
         }
         if let Some(name) = &launch.instance {
-            let Some(row) = self.rows.iter().find(|row| &row.instance.name == name) else {
+            let Some(row_kind) = self
+                .rows
+                .iter()
+                .find(|row| &row.instance.name == name)
+                .map(|row| row.instance.kind)
+            else {
                 self.message = tr!("Instance unavailable: {}", name);
                 return None;
             };
-            self.kind = row.instance.kind;
+            self.kind = row_kind;
             if let Some(index) = self.rows().iter().position(|r| &r.instance.name == name) {
                 let kind = self.index();
                 self.selections[kind] = index;
+            }
+            if row_kind == Kind::Core && launch.view == Some(View::Rules) {
+                self.active_profile = Some(name.clone());
             }
         }
         match launch.view {
@@ -98,6 +116,10 @@ impl Client {
                 .selected()
                 .filter(|r| r.instance.kind == Kind::Core)
                 .map(|r| Action::Diagnostics(r.instance.name.clone())),
+            Some(View::Rules) => match self.ensure_rule_editor() {
+                Input::Run(action, _) => Some(action),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -124,6 +146,7 @@ impl Client {
         } else if self.overlays.diagnostics.is_some() {
             View::Diagnostics
         } else if self.editor.is_some()
+            || self.rule_editor.as_ref().is_some_and(|e| !e.browsing())
             || self.prompt.is_some()
             || self.recovery.is_some()
             || self.tasks.showing_details()

@@ -52,10 +52,7 @@ impl Client {
             Prompt::ForceStart(name) if input == "yes" => Some(Action::ForceStart(name)),
 
             Prompt::Shutdown if input == "yes" => Some(Action::Shutdown),
-            Prompt::Discard if input == "yes" => {
-                self.discard_current_draft();
-                None
-            }
+            Prompt::Discard if input == "yes" => self.discard_current_draft(),
             Prompt::Find(page) => {
                 if !input.is_empty() {
                     self.overlays.last_find = input.clone();
@@ -83,32 +80,72 @@ impl Client {
                 self.prepare_node_import(&input, mode)?;
                 None
             }
-            Prompt::ImportRule(mode) => {
-                let editor = self.editor.as_ref().context("Missing editor")?;
-                let imported = crate::import::merge_at(
-                    &input,
-                    &self.working_dir,
-                    &editor.text(),
-                    crate::import::MergeTarget::Rules,
-                    mode,
-                )?;
-                self.editor.as_mut().unwrap().import(imported.text)?;
+            Prompt::ImportRule(_) => {
+                let editor = self.active_editor().context("Missing editor")?;
+                anyhow::ensure!(
+                    editor.scope == crate::editor::EditorScope::Routing,
+                    "{}",
+                    t("Routing rules moved to the Rules page (5)")
+                );
+                let resolved = crate::import::path(&input, &self.working_dir)
+                    .ok()
+                    .filter(|p| p.is_file());
+                let source = resolved
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| input.clone());
+                let imported =
+                    crate::import::rules_into_routing(&source, &self.working_dir, &editor.text())?;
+                self.active_editor_mut()
+                    .context("Missing editor")?
+                    .import(imported.text)?;
                 self.message = "Imported rules to draft · Ctrl-S save".into();
                 None
             }
             Prompt::Import => {
                 let share = astra_convert::share::is_share(&input);
+                let routing = self.editor.is_none() && self.editing_routing();
                 if share {
+                    if routing {
+                        anyhow::bail!(
+                            "{}",
+                            t("Share links import nodes into a core profile, not routing rules")
+                        );
+                    }
                     self.prepare_node_import(&input, crate::import::MergeMode::Append)?;
                     return Ok(None);
                 }
-                let editor = self.editor.as_ref().context("Missing editor")?;
-                let path = crate::import::path(&input, &self.working_dir)?;
-                let imported = crate::import::load(&path, self.kind, &editor.text())?;
-                let label = path.display().to_string();
-                if editor.text() != editor.original || !imported.warnings.is_empty() {
+                let editor = self.active_editor().context("Missing editor")?;
+                let current = editor.text();
+                let original = editor.original.clone();
+                let (label, imported) = if routing {
+                    let resolved = crate::import::path(&input, &self.working_dir)
+                        .ok()
+                        .filter(|p| p.is_file());
+                    let source = resolved
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| input.clone());
+                    let current_default = toml::from_str::<toml::Value>(&current)
+                        .ok()
+                        .and_then(|v| v.get("default_action")?.as_str().map(str::to_owned));
+                    let imported = crate::import::routing_file_at(
+                        &source,
+                        &self.working_dir,
+                        current_default.as_deref(),
+                    )?;
+                    let label = resolved
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| t("Routing input").into());
+                    (label, imported)
+                } else {
+                    let path = crate::import::path(&input, &self.working_dir)?;
+                    let imported = crate::import::load(&path, self.kind, &current)?;
+                    (path.display().to_string(), imported)
+                };
+                if current != original || !imported.warnings.is_empty() {
                     let mut notices = vec![label];
-                    if editor.text() != editor.original {
+                    if current != original {
                         notices.push(t("Unsaved draft will be replaced").into());
                     }
                     notices.extend(imported.warnings.iter().map(|s| t(s).to_owned()));
@@ -119,14 +156,15 @@ impl Client {
                     self.overlays.scroll_reset_epoch =
                         self.overlays.scroll_reset_epoch.wrapping_add(1);
                 } else {
-                    self.editor.as_mut().unwrap().import(imported.text)?;
+                    self.active_editor_mut()
+                        .context("Missing editor")?
+                        .import(imported.text)?;
                     self.message = "Imported to draft · Ctrl-S save".into();
                 }
                 None
             }
             Prompt::ImportConfirm { text, .. } if input == "yes" => {
-                self.editor
-                    .as_mut()
+                self.active_editor_mut()
                     .context("Missing editor")?
                     .import(text)?;
                 self.message = "Imported to draft · Ctrl-S save".into();
@@ -214,7 +252,7 @@ impl Client {
                     self.overlays.refresh_paused = true;
                 }
                 if matches!(recovery.resume, Resume::Editor) {
-                    if let Some(editor) = &mut self.editor {
+                    if let Some(editor) = self.active_editor_mut() {
                         editor.cancel_input();
                     }
                 }
@@ -252,6 +290,16 @@ impl Client {
                     }
                     Resume::Request(Action::Save { name, .. }) => {
                         return Input::Run(Action::Read(name), None);
+                    }
+                    Resume::Request(Action::SaveRouting { .. })
+                        if self.rule_editor.is_some() && self.page == crate::navigation::RULES =>
+                    {
+                        self.message =
+                            "Draft retained; correct the file or permissions, then Ctrl-S to retry"
+                                .into();
+                    }
+                    Resume::Request(Action::SaveRouting { name, .. }) => {
+                        return Input::Run(Action::ReadRouting(name), None);
                     }
                     Resume::Request(action) => return Input::Run(action, None),
                     Resume::Editor => {

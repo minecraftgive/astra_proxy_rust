@@ -168,7 +168,7 @@ impl Ui {
 
     /// Page switching is allowed whenever no dialog, editor or text input owns the keyboard.
     pub(super) fn can_switch_page(&self) -> bool {
-        self.editor.as_ref().is_none_or(Editor::browsing)
+        self.active_editor().is_none_or(Editor::browsing)
             && self.prompt.is_none()
             && self.recovery.is_none()
             && self.menu.is_none()
@@ -228,7 +228,7 @@ impl Ui {
         Some(match (self.page, key.code) {
             (_, KeyCode::Char('q')) => Input::Quit,
             (_, KeyCode::Char('c')) => self.toggle_active(),
-            (_, KeyCode::Char('r')) => self.active_operation(Operation::Reload),
+            (page, KeyCode::Char('r')) if page != RULES => self.active_operation(Operation::Reload),
             (_, KeyCode::Char('U')) => self.active_operation(Operation::UpdateSubscriptions),
             (OVERVIEW | PROXIES, KeyCode::Char('e')) => self.active_operation(Operation::Edit),
             (OVERVIEW | PROXIES, KeyCode::Char('D')) => {
@@ -241,8 +241,7 @@ impl Ui {
                     None => Input::Idle,
                 }
             }
-            (RULES, KeyCode::Char('t') | KeyCode::Enter) => self.explain_active_route(),
-            (RULES, KeyCode::Char('e')) => self.edit_rules(),
+            (RULES, KeyCode::Char('t')) => self.explain_active_route(),
             (LOGS, KeyCode::Enter | KeyCode::Char('[')) => match self.log_source() {
                 Some(name) => self.open_logs(name),
                 None => Input::Idle,
@@ -681,6 +680,8 @@ impl Ui {
             "Enter confirm · Esc cancel · Ctrl-U clear"
         } else if self.editor.is_some() {
             "Enter edit · Space toggle · Ctrl-S save · Ctrl-Z/Y undo/redo · Esc retain draft"
+        } else if self.editing_routing() {
+            "n add rule · Enter edit · d delete · K/J move · / search · t test route · Ctrl-S save"
         } else if self.viewer.is_some() {
             "m memory limit · End bottom · / search · f filter · v level · Space pause · Esc close · ? all keys"
         } else if self.runtime_picker.is_some() {
@@ -691,7 +692,7 @@ impl Ui {
                 PROXIES => "↑↓ group · Enter members · / find · t test · D node tests · U update subscriptions",
                 CONNECTIONS => "↑↓ select · / filter · x close · X close all · Esc clear filter",
                 DNS => "↑↓ select · Enter details · / filter · Space pause · Esc back",
-                RULES => "t test a route · / search rules · e edit rules",
+                RULES => "t test a route · / search rules",
                 LOGS => "Enter open · [ core log · F7 TUI log",
                 SETTINGS => "↑↓ select · ←→ change · PgUp/PgDn scroll · Home top · r refresh",
                 _ => "↑↓ browse · Ctrl-P activate profile · Enter actions · e edit · Insert new · Delete remove",

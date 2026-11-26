@@ -87,6 +87,7 @@ interface=''
         generation: 1,
         path: path.clone(),
         text: source.into(),
+        routing_text: String::new(),
         current: Arc::new(ArcSwap::from_pointee(app)),
         listeners: Default::default(),
         takeover: Default::default(),

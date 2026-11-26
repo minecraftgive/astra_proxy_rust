@@ -29,6 +29,7 @@ def main():
         destination = echo.server_address[1]
         sp, hp = free_port(), free_port()
         core_path = directory / 'core.toml'
+        routing_path = directory / 'core.routing.toml'
         control_path = directory / 'core.ctl'
 
         def write_core(*, max_connections, default_action='direct'):
@@ -37,8 +38,10 @@ def main():
                 f'http_listen="127.0.0.1:{hp}"\n'
                 f'max_connections={max_connections}\n'
                 'decision_cache_ttl_secs=0\n'
-                'shutdown_timeout_secs=1\n'
-                '[routing]\n'
+                'shutdown_timeout_secs=1\n',
+                encoding='utf-8',
+            )
+            routing_path.write_text(
                 'direct_local=false\n'
                 f'default_action="{default_action}"\n',
                 encoding='utf-8',
@@ -88,7 +91,7 @@ def main():
             denied.close()
             assert status == 2, status
         assert not control_path.exists(), 'restart graceful shutdown left stale control endpoint'
-        print('PASS core reload/restart: inline [routing] enforced, established TCP survives, graceful shutdown cleans endpoint', flush=True)
+        print('PASS core reload/restart: companion .routing.toml enforced, established TCP survives, graceful shutdown cleans endpoint', flush=True)
         echo.shutdown()
 
 
