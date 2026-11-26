@@ -10,12 +10,14 @@ fn routing(text: &str) -> toml::Value {
     toml(text)
 }
 
-fn warning_at(warnings: &[String], text: &str, line: usize) {
+fn has_warning(warnings: &[String], text: &str) {
     assert!(
-        warnings
-            .iter()
-            .any(|s| s.contains(text) && s.starts_with(&format!("[第 {line} 行]"))),
-        "missing line {line} for {text}: {warnings:#?}"
+        warnings.iter().any(|s| s.contains(text)),
+        "missing warning containing {text}: {warnings:#?}"
+    );
+    assert!(
+        !warnings.iter().any(|s| s.starts_with("[第 ")),
+        "unexpected line-number prefix in warnings: {warnings:#?}"
     );
 }
 
@@ -79,71 +81,75 @@ fn no_resolve_domain_rules_are_kept_in_order_and_in_strict_mode() {
         let bad = format!("rules: ['DOMAIN,a.test,DIRECT,{suffix}']");
         assert!(convert(&bad, &options).is_err());
         let skipped = convert(&bad, &Options::default()).unwrap();
-        warning_at(&skipped.warnings, "跳过规则 1", 1);
+        has_warning(&skipped.warnings, "跳过规则 1");
     }
 }
 
 #[test]
-fn skipped_entries_report_original_lines_instead_of_list_positions() {
+fn skipped_entries_report_clear_section_and_item_warnings() {
     let input = "# 跳过节点 bad: this comment is not the node\n\nproxies:\n  # spacer\n  - name: bad\n    type: ssr\n    server: localhost\n    port: 443\nproxy-groups: [\n  {name: cycle, type: select, proxies: [cycle]},\n  {type: select, proxies: [DIRECT]}\n]\nrule-providers:\n  broken:\n    type: inline\n    behavior: domain\n    format: mrs\n    payload: ['example.com']\ndns: {enable: true}\nrules:\n  # UNSUPPORTED,example.com,DIRECT is just a comment\n  - UNSUPPORTED,example.com,DIRECT\n  - UNSUPPORTED,example.com,DIRECT\n  - 123\n  - DOMAIN,example.com,bad\n  - >-\n    UNKNOWN,example.com,DIRECT\n  - MATCH,DIRECT\n";
     let c = convert(input, &Options::default()).unwrap();
-    for (message, line) in [
-        ("跳过节点 bad", 5),
-        ("跳过代理组 cycle", 10),
-        ("跳过无名称代理组", 11),
-        ("规则集 broken 不可转换", 14),
-        ("跳过规则 1", 22),
-        ("跳过规则 2", 23),
-        ("跳过规则 3", 24),
-        ("跳过规则 4", 25),
-        ("跳过规则 5", 27),
+    for message in [
+        "跳过节点 bad",
+        "跳过代理组 cycle",
+        "跳过无名称代理组",
+        "规则集 broken 不可转换",
+        "跳过规则 1",
+        "跳过规则 2",
+        "跳过规则 3",
+        "跳过规则 4",
+        "跳过规则 5",
     ] {
-        warning_at(&c.warnings, message, line);
+        has_warning(&c.warnings, message);
     }
     let windows = format!("\u{feff}{}", input.replace('\n', "\r\n"));
     let c = convert(&windows, &Options::default()).unwrap();
-    warning_at(&c.warnings, "跳过节点 bad", 5);
-    warning_at(&c.warnings, "跳过规则 5", 27);
+    has_warning(&c.warnings, "跳过节点 bad");
+    has_warning(&c.warnings, "跳过规则 5");
 }
 
 #[test]
-fn aliases_flow_sequences_and_root_merges_keep_source_locations() {
+fn aliases_flow_sequences_and_root_merges_report_item_warnings() {
     let input = "bad: &bad {name: aliased, type: ssr, server: localhost, port: 1}\nbad-rule: &bad-rule 'UNKNOWN,x,DIRECT'\nbase: &base\n  rules:\n    - *bad-rule\n    - *bad-rule\n    - MATCH,DIRECT\n<<: *base\nproxies:\n  - *bad\n";
     let c = convert(input, &Options::default()).unwrap();
-    warning_at(&c.warnings, "跳过节点 aliased", 10);
-    warning_at(&c.warnings, "跳过规则 1", 5);
-    warning_at(&c.warnings, "跳过规则 2", 6);
+    has_warning(&c.warnings, "跳过节点 aliased");
+    has_warning(&c.warnings, "跳过规则 1");
+    has_warning(&c.warnings, "跳过规则 2");
     let input="base: &base\n  rules: ['UNKNOWN,x,DIRECT']\n<<: *base\nrules: [123, 'UNKNOWN,x,DIRECT', 'MATCH,DIRECT']\n";
     let c = convert(input, &Options::default()).unwrap();
-    warning_at(&c.warnings, "跳过规则 1", 4);
-    warning_at(&c.warnings, "跳过规则 2", 4);
-    assert!(!c.warnings.iter().any(|s| s.contains("[第 2 行]")));
+    has_warning(&c.warnings, "跳过规则 1");
+    has_warning(&c.warnings, "跳过规则 2");
     let input="sets: &sets\n  bad: {type: inline, format: mrs, behavior: domain, payload: []}\nrule-providers:\n  <<: *sets\nrules: ['MATCH,DIRECT']\n";
     let c = convert(input, &Options::default()).unwrap();
-    warning_at(&c.warnings, "规则集 bad 不可转换", 2);
+    has_warning(&c.warnings, "规则集 bad 不可转换");
 }
 
 #[test]
-fn strict_rule_and_provider_errors_include_source_lines() {
+fn strict_rule_and_provider_errors_identify_failing_items() {
     let options = Options {
         strict_rules: true,
         ..Default::default()
     };
-    for (input, line) in [
-        ("# comment\n\nrules:\n  - UNKNOWN,x,DIRECT\n", 4),
-        ("rules:\n  - DOMAIN,x,absent\n", 2),
-        ("rules: [123]\n", 1),
+    for (input, expected) in [
+        ("# comment\n\nrules:\n  - UNKNOWN,x,DIRECT\n", "rule 1"),
+        (
+            "rules:\n  - DOMAIN,x,absent\n",
+            "规则 1 的策略不存在或不可转换",
+        ),
+        ("rules: [123]\n", "规则 1 必须为字符串"),
         (
             "rule-providers:\n  bad: {type: inline, behavior: domain, format: mrs}\n",
-            2,
+            "rule-provider bad",
         ),
-        ("rules:\n  - RULE-SET,absent,DIRECT\n", 2),
+        (
+            "rules:\n  - RULE-SET,absent,DIRECT\n",
+            "RULE-SET references missing or unsupported provider: absent",
+        ),
     ] {
         let error = convert(input, &options).err().expect("invalid input");
-        assert!(
-            format!("{error:#}").contains(&format!("[第 {line} 行]")),
-            "{error:#}"
-        );
+        let message = format!("{error:#}");
+        assert!(message.contains(expected), "{message}");
+        assert!(!message.contains("[第 "), "{message}");
     }
 }
 
@@ -180,7 +186,7 @@ fn cli_diagnostics_group_under_one_absolute_source_path_and_keep_lines() {
         fs::canonicalize(&path).unwrap(),
         "{stderr}"
     );
-    assert!(stderr.contains("提示: [第 3 行] 跳过节点 bad"), "{stderr}");
+    assert!(stderr.contains("提示: 跳过节点 bad"), "{stderr}");
     assert_eq!(stderr.matches(source_label).count(), 1, "{stderr}");
     assert_eq!(
         stderr
@@ -213,7 +219,7 @@ fn cli_diagnostics_group_under_one_absolute_source_path_and_keep_lines() {
     assert!(result.status.success());
     let stderr = String::from_utf8(result.stderr).unwrap();
     assert!(
-        stderr.starts_with("── <stdin> ──\n") && stderr.contains("提示: [第 3 行] 跳过节点 bad"),
+        stderr.starts_with("── <stdin> ──\n") && stderr.contains("提示: 跳过节点 bad"),
         "{stderr}"
     );
     assert_eq!(stderr.matches("<stdin>").count(), 1, "{stderr}");

@@ -1,7 +1,10 @@
+#[cfg(feature = "client")]
 use crate::outbound::Stream;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use astra_model::Target;
+#[cfg(any(feature = "client", feature = "server"))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(feature = "client")]
 pub async fn http_connect(
     server: &str,
     username: Option<&str>,
@@ -13,6 +16,7 @@ pub async fn http_connect(
     http_connect_on(tcp, username, password, target).await
 }
 /// Handshake on an already connected stream; no resolver or socket is opened here.
+#[cfg(feature = "client")]
 pub async fn http_connect_on(
     mut tcp: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     username: Option<&str>,
@@ -64,8 +68,9 @@ pub async fn http_connect_on(
     Ok(Box::new(tcp))
 }
 
+#[cfg(feature = "server")]
 use crate::accept::secret;
-use anyhow::ensure;
+#[cfg(feature = "server")]
 pub async fn accept<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     s: &mut S,
     users: &[crate::accept::User],
@@ -133,6 +138,7 @@ pub fn authority_target(value: &str) -> Result<Target> {
     Ok(Target { host, port })
 }
 
+#[cfg(feature = "client")]
 pub async fn read_connect<S: tokio::io::AsyncRead + Unpin>(
     client: &mut S,
 ) -> Result<(Target, Vec<u8>)> {

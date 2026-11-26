@@ -1,14 +1,17 @@
 //! Bounded copy buffers. Capacity grows only after completed full transfers;
 //! idle storage is released only when no application bytes remain buffered.
+use std::future::Future as _;
 use std::{
-    future::{poll_fn, Future},
+    future::poll_fn,
     io,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
 };
+#[cfg(feature = "client")]
+use tokio::io::AsyncWrite;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, ReadBuf},
     time::{Instant, Sleep},
 };
 
@@ -47,6 +50,7 @@ impl Buffer {
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
+    #[cfg(feature = "client")]
     fn release(&mut self) {
         astra_model::observe::gauge!("buffer.copy.bytes", "转发缓冲已分配", "bytes")
             .subtract(self.bytes.len() as u64);
@@ -129,6 +133,7 @@ impl Drop for Buffer {
     }
 }
 
+#[cfg(feature = "client")]
 struct Direction {
     buffer: Buffer,
     pos: usize,
@@ -139,6 +144,7 @@ struct Direction {
     shutting_down: bool,
     done: bool,
 }
+#[cfg(feature = "client")]
 impl Direction {
     fn new(max: usize) -> Self {
         Self {
@@ -230,6 +236,7 @@ impl Direction {
 }
 
 /// Independent EOF in each direction; cancellation drops both owned buffers.
+#[cfg(feature = "client")]
 pub async fn copy_bidirectional<
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,

@@ -1,12 +1,18 @@
+#[cfg(feature = "server")]
 use anyhow::{bail, Result};
+#[cfg(feature = "server")]
 use tokio::io::AsyncReadExt;
+#[cfg(test)]
 mod stream;
 
+#[cfg(feature = "server")]
 use crate::{
     accept::{secret, Request as Route},
     wire,
 };
+#[cfg(feature = "server")]
 use anyhow::ensure;
+#[cfg(feature = "server")]
 pub async fn accept<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
     users: &[crate::accept::User],
@@ -58,6 +64,7 @@ pub async fn accept<S: tokio::io::AsyncRead + Unpin>(
     Ok((route, vision))
 }
 
+#[cfg(feature = "client")]
 mod adapter {
     use crate::native::*;
     use anyhow::{bail, Result};
@@ -112,4 +119,5 @@ mod adapter {
         Ok(Arc::new(adapter))
     }
 }
+#[cfg(feature = "client")]
 pub(crate) use adapter::build;

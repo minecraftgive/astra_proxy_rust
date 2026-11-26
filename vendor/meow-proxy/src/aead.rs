@@ -25,7 +25,7 @@ pub(crate) struct Aead(AeadCtx);
 
 impl Aead {
     /// AES-128-GCM; `key` must be 16 bytes.
-    #[cfg(any(feature = "snell", feature = "vmess"))]
+    #[cfg(feature = "vmess")]
     pub(crate) fn aes_128_gcm(key: &[u8]) -> Self {
         Self::new(&Algorithm::aes_128_gcm(), key)
     }

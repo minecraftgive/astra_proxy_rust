@@ -14,7 +14,7 @@ hickory-proto = { version = "0.26.3", default-features = false, features = ["std
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
-astra-protocols = { path = "../astra-protocols" }
+astra-protocols = { path = "../astra-protocols", default-features = false, features = ["client"] }
 astra-ipc = { path = "../astra-ipc" }
 astra-convert = { path = "../astra-convert", default-features = false }
 tokio.workspace = true
@@ -52,6 +52,7 @@ regex = "1"
 aho-corasick = "1"
 
 [dev-dependencies]
+astra-protocols = { path = "../astra-protocols", features = ["server"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 socket2_05 = { package = "socket2", version = "0.5" }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }

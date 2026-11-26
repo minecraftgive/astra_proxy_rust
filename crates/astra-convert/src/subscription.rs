@@ -260,10 +260,7 @@ fn convert_clash_with(
     mapping.insert(Y::String("proxies".into()), Y::Sequence(nodes));
     mapping.insert(Y::String("proxy-groups".into()), Y::Sequence(groups));
     let mut result = convert(&serde_yaml::to_string(&root)?, options)?;
-    result.warnings.insert(
-        0,
-        "已展开 proxy-providers；下列行号对应展开后的 YAML".into(),
-    );
+    result.warnings.insert(0, "已展开 proxy-providers".into());
     Ok(result)
 }
 /// Subscription imports deliberately ignore DNS, inbound and routing configuration.

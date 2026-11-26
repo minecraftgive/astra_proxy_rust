@@ -1,5 +1,7 @@
 //! VMess client construction and reusable authenticated server implementation.
+#[cfg(feature = "server")]
 pub use meow_proxy::vmess::server::{Accepted, Server};
+#[cfg(feature = "client")]
 mod adapter {
     use crate::native::*;
     use anyhow::{bail, Result};
@@ -35,4 +37,5 @@ mod adapter {
         Ok(Arc::new(adapter))
     }
 }
+#[cfg(feature = "client")]
 pub(crate) use adapter::build;

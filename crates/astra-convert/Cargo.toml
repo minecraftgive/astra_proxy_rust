@@ -18,7 +18,6 @@ toml.workspace = true
 toml_edit = "0.23"
 tracing-subscriber.workspace = true
 serde_yaml = "0.9"
-yaml-rust2 = { version = "0.13", default-features = false }
 ipnet = "2"
 uuid = "1"
 

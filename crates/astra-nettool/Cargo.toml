@@ -8,7 +8,7 @@ license.workspace = true
 astra-model = { path = "../astra-model" }
 astra-platform = { path = "../astra-platform" }
 astra-dns = { path = "../astra-dns" }
-astra-protocols = { path = "../astra-protocols" }
+astra-protocols = { path = "../astra-protocols", default-features = false, features = ["client"] }
 anyhow.workspace = true
 tokio.workspace = true
 async-trait = "0.1"

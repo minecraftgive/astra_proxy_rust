@@ -1,12 +1,7 @@
 use crate::config::OutboundConfig;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use astra_model::Target;
-use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_rustls::{
-    rustls::{self, pki_types::ServerName, RootCertStore},
-    TlsConnector,
-};
 
 pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T> Duplex for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -35,32 +30,6 @@ pub async fn open(target: &Target, outbound: Option<&OutboundConfig>) -> Result<
             ..
         }) => http_connect(server, username.as_deref(), password.as_deref(), target).await,
     }
-}
-
-pub(crate) async fn tls_on<S: AsyncRead + AsyncWrite + Unpin>(
-    tcp: S,
-    sni: &str,
-) -> Result<tokio_rustls::client::TlsStream<S>> {
-    static TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    let config = TLS_CONFIG.get_or_init(|| {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        Arc::new(
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .expect("default TLS protocol versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-        )
-    });
-    let connector = TlsConnector::from(config.clone());
-    let name = ServerName::try_from(sni.to_owned()).context("invalid TLS SNI")?;
-    connector
-        .connect(name, tcp)
-        .await
-        .context("TLS handshake failed")
 }
 
 /// SOCKS5 addressing, also used by Trojan but NOT VLESS.

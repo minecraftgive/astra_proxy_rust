@@ -28,21 +28,16 @@ repository = "https://github.com/meow-rs/meow-rs"
 
 [features]
 vless-server = ["vless-encryption"]
-anytls = ["dep:meow-anytls"]
 default = [
-    "ss",
+    "ss-core",
     "trojan",
     "vless",
     "vless-vision",
     "vless-encryption",
-    "ech-tls-tunnel",
     "vmess",
-    "snell",
     "hysteria2",
     "mux",
-    "kcptun",
 ]
-ech-tls-tunnel = ["ss"]
 hysteria2 = [
     "dep:quiche",
     "dep:boring",
@@ -50,44 +45,14 @@ hysteria2 = [
     "dep:webpki-root-certs",
     "dep:tokio-util",
 ]
-kcptun = [
-    "ss",
-    "mux",
-    "dep:tokio-util",
-    "meow-transport/kcptun",
-]
 mux = [
     "dep:h2",
     "dep:yamux",
     "dep:tokio-util",
     "meow-transport/h2",
 ]
-snell = [
-    "dep:argon2",
-    "dep:boring",
-    "dep:blake2",
-    "meow-transport/simple-obfs",
-]
-ss = ["ss-core", "ss-plugins"]
 ss-core = ["dep:shadowsocks"]
-ss-plugins = [
-    "ss-core",
-    "meow-transport/simple-obfs",
-    "meow-transport/shadow-tls",
-    "meow-transport/restls",
-    "meow-transport/jls",
-]
 trojan = []
-trusttunnel = [
-    "dep:h2",
-    "dep:tokio-util",
-]
-trusttunnel-h3 = [
-    "trusttunnel",
-    "dep:quiche",
-    "dep:boring",
-    "dep:webpki-root-certs",
-]
 vless = []
 vless-encryption = [
     "vless",
@@ -112,44 +77,12 @@ name = "meow_proxy"
 path = "src/lib.rs"
 
 [[test]]
-name = "anytls_integration"
-path = "src/test/anytls_integration_test.rs"
-
-[[test]]
-name = "anytls_leak"
-path = "src/test/anytls_leak_test.rs"
-
-[[test]]
-name = "gost_plugin_integration"
-path = "src/test/gost_plugin_integration_test.rs"
-
-[[test]]
-name = "http_adapter_integration"
-path = "src/test/http_adapter_integration_test.rs"
-
-[[test]]
 name = "hysteria2_integration"
 path = "src/test/hysteria2_integration_test.rs"
 
 [[test]]
-name = "kcptun_e2e"
-path = "src/test/kcptun_e2e_test.rs"
-
-[[test]]
 name = "shadowsocks_integration"
 path = "src/test/shadowsocks_integration_test.rs"
-
-[[test]]
-name = "snell_integration"
-path = "src/test/snell_integration_test.rs"
-
-[[test]]
-name = "snell_server_docker_integration"
-path = "src/test/snell_server_docker_integration_test.rs"
-
-[[test]]
-name = "snell_smoke"
-path = "src/test/snell_smoke_test.rs"
 
 [[test]]
 name = "socks5_adapter_integration"
@@ -158,18 +91,6 @@ path = "src/test/socks5_adapter_integration_test.rs"
 [[test]]
 name = "trojan_integration"
 path = "src/test/trojan_integration_test.rs"
-
-[[test]]
-name = "trusttunnel_e2e"
-path = "src/test/trusttunnel_e2e_test.rs"
-
-[[test]]
-name = "trusttunnel_integration"
-path = "src/test/trusttunnel_integration_test.rs"
-
-[[test]]
-name = "v2ray_plugin_integration"
-path = "src/test/v2ray_plugin_integration_test.rs"
 
 [[test]]
 name = "vless_integration"
@@ -182,12 +103,6 @@ path = "src/test/xray_server_docker_integration_test.rs"
 [dependencies.aes]
 version = "0.8"
 optional = true
-
-[dependencies.argon2]
-version = "0.5"
-features = ["alloc"]
-optional = true
-default-features = false
 
 [dependencies.async-trait]
 version = "0.1"
@@ -235,23 +150,12 @@ optional = true
 [dependencies.http]
 version = "1"
 
-[dependencies.libc]
-version = "0.2"
-
 [dependencies.md-5]
 version = "0.10"
 optional = true
 
-[dependencies.meow-anytls]
-version = "0.23.1"
-optional = true
-
 [dependencies.meow-common]
 version = "0.23.1"
-
-[dependencies.meow-dns]
-version = "0.23.1"
-default-features = false
 
 [dependencies.meow-transport]
 version = "0.23.1"
@@ -269,9 +173,6 @@ optional = true
 [dependencies.parking_lot]
 version = "0.12"
 
-[dependencies.psl]
-version = "=2.1.232"
-
 [dependencies.quiche]
 version = "0.30"
 features = ["boringssl-boring-crate"]
@@ -280,9 +181,6 @@ default-features = false
 
 [dependencies.rand]
 version = "0.9"
-
-[dependencies.serde_json]
-version = "1"
 
 [dependencies.sha2]
 version = "0.10"
@@ -307,10 +205,6 @@ features = [
 [dependencies.smol_str]
 version = "0.3"
 features = ["serde"]
-
-[dependencies.socket2]
-version = "0.5"
-features = ["all"]
 
 [dependencies.thiserror]
 version = "2"
@@ -353,10 +247,6 @@ version = "0.4"
 [dev-dependencies.http]
 version = "1"
 
-[dev-dependencies.meow-anytls]
-version = "0.23.1"
-features = ["server"]
-
 [dev-dependencies.meow-transport]
 version = "0.23.1"
 features = [
@@ -364,9 +254,6 @@ features = [
     "reality",
 ]
 default-features = false
-
-[dev-dependencies.meow-trie]
-version = "0.23.1"
 
 [dev-dependencies.rcgen]
 version = "0.13"
@@ -380,6 +267,9 @@ features = [
     "tls12",
 ]
 default-features = false
+
+[dev-dependencies.serde_json]
+version = "1"
 
 [dev-dependencies.sha2]
 version = "0.10"
@@ -403,20 +293,9 @@ features = [
 ]
 default-features = false
 
-[dev-dependencies.tokio-tungstenite]
-version = "0.29"
-features = [
-    "connect",
-    "handshake",
-]
-default-features = false
-
 [dev-dependencies.tracing-subscriber]
 version = "0.3"
-features = [
-    "env-filter",
-    "json",
-]
+features = ["env-filter"]
 
 [lints.clippy]
 clone_on_ref_ptr = "deny"

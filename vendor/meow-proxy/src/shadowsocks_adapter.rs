@@ -1,34 +1,12 @@
 use crate::dialer::UdpTarget;
-#[cfg(feature = "ech-tls-tunnel")]
-use crate::ech_tls_tunnel::{self, EchTlsTunnelConfig};
-#[cfg(feature = "ss-plugins")]
-use crate::gost_plugin;
-#[cfg(feature = "ss-plugins")]
-use crate::jls_plugin;
-#[cfg(feature = "kcptun")]
-use crate::kcptun_plugin;
-#[cfg(feature = "ss-plugins")]
-use crate::restls_plugin;
-#[cfg(feature = "ss-plugins")]
-use crate::shadow_tls_plugin;
-#[cfg(feature = "ss-plugins")]
-use crate::v2ray_plugin::{self, V2rayPluginConfig};
 use async_trait::async_trait;
 use meow_common::atomic::{checked_increment, AtomicU};
 use meow_common::{
     AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
 };
-#[cfg(feature = "ss-plugins")]
-use meow_transport::simple_obfs::client::{HttpObfs, TlsObfs};
-#[cfg(feature = "ss-plugins")]
-use meow_transport::tls::TlsLayer;
-#[cfg(feature = "ss-plugins")]
-use shadowsocks::config::Mode;
 use shadowsocks::config::{ServerAddr, ServerConfig, ServerType};
 use shadowsocks::context::{Context, SharedContext};
 use shadowsocks::crypto::CipherKind;
-#[cfg(feature = "ss-plugins")]
-use shadowsocks::plugin::{Plugin, PluginConfig, PluginMode};
 use shadowsocks::relay::udprelay::crypto_io::{decrypt_server_payload, encrypt_client_payload};
 use shadowsocks::relay::udprelay::options::UdpSocketControlData;
 use shadowsocks::relay::udprelay::proxy_socket::UdpSocketType;
@@ -45,113 +23,12 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Sleep;
 use tracing::debug;
-#[cfg(feature = "ss-plugins")]
-use tracing::warn;
 
-/// Built-in (native, no external process) simple-obfs configuration.
-#[cfg(feature = "ss-plugins")]
-#[derive(Debug, Clone)]
-pub enum BuiltinObfs {
-    /// HTTP simple-obfs with the configured fake `Host` header.
-    Http { host: String },
-    /// TLS simple-obfs with the configured fake SNI server name.
-    Tls { server: String },
-}
-
-/// Which plugin (if any) the adapter uses when dialing outbound.
-///
-/// Layered on top of the SS cipher stream:
-/// * `None` — direct TCP to `server:port`.
-/// * `External` — SIP003 subprocess (e.g. `obfs-local` via shadowsocks-rust's
-///   `Plugin::start`); `server_config` is rewritten to point at the local
-///   listener the subprocess exposes.
-/// * `Obfs` — native simple-obfs codec wraps the TCP stream before SS encryption.
-/// * `V2ray` — native v2ray-plugin websocket (+ optional TLS) transport wraps
-///   the TCP stream before SS encryption.
-/// * `Gost` — native gost-plugin websocket (+ optional TLS and single-stream
-///   smux) transport wraps the TCP stream before SS encryption.
-/// * `ShadowTls` — native shadow-tls v1/v2/v3 (cover-TLS record transport).
-/// * `EchTlsTunnel` — `ech-tls-tunnel` plugin (TLS-in-TLS with ECH).
-/// * `Restls` — native restls (record-level TLS handshake + tagged records).
-/// * `Jls` — native jls (record-level TLS 1.3 with random-field auth).
-/// * `Kcptun` — native kcptun (KCP-over-UDP + smux pool; UDP via UoT).
-#[allow(
-    clippy::large_enum_variant,
-    reason = "external-plugin boxing would add an indirection to the overwhelmingly-common no-plugin arm; the variant spread is bounded by in-tree plugins"
-)]
-enum PluginKind {
-    None,
-    /// External SIP003 plugin subprocess. The `Plugin` handle keeps the
-    /// subprocess alive for the adapter's lifetime.
-    #[cfg(feature = "ss-plugins")]
-    External(#[allow(dead_code)] Plugin),
-    #[cfg(feature = "ss-plugins")]
-    Obfs(BuiltinObfs),
-    #[cfg(feature = "ss-plugins")]
-    V2ray(V2rayPluginConfig, Option<TlsLayer>),
-    /// Native gost-plugin websocket (+ optional TLS and smux) transport.
-    /// `WsLayer` is built at construction so a malformed headers/path
-    /// config fails once at startup, not per dial. The TLS layer is a
-    /// `ReloadableTlsLayer` — file-sourced mTLS cert/key PEMs are re-stat
-    /// per dial and hot-reloaded on change (issue #621).
-    #[cfg(feature = "ss-plugins")]
-    Gost(
-        gost_plugin::GostPluginConfig,
-        Option<gost_plugin::ReloadableTlsLayer>,
-        meow_transport::ws::WsLayer,
-    ),
-    /// Native shadow-tls transport (v1/v2/v3). `TlsLayer` is built at
-    /// construction so a malformed TLS config fails once at startup.
-    #[cfg(feature = "ss-plugins")]
-    ShadowTls(shadow_tls_plugin::ShadowTlsConfig, TlsLayer),
-    /// Native restls transport — the record-level TLS client needs no
-    /// `TlsLayer`; `RestlsPluginConfig` is validated at construction.
-    #[cfg(feature = "ss-plugins")]
-    Restls(restls_plugin::RestlsPluginConfig),
-    /// Native jls transport — record-level TLS 1.3 with hello-random
-    /// authentication; `JlsConfig` is validated at construction.
-    #[cfg(feature = "ss-plugins")]
-    Jls(jls_plugin::JlsPluginConfig),
-    /// Native kcptun transport — KCP-over-UDP + smux session pool.
-    /// `Arc` because the pooled client outlives a single dial.
-    #[cfg(feature = "kcptun")]
-    Kcptun(Arc<kcptun_plugin::KcptunClient>),
-    #[cfg(feature = "ech-tls-tunnel")]
-    EchTlsTunnel(EchTlsTunnelConfig, TlsLayer),
-}
-
-impl PluginKind {
-    /// Why this plugin refuses UDP relay, if it does — one place so the
-    /// `dial_udp` gate can't drift as variants accrete.
-    fn udp_block_reason(&self) -> Option<&'static str> {
-        match self {
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::V2ray(..) => Some("v2ray-plugin does not support UDP relay"),
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::Gost(..) => Some("gost-plugin does not support UDP relay"),
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::ShadowTls(..) => Some("shadow-tls does not support UDP relay"),
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::Restls(..) => Some("restls does not support UDP relay"),
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::Jls(..) => Some("jls does not support UDP relay"),
-            #[cfg(feature = "ech-tls-tunnel")]
-            PluginKind::EchTlsTunnel(..) => Some("ech-tls-tunnel does not support UDP relay"),
-            _ => None,
-        }
-    }
-}
-
-/// Dial-relevant SS state, shared (Arc) between the adapter and any mux
-/// session so the SIP003 plugin handle stays alive for both.
+/// Dial-relevant SS state, shared (`Arc`) between the adapter and any mux
+/// session.
 struct SsCore {
-    #[cfg(feature = "ss-plugins")]
-    server: SmolStr,
-    #[cfg(feature = "ss-plugins")]
-    port: u16,
     server_config: ServerConfig,
     context: shadowsocks::context::SharedContext,
-    plugin: PluginKind,
     dialer: Arc<dyn crate::dialer::TcpDialer>,
 }
 
@@ -185,155 +62,24 @@ impl ShadowsocksAdapter {
         client_fingerprint: Option<&str>,
         dialer: Arc<dyn crate::dialer::TcpDialer>,
     ) -> Result<Self> {
-        #[cfg(not(feature = "ss-plugins"))]
         let _ = (plugin_opts, client_fingerprint);
         let cipher_kind = cipher
             .parse::<CipherKind>()
             .map_err(|_| MeowError::Config(format!("unknown cipher: {cipher}")))?;
-        #[allow(unused_mut)] // Plugin builds replace the remote endpoint with the plugin endpoint.
-        let mut server_config = ServerConfig::new((server, port), password, cipher_kind)
+        let server_config = ServerConfig::new((server, port), password, cipher_kind)
             .map_err(|e| MeowError::Config(format!("invalid ss config: {e}")))?;
         let context = Context::new_shared(ServerType::Local);
         let addr_str = SmolStr::from(format!("{server}:{port}"));
 
-        let plugin = match plugin_name {
-            #[cfg(feature = "ss-plugins")]
-            Some(p) if is_builtin_obfs_plugin(p) => {
-                let cfg = parse_obfs_opts(plugin_opts, server)?;
-                debug!("SS '{}' using built-in simple-obfs ({:?})", name, cfg);
-                PluginKind::Obfs(cfg)
-            }
-            #[cfg(feature = "ss-plugins")]
-            Some("v2ray-plugin") => {
-                let mut cfg = v2ray_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
-                if cfg.host.is_empty() {
-                    cfg.host = server.to_string();
-                }
-                debug!(
-                    "SS '{}' using built-in v2ray-plugin: tls={} host={} path={} mux={}",
-                    name, cfg.tls, cfg.host, cfg.path, cfg.mux
-                );
-                let tls = v2ray_plugin::build_tls_layer(&cfg)?;
-                PluginKind::V2ray(cfg, tls)
-            }
-            #[cfg(feature = "ss-plugins")]
-            Some("gost-plugin") => {
-                let cfg = gost_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
-                debug!(
-                    "SS '{}' using built-in gost-plugin: tls={} host={} path={} mux={}",
-                    name, cfg.tls, cfg.host, cfg.path, cfg.mux
-                );
-                let tls = gost_plugin::build_tls_layer(&cfg)?;
-                let ws = gost_plugin::build_ws_layer(&cfg)?;
-                PluginKind::Gost(cfg, tls, ws)
-            }
-            #[cfg(feature = "ss-plugins")]
-            Some("shadow-tls") => {
-                let cfg = shadow_tls_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
-                debug!(
-                    "SS '{}' using built-in shadow-tls: host={} version={} alpn={:?}",
-                    name, cfg.host, cfg.version, cfg.alpn
-                );
-                let tls = shadow_tls_plugin::build_tls_layer(&cfg, client_fingerprint)?;
-                PluginKind::ShadowTls(cfg, tls)
-            }
-            #[cfg(feature = "ss-plugins")]
-            Some("restls") => {
-                let cfg = restls_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
-                debug!(
-                    "SS '{}' using built-in restls: host={} version-hint={}",
-                    name, cfg.host, cfg.version_hint
-                );
-                // `client-fingerprint` selects a uTLS profile upstream; our
-                // record-level client crafts a fixed-shape ClientHello.
-                if client_fingerprint.is_some() {
-                    warn!("SS '{name}': client-fingerprint has no effect on restls");
-                }
-                PluginKind::Restls(cfg)
-            }
-            #[cfg(feature = "ss-plugins")]
-            Some("jls") => {
-                let cfg = jls_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
-                debug!(
-                    "SS '{}' using built-in jls: host={} username={}",
-                    name, cfg.host, cfg.username
-                );
-                // `client-fingerprint` selects a uTLS profile upstream; our
-                // record-level client crafts a fixed-shape ClientHello.
-                if client_fingerprint.is_some() {
-                    warn!("SS '{name}': client-fingerprint has no effect on jls");
-                }
-                PluginKind::Jls(cfg)
-            }
-            #[cfg(feature = "kcptun")]
-            Some("kcptun") => {
-                let cfg = kcptun_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
-                debug!(
-                    "SS '{}' using built-in kcptun: crypt={} mode={} conn={} nocomp={}",
-                    name, cfg.crypt, cfg.mode, cfg.conn, cfg.no_comp
-                );
-                PluginKind::Kcptun(Arc::new(kcptun_plugin::KcptunClient::new(
-                    cfg,
-                    server,
-                    port,
-                    Arc::clone(&dialer),
-                )))
-            }
-            #[cfg(feature = "ech-tls-tunnel")]
-            Some("ech-tls-tunnel") => {
-                let cfg = ech_tls_tunnel::parse_opts(plugin_opts.unwrap_or(""))?;
-                debug!(
-                    "SS '{}' using built-in ech-tls-tunnel: sni={} path={} ech_config_len={}",
-                    name,
-                    cfg.sni,
-                    cfg.path,
-                    cfg.ech_config.len()
-                );
-                let tls = ech_tls_tunnel::build_tls_layer(&cfg)?;
-                PluginKind::EchTlsTunnel(cfg, tls)
-            }
-            #[cfg(feature = "ss-plugins")]
-            Some(pname) => {
-                // SIP003u: a `mode=tcp_and_udp` / `udp_only` token in plugin-opts
-                // selects whether UDP relay is tunneled through the plugin. The
-                // token is consumed here (not forwarded to the plugin process)
-                // and translated to the shadowsocks plugin transport mode.
-                // Default stays TcpOnly, so UDP keeps going direct to the server
-                // for plugins that don't speak SIP003u (unchanged behaviour).
-                let (plugin_mode, filtered_opts) = extract_sip003_plugin_mode(plugin_opts);
-                let plugin_config = PluginConfig {
-                    plugin: pname.to_string(),
-                    plugin_opts: filtered_opts,
-                    plugin_args: vec![],
-                    plugin_mode,
-                };
-                let started =
-                    Plugin::start(&plugin_config, server_config.addr(), PluginMode::Client)
-                        .map_err(|e| {
-                            MeowError::Config(format!("failed to start ss plugin '{pname}': {e}"))
-                        })?;
-                server_config.set_plugin_addr(ServerAddr::SocketAddr(started.local_addr()));
-                server_config.set_plugin(plugin_config);
-                debug!("SS plugin '{}' started on {}", pname, started.local_addr());
-                PluginKind::External(started)
-            }
-            #[cfg(not(feature = "ss-plugins"))]
-            Some(_) => {
-                return Err(MeowError::Config(
-                    "Shadowsocks plugins were not enabled in this build".into(),
-                ));
-            }
-            None => PluginKind::None,
-        };
+        if plugin_name.is_some() {
+            return Err(MeowError::Config(
+                "Shadowsocks plugins were not enabled in this build".into(),
+            ));
+        }
 
         let core = Arc::new(SsCore {
-            #[cfg(feature = "ss-plugins")]
-            server: SmolStr::from(server),
-            #[cfg(feature = "ss-plugins")]
-            port,
             server_config,
             context,
-            plugin,
             dialer,
         });
 
@@ -372,32 +118,10 @@ impl ShadowsocksAdapter {
         self
     }
 
-    /// Whether an external SIP003 plugin owns the UDP leg: `udp_external_addr`
-    /// is then the plugin's local listener, whose outbound belongs to the
-    /// subprocess — chaining it through `dialer-proxy` would make the *front*
-    /// dial `127.0.0.1:<plugin-port>` on its own loopback while our plugin
-    /// still listens locally. Same contract as the TCP path, which dials the
-    /// plugin listener directly under `dialer-proxy`.
-    fn plugin_owns_udp(&self) -> bool {
-        #[cfg(feature = "ss-plugins")]
-        {
-            matches!(self.core.plugin, PluginKind::External(_))
-                && self
-                    .core
-                    .server_config
-                    .plugin()
-                    .is_some_and(|p| p.plugin_mode.enable_udp())
-        }
-        #[cfg(not(feature = "ss-plugins"))]
-        false
-    }
-
     /// Whether the plain SS UDP association must ride the `dialer-proxy`
-    /// chain — false on a direct dialer, and false when an external plugin
-    /// owns the UDP leg (its endpoint is the local plugin listener, which
-    /// is never chain-routed).
+    /// chain — false on a direct dialer.
     fn udp_via_chain(&self) -> bool {
-        self.core.dialer.is_proxy() && !self.plugin_owns_udp()
+        self.core.dialer.is_proxy()
     }
 
     /// Dial the SS server's UDP endpoint through the `dialer-proxy` front.
@@ -500,134 +224,17 @@ impl SsCore {
     /// session dials pass `false` because a shared mux conn exists to serve
     /// user streams regardless of which dial triggered its establishment.
     async fn dial_tcp_stream(&self, addr: Address, internal: bool) -> Result<Box<dyn ProxyConn>> {
-        match &self.plugin {
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::Obfs(obfs) => {
-                // Open a raw TCP connection to the SS server, wrap it in the
-                // simple-obfs codec, then layer the SS crypto stream on top.
-                let tcp = self
-                    .dialer
-                    .dial(&self.server, self.port, internal)
-                    .await
-                    .map_err(|e| MeowError::io_with("ss obfs tcp connect", e))?;
-
-                match obfs.clone() {
-                    BuiltinObfs::Http { host } => {
-                        let wrapped = HttpObfs::new(tcp, host, self.port)
-                            .map_err(|e| MeowError::Config(format!("ss obfs: {e}")))?;
-                        Ok(self.ss_conn(wrapped, addr))
-                    }
-                    BuiltinObfs::Tls { server } => {
-                        let wrapped = TlsObfs::new(tcp, server)
-                            .map_err(|e| MeowError::Config(format!("ss obfs: {e}")))?;
-                        Ok(self.ss_conn(wrapped, addr))
-                    }
-                }
-            }
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::V2ray(cfg, tls) => {
-                let transport = v2ray_plugin::dial(
-                    cfg,
-                    tls.as_ref(),
-                    &self.server,
-                    self.port,
-                    &*self.dialer,
-                    internal,
-                )
-                .await?;
-                Ok(self.ss_conn(transport, addr))
-            }
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::Gost(cfg, tls, ws) => {
-                let transport = gost_plugin::dial(
-                    cfg,
-                    tls.as_ref(),
-                    ws,
-                    &self.server,
-                    self.port,
-                    &*self.dialer,
-                    internal,
-                )
-                .await?;
-                Ok(self.ss_conn(transport, addr))
-            }
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::ShadowTls(cfg, tls) => {
-                let transport = shadow_tls_plugin::dial(
-                    cfg,
-                    tls,
-                    &self.server,
-                    self.port,
-                    &*self.dialer,
-                    internal,
-                )
-                .await?;
-                Ok(self.ss_conn(transport, addr))
-            }
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::Restls(cfg) => {
-                let transport =
-                    restls_plugin::dial(cfg, &self.server, self.port, &*self.dialer, internal)
-                        .await?;
-                Ok(self.ss_conn(transport, addr))
-            }
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::Jls(cfg) => {
-                let transport =
-                    jls_plugin::dial(cfg, &self.server, self.port, &*self.dialer, internal).await?;
-                Ok(self.ss_conn(transport, addr))
-            }
-            #[cfg(feature = "kcptun")]
-            PluginKind::Kcptun(client) => {
-                // A pooled smux stream over the KCP/UDP transport — the SS
-                // crypto layer sits on top exactly like a TCP dial.
-                let transport = client.open_stream().await?;
-                Ok(self.ss_conn(transport, addr))
-            }
-            #[cfg(feature = "ech-tls-tunnel")]
-            PluginKind::EchTlsTunnel(cfg, tls) => {
-                let transport = ech_tls_tunnel::dial(
-                    cfg,
-                    tls,
-                    &self.server,
-                    self.port,
-                    &*self.dialer,
-                    internal,
-                )
-                .await?;
-                Ok(self.ss_conn(transport, addr))
-            }
-            PluginKind::None => {
-                // Dial the remote SS server through the pluggable dialer
-                // (direct or via ``dialer-proxy``).  ``connect_tcp_host`` is
-                // resolver-aware and SocketProtector-aware (Android
-                // ``VpnService.protect(fd)``), and ``DirectDialer`` preserves
-                // both of those properties.
-                let tcp = match self.server_config.tcp_external_addr() {
-                    ServerAddr::SocketAddr(sa) => self.dialer.dial_addr(*sa, internal).await,
-                    ServerAddr::DomainName(host, port) => {
-                        self.dialer.dial(host, *port, internal).await
-                    }
-                }
-                .map_err(|e| MeowError::io_with("ss tcp connect", e))?;
-                Ok(self.ss_conn(tcp, addr))
-            }
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::External(_) => {
-                // SIP003 plugin subprocess: ``tcp_external_addr`` returns the
-                // plugin's local listener (typically 127.0.0.1:<port>).
-                // Always dial directly — the plugin is a local process and
-                // must NOT be tunnelled through ``dialer-proxy``.
-                let tcp = match self.server_config.tcp_external_addr() {
-                    ServerAddr::SocketAddr(sa) => meow_common::connect_tcp(*sa).await,
-                    ServerAddr::DomainName(host, port) => {
-                        meow_common::connect_tcp_host(host, *port).await
-                    }
-                }
-                .map_err(|e| MeowError::io_with("ss plugin tcp connect", e))?;
-                Ok(self.ss_conn(tcp, addr))
-            }
+        // Dial the remote SS server through the pluggable dialer
+        // (direct or via ``dialer-proxy``).  ``connect_tcp_host`` is
+        // resolver-aware and SocketProtector-aware (Android
+        // ``VpnService.protect(fd)``), and ``DirectDialer`` preserves
+        // both of those properties.
+        let tcp = match self.server_config.tcp_external_addr() {
+            ServerAddr::SocketAddr(sa) => self.dialer.dial_addr(*sa, internal).await,
+            ServerAddr::DomainName(host, port) => self.dialer.dial(host, *port, internal).await,
         }
+        .map_err(|e| MeowError::io_with("ss tcp connect", e))?;
+        Ok(self.ss_conn(tcp, addr))
     }
 
     /// Run the SS crypto handshake over `stream`, which must already
@@ -638,241 +245,7 @@ impl SsCore {
         stream: Box<dyn meow_transport::Stream>,
         addr: Address,
     ) -> Result<Box<dyn ProxyConn>> {
-        match &self.plugin {
-            PluginKind::None => Ok(self.ss_conn(stream, addr)),
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::Obfs(obfs) => {
-                let stream = match obfs.clone() {
-                    BuiltinObfs::Http { host } => Box::new(
-                        HttpObfs::new(stream, host, self.port)
-                            .map_err(|e| MeowError::Config(format!("ss obfs: {e}")))?,
-                    )
-                        as Box<dyn meow_transport::Stream>,
-                    BuiltinObfs::Tls { server } => Box::new(
-                        TlsObfs::new(stream, server)
-                            .map_err(|e| MeowError::Config(format!("ss obfs: {e}")))?,
-                    )
-                        as Box<dyn meow_transport::Stream>,
-                };
-                Ok(self.ss_conn(stream, addr))
-            }
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::V2ray(cfg, tls) => {
-                let transport = v2ray_plugin::handshake_over(
-                    cfg,
-                    tls.as_ref(),
-                    &self.server,
-                    self.port,
-                    stream,
-                )
-                .await?;
-                Ok(self.ss_conn(transport, addr))
-            }
-            #[cfg(feature = "ech-tls-tunnel")]
-            PluginKind::EchTlsTunnel(cfg, tls) => {
-                let transport =
-                    ech_tls_tunnel::handshake_over(cfg, tls, &self.server, self.port, stream)
-                        .await?;
-                Ok(self.ss_conn(transport, addr))
-            }
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::Gost(..) => {
-                // gost (ws+tls+smux) could terminate on a relay-supplied
-                // stream once it grows a `handshake_over` split — its `dial`
-                // currently owns the TCP dial itself. Until then, fail
-                // loudly rather than send unwrapped traffic.
-                Err(MeowError::NotSupported(
-                    "ss: gost-plugin transport does not yet support \
-                     terminating on a relay-supplied stream"
-                        .into(),
-                ))
-            }
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::ShadowTls(..) => {
-                // shadow-tls could terminate on a relay-supplied stream once
-                // it grows a `handshake_over` split — its `dial` currently
-                // owns the TCP dial itself. Until then, fail loudly rather
-                // than send unwrapped traffic.
-                Err(MeowError::NotSupported(
-                    "ss: shadow-tls transport does not yet support \
-                     terminating on a relay-supplied stream"
-                        .into(),
-                ))
-            }
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::Restls(..) => {
-                // restls could terminate on a relay-supplied stream once it
-                // grows a `handshake_over` split — its `dial` currently owns
-                // the TCP dial itself. Until then, fail loudly rather than
-                // send unwrapped traffic.
-                Err(MeowError::NotSupported(
-                    "ss: restls transport does not yet support terminating \
-                     on a relay-supplied stream"
-                        .into(),
-                ))
-            }
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::Jls(..) => {
-                // jls could terminate on a relay-supplied stream once it
-                // grows a `handshake_over` split — its `dial` currently owns
-                // the TCP dial itself. Until then, fail loudly rather than
-                // send unwrapped traffic.
-                Err(MeowError::NotSupported(
-                    "ss: jls transport does not yet support terminating on \
-                     a relay-supplied stream"
-                        .into(),
-                ))
-            }
-            #[cfg(feature = "kcptun")]
-            PluginKind::Kcptun(_) => {
-                // KCP is UDP-only — it can never ride a relay TCP stream.
-                Err(MeowError::NotSupported(
-                    "ss: kcptun is a UDP transport; it cannot terminate on \
-                     a relay-supplied stream"
-                        .into(),
-                ))
-            }
-            #[cfg(feature = "ss-plugins")]
-            PluginKind::External(_) => {
-                // A SIP003 subprocess owns its outbound leg (it dials the
-                // real server itself and we only reach its local listener).
-                // The relay-supplied stream already terminates at the real
-                // SS server, so plugin obfuscation cannot be applied to it —
-                // fail loudly rather than send un-obfuscated traffic.
-                Err(MeowError::NotSupported(
-                    "ss: external SIP003 plugin owns its outbound leg; \
-                     it cannot terminate on a relay-supplied stream"
-                        .into(),
-                ))
-            }
-        }
-    }
-}
-
-/// SIP003u: extract the plugin transport mode from SIP003 `plugin-opts`.
-///
-/// A `mode=tcp_and_udp` / `mode=udp_only` / `mode=tcp_only` token selects
-/// whether UDP relay is tunneled through the SIP003 plugin. Any *other* `mode=`
-/// value (e.g. simple-obfs `mode=tls`, v2ray-plugin `mode=quic`) is a
-/// plugin-specific option and is left in place. Returns the resolved
-/// [`Mode`] (default [`Mode::TcpOnly`], preserving the pre-SIP003u behaviour
-/// where UDP bypasses the plugin) and the opts string with a recognised
-/// transport-mode token removed so it is not forwarded to the plugin process.
-#[cfg(feature = "ss-plugins")]
-fn extract_sip003_plugin_mode(opts: Option<&str>) -> (Mode, Option<String>) {
-    let Some(opts) = opts else {
-        return (Mode::TcpOnly, None);
-    };
-    let mut mode = Mode::TcpOnly;
-    let mut kept: Vec<&str> = Vec::new();
-    for tok in opts.split(';') {
-        if let Some((k, v)) = tok.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("mode") {
-                match v.trim().to_ascii_lowercase().as_str() {
-                    "tcp_and_udp" => {
-                        mode = Mode::TcpAndUdp;
-                        continue;
-                    }
-                    "udp_only" => {
-                        mode = Mode::UdpOnly;
-                        continue;
-                    }
-                    "tcp_only" => {
-                        mode = Mode::TcpOnly;
-                        continue;
-                    }
-                    // Plugin-specific mode (obfs tls/http, v2ray quic/ws) — keep.
-                    _ => {}
-                }
-            }
-        }
-        kept.push(tok);
-    }
-    let filtered = if kept.is_empty() {
-        None
-    } else {
-        Some(kept.join(";"))
-    };
-    (mode, filtered)
-}
-
-/// Returns true if the given plugin name selects the built-in simple-obfs.
-/// Accepts both `obfs` (Go mihomo's short name) and `simple-obfs` (the
-/// original SIP003 binary name some users still write).
-#[cfg(feature = "ss-plugins")]
-pub fn is_builtin_obfs_plugin(name: &str) -> bool {
-    matches!(name, "obfs" | "simple-obfs")
-}
-
-/// Whether `name` resolves to an in-process plugin — anything else is
-/// spawned as an external SIP003 subprocess.  Must stay in sync with the
-/// dispatch match in `ShadowsocksAdapter::new` (single source of truth
-/// for `meow-config`'s dialer-injection gate, which cannot see the
-/// feature-gated `ech-tls-tunnel`/`kcptun` arms directly).
-#[cfg(feature = "ss-plugins")]
-pub fn is_builtin_sip003_plugin(name: &str) -> bool {
-    is_builtin_obfs_plugin(name)
-        || matches!(
-            name,
-            "v2ray-plugin" | "gost-plugin" | "shadow-tls" | "restls" | "jls"
-        )
-        || (cfg!(feature = "ech-tls-tunnel") && name == "ech-tls-tunnel")
-        || (cfg!(feature = "kcptun") && name == "kcptun")
-}
-
-/// Parses `plugin-opts` (already serialized to SIP003 `key=value;...` form) for
-/// the built-in simple-obfs plugin.
-///
-/// Accepted keys (alias-tolerant — both YAML-style `mode`/`host` and SIP003
-/// native `obfs`/`obfs-host` work):
-///
-/// * `mode` / `obfs` → `http` or `tls` (case-insensitive). REQUIRED.
-/// * `host` / `obfs-host` → fake `Host:` (HTTP) or fake SNI (TLS).
-///   Falls back to the SS server name if absent or empty.
-///
-/// Unknown keys are silently ignored to stay forward-compatible with the
-/// upstream Go reference.
-#[cfg(feature = "ss-plugins")]
-pub(crate) fn parse_obfs_opts(plugin_opts: Option<&str>, server: &str) -> Result<BuiltinObfs> {
-    let opts = plugin_opts.unwrap_or("").trim();
-    let mut mode: Option<String> = None;
-    let mut host: Option<String> = None;
-    for part in opts.split(';') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let (k, v) = match part.split_once('=') {
-            Some((k, v)) => (k.trim(), v.trim()),
-            None => (part, ""),
-        };
-        match k {
-            "obfs" | "mode" => mode = Some(v.to_ascii_lowercase()),
-            "obfs-host" | "host" => host = Some(v.to_string()),
-            _ => {}
-        }
-    }
-    let mode = mode.ok_or_else(|| {
-        MeowError::Config("simple-obfs plugin-opts must specify mode=http or mode=tls".to_string())
-    })?;
-    // An empty `host=` is treated as "not set" — fall back to the server.
-    let host = host
-        .filter(|h| !h.is_empty())
-        .unwrap_or_else(|| server.to_string());
-    // `host` lands verbatim in the emitted `Host:` header (http mode) or
-    // SNI (tls mode) — reject bytes that could inject into either. The
-    // opt arrives verbatim from provider payloads too (issue #648).
-    if !meow_transport::simple_obfs::client::is_valid_obfs_host(&host) {
-        return Err(MeowError::Config(
-            "simple-obfs plugin-opts host is empty, over 253 bytes, or contains whitespace/control bytes".to_string(),
-        ));
-    }
-    match mode.as_str() {
-        "http" => Ok(BuiltinObfs::Http { host }),
-        "tls" => Ok(BuiltinObfs::Tls { server: host }),
-        other => Err(MeowError::Config(format!(
-            "simple-obfs unsupported mode '{other}': expected 'http' or 'tls'"
-        ))),
+        Ok(self.ss_conn(stream, addr))
     }
 }
 
@@ -1490,20 +863,9 @@ impl ProxyAdapter for ShadowsocksAdapter {
         // point — `dial_udp` re-checks the chain and refuses on its own,
         // so a stale optimistic snapshot cannot open a raw socket.  Keep
         // the two in sync.
-        let plain_udp_ok = self.support_udp
-            && self.core.plugin.udp_block_reason().is_none()
-            && (!self.udp_via_chain() || self.core.dialer.supports_udp());
-        // kcptun's UDP path is UDP-over-TCP over a pooled smux stream — its
-        // datagrams go through `dial_udp_endpoint`, which tunnels them under
-        // `dialer-proxy` — so the chain is *safe*, but it still needs the
-        // front to carry UDP at all: advertise only when it reports so.
-        #[cfg(feature = "kcptun")]
-        let kcptun_udp_ok = self.support_udp
-            && matches!(self.core.plugin, PluginKind::Kcptun(_))
-            && self.core.dialer.supports_udp();
-        #[cfg(not(feature = "kcptun"))]
-        let kcptun_udp_ok = false;
-        plain_udp_ok || kcptun_udp_ok || {
+        let plain_udp_ok =
+            self.support_udp && (!self.udp_via_chain() || self.core.dialer.supports_udp());
+        plain_udp_ok || {
             #[cfg(feature = "mux")]
             {
                 self.mux.as_ref().is_some_and(|mux| mux.supports_udp())
@@ -1567,52 +929,6 @@ impl ProxyAdapter for ShadowsocksAdapter {
             if let Some(conn) = mux.open_packet_stream_for(metadata, "ss").await? {
                 return Ok(conn);
             }
-        }
-
-        // kcptun has no UDP relay on the wire — upstream forces
-        // `UDPOverTCP`: one pooled smux stream carries an SS request to the
-        // magic UoT target, then legacy `addr ‖ len ‖ payload` framing.
-        // Safe before the `is_proxy` refusal below: the underlying KCP
-        // datagrams went through `dial_udp_endpoint`, which tunnels them
-        // through the front proxy's UDP relay rather than binding a raw
-        // socket.
-        #[cfg(feature = "kcptun")]
-        if let PluginKind::Kcptun(client) = &self.core.plugin {
-            // The UoT per-packet address is `SocketAddr`-keyed — a domain
-            // association target cannot ride it. Refuse so the dialer layer
-            // falls back to a locally-resolved `UdpTarget::Addr`, which the
-            // kcptun path stamps per packet as before.
-            if let Some((host, _)) = metadata.domain_udp_target() {
-                return Err(MeowError::NotSupported(format!(
-                    "ss kcptun: cannot carry domain UDP target {host}"
-                )));
-            }
-            debug!(
-                "SS UDP over kcptun UoT connecting to {} via {}",
-                metadata.remote_address(),
-                self.addr_str
-            );
-            let stream = client.open_stream().await?;
-            let target = Address::DomainNameAddress(
-                kcptun_plugin::UOT_MAGIC_HOST.to_string(),
-                kcptun_plugin::UOT_MAGIC_PORT,
-            );
-            let ss_stream = ProxyClientStream::from_stream(
-                Arc::clone(&self.core.context),
-                stream,
-                &self.core.server_config,
-                target,
-            );
-            return Ok(Box::new(kcptun_plugin::UotPacketConn::new(Box::new(
-                ss_stream,
-            ))));
-        }
-
-        // TCP-transport plugins (v2ray/gost/shadow-tls/…) refuse UDP
-        // regardless of chaining — checked before the `is_proxy` branch so
-        // the refusal names the plugin, not the chain.
-        if let Some(reason) = self.core.plugin.udp_block_reason() {
-            return Err(MeowError::NotSupported(reason.into()));
         }
 
         // This adapter as a *front*: a host-only UDP destination — the
@@ -1771,10 +1087,6 @@ impl ProxyAdapter for ShadowsocksAdapter {
         #[cfg(feature = "mux")]
         if let Some(mux) = &self.mux {
             mux.reset();
-        }
-        #[cfg(feature = "kcptun")]
-        if let PluginKind::Kcptun(client) = &self.core.plugin {
-            client.reset();
         }
     }
 

@@ -1,7 +1,6 @@
 //! Offline mihomo YAML -> Astra TOML conversion, independent of the proxy core.
 mod dns;
 pub mod share;
-mod source;
 pub mod subscription;
 use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
@@ -463,7 +462,6 @@ fn native_groups(
 
 pub fn convert(input: &str, options: &Options) -> Result<Converted> {
     let mut root: Y = serde_yaml::from_str(input).context("无法解析 mihomo YAML")?;
-    let locations = source::Source::parse(input);
     root.apply_merge().context("无效 YAML 合并键")?;
     ensure!(root.is_mapping(), "配置根节点必须是映射");
     for key in ["proxies", "proxy-groups", "rules"] {
@@ -572,10 +570,7 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
         "external-controller",
     ] {
         if !get(&root, key).is_null() {
-            warnings.push(source::at(
-                locations.top(key),
-                format!("忽略顶层配置 {key}"),
-            ));
+            warnings.push(format!("忽略顶层配置 {key}"));
         }
     }
     let mut nodes = HashSet::new();
@@ -602,38 +597,26 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
         }
         let mut node_warnings = Vec::new();
         let parsed = node(v, &mut node_warnings);
-        warnings.extend(
-            node_warnings
-                .into_iter()
-                .map(|warning| source::at(locations.item("proxies", i), warning)),
-        );
+        warnings.extend(node_warnings);
         match parsed {
             Ok(outbound) => {
                 nodes.insert(name);
                 outbounds.push(T::Table(outbound));
             }
-            Err(err) => warnings.push(source::at(
-                locations.item("proxies", i),
-                format!("跳过节点 {name}: {err}"),
-            )),
+            Err(err) => warnings.push(format!("跳过节点 {name}: {err}")),
         }
     }
     let mut groups = BTreeMap::new();
-    let mut group_lines = BTreeMap::new();
-    for (index, group) in seq(&root, "proxy-groups").iter().enumerate() {
+    for group in seq(&root, "proxy-groups") {
         if let Some(name) = s(group, "name") {
             ensure!(names.insert(name.clone()), "重复名称 {name}");
             ensure!(
                 !matches!(name.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP"),
                 "代理组名称与内置策略冲突"
             );
-            group_lines.insert(name.clone(), locations.item("proxy-groups", index));
             groups.insert(name, group);
         } else {
-            warnings.push(source::at(
-                locations.item("proxy-groups", index),
-                "跳过无名称代理组",
-            ));
+            warnings.push("跳过无名称代理组".into());
         }
     }
     let mut resolver = Resolver {
@@ -648,7 +631,7 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
         if s(source, "type").as_deref() == Some("load-balance")
             && s(source, "strategy").as_deref() != Some("round-robin")
         {
-            warnings.push(source::at(group_lines.get(name).copied().flatten(), format!("代理组 {name}: load-balance 使用健康节点轮询，未保留 consistent-hashing / sticky-sessions 策略")));
+            warnings.push(format!("代理组 {name}: load-balance 使用健康节点轮询，未保留 consistent-hashing / sticky-sessions 策略"));
         }
     }
     astra_model::groups::validate(&proxy_groups, &nodes)
@@ -656,10 +639,7 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
         .context("代理组配置超过原生限制或包含无效引用")?;
     resolver.preserved.extend(proxy_groups.keys().cloned());
     for (name, error) in group_errors {
-        warnings.push(source::at(
-            group_lines.get(&name).copied().flatten(),
-            format!("代理组 {name} 无法保留: {error}"),
-        ));
+        warnings.push(format!("代理组 {name} 无法保留: {error}"));
     }
     for (group, selected) in &options.selections {
         let spec = resolver
@@ -681,15 +661,12 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
         if resolver.preserved.contains(name) {
             continue;
         }
-        warnings.push(source::at(
-            group_lines.get(name).copied().flatten(),
-            match resolver.action(name) {
-                Some(action) => {
-                    format!("代理组 {name} 固定为 {action}，不保留测速/故障转移/负载均衡")
-                }
-                None => format!("跳过代理组 {name}: 无可用成员、循环或类型不支持"),
-            },
-        ));
+        warnings.push(match resolver.action(name) {
+            Some(action) => {
+                format!("代理组 {name} 固定为 {action}，不保留测速/故障转移/负载均衡")
+            }
+            None => format!("跳过代理组 {name}: 无可用成员、循环或类型不支持"),
+        });
     }
     let mut providers = BTreeMap::new();
     if let Some(mapping) = get(&root, "rule-providers").as_mapping() {
@@ -742,9 +719,8 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
                             Some(format!("rule-cache/provider-{index}.{}", source.format));
                         for key in ["proxy", "header", "path-in-bundle", "size-limit"] {
                             if !get(provider, key).is_null() {
-                                warnings.push(source::at(
-                                    locations.named("rule-providers", &name),
-                                    format!("规则集 {name}: 未映射 {key}，资源由规则核心直接下载"),
+                                warnings.push(format!(
+                                    "规则集 {name}: 未映射 {key}，资源由规则核心直接下载"
                                 ));
                             }
                         }
@@ -760,15 +736,9 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
                 }
                 Err(error) => {
                     if options.strict_rules {
-                        return Err(error).context(source::at(
-                            locations.named("rule-providers", &name),
-                            format!("rule-provider {name}"),
-                        ));
+                        return Err(error).context(format!("rule-provider {name}"));
                     }
-                    warnings.push(source::at(
-                        locations.named("rule-providers", &name),
-                        format!("规则集 {name} 不可转换: {error}"),
-                    ));
+                    warnings.push(format!("规则集 {name} 不可转换: {error}"));
                 }
             }
         }
@@ -802,17 +772,9 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
         "rule" => {
             let mut matched = false;
             for (i, spec) in seq(&root, "rules").iter().enumerate() {
-                let line = locations.item("rules", i);
                 let Some(spec) = spec.as_str() else {
-                    ensure!(
-                        !options.strict_rules,
-                        "{}",
-                        source::at(line, format!("规则 {} 必须为字符串", i + 1))
-                    );
-                    warnings.push(source::at(
-                        line,
-                        format!("跳过规则 {}: 必须为字符串", i + 1),
-                    ));
+                    ensure!(!options.strict_rules, "规则 {} 必须为字符串", i + 1);
+                    warnings.push(format!("跳过规则 {}: 必须为字符串", i + 1));
                     continue;
                 };
                 let parts: Vec<_> = spec.split(',').map(str::trim).collect();
@@ -826,13 +788,10 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
                 let Some(action) = action else {
                     ensure!(
                         !options.strict_rules,
-                        "{}",
-                        source::at(line, format!("规则 {} 的策略不存在或不可转换", i + 1))
+                        "规则 {} 的策略不存在或不可转换",
+                        i + 1
                     );
-                    warnings.push(source::at(
-                        line,
-                        format!("跳过规则 {}: 策略不存在或不可转换", i + 1),
-                    ));
+                    warnings.push(format!("跳过规则 {}: 策略不存在或不可转换", i + 1));
                     continue;
                 };
                 if final_rule && parts.len() == 2 {
@@ -849,12 +808,9 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
                     Ok(rule) => {
                         if rule.kind == "rule_set" {
                             let source = providers.get(&rule.value).with_context(|| {
-                                source::at(
-                                    line,
-                                    format!(
-                                        "RULE-SET references missing or unsupported provider: {}",
-                                        rule.value
-                                    ),
+                                format!(
+                                    "RULE-SET references missing or unsupported provider: {}",
+                                    rule.value
                                 )
                             })?;
                             routing.rule_sets.insert(rule.value.clone(), source.clone());
@@ -863,9 +819,9 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
                     }
                     Err(err) => {
                         if options.strict_rules {
-                            return Err(err).context(source::at(line, format!("rule {}", i + 1)));
+                            return Err(err).context(format!("rule {}", i + 1));
                         }
-                        warnings.push(source::at(line, format!("跳过规则 {}: {err}", i + 1)));
+                        warnings.push(format!("跳过规则 {}: {err}", i + 1));
                     }
                 }
             }

@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 astra-model = { path = "../astra-model" }
 astra-platform = { path = "../astra-platform" }
-astra-protocols = { path = "../astra-protocols" }
+astra-protocols = { path = "../astra-protocols", default-features = false, features = ["server"] }
 astra-ipc = { path = "../astra-ipc" }
 tokio.workspace = true
 toml.workspace = true
