@@ -6,7 +6,7 @@ use crate::{
     logs,
     protocol::*,
     state::*,
-    tr, update,
+    tr,
 };
 use anyhow::Result;
 use std::collections::BTreeMap;
@@ -286,7 +286,6 @@ pub enum JobResult {
         snapshot: astra_model::runtime::Snapshot,
         message: String,
     },
-    Update(update::View),
     Logs(logs::Viewer),
     Diagnostics {
         view: crate::diagnostics::View,
@@ -301,7 +300,6 @@ pub enum JobResult {
 impl JobResult {
     pub fn failed(&self) -> bool {
         matches!(self, Self::Failed { .. })
-            || matches!(self, Self::Update(view) if view.status.operation.as_ref().is_some_and(|o|o.error.is_some()))
     }
     pub fn message(&self) -> String {
         match self {
@@ -312,12 +310,6 @@ impl JobResult {
             Self::Document { prepared, .. } | Self::RoutingDocument { prepared } => {
                 prepared.message.clone()
             }
-            Self::Update(view) => view
-                .status
-                .operation
-                .as_ref()
-                .map(|o| o.phase.label().to_owned())
-                .unwrap_or_else(|| t("Update status received").into()),
             _ => String::new(),
         }
     }
@@ -343,15 +335,6 @@ pub fn perform(
     // builds, one large async match reserves stack temporaries for every arm,
     // including the operations that this task will never execute. Dispatch
     // before polling so the progress scope also carries only a pinned pointer.
-    if matches!(
-        &action,
-        Action::UpdateStatus
-            | Action::UpdateOperationStatus { .. }
-            | Action::UpdateTransaction { .. }
-            | Action::UpdatePackage(_)
-    ) {
-        return Box::pin(perform_update(socket, action));
-    }
     if let Action::Runtime { name, .. } | Action::WaitElevation { name, .. } = &action {
         return Box::pin(perform_runtime(socket, name.clone(), action));
     }
@@ -366,38 +349,6 @@ pub fn perform(
         return Box::pin(perform_logs(socket, input, name));
     }
     Box::pin(perform_profile(socket, input, action, origin))
-}
-
-async fn perform_update(socket: &std::path::Path, action: Action) -> JobResult {
-    progress(action_description(&action));
-    let result = match &action {
-        Action::UpdateStatus => update_status(socket).await,
-        Action::UpdateOperationStatus { operation_id } => {
-            update_operation_status(socket, operation_id.clone()).await
-        }
-        Action::UpdateTransaction { request } => update_transaction(socket, request.clone()).await,
-        Action::UpdatePackage(package) => update_package(socket, package.clone()).await,
-        _ => unreachable!(),
-    };
-    match result {
-        Ok(status) => JobResult::Update(update::View::new(status)),
-        Err(error) => {
-            let operation_id = match &action {
-                Action::UpdateTransaction { request } => Some(request.operation_id.clone()),
-                Action::UpdateOperationStatus { operation_id } => Some(operation_id.clone()),
-                _ => None,
-            };
-            failure(
-                format!(
-                    "{error:#} · {}",
-                    t("Read update status, then recover the existing operation")
-                ),
-                operation_id.map(|operation_id| {
-                    Resume::Request(Action::UpdateOperationStatus { operation_id })
-                }),
-            )
-        }
-    }
 }
 
 async fn perform_runtime(socket: &std::path::Path, name: String, action: Action) -> JobResult {
@@ -1068,10 +1019,6 @@ pub fn apply_operation<H: OperationHost>(
         }
         JobResult::Metadata { value, .. } => value.apply(ui),
         JobResult::Runtime { .. } => unreachable!(),
-        JobResult::Update(view) => {
-            ui.updates.status = Some(view.status.clone());
-            ui.updates.view = Some(view);
-        }
         JobResult::Logs(viewer) => {
             if crate::tui_log::source_name(&viewer.name).is_some() {
                 if context.log_target_current {
@@ -1113,7 +1060,6 @@ pub fn apply_operation<H: OperationHost>(
                     | Action::Start(_)
                     | Action::ForceStart(_)
                     | Action::Restart(_)
-                    | Action::UpdateTransaction { .. }
             );
             if (context.same || critical_mutation)
                 && context.log_target_current
@@ -1160,8 +1106,6 @@ pub fn action_description(action: &Action) -> String {
         Action::Save { name, .. } => ("Save", name.as_str()),
         Action::SaveRouting { name, .. } => ("Save routing rules", name.as_str()),
         Action::UpdateSubscriptions(name) => ("Update subscriptions", name.as_str()),
-        Action::UpdatePackage(_) => ("Import local update package", ""),
-        Action::UpdateStatus => ("Update status", ""),
         Action::Remove(name) => ("Remove", name.as_str()),
         Action::SetConfig(name, _) => ("Config path", name.as_str()),
         Action::CloneConfig(name, _) => ("Copy config", name.as_str()),

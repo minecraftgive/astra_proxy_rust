@@ -3,7 +3,6 @@ pub mod client_os;
 pub mod egress_os;
 #[cfg(windows)]
 pub mod elevation;
-pub mod installation;
 pub mod lifecycle;
 pub mod log_sessions;
 pub mod logging;

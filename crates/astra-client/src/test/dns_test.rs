@@ -210,7 +210,7 @@ async fn query_dispatches_once_to_agent_and_retains_dns_answer() {
                     .map(|(index, event)| v::NetworkResult {
                         id: (index + 1).to_string(),
                         sampled_at_ms: "1".into(),
-                        data: v::browser_numbers(serde_json::to_value(event).unwrap()),
+                        data: serde_json::to_value(event).unwrap(),
                     })
                     .collect();
                     v::ResponseBody::NetworkReport(v::NetworkReport {

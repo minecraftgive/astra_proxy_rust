@@ -7,7 +7,6 @@ use crate::{
     navigation::*,
     protocol::{Action, Kind},
     state::*,
-    update,
 };
 use astra_model::runtime::{Command, Mode};
 #[derive(Clone, Copy, Default)]
@@ -38,9 +37,6 @@ pub enum Intent {
     RuleExport,
     RuleImport,
     Validate,
-    Update(update::Command),
-    /// Opens the package installation overlay (also under Settings → Installation).
-    Installation,
     Registered(commands::Id),
 }
 
@@ -455,22 +451,6 @@ impl Client {
                 unavailable,
             );
         }
-        for command in update::Command::ALL {
-            add(
-                "Updates",
-                command.label(),
-                "",
-                Intent::Update(command),
-                command.unavailable(self.updates.status.as_ref()),
-            );
-        }
-        add(
-            "Updates",
-            "Install current package",
-            "",
-            Intent::Installation,
-            None,
-        );
         for spec in commands::SPECS {
             add(
                 "General",
@@ -593,11 +573,6 @@ impl Client {
                 Some(row) => Input::Run(Action::Validate(row.instance.name.clone()), None),
                 None => Input::Idle,
             },
-            Intent::Update(command) => command.run(self),
-            Intent::Installation => {
-                self.open_installation();
-                Input::Idle
-            }
             Intent::Registered(id) => self.run_command(id),
         }
     }

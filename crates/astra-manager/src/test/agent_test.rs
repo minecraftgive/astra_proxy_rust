@@ -16,8 +16,7 @@ async fn remote_process_picker_reads_target_agent_and_filters_before_limiting() 
             filter: exe.file_name().unwrap().to_string_lossy().into_owned(),
         }),
     );
-    let Ok(ResponseBody::RunningProcesses { programs, .. }) =
-        agent.handle_remote(request).await.result
+    let Ok(ResponseBody::RunningProcesses { programs, .. }) = agent.handle(request).await.result
     else {
         panic!("expected executable identities from the selected Agent");
     };
@@ -30,96 +29,6 @@ async fn remote_process_picker_reads_target_agent_and_filters_before_limiting() 
         Path::new(&own.path).canonicalize().unwrap(),
         exe.canonicalize().unwrap()
     );
-}
-
-#[tokio::test]
-async fn installation_capability_is_read_only_and_remote_helpers_are_rejected() {
-    let root = tempfile::tempdir().unwrap();
-    let agent = AgentService::new(ManagerConfig {
-        state_dir: root.path().join("state"),
-        config_dir: root.path().join("config"),
-        bin_dir: root.path().join("absent-package"),
-        ..Default::default()
-    })
-    .unwrap();
-    let hello = agent
-        .handle(Request::new("hello", RequestBody::Query(Query::Hello)))
-        .await;
-    assert!(
-        matches!(hello.result, Ok(ResponseBody::Hello(Hello { version, role, build_id, .. })) if version == astra_ipc::management::v2::VERSION && role == "agent" && build_id == env!("CARGO_PKG_VERSION"))
-    );
-    let status = agent
-        .handle_remote(Request::new(
-            "status",
-            RequestBody::Query(Query::InstallationStatus),
-        ))
-        .await;
-    assert!(
-        matches!(status.result, Ok(ResponseBody::InstallationStatus(InstallationStatus { packages, .. })) if packages.is_empty())
-    );
-    let launch = agent
-        .handle_remote(Request::new(
-            "remote-helper",
-            RequestBody::Local(LocalCommand::PrepareInstallation {
-                package_id: "untrusted".into(),
-                expected_release_id: "version".into(),
-                scope: InstallationScope::System,
-            }),
-        ))
-        .await;
-    assert!(matches!(
-        launch.result,
-        Err(ApiError {
-            code: ErrorCode::RequiresLocalAction,
-            ..
-        })
-    ));
-    assert!(!agent.config.bin_dir.exists());
-}
-
-#[tokio::test]
-async fn stale_installation_selection_has_a_durable_failed_task_and_is_not_replayed() {
-    let root = tempfile::tempdir().unwrap();
-    let agent = AgentService::new(ManagerConfig {
-        state_dir: root.path().join("state"),
-        config_dir: root.path().join("config"),
-        bin_dir: root.path().join("absent-package"),
-        ..Default::default()
-    })
-    .unwrap();
-    let command = Command::InstallCurrentPackage {
-        package_id: "stale".into(),
-        expected_release_id: "version".into(),
-        scope: InstallationScope::User,
-    };
-    let response = agent
-        .handle(Request::new(
-            "install",
-            RequestBody::Execute {
-                operation_id: "installation-once".into(),
-                command: command.clone(),
-            },
-        ))
-        .await;
-    assert!(matches!(
-        response.result,
-        Err(ApiError {
-            code: ErrorCode::Conflict,
-            ..
-        })
-    ));
-    let replay = agent
-        .execute("installation-once".into(), command)
-        .await
-        .unwrap();
-    assert!(matches!(
-        replay,
-        ResponseBody::Task(Task {
-            state: TaskState::Failed,
-            ..
-        })
-    ));
-    assert!(!agent.config.bin_dir.exists());
 }
 
 #[cfg(windows)]
@@ -166,7 +75,7 @@ async fn execute_tun_carries_no_uac_policy_and_accepts_the_service_replacement_p
 
     for (id, instance) in [("enabled", "proxy"), ("missing", "missing-service")] {
         let response = agent
-            .handle_remote(Request::new(
+            .handle(Request::new(
                 id,
                 RequestBody::Execute {
                     operation_id: format!("tun-{id}"),
@@ -196,23 +105,14 @@ async fn execute_tun_carries_no_uac_policy_and_accepts_the_service_replacement_p
         }
     }
 
-    let local = || {
-        Request::new(
-            "local-tun",
-            RequestBody::Local(LocalCommand::EnableTun {
-                instance: "proxy".into(),
-                expected_pid: Some(123),
-            }),
-        )
-    };
-    assert!(agent.handle(local()).await.result.is_ok());
-    assert!(matches!(
-        agent.handle_remote(local()).await.result,
-        Err(ApiError {
-            code: ErrorCode::RequiresLocalAction,
-            ..
-        })
-    ));
+    let local = Request::new(
+        "local-tun",
+        RequestBody::Local(LocalCommand::EnableTun {
+            instance: "proxy".into(),
+            expected_pid: Some(123),
+        }),
+    );
+    assert!(agent.handle(local).await.result.is_ok());
     assert_eq!(
         *seen.lock().unwrap(),
         vec![
@@ -279,7 +179,7 @@ async fn remote_instance_metadata_refreshes_per_config_auto_start_for_every_core
             }
         }
         let response = agent
-            .handle_remote(Request::new(
+            .handle(Request::new(
                 "instances",
                 RequestBody::Query(Query::Instances),
             ))
@@ -321,7 +221,7 @@ async fn monitor_queries_resolve_instance_ids_and_are_readonly_for_core_and_serv
     std::fs::create_dir_all(&config.config_dir).unwrap();
     std::fs::write(
         &core_path,
-        astra_app::Document::template(astra_model::CoreKind::Core),
+        astra_model::config::template(astra_model::CoreKind::Core),
     )
     .unwrap();
     agent
@@ -355,7 +255,7 @@ async fn monitor_queries_resolve_instance_ids_and_are_readonly_for_core_and_serv
             assert!(!instance.capabilities.iter().any(|c| c == "bind_start"));
         }
         let response = agent
-            .handle_remote(Request::new(
+            .handle(Request::new(
                 "monitor",
                 RequestBody::Query(Query::Monitor {
                     instance: instance.id.clone(),
@@ -484,7 +384,7 @@ fn established_identity_database_cannot_be_silently_recreated() {
     assert!(!state.join("management.sqlite").exists());
 }
 #[tokio::test]
-async fn in_process_actor_has_no_legacy_endpoint_and_remote_elevation_is_refused() {
+async fn in_process_actor_has_no_legacy_endpoint_and_list_is_readable() {
     let root = tempfile::tempdir().unwrap();
     let config = ManagerConfig {
         state_dir: root.path().join("state"),
@@ -499,22 +399,6 @@ async fn in_process_actor_has_no_legacy_endpoint_and_remote_elevation_is_refused
         .handle(Request::new("list", RequestBody::Query(Query::Instances)))
         .await;
     assert!(matches!(reply.result,Ok(ResponseBody::Instances(items))if items.is_empty()));
-    let reply = agent
-        .handle_remote(Request::new(
-            "local",
-            RequestBody::Local(LocalCommand::EnableTun {
-                instance: "untrusted".into(),
-                expected_pid: None,
-            }),
-        ))
-        .await;
-    assert!(matches!(
-        reply.result,
-        Err(ApiError {
-            code: ErrorCode::RequiresLocalAction,
-            ..
-        })
-    ));
     let reply = agent
         .handle(Request::new(
             "shutdown",
@@ -533,7 +417,7 @@ async fn in_process_actor_has_no_legacy_endpoint_and_remote_elevation_is_refused
 }
 
 #[tokio::test]
-async fn draft_schema_uses_current_document_and_stale_apply_is_rejected() {
+async fn draft_edit_persists_across_restart_and_stale_revision_is_rejected() {
     let root = tempfile::tempdir().unwrap();
     let config = ManagerConfig {
         state_dir: root.path().join("state"),
@@ -542,7 +426,7 @@ async fn draft_schema_uses_current_document_and_stale_apply_is_rejected() {
         ..Default::default()
     };
     let agent = AgentService::new(config.clone()).unwrap();
-    let text = astra_app::Document::template(astra_model::CoreKind::Server);
+    let text = astra_model::config::template(astra_model::CoreKind::Server);
     let path = config.config_dir.join("source.toml");
     std::fs::write(&path, &text).unwrap();
     agent.store.add_server("server", &path).await.unwrap();
@@ -574,16 +458,6 @@ async fn draft_schema_uses_current_document_and_stale_apply_is_rejected() {
         .await
         .unwrap_err();
     assert!(matches!(crate::error::code(&error), ErrorCode::Conflict));
-    assert!(matches!(
-        agent
-            .draft(DraftCommand::Schema {
-                draft_id: draft.id.clone(),
-                path: vec![]
-            })
-            .await
-            .unwrap(),
-        ResponseBody::Schema(_)
-    ));
     assert_eq!(std::fs::read_to_string(path).unwrap(), text);
     let identity = draft.instance;
     drop(agent);
@@ -889,44 +763,6 @@ async fn shutdown_preserves_uncertainty_from_native_receipt_loss() {
     actor.abort();
 }
 
-#[test]
-fn maintenance_selected_overrides_keeps_only_select_groups() {
-    use astra_model::runtime::Group;
-    let groups = vec![
-        Group {
-            name: "PROXY".into(),
-            mode: "select".into(),
-            selected: Some("Auto".into()),
-            testing: false,
-            members: vec![],
-        },
-        Group {
-            name: "Auto".into(),
-            mode: "url-test".into(),
-            selected: Some("node-a".into()),
-            testing: false,
-            members: vec![],
-        },
-        Group {
-            name: "Fallback".into(),
-            mode: "fallback".into(),
-            selected: Some("node-b".into()),
-            testing: false,
-            members: vec![],
-        },
-        Group {
-            name: "LB".into(),
-            mode: "load-balance".into(),
-            selected: Some("node-c".into()),
-            testing: false,
-            members: vec![],
-        },
-    ];
-    let selected = maintenance::selected_overrides(groups);
-    assert_eq!(selected.len(), 1);
-    assert_eq!(selected.get("PROXY").map(String::as_str), Some("Auto"));
-}
-
 #[tokio::test]
 async fn routing_document_and_save_routing_enforce_scope_conflict_and_validation() {
     let root = tempfile::tempdir().unwrap();
@@ -942,7 +778,7 @@ async fn routing_document_and_save_routing_enforce_scope_conflict_and_validation
     let server_path = config_dir.join("edge.server.toml");
     std::fs::write(
         &server_path,
-        astra_app::Document::template(astra_model::CoreKind::Server),
+        astra_model::config::template(astra_model::CoreKind::Server),
     )
     .unwrap();
     agent.store.add_server("srv", &server_path).await.unwrap();
@@ -950,7 +786,7 @@ async fn routing_document_and_save_routing_enforce_scope_conflict_and_validation
     let core_config = config_dir.join("core.toml");
     std::fs::write(
         &core_config,
-        astra_app::Document::template(astra_model::CoreKind::Core),
+        astra_model::config::template(astra_model::CoreKind::Core),
     )
     .unwrap();
     agent

@@ -117,6 +117,30 @@ pub struct Editor {
     pub notice: Option<String>,
 }
 pub const HISTORY_LIMIT: usize = 200;
+
+fn remember(history: &mut Vec<String>, future: &mut Vec<String>, previous: String, limit: usize) {
+    history.push(previous);
+    if history.len() > limit {
+        history.drain(..history.len() - limit);
+    }
+    future.clear();
+}
+
+fn restore(
+    history: &mut Vec<String>,
+    future: &mut Vec<String>,
+    current: String,
+    redo: bool,
+) -> Option<String> {
+    let (from, to) = if redo {
+        (future, history)
+    } else {
+        (history, future)
+    };
+    let text = from.pop()?;
+    to.push(current);
+    Some(text)
+}
 // Template values of a new entry; guided filling stops on each of them.
 pub const PLACEHOLDERS: &[&str] = &[
     "node.example.com",
@@ -550,14 +574,12 @@ impl Editor {
         self.lines = text.split('\n').map(str::to_owned).collect();
     }
     pub fn remember(&mut self, previous: String) {
-        crate::history::remember(&mut self.history, &mut self.future, previous, HISTORY_LIMIT);
+        remember(&mut self.history, &mut self.future, previous, HISTORY_LIMIT);
     }
     /// Steps the draft back (or forward) one edit; fold state is clamped to what still exists.
     pub fn restore(&mut self, redo: bool) -> Result<()> {
         let previous = self.lines.join("\n");
-        let Some(text) =
-            crate::history::restore(&mut self.history, &mut self.future, previous, redo)
-        else {
+        let Some(text) = restore(&mut self.history, &mut self.future, previous, redo) else {
             self.notice = Some(
                 t(if redo {
                     "Nothing to redo"

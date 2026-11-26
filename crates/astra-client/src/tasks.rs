@@ -32,7 +32,6 @@ pub struct Tasks {
     pub notice: Option<(String, u64)>,
     /// How the last background task ended, keyed by the message it left behind.
     pub verdict: Option<(String, bool)>,
-    pub update_error: Option<String>,
 }
 pub struct Record {
     pub id: u64,

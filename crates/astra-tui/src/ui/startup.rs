@@ -20,14 +20,6 @@ use astra_client::startup_instances::*;
 pub(crate) use astra_client::startup_instances::{log_startup, run_silent};
 
 impl Instances {
-    pub(super) fn resumed() -> Self {
-        Self {
-            awaiting_snapshot: false,
-            pending: VecDeque::new(),
-            refresh: None,
-        }
-    }
-
     pub(super) fn new(launch: &crate::windows::Launch) -> Self {
         Self {
             awaiting_snapshot: launch.window_id.is_none(),

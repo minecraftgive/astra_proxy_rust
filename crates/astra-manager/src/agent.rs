@@ -11,7 +11,6 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, sync::Mutex as AsyncMutex};
 mod core_network;
-pub(crate) mod maintenance;
 mod network_admission;
 mod network_batch;
 #[cfg(test)]
@@ -52,12 +51,6 @@ fn program_info() -> ProgramInfo {
                 "Subscriptions",
                 true,
                 "Subscription and rule data management.",
-            ),
-            Feature::new(
-                "updates",
-                "Update management",
-                true,
-                "Update planning and status; execution depends on update policy and installation.",
             ),
         ],
     )
@@ -137,7 +130,7 @@ impl AgentService {
             crate::atomic_write(&marker, b"2\n")?;
         }
         let capacity = tokio::sync::Semaphore::new(config.limits.concurrent_tasks.max(1));
-        let diagnostics = crate::network::Scheduler::new(store.clone(), config.state_dir.clone());
+        let diagnostics = crate::network::Scheduler::new(store.clone());
         Ok(Arc::new(Self {
             config,
             identity,
@@ -249,40 +242,11 @@ impl AgentService {
                     Err(error) => return crate::error::response(id, error.into()),
                 };
                 let _serial = self.mutation.lock().await;
-                match self.maintenance_gate() {
-                    Ok(()) => self.execute(operation_id, command).await,
-                    Err(error) => Err(error),
-                }
+                self.execute(operation_id, command).await
             }
             RequestBody::Drafts(command) => {
-                let _serial = if matches!(
-                    command,
-                    DraftCommand::Read { .. } | DraftCommand::Schema { .. }
-                ) {
-                    None
-                } else {
-                    Some(self.mutation.lock().await)
-                };
-                match self.maintenance_gate() {
-                    Ok(()) => self.draft(command).await,
-                    Err(error) => Err(error),
-                }
-            }
-            RequestBody::Artifacts(command) => {
                 let _serial = self.mutation.lock().await;
-                let root = self.config.state_dir.join("artifacts");
-                let limit = self.config.limits.upload_bytes;
-                match self.maintenance_gate() {
-                    Err(error) => Err(error),
-                    Ok(()) => match tokio::task::spawn_blocking(move || {
-                        crate::artifacts::handle(&root, limit, command)
-                    })
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(error) => Err(error.into()),
-                    },
-                }
+                self.draft(command).await
             }
         };
         match result {
@@ -290,52 +254,9 @@ impl AgentService {
             Err(error) => crate::error::response(id, error),
         }
     }
-    pub async fn handle_remote(&self, request: Request) -> Response {
-        if matches!(request.body, RequestBody::Local(_)) {
-            return Response::error(
-                request.id,
-                ErrorCode::RequiresLocalAction,
-                "Interactive elevation is available only through the target host's private IPC",
-            );
-        }
-        self.handle(request).await
-    }
     async fn local(&self, command: LocalCommand) -> Result<ResponseBody> {
-        if matches!(
-            &command,
-            LocalCommand::PrepareMaintenance { .. }
-                | LocalCommand::CommitMaintenance { .. }
-                | LocalCommand::RestoreMaintenance { .. }
-                | LocalCommand::FinishMaintenance { .. }
-                | LocalCommand::CancelMaintenance { .. }
-                | LocalCommand::AbortMaintenance { .. }
-                | LocalCommand::MaintenanceTun { .. }
-        ) {
-            return self.maintenance(command).await;
-        }
         let _serial = self.mutation.lock().await;
-        self.maintenance_gate()?;
         let command = match command {
-            LocalCommand::PrepareMaintenance { .. }
-            | LocalCommand::CommitMaintenance { .. }
-            | LocalCommand::RestoreMaintenance { .. }
-            | LocalCommand::FinishMaintenance { .. }
-            | LocalCommand::CancelMaintenance { .. }
-            | LocalCommand::AbortMaintenance { .. }
-            | LocalCommand::MaintenanceTun { .. } => unreachable!(),
-            LocalCommand::PrepareInstallation {
-                package_id,
-                expected_release_id,
-                scope,
-            } => {
-                let config = self.config.clone();
-                return Ok(ResponseBody::InstallationLaunch(
-                    tokio::task::spawn_blocking(move || {
-                        crate::install::prepare(&config, &package_id, &expected_release_id, scope)
-                    })
-                    .await??,
-                ));
-            }
             LocalCommand::WaitElevation { instance, ticket } => {
                 let name = self.store.resolve(&instance).await?;
                 let snapshot = self.supervisor()?.wait_elevation(&name, &ticket).await?;
@@ -432,9 +353,6 @@ impl AgentService {
                         .await?,
                 )
             }
-            Query::MaintenanceStatus => ResponseBody::MaintenanceStatus(
-                astra_ipc::management::maintenance::read(&self.config.state_dir)?.map(Box::new),
-            ),
             Query::Hello => ResponseBody::Hello(Hello {
                 version: VERSION,
                 role: "agent".into(),
@@ -442,14 +360,6 @@ impl AgentService {
                 build_id: env!("CARGO_PKG_VERSION").into(),
             }),
             Query::ProgramInfo => ResponseBody::ProgramInfo(program_info()),
-            Query::InstallationStatus => {
-                let config = self.config.clone();
-                let target = format!("{} ({})", self.identity.name, self.identity.id);
-                ResponseBody::InstallationStatus(
-                    tokio::task::spawn_blocking(move || crate::install::status(&config, target))
-                        .await??,
-                )
-            }
             Query::Agents => ResponseBody::Agents(vec![Agent {
                 last_seen_ms: store::now(),
                 ..self.identity.clone()
@@ -468,15 +378,6 @@ impl AgentService {
             Query::Document { instance } => ResponseBody::Document(self.document(&instance).await?),
             Query::RoutingDocument { instance } => {
                 ResponseBody::Document(self.routing_document(&instance).await?)
-            }
-            Query::Schema { kind, path } => {
-                let kind = model_kind(kind);
-                let document =
-                    astra_app::Document::parse(kind, &astra_app::Document::template(kind))?;
-                let path = path.unwrap_or_default();
-                ResponseBody::Schema(
-                    document.schema(&path, astra_model::document::Platform::current())?,
-                )
             }
             Query::Capabilities { instance } => ResponseBody::Capabilities(
                 self.instances()
@@ -636,14 +537,6 @@ impl AgentService {
                 }
                 ResponseBody::Tasks(tasks)
             }
-            Query::UpdateStatus => {
-                ResponseBody::UpdateStatus(Box::new(self.supervisor()?.update_status()))
-            }
-            Query::UpdateOperationStatus { operation_id } => ResponseBody::UpdateStatus(Box::new(
-                self.supervisor()?
-                    .update_operation_status(&operation_id)
-                    .await?,
-            )),
             Query::Task { operation_id } => {
                 if let Some(error) = self.diagnostics.outcome_failure(&operation_id) {
                     anyhow::bail!(crate::error::message(
@@ -684,7 +577,6 @@ impl AgentService {
                     "set_config".into(),
                     "clone_config".into(),
                     "log_level".into(),
-                    "update".into(),
                 ];
                 if r.details.runtime_supported && r.instance.kind == astra_model::CoreKind::Core {
                     capabilities.push("runtime".into());
@@ -991,13 +883,7 @@ impl AgentService {
         Ok(())
     }
     async fn command(&self, mut command: Command, operation_id: &str) -> Result<ResponseBody> {
-        let _diagnostic_pause = if matches!(
-            &command,
-            Command::Update { .. }
-                | Command::UpdateArtifact { .. }
-                | Command::InstallCurrentPackage { .. }
-                | Command::Shutdown
-        ) {
+        let _diagnostic_pause = if matches!(&command, Command::Shutdown) {
             Some(self.diagnostics.pause().await?)
         } else {
             None
@@ -1047,40 +933,6 @@ impl AgentService {
         }
         let is_save_routing = matches!(command, Command::SaveRouting { .. });
         let action = match command {
-            Command::InstallCurrentPackage {
-                package_id,
-                expected_release_id,
-                scope,
-            } => {
-                let config = self.config.clone();
-                let progress = astra_ipc::progress::sender();
-                let result = tokio::task::spawn_blocking(move || {
-                    crate::install::execute(
-                        &config,
-                        &package_id,
-                        &expected_release_id,
-                        scope,
-                        |update| {
-                            if let Some(progress) = &progress {
-                                let payload = crate::install::progress_payload(update);
-                                if let Ok(detail) = serde_json::to_string(&payload) {
-                                    let mut event = astra_ipc::progress::Progress::new(
-                                        "installation_event",
-                                        detail,
-                                    );
-                                    if update.total > 0 {
-                                        event.current = Some(update.current);
-                                        event.total = Some(update.total);
-                                    }
-                                    progress.send_replace(Some(event));
-                                }
-                            }
-                        },
-                    )
-                })
-                .await??;
-                return Ok(ResponseBody::InstallationResult(result));
-            }
             Command::NetworkDiagnostics { .. } | Command::NetworkDiagnosticsBatch { .. } => {
                 anyhow::bail!("Network diagnostics must use the background scheduler")
             }
@@ -1260,21 +1112,6 @@ impl AgentService {
                 original,
                 text,
             },
-            Command::Update { request } => SupervisorCommand::UpdateTransaction(request),
-            Command::UpdateArtifact { artifact_id } => {
-                let root = self.config.state_dir.join("artifacts");
-                let package = tokio::task::spawn_blocking(move || {
-                    crate::artifacts::package_view(&root, &artifact_id)
-                })
-                .await??;
-                SupervisorCommand::UpdateTransaction(
-                    astra_ipc::management::updates::UpdateRequest::new(
-                        astra_ipc::management::updates::UpdateIntent::Stage {
-                            package: package.path.clone(),
-                        },
-                    ),
-                )
-            }
             Command::Shutdown => {
                 let mut failures = Vec::new();
                 if let Err(error) = self.shutdown_servers().await {
@@ -1326,7 +1163,6 @@ impl AgentService {
             Ok(SupervisorResult::RouteExplanation(explanation)) => {
                 ResponseBody::RouteExplanation(serde_json::to_value(explanation)?)
             }
-            Ok(SupervisorResult::UpdateStatus(status)) => ResponseBody::UpdateStatus(status),
             Ok(SupervisorResult::Save(mut outcome)) => {
                 outcome.operation_id = operation_id.into();
                 ResponseBody::SaveOutcome(outcome)
@@ -1730,43 +1566,11 @@ impl AgentService {
     }
     async fn draft(&self, command: DraftCommand) -> Result<ResponseBody> {
         match command {
-            DraftCommand::Schema { draft_id, path } => {
-                let draft = self.store.draft(&draft_id).await?;
-                let document = astra_app::Document::parse(model_kind(draft.kind), &draft.text)?;
-                Ok(ResponseBody::Schema(document.schema(
-                    &path,
-                    astra_model::document::Platform::current(),
-                )?))
-            }
-            DraftCommand::Apply {
-                draft_id,
-                expected_revision,
-                command,
-            } => {
-                let mut draft = self.store.draft(&draft_id).await?;
-                anyhow::ensure!(
-                    draft.revision == expected_revision,
-                    crate::error::message(
-                        astra_ipc::management::v2::ErrorCode::Conflict,
-                        "Conflict: draft changed in another frontend"
-                    )
-                );
-                let mut document = astra_app::Document::parse(model_kind(draft.kind), &draft.text)?;
-                document.apply(command)?;
-                draft.text = document.text().into();
-                draft.last_save = None;
-                Ok(ResponseBody::Draft(
-                    self.store.replace_draft(draft, &expected_revision).await?,
-                ))
-            }
             DraftCommand::Open { instance, draft_id } => {
                 let doc = self.document(&instance).await?;
                 Ok(ResponseBody::Draft(
                     self.store.open_draft(draft_id, doc).await?,
                 ))
-            }
-            DraftCommand::Read { draft_id } => {
-                Ok(ResponseBody::Draft(self.store.draft(&draft_id).await?))
             }
             DraftCommand::Edit {
                 draft_id,
@@ -1786,15 +1590,6 @@ impl AgentService {
                 Ok(ResponseBody::Draft(
                     self.store.replace_draft(draft, &expected_revision).await?,
                 ))
-            }
-            DraftCommand::Discard {
-                draft_id,
-                expected_revision,
-            } => {
-                self.store.discard(&draft_id, &expected_revision).await?;
-                Ok(ResponseBody::Done {
-                    message: "Draft discarded; source configuration unchanged".into(),
-                })
             }
             DraftCommand::Save {
                 draft_id,
@@ -1841,7 +1636,7 @@ impl AgentService {
             )
         );
         let current = self.document(&draft.instance).await?;
-        astra_app::Document::parse(model_kind(draft.kind), &draft.text)?.validate_structure()?;
+        astra_model::config::validate_core_text(model_kind(draft.kind), &draft.text)?;
         anyhow::ensure!(
             current.path == draft.path && current.kind == draft.kind,
             crate::error::message(

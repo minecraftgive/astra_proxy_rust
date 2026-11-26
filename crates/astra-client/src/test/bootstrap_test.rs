@@ -24,11 +24,10 @@ fn desktop_and_terminal_share_launch_options() {
     );
 }
 #[test]
-fn conflicting_maintenance_commands_are_rejected() {
-    assert!(parse(&["update", "a.zip", "update", "b.zip"]).is_err());
-    assert!(parse(&["--shutdown", "update", "a.zip"]).is_err());
+fn conflicting_silent_launch_options_are_rejected() {
     assert!(parse(&["--silent", "--view", "logs"]).is_err());
-    assert!(parse(&["--restart-ready", "/tmp/ready"]).is_err());
+    assert!(parse(&["--silent", "--manager"]).is_err());
+    assert!(parse(&["--silent", "--shutdown"]).is_err());
 }
 #[test]
 fn server_default_is_a_primary_profiles_window() {

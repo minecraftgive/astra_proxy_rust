@@ -43,7 +43,6 @@ pub const HOLD_GAP: Duration = Duration::from_millis(800);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
-    Installation,
     Language,
     Accent,
     Colors,
@@ -91,7 +90,6 @@ pub const ALL_FIELDS: &[Field] = &[
     Field::SilentStartup,
     #[cfg(windows)]
     Field::WindowsService,
-    Field::Installation,
     Field::MarqueeBorder,
     Field::MarqueeText,
     Field::MarqueeBackground,
@@ -103,7 +101,7 @@ pub const ALL_FIELDS: &[Field] = &[
     Field::MarqueeTrueColor,
 ];
 /// Row of the first marquee field.
-pub const MARQUEE_ROW: usize = 13
+pub const MARQUEE_ROW: usize = 12
     + 3 * cfg!(windows) as usize
     + 2 * cfg!(target_os = "macos") as usize
     + cfg!(target_os = "linux") as usize;
@@ -115,19 +113,17 @@ pub fn fields(p: &Preferences) -> &'static [Field] {
         &ALL_FIELDS[..MARQUEE_ROW]
     }
 }
-pub const SECTIONS: [(&str, std::ops::Range<usize>); 6] = [
+pub const SECTIONS: [(&str, std::ops::Range<usize>); 5] = [
     ("Appearance", 0..4),
     ("Interaction", 4..7),
     ("Exit probe", 7..11),
-    ("Startup", 11..MARQUEE_ROW - 1),
-    ("Installation", MARQUEE_ROW - 1..MARQUEE_ROW),
+    ("Startup", 11..MARQUEE_ROW),
     ("Marquee", MARQUEE_ROW..ALL_FIELDS.len()),
 ];
 
 impl Field {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Installation => "Install current package",
             Self::Language => "Language",
             Self::Accent => "Accent color",
             Self::Colors => "Colors",
@@ -167,7 +163,6 @@ impl Field {
     }
     pub fn description(self) -> &'static str {
         match self {
-            Self::Installation => "Install a complete package already present on the selected management target. Review its location and installation scope before continuing.",
             Self::Language => "Interface language. System follows ASTRA_LANG, LANG and the OS locale; --lang on the command line wins for that run.",
             Self::Accent => "Color of the active page tab, key badges and selections.",
             Self::Colors => "Auto uses what the terminal reports. Pick fewer colors if highlights look wrong over SSH or in a basic console.",
@@ -221,7 +216,6 @@ impl Field {
     /// Choice names; language names are shown in their own language.
     pub fn choices(self) -> &'static [&'static str] {
         match self {
-            Self::Installation => &["Open"],
             Self::Terminal => &["Auto"], // Dynamic choices are supplied by Ui.
             Self::Language => &["System", "English", "简体中文", "繁體中文"],
             Self::Accent => &["Indigo", "Teal", "Green", "Violet", "Rose", "Amber"],
@@ -263,7 +257,6 @@ impl Field {
     pub fn get(self, p: &Preferences) -> usize {
         use crate::motion::MotionMode;
         match self {
-            Self::Installation => 0,
             Self::Language => p.language as usize,
             Self::Accent => p.accent as usize,
             Self::Colors => p.colors as usize,
@@ -304,7 +297,6 @@ impl Field {
             None => index.min(self.choices().len() - 1),
         };
         match self {
-            Self::Installation => {}
             Self::Language => {
                 p.language = [
                     LanguageChoice::System,
@@ -583,10 +575,6 @@ impl Client {
         None
     }
     pub fn choose_setting(&mut self, field: Field, index: usize) {
-        if field == Field::Installation {
-            self.open_installation();
-            return;
-        }
         if field == Field::Terminal {
             self.choose_terminal(index);
             return;

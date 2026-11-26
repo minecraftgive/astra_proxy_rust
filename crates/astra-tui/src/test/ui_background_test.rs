@@ -1,65 +1,4 @@
 use super::*;
-#[test]
-fn update_failure_is_visible_without_a_local_job() {
-    use crate::protocol::updates::UpdatePhase;
-    crate::i18n::with_language(crate::i18n::Language::English, || {
-        let mut ui = Ui::new(Session::default());
-        let updated_at_ms = ui.update_alert_since_ms + 1;
-        let status = serde_json::from_value(serde_json::json!({
-            "operation": {
-                "request": {"operation_id":"remote-op", "intent":{"kind":"stage", "package":"client.zip"}},
-                "phase":"failed", "pending_record_saved":false, "error":"save failed", "updated_at_ms": updated_at_ms
-            }
-        })).unwrap();
-        ui.updates.status = Some(status);
-        let line = ui.status_line(180).to_string();
-        assert!(line.contains("remote-op") && line.contains("save failed"));
-        assert!(ui.tasks.records.is_empty());
-        ui.updates
-            .status
-            .as_mut()
-            .unwrap()
-            .operation
-            .as_mut()
-            .unwrap()
-            .phase = UpdatePhase::Staged;
-        assert!(ui.update_alert().is_none());
-        ui.tasks.update_error = Some("disconnected".into());
-        assert!(ui.status_line(180).to_string().contains("disconnected"));
-    });
-}
-
-#[test]
-fn not_applied_update_failure_alerts_once_per_session_until_acknowledged() {
-    crate::i18n::with_language(crate::i18n::Language::English, || {
-        let mut ui = Ui::new(Session::default());
-        let failed = |id: &str, at: u64| {
-            serde_json::from_value(serde_json::json!({
-                "operation": {
-                    "request": {"operation_id":id, "intent":{"kind":"stage", "package":"client.zip"}},
-                    "phase":"failed",
-                    "pending_record_saved":false,
-                    "error":"Missing root manifest.json", "updated_at_ms":at
-                }
-            }))
-            .unwrap()
-        };
-        // A failure journaled before this UI started does not nag on launch.
-        ui.updates.status = Some(failed("old-op", ui.update_alert_since_ms - 1));
-        assert!(ui.update_alert().is_none());
-        // A fresh failure alerts until F6 shows its details.
-        ui.updates.status = Some(failed("new-op", ui.update_alert_since_ms + 1));
-        assert!(ui.status_line(180).to_string().contains("new-op"));
-        let f6 = event::KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE);
-        ui.background_key(f6);
-        assert!(ui.update_alert().is_none());
-        ui.background_key(f6);
-        assert!(ui.update_alert().is_none());
-        // A later failure is a new operation and alerts again.
-        ui.updates.status = Some(failed("next-op", ui.update_alert_since_ms + 2));
-        assert!(ui.update_alert().is_some());
-    });
-}
 
 #[test]
 fn background_disk_observation_preserves_newer_foreground_draft_and_conflict_diff() {
@@ -90,34 +29,6 @@ fn background_disk_observation_preserves_newer_foreground_draft_and_conflict_dif
         .help_override
         .as_ref()
         .is_some_and(|text| text.contains("external") && text.contains("newer local")));
-}
-#[test]
-fn unchanged_update_heartbeat_does_not_request_another_frame() {
-    let status = |observed_at_ms: u64, phase: &str| -> crate::protocol::updates::UpdateStatus {
-        serde_json::from_value(serde_json::json!({
-            "schema_version": 1,
-            "observed_at_ms": observed_at_ms,
-            "operation": {
-                "request": {"operation_id": "op-1", "intent": {"kind": "stage", "package": "client.zip"}},
-                "phase": phase,
-                "pending_record_saved": false,
-                "error": null,
-                "updated_at_ms": 1
-            }
-        }))
-        .unwrap()
-    };
-    let a = status(10, "validating");
-    let b = status(20, "validating");
-    let c = status(20, "staged");
-    assert_eq!(
-        update_status_signature(&a).unwrap(),
-        update_status_signature(&b).unwrap()
-    );
-    assert_ne!(
-        update_status_signature(&b).unwrap(),
-        update_status_signature(&c).unwrap()
-    );
 }
 #[tokio::test]
 async fn slow_save_keeps_navigation_live_and_preserves_newer_draft() {

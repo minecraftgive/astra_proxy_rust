@@ -176,7 +176,7 @@ async fn version_or_build_mismatch_prevents_command_and_protocol_errors_are_dist
         .await
         .unwrap_err();
     assert!(
-        error.to_string().contains("maintenance restart"),
+        error.to_string().contains("Restart astra-manager"),
         "{error:#}"
     );
     server.await.unwrap();

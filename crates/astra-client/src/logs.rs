@@ -299,7 +299,7 @@ impl Viewer {
         self.sessions
             .iter()
             .map(|session| {
-                let size = crate::installation::format_bytes(session.size.parse().unwrap_or(0));
+                let size = crate::format::format_bytes(session.size.parse().unwrap_or(0));
                 let start = session_time(&session.started_ms);
                 if session.current {
                     tr!("本次会话 · {} · {}", start, size)

@@ -411,19 +411,6 @@ impl Store {
                 .unwrap_or_else(|| "Completed".into()),
             _ => "Completed".into(),
         });
-        if let Some(ResponseBody::UpdateStatus(status)) = result {
-            if let Some(operation) = &status.operation {
-                use astra_ipc::management::updates::UpdatePhase;
-                task.state = match operation.phase {
-                    UpdatePhase::Failed => TaskState::Failed,
-                    _ => task.state,
-                };
-                task.message = operation
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| operation.phase.label().into());
-            }
-        }
         task.finished_ms = Some(now());
         // Failed operations also record a terminal result, so identical IDs never execute again.
         let response = result
@@ -551,15 +538,11 @@ impl Store {
                 "diagnostics_event" => Some(EventPayload::Diagnostics(serde_json::from_str(
                     &event.message,
                 )?)),
-                "installation_event" => Some(EventPayload::Installation(serde_json::from_str(
-                    &event.message,
-                )?)),
                 _ => None,
             };
             if event.payload.is_some() {
                 event.message = match event.kind.as_str() {
                     "diagnostics_event" => "Diagnostic progress",
-                    "installation_event" => "Installation progress",
                     _ => "Network probe progress",
                 }
                 .into();

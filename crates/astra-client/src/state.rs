@@ -1,5 +1,5 @@
 use crate::commands::{Id, Scope, SPECS};
-use crate::{drafts, editor::Editor, i18n::t, logs, protocol::*, tr, update};
+use crate::{drafts, editor::Editor, i18n::t, logs, protocol::*, tr};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
@@ -14,7 +14,6 @@ pub enum Prompt {
     Shutdown,
     Discard,
     Import,
-    UpdatePackage,
     ImportNode(crate::import::MergeMode),
     ImportRule(crate::import::MergeMode),
     ExportConfig {
@@ -91,7 +90,6 @@ impl Prompt {
             Self::Shutdown => t("Stop all instances?"),
             Self::Discard => t("Discard changes?"),
             Self::Import => t("Import config or proxy share links"),
-            Self::UpdatePackage => t("Local update package path (.zip, .tar.gz or directory)"),
             Self::ImportNode(_) => t("Import node files, TOML or share links"),
             Self::ImportNodeSelection { .. } => t("Select nodes to import"),
             Self::ImportRule(_) => t("Import rules TOML"),
@@ -398,14 +396,6 @@ impl Default for RuntimeState {
 }
 
 #[derive(Default)]
-pub struct UpdateState {
-    pub status: Option<crate::protocol::updates::UpdateStatus>,
-    pub view: Option<update::View>,
-    pub launch: crate::update::LaunchControl,
-    pub maintenance: Box<crate::maintenance::State>,
-}
-
-#[derive(Default)]
 pub struct OverlayState {
     pub monitor: Option<crate::monitor::View>,
     /// Memory composition; present only while a debug view is registered.
@@ -442,7 +432,6 @@ pub struct Client {
     pub runtime_picker: Option<(String, usize)>,
     pub live_state: crate::live::State,
     pub dns_state: crate::dns::State,
-    pub installation: crate::installation::State,
     pub tasks: crate::tasks::Tasks,
     pub program_info: crate::tasks::ProgramInformation,
     pub waker: crate::waker::Waker,
@@ -455,7 +444,6 @@ pub struct Client {
     pub details: HashMap<String, InstanceDetails>,
     pub preferences: crate::preferences::Preferences,
     pub runtime: RuntimeState,
-    pub updates: UpdateState,
     pub overlays: OverlayState,
 }
 impl Client {
@@ -469,7 +457,6 @@ impl Client {
         let migration = session.keymap_notice_pending;
         Self {
             terminals: Default::default(),
-            installation: Default::default(),
             runtime_picker: None,
             live_state: Default::default(),
             dns_state: Default::default(),
@@ -485,7 +472,6 @@ impl Client {
             details: HashMap::new(),
             preferences: Default::default(),
             runtime: Default::default(),
-            updates: Default::default(),
             overlays: OverlayState {
                 help_open: migration,
                 help_override: migration.then(|| t("Keyboard layout updated\n\nTab / Shift-Tab now moves focus. Enter activates the focused item.\nSpace pauses connections and logs, or toggles a checkbox.\nF2 / Ctrl-K opens every command. Q, R and 0 no longer run destructive actions.\nEsc, page changes and quitting retain configuration drafts.\n\nF1 opens the complete key map. Enter / Esc dismisses this notice.").into()),
@@ -1091,16 +1077,6 @@ impl Client {
             {
                 Some("Confirm or cancel the field before importing changes")
             }
-            Id::Save
-                if self
-                    .updates
-                    .status
-                    .as_ref()
-                    .and_then(|status| status.operation.as_ref())
-                    .is_some_and(|operation| !operation.phase.terminal()) =>
-            {
-                Some("Update running or requires recovery; draft retained, retry save afterward")
-            }
             Id::OverwriteConflict
                 if !self.active_editor().is_some_and(|editor| {
                     if self.editor.is_some() {
@@ -1231,7 +1207,6 @@ impl Client {
                 | Prompt::Clone(_)
                 | Prompt::ImportNode(_)
                 | Prompt::ImportRule(_)
-                | Prompt::UpdatePackage
                 | Prompt::ExportConfig { .. }
                 | Prompt::ExportRule { .. }
                 | Prompt::ExportTerminal { .. }
@@ -1315,7 +1290,6 @@ pub enum Input {
     ExternalEditor,
     Frontend(Id),
     OpenWindow(crate::windows::Launch),
-    Install(crate::installation::Request),
 }
 impl Client {
     pub fn run_command(&mut self, id: Id) -> Input {

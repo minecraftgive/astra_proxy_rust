@@ -1,7 +1,7 @@
 //! Typed management v2 client transport and lightweight frontend UI actions.
 use anyhow::Result;
 pub use astra_ipc::management::v2::{
-    self, updates, InstanceDetails, LogChunk, LogCursor, LogLevel, LogSession, StoragePaths,
+    self, InstanceDetails, LogChunk, LogCursor, LogLevel, LogSession, StoragePaths,
     SubscriptionNodes,
 };
 use astra_ipc::management::{v2 as v, ManagerClient};
@@ -86,14 +86,6 @@ pub enum Action {
         command: astra_model::runtime::Command,
         expected_pid: Option<u32>,
     },
-    UpdateStatus,
-    UpdateOperationStatus {
-        operation_id: String,
-    },
-    UpdateTransaction {
-        request: updates::UpdateRequest,
-    },
-    UpdatePackage(PathBuf),
     PrepareElevation {
         name: String,
         expected_pid: Option<u32>,
@@ -134,9 +126,6 @@ impl Action {
             Self::ExplainRoute { .. } => "Route explanation",
             Self::UpdateSubscriptions(_) => "Update subscriptions",
             Self::Runtime { .. } => "Runtime change",
-            Self::UpdateStatus | Self::UpdateOperationStatus { .. } => "Update status",
-            Self::UpdateTransaction { .. } => "Apply update",
-            Self::UpdatePackage(_) => "Import update package",
             Self::PrepareElevation { .. } => "Prepare TUN elevation",
             Self::WaitElevation { .. } => "Wait for elevated core",
             Self::CancelElevation { .. } => "Cancel TUN elevation",
@@ -233,7 +222,7 @@ pub fn rows_from_v2(items: Vec<v::Instance>) -> RowsSnapshot {
 pub fn check_hello(hello: &v::Hello) -> Result<()> {
     anyhow::ensure!(
         hello.version == v::VERSION && hello.build_id == env!("CARGO_PKG_VERSION"),
-        "Manager protocol or build mismatch (expected protocol v{}, build {}; got protocol v{}, build {}). Run maintenance restart to switch to the current manager.",
+        "Manager protocol or build mismatch (expected protocol v{}, build {}; got protocol v{}, build {}). Restart astra-manager to switch to the current manager.",
         v::VERSION,
         env!("CARGO_PKG_VERSION"),
         hello.version,
@@ -295,15 +284,7 @@ pub fn execute_id(
                         cursor = Some(batch.cursor);
                         for event in batch.events {
                             if event.operation_id.as_deref() == Some(&operation_id) {
-                                // Structured payloads travel as JSON so observers keep their counts.
-                                match &event.payload {
-                                    Some(v::EventPayload::Installation(progress)) => {
-                                        if let Ok(detail) = serde_json::to_string(progress) {
-                                            astra_ipc::progress::report(event.kind, detail);
-                                        }
-                                    }
-                                    _ => astra_ipc::progress::report(event.kind, event.message),
-                                }
+                                astra_ipc::progress::report(event.kind, event.message);
                             }
                         }
                     }
@@ -573,50 +554,6 @@ pub async fn explain_route(
     }
 }
 
-pub async fn update_status(socket: &Path) -> Result<updates::UpdateStatus> {
-    decode_update_status(query(socket, v::Query::UpdateStatus).await?)
-}
-
-pub async fn update_operation_status(
-    socket: &Path,
-    operation_id: String,
-) -> Result<updates::UpdateStatus> {
-    decode_update_status(query(socket, v::Query::UpdateOperationStatus { operation_id }).await?)
-}
-
-pub async fn update_transaction(
-    socket: &Path,
-    request: updates::UpdateRequest,
-) -> Result<updates::UpdateStatus> {
-    let operation_id = request.operation_id.clone();
-    decode_update_status(execute_id(socket, operation_id, v::Command::Update { request }).await?)
-}
-
-pub async fn update_package(socket: &Path, package: PathBuf) -> Result<updates::UpdateStatus> {
-    decode_update_status(
-        execute(
-            socket,
-            v::Command::Update {
-                request: updates::UpdateRequest::new(updates::UpdateIntent::Stage { package }),
-            },
-        )
-        .await?,
-    )
-}
-
-fn decode_update_status(body: v::ResponseBody) -> Result<updates::UpdateStatus> {
-    match body {
-        v::ResponseBody::UpdateStatus(status) => {
-            anyhow::ensure!(
-                status.schema_version == 1,
-                "This manager does not support the update transaction view"
-            );
-            Ok(*status)
-        }
-        other => anyhow::bail!("Expected update status, received {other:?}"),
-    }
-}
-
 pub fn decode_runtime_snapshot(body: v::ResponseBody) -> Result<astra_model::runtime::Snapshot> {
     let value = match body {
         v::ResponseBody::Runtime(v::RuntimeSnapshot::Client(value))
@@ -716,13 +653,6 @@ pub fn run_cli(
                 )
                 .await?,
             ),
-            Action::UpdateStatus => Ok(serde_json::to_string(&update_status(socket).await?)?),
-            Action::UpdatePackage(package) => Ok(serde_json::to_string(
-                &update_package(socket, package).await?,
-            )?),
-            Action::UpdateTransaction { request } => Ok(serde_json::to_string(
-                &update_transaction(socket, request).await?,
-            )?),
             other => anyhow::bail!("Unsupported CLI action: {other:?}"),
         }
     })

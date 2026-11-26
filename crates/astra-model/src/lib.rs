@@ -58,8 +58,6 @@ pub enum RouteAction {
     Proxy(String),
 }
 
-pub mod update;
-
 pub mod document;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]

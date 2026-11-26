@@ -193,11 +193,6 @@ impl Database {
         let expected = expected.to_owned();
         self.write(move |s| s.replace_draft(draft, &expected)).await
     }
-    pub async fn discard(&self, id: &str, revision: &str) -> Result<()> {
-        let id = id.to_owned();
-        let revision = revision.to_owned();
-        self.write(move |s| s.discard(&id, &revision)).await
-    }
     pub async fn servers(&self) -> Result<Vec<(String, PathBuf)>> {
         self.call(|s| s.servers()).await
     }

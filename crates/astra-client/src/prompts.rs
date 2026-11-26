@@ -1,11 +1,10 @@
-use crate::{i18n::t, node_transfer, protocol::*, state::*, tr, update};
+use crate::{i18n::t, node_transfer, protocol::*, state::*, tr};
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
 impl Client {
     pub fn submit(&mut self, prompt: Prompt, input: String) -> Result<Option<Action>> {
         Ok(match prompt {
-            Prompt::UpdatePackage => Some(update::package_action(&input, &self.working_dir)?),
             Prompt::AddName => {
                 anyhow::ensure!(
                     !input.is_empty()
@@ -322,7 +321,6 @@ mod tests;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptPathKind {
     OpenFile,
-    OpenFileOrDirectory,
     SaveFile,
 }
 impl Prompt {
@@ -334,7 +332,6 @@ impl Prompt {
             | Self::Import
             | Self::ImportNode(_)
             | Self::ImportRule(_) => Some(OpenFile),
-            Self::UpdatePackage => Some(OpenFileOrDirectory),
             Self::Clone(_)
             | Self::ExportConfig { .. }
             | Self::ExportNode { .. }

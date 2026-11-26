@@ -29,76 +29,6 @@ pub fn manager_executable(executable: &Path) -> PathBuf {
     }
 }
 
-pub fn selected_startup_release(
-    home: &Path,
-    explicit_bin: bool,
-) -> Result<Option<(PathBuf, PathBuf)>> {
-    if astra_ipc::management::maintenance::pending(home)? {
-        return Ok(None);
-    }
-    if explicit_bin {
-        return Ok(None);
-    }
-    if let Some(directory) = crate::maintenance::selected(home)? {
-        return Ok(Some((
-            directory.clone(),
-            directory.join(astra_platform::platform::executable("astra-manager")),
-        )));
-    }
-    let Some(release) = astra_update::ReleaseStore::new(home).resolve_current()? else {
-        return Ok(None);
-    };
-    let host = release
-        .directory
-        .join(astra_platform::platform::executable("astra-manager"));
-    anyhow::ensure!(release.manifest.components.contains_key("astra-manager") && host.is_file(),
-        "The selected release has no versioned astra-manager; choose a complete client package or use an explicit --bin-dir for maintenance");
-    Ok(Some((release.directory, host)))
-}
-
-pub fn redirect_host(
-    executable: &Path,
-    manager_binary: &Path,
-    explicit_bin: bool,
-    socket: &Path,
-) -> Result<bool> {
-    if explicit_bin || std::fs::canonicalize(manager_binary)? == std::fs::canonicalize(executable)?
-    {
-        return Ok(false);
-    }
-    anyhow::ensure!(
-        !socket.exists(),
-        "A manager endpoint already exists; a running host is never replaced during startup"
-    );
-    Ok(true)
-}
-
-pub fn selected_frontend(
-    executable: &Path,
-    bin: &Path,
-    selected: bool,
-    explicit_bin: bool,
-) -> Result<Option<PathBuf>> {
-    if !selected || explicit_bin {
-        return Ok(None);
-    }
-    let frontend = bin.join(astra_platform::platform::executable("astra-tui"));
-    if std::fs::canonicalize(&frontend)? == std::fs::canonicalize(executable)? {
-        Ok(None)
-    } else {
-        Ok(Some(frontend))
-    }
-}
-
-pub fn set_operation(
-    operation: &mut Option<protocol::Action>,
-    next: protocol::Action,
-) -> Result<()> {
-    anyhow::ensure!(operation.is_none(), "Specify only one update command");
-    *operation = Some(next);
-    Ok(())
-}
-
 pub fn finish_launch(
     launch: &mut windows::Launch,
     default_kind: Option<protocol::Kind>,
@@ -129,7 +59,7 @@ pub fn headless_options(args: &[std::ffi::OsString]) -> (bool, bool) {
             // the real parser. In particular a directory can be "--silent".
             Some(
                 "--endpoint" | "--lang" | "--state-dir" | "--config-dir" | "--bin-dir" | "--view"
-                | "--instance" | "--core" | "--window-id" | "--restart-ready" | "update",
+                | "--instance" | "--core" | "--window-id",
             ) => {
                 args.next();
             }
@@ -143,7 +73,6 @@ pub fn validate_silent_launch(
     silent: bool,
     daemon: bool,
     shutdown: bool,
-    operation: bool,
     native_console: bool,
     launch: &windows::Launch,
 ) -> Result<()> {
@@ -152,8 +81,8 @@ pub fn validate_silent_launch(
             cfg!(any(windows, target_os = "macos", target_os = "linux")),
             "Silent startup is supported only on Windows, macOS and Linux"
         );
-        anyhow::ensure!(!daemon && !shutdown && !operation && !native_console && launch.view.is_none() && launch.window_id.is_none() && launch.instance.is_none(),
-            "--silent cannot be combined with manager, shutdown, update, native-console or window selection options");
+        anyhow::ensure!(!daemon && !shutdown && !native_console && launch.view.is_none() && launch.window_id.is_none() && launch.instance.is_none(),
+            "--silent cannot be combined with manager, shutdown, native-console or window selection options");
     }
     Ok(())
 }
@@ -162,19 +91,8 @@ pub fn configure_manager_background(command: &mut Command, silent: bool) {
     astra_platform::client_os::process::configure_manager_background(command, silent);
 }
 
-pub fn validate_restart_ready(home: &Path, path: &Path) -> Result<()> {
-    anyhow::ensure!(
-        path.is_absolute() && !path.try_exists()?,
-        "Invalid restart readiness path"
-    );
-    let parent = path
-        .parent()
-        .context("Missing restart readiness directory")?;
-    anyhow::ensure!(
-        std::fs::canonicalize(parent)? == std::fs::canonicalize(home.join("restart-ready"))?,
-        "Restart readiness path must be inside the state restart-ready directory"
-    );
-    Ok(())
+pub fn local_endpoint(home: &Path) -> PathBuf {
+    home.join("management.sock")
 }
 
 pub struct Options {
@@ -182,19 +100,15 @@ pub struct Options {
     pub home: PathBuf,
     pub config_home: PathBuf,
     pub bin: PathBuf,
-    pub explicit_bin: bool,
     pub daemon: bool,
     pub shutdown: bool,
     pub endpoint: Option<PathBuf>,
-    pub operation: Option<protocol::Action>,
     pub launch: windows::Launch,
     pub native_console: bool,
     pub terminal_child: bool,
     pub terminal_native: bool,
     /// Run the TUI in the invoking terminal instead of a selected terminal window.
     pub here: bool,
-    pub resume_ui: bool,
-    pub restart_ready: Option<PathBuf>,
     pub silent: bool,
     pub help: bool,
 }
@@ -210,11 +124,9 @@ impl Options {
             .parent()
             .context("Missing executable directory")?
             .to_path_buf();
-        let mut explicit_bin = false;
         let mut daemon = is_host_binary(&executable);
         let mut shutdown = false;
         let mut endpoint = None;
-        let mut operation = None;
         let mut launch = windows::Launch {
             kind: default_kind,
             ..Default::default()
@@ -223,8 +135,6 @@ impl Options {
         let mut terminal_child = false;
         let mut terminal_native = false;
         let mut here = false;
-        let mut resume_ui = false;
-        let mut restart_ready = None;
         let mut args = arguments.into_iter();
         let mut help = false;
         let mut silent = false;
@@ -248,7 +158,6 @@ impl Options {
                 }
                 "--bin-dir" => {
                     bin = PathBuf::from(args.next().context("--bin-dir requires a path")?);
-                    explicit_bin = true;
                 }
                 "--view" => {
                     launch.view = Some(windows::View::parse(
@@ -278,24 +187,9 @@ impl Options {
                 "--terminal-child" => terminal_child = true,
                 "--terminal-native" => terminal_native = true,
                 "--here" => here = true,
-                "--resume-ui" => resume_ui = true,
-                "--restart-ready" => {
-                    restart_ready = Some(PathBuf::from(
-                        args.next().context("--restart-ready requires a path")?,
-                    ));
-                }
                 "--silent" => silent = true,
                 "--manager" => daemon = true,
                 "--shutdown" => shutdown = true,
-                "update" => {
-                    let package = args
-                        .next()
-                        .context("update requires a local package path")?;
-                    set_operation(
-                        &mut operation,
-                        protocol::Action::UpdatePackage(PathBuf::from(package)),
-                    )?;
-                }
                 "--help" | "-h" => {
                     help = true;
                     break;
@@ -305,50 +199,22 @@ impl Options {
         }
         anyhow::ensure!(
             !(terminal_child && terminal_native)
-                && (!(terminal_child || terminal_native)
-                    || (!silent && !daemon && !shutdown && operation.is_none())),
+                && (!(terminal_child || terminal_native) || (!silent && !daemon && !shutdown)),
             "Terminal host flags require an interactive frontend and cannot be combined"
         );
         anyhow::ensure!(
-            !here || (!silent && !daemon && !shutdown && operation.is_none()),
+            !here || (!silent && !daemon && !shutdown),
             "--here requires an interactive frontend"
         );
         anyhow::ensure!(
             !here || cfg!(not(windows)),
             "--here is not supported on Windows; use --native-console"
         );
-        anyhow::ensure!(
-            restart_ready.is_none() || resume_ui,
-            "--restart-ready requires --resume-ui"
-        );
-        anyhow::ensure!(
-            !resume_ui || (!silent && !daemon && !shutdown && operation.is_none()),
-            "--resume-ui requires an interactive frontend"
-        );
-        validate_silent_launch(
-            silent,
-            daemon,
-            shutdown,
-            operation.is_some(),
-            native_console,
-            &launch,
-        )?;
-        anyhow::ensure!(
-            !shutdown || operation.is_none(),
-            "--shutdown cannot be combined with an update command"
-        );
-        if let Some(protocol::Action::UpdatePackage(path)) = &mut operation {
-            *path = std::fs::canonicalize(&*path)
-                .with_context(|| format!("Cannot open update package {}", path.display()))?;
-        }
+        validate_silent_launch(silent, daemon, shutdown, native_console, &launch)?;
         // Terminal handoffs already carry the parsed view and window identity.
         // In particular the server's default Profiles view remains a primary
         // window so it still runs configured instance startup exactly once.
-        finish_launch(
-            &mut launch,
-            default_kind,
-            resume_ui || terminal_child || terminal_native,
-        );
+        finish_launch(&mut launch, default_kind, terminal_child || terminal_native);
         #[cfg(not(windows))]
         let _ = native_console;
         Ok(Self {
@@ -356,18 +222,14 @@ impl Options {
             home,
             config_home,
             bin,
-            explicit_bin,
             daemon,
             shutdown,
             endpoint,
-            operation,
             launch,
             native_console,
             terminal_child,
             terminal_native,
             here,
-            resume_ui,
-            restart_ready,
             silent,
             help,
         })
@@ -380,9 +242,6 @@ pub async fn ensure_manager(
     context: &windows::Context,
     silent: bool,
 ) -> Result<()> {
-    if astra_ipc::management::maintenance::pending(&context.home)? {
-        return Ok(());
-    }
     if protocol::instances(socket).await.is_err() {
         anyhow::ensure!(
             manager_binary != context.executable,
@@ -399,29 +258,14 @@ pub async fn ensure_manager(
             .mode(0o600)
             .open(context.home.join("manager.log"))?;
         let mut command = Command::new(manager_binary);
-        let saved =
-            astra_ipc::management::maintenance::directory(&context.home).join("manager.toml");
-        if saved.is_file() {
-            let config = astra_ipc::management::config::ManagerConfig::load(&saved)?;
-            anyhow::ensure!(
-                config.state_dir == context.home && config.config_dir == context.config,
-                "Saved maintenance configuration uses different storage directories"
-            );
-            command
-                .arg("--config")
-                .arg(saved)
-                .arg("--bin-dir")
-                .arg(&context.bin);
-        } else {
-            command
-                .arg("--manager")
-                .arg("--state-dir")
-                .arg(&context.home)
-                .arg("--config-dir")
-                .arg(&context.config)
-                .arg("--bin-dir")
-                .arg(&context.bin);
-        }
+        command
+            .arg("--manager")
+            .arg("--state-dir")
+            .arg(&context.home)
+            .arg("--config-dir")
+            .arg(&context.config)
+            .arg("--bin-dir")
+            .arg(&context.bin);
         command
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
@@ -446,7 +290,7 @@ pub async fn ensure_manager(
         anyhow::ensure!(ready, "Manager did not become ready; inspect manager.log");
     }
     let storage = protocol::storage_paths(socket).await
-        .context("The running manager does not support separate configuration storage. Exit it and restart the updated astra-tui")?;
+        .context("The running manager does not support separate configuration storage. Exit it and restart astra-tui")?;
     anyhow::ensure!(storage.config == context.config && storage.state == context.home,
         "The manager for this state directory is using configuration directory {}. Use that --config-dir or a separate --state-dir", storage.config.display());
     Ok(())
@@ -464,9 +308,6 @@ pub struct Prepared {
 pub async fn prepare(options: &Options) -> Result<Prepared> {
     astra_platform::storage::private_dir(&options.home)?;
     let home = std::fs::canonicalize(&options.home)?;
-    if let Some(path) = &options.restart_ready {
-        validate_restart_ready(&home, path)?;
-    }
     let mut context = windows::Context {
         executable: options.executable.clone(),
         home,
@@ -498,25 +339,9 @@ pub async fn prepare(options: &Options) -> Result<Prepared> {
                 && !context.home.starts_with(&context.config),
             "Configuration and state directories must be separate, non-nested directories"
         );
-        let mut manager = manager_executable(&options.executable);
-        if !options.shutdown {
-            if let Some((directory, host)) =
-                selected_startup_release(&context.home, options.explicit_bin)?
-            {
-                context.bin = directory;
-                manager = host;
-            }
-        }
-        // Explicit binary directories also make development launches useful
-        // when the UI and manager were built into different target folders.
-        let supplied_host = context
-            .bin
-            .join(astra_platform::platform::executable("astra-manager"));
-        if options.explicit_bin && supplied_host.is_file() {
-            manager = supplied_host;
-        }
+        let manager = manager_executable(&options.executable);
         context.bin = std::fs::canonicalize(&context.bin)?;
-        let socket = crate::maintenance::local_endpoint(&context.home)?;
+        let socket = local_endpoint(&context.home);
         astra_platform::platform::validate_state_directory(&context.home)?;
         if !options.shutdown {
             ensure_manager(&socket, &manager, &context, options.silent).await?;
@@ -529,27 +354,6 @@ pub async fn prepare(options: &Options) -> Result<Prepared> {
         launch: options.launch.clone(),
         silent: options.silent,
     })
-}
-
-/// Return output for a headless command, or None for an interactive launch.
-pub async fn run_maintenance(prepared: &Prepared, options: &Options) -> Result<Option<String>> {
-    let action = if options.shutdown {
-        Some(protocol::Action::Shutdown)
-    } else {
-        options.operation.clone()
-    };
-    if let Some(action) = action {
-        return Ok(Some(protocol::run_cli(&prepared.socket, action).await?));
-    }
-    if options.silent {
-        crate::startup_instances::run_silent(prepared.socket.clone(), prepared.context.clone())
-            .await?;
-        return Ok(Some(String::new()));
-    }
-    if options.daemon {
-        return Ok(Some(String::new()));
-    }
-    Ok(None)
 }
 
 #[cfg(test)]

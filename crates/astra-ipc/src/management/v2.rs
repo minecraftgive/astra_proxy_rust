@@ -1,13 +1,9 @@
 //! Typed management v4. All counters and revisions crossing JSON are decimal strings.
-use crate::management::update_json;
-pub use crate::management::updates;
 pub use astra_model::{logging::LogLevel, CoreKind, SubscriptionNodes};
 pub use astra_platform::program_info::ProgramInfo;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-mod installation;
-pub use installation::*;
 mod network;
 pub use network::*;
 mod core_network;
@@ -41,7 +37,6 @@ pub enum RequestBody {
         command: Command,
     },
     Drafts(DraftCommand),
-    Artifacts(ArtifactCommand),
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -53,7 +48,6 @@ pub enum Query {
         instance: String,
         addresses: Vec<std::net::IpAddr>,
     },
-    MaintenanceStatus,
     Hello,
     ProgramInfo,
     /// Read-only OS snapshot from the target Agent, never the frontend host.
@@ -63,7 +57,6 @@ pub enum Query {
         #[serde(default)]
         filter: String,
     },
-    InstallationStatus,
     Agents,
     Instances,
     Monitor {
@@ -77,11 +70,6 @@ pub enum Query {
     },
     RoutingDocument {
         instance: String,
-    },
-    Schema {
-        kind: InstanceKind,
-        #[serde(default)]
-        path: Option<astra_model::document::DocumentPath>,
     },
     Capabilities {
         instance: String,
@@ -124,10 +112,6 @@ pub enum Query {
     Logs {
         instance: String,
     },
-    UpdateStatus,
-    UpdateOperationStatus {
-        operation_id: String,
-    },
     Task {
         operation_id: String,
     },
@@ -165,11 +149,6 @@ impl From<InstanceKind> for CoreKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Command {
-    InstallCurrentPackage {
-        package_id: String,
-        expected_release_id: String,
-        scope: InstallationScope,
-    },
     CancelTask {
         operation_id: String,
     },
@@ -252,12 +231,6 @@ pub enum Command {
     NetworkDiagnosticsBatch {
         instance: String,
         request: NetworkBatchRequest,
-    },
-    Update {
-        request: crate::management::updates::UpdateRequest,
-    },
-    UpdateArtifact {
-        artifact_id: String,
     },
     Shutdown,
 }
@@ -354,20 +327,8 @@ pub struct RouteQuery {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum DraftCommand {
-    Apply {
-        draft_id: String,
-        expected_revision: String,
-        command: astra_model::document::EditCommand,
-    },
-    Schema {
-        draft_id: String,
-        path: astra_model::document::DocumentPath,
-    },
     Open {
         instance: String,
-        draft_id: String,
-    },
-    Read {
         draft_id: String,
     },
     Edit {
@@ -380,10 +341,6 @@ pub enum DraftCommand {
         expected_revision: String,
         expected_source_revision: String,
         operation_id: String,
-    },
-    Discard {
-        draft_id: String,
-        expected_revision: String,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -436,10 +393,6 @@ pub struct ApiError {
 pub enum ResponseBody {
     NetworkCore(NetworkCoreReply),
     FakeIpLookup(FakeIpLookupReply),
-    MaintenanceStatus(Option<Box<crate::management::maintenance::Record>>),
-    InstallationStatus(InstallationStatus),
-    InstallationResult(InstallationResult),
-    InstallationLaunch(InstallationLaunch),
     Local(serde_json::Value),
     Cancellation(Cancellation),
     Hello(Hello),
@@ -450,7 +403,6 @@ pub enum ResponseBody {
     Runtime(RuntimeSnapshot),
     Document(Document),
     SaveOutcome(SaveOutcome),
-    Schema(astra_model::document::Schema),
     Capabilities(Vec<String>),
     NodeTags(Vec<String>),
     SubscriptionNodes(std::collections::BTreeMap<String, SubscriptionNodes>),
@@ -467,8 +419,6 @@ pub enum ResponseBody {
     LogLevel(LogLevel),
     StoragePaths(StoragePaths),
     Draft(Draft),
-    Artifact(Artifact),
-    ArtifactChunk(ArtifactChunk),
     Task(Task),
     Tasks(Vec<Task>),
     Events(EventBatch),
@@ -477,54 +427,9 @@ pub enum ResponseBody {
     },
     LogChunk(LogChunk),
     LogSessions(Vec<LogSession>),
-    UpdateStatus(#[serde(with = "update_json")] Box<crate::management::updates::UpdateStatus>),
     Done {
         message: String,
     },
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
-pub enum ArtifactCommand {
-    Begin {
-        id: String,
-        name: String,
-        size: String,
-        sha256: String,
-    },
-    Write {
-        id: String,
-        offset: String,
-        base64: String,
-        sha256: String,
-    },
-    Finish {
-        id: String,
-    },
-    Read {
-        id: String,
-        offset: String,
-        limit: Option<u32>,
-    },
-    Remove {
-        id: String,
-    },
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Artifact {
-    pub id: String,
-    pub name: String,
-    pub size: String,
-    pub received: String,
-    pub sha256: String,
-    pub complete: bool,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ArtifactChunk {
-    pub id: String,
-    pub offset: String,
-    pub next: String,
-    pub base64: String,
-    pub eof: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Agent {
@@ -544,38 +449,6 @@ pub struct Hello {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum LocalCommand {
-    PrepareMaintenance {
-        target_directory: PathBuf,
-        expected_manifest_sha256: String,
-        expected_epoch: String,
-    },
-    CommitMaintenance {
-        operation_id: String,
-    },
-    RestoreMaintenance {
-        operation_id: String,
-        #[serde(default)]
-        dependencies_only: bool,
-    },
-    FinishMaintenance {
-        operation_id: String,
-    },
-    CancelMaintenance {
-        operation_id: String,
-    },
-    AbortMaintenance {
-        operation_id: String,
-    },
-    MaintenanceTun {
-        operation_id: String,
-        instance: String,
-        ticket: Option<String>,
-    },
-    PrepareInstallation {
-        package_id: String,
-        expected_release_id: String,
-        scope: InstallationScope,
-    },
     PrepareElevation {
         instance: String,
         expected_pid: Option<u32>,
@@ -782,28 +655,12 @@ pub struct Event {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum EventPayload {
     Diagnostics(serde_json::Value),
-    Installation(InstallationProgress),
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventBatch {
     pub events: Vec<Event>,
     pub cursor: String,
     pub resync_required: bool,
-}
-
-/// Stringify JSON integer counters before browser delivery, preserving booleans and fractions.
-pub fn browser_numbers(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => {
-            serde_json::Value::String(n.to_string())
-        }
-        serde_json::Value::Array(values) => values.into_iter().map(browser_numbers).collect(),
-        serde_json::Value::Object(values) => values
-            .into_iter()
-            .map(|(k, v)| (k, browser_numbers(v)))
-            .collect(),
-        other => other,
-    }
 }
 
 #[cfg(test)]

@@ -107,45 +107,6 @@ fn header_preflight_accepts_new_empty_memory_and_active_wal_databases() {
     assert_eq!(value, "in active WAL");
 }
 #[test]
-fn failed_updates_never_become_successful_tasks() {
-    use astra_ipc::management::updates::{
-        UpdateIntent, UpdateOperation, UpdatePhase, UpdateRequest, UpdateStatus,
-    };
-    let store = memory();
-    store.begin("update", "fingerprint").unwrap();
-    let status = UpdateStatus {
-        operation: Some(UpdateOperation {
-            request: UpdateRequest {
-                operation_id: "update".into(),
-                intent: UpdateIntent::Stage {
-                    package: "package.tar.gz".into(),
-                },
-            },
-            phase: UpdatePhase::Failed,
-            target_directory: None,
-            release_id: None,
-            pending_record_saved: false,
-            error: Some("verification failed".into()),
-            updated_at_ms: 1,
-        }),
-        ..Default::default()
-    };
-    store
-        .finish(
-            "update",
-            Some(&ResponseBody::UpdateStatus(Box::new(status))),
-            FinishOutcome::Complete,
-        )
-        .unwrap();
-    let task = serde_json::to_value(store.task("update").unwrap()).unwrap();
-    assert_eq!(task["state"], "failed");
-    assert_eq!(task["message"], "verification failed");
-    assert_eq!(
-        store.events(None, 10).unwrap().events.last().unwrap().kind,
-        "operation_failed"
-    );
-}
-#[test]
 fn progress_events_expose_objects_instead_of_nested_json_strings() {
     let store = memory();
     store
@@ -160,31 +121,6 @@ fn progress_events_expose_objects_instead_of_nested_json_strings() {
     assert_eq!(event["payload"]["type"], "diagnostics");
     assert_eq!(event["payload"]["data"]["event"], "started");
     assert_eq!(event["payload"]["data"]["total"], 1);
-}
-#[test]
-fn installation_progress_events_carry_typed_steps_and_byte_counts() {
-    let store = memory();
-    let payload = crate::install::progress_payload(astra_update::installation::InstallProgress {
-        step: astra_update::installation::InstallStep::Copying,
-        current: 512,
-        total: 2048,
-    });
-    store
-        .event(
-            Some("install"),
-            "installation_event",
-            &serde_json::to_string(&payload).unwrap(),
-        )
-        .unwrap();
-    let events = store.events(None, 10).unwrap();
-    let event = serde_json::to_value(&events.events[0]).unwrap();
-    assert_eq!(event["payload"]["type"], "installation");
-    assert_eq!(event["payload"]["data"]["step"], "copying");
-    assert_eq!(event["payload"]["data"]["step_index"], 1);
-    assert_eq!(event["payload"]["data"]["step_count"], 5);
-    assert_eq!(event["payload"]["data"]["current"], "512");
-    assert_eq!(event["payload"]["data"]["total"], "2048");
-    assert_eq!(event["message"], "Installation progress");
 }
 #[test]
 fn operations_never_reexecute_and_reject_changed_identity() {

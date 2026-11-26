@@ -37,20 +37,6 @@ fn assert_start(action: Option<Action>, name: &str) {
 }
 
 #[test]
-fn resumed_interface_does_not_start_stopped_auto_start_instances() {
-    let mut ui = Ui::new(Session::default());
-    ui.rows = vec![
-        row("core", Kind::Core, None),
-        row("server", Kind::Server, None),
-    ];
-    enable_all(&mut ui);
-    let mut startup = Instances::resumed();
-    assert!(next(&mut startup, &ui, false).is_none());
-    assert!(next(&mut startup, &ui, true).is_none());
-    assert!(startup.refresh.is_none());
-}
-
-#[test]
 fn waits_for_initial_snapshot_and_only_starts_stopped_instances_once() {
     let mut ui = Ui::new(Session::default());
     enable_all(&mut ui);

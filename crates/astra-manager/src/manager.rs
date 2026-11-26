@@ -133,7 +133,6 @@ async fn pipe_events<E: serde::de::DeserializeOwned>(
 mod probes;
 mod recovery;
 mod server;
-mod updates;
 use anyhow::{bail, Context, Result};
 use astra_ipc::control;
 use astra_ipc::management::v2::{InstanceDetails, LogLevel, MonitorSnapshot, SaveOutcome};
@@ -147,7 +146,7 @@ use astra_platform::platform::LocalListener as UnixListener;
 use astra_platform::platform::OpenOptionsExt;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -232,8 +231,6 @@ pub(crate) enum SupervisorCommand {
         original: String,
         text: String,
     },
-    MaintenanceRestore(Vec<String>),
-    UpdateTransaction(astra_ipc::management::updates::UpdateRequest),
     Shutdown,
 }
 
@@ -263,8 +260,6 @@ impl SupervisorCommand {
             Self::CancelElevation { name, .. } => format!("Cancel elevation for {name}"),
             Self::Save { name, .. } => format!("Save configuration for {name}"),
             Self::SaveRouting { name, .. } => format!("Save routing configuration for {name}"),
-            Self::MaintenanceRestore(_) => "Restore maintenance instances".into(),
-            Self::UpdateTransaction(_) => "Update transaction".into(),
             Self::Shutdown => "Shutdown manager".into(),
         }
     }
@@ -276,7 +271,6 @@ pub(crate) enum SupervisorResult {
     Runtime(astra_model::runtime::Snapshot),
     RouteExplanation(astra_model::control::RouteExplanation),
     Save(SaveOutcome),
-    UpdateStatus(Box<astra_ipc::management::updates::UpdateStatus>),
     ElevationOffer(serde_json::Value),
 }
 
@@ -400,7 +394,6 @@ impl ManagedChild {
     }
 }
 pub struct Manager {
-    updates: updates::Updates,
     publisher: Option<std::sync::Arc<server::Hub>>,
     store: crate::database::Database,
     home: PathBuf,
@@ -712,7 +705,7 @@ fn ensure_config(kind: CoreKind, path: &Path) -> Result<bool> {
         set_private(parent, 0o700)?;
     }
     set_private(path, 0o600)?;
-    let template = astra_app::Document::template(kind);
+    let template = astra_model::config::template(kind);
     if let Err(error) = file
         .write_all(template.as_bytes())
         .and_then(|()| file.sync_all())
@@ -771,8 +764,8 @@ pub(crate) fn ensure_routing_config(core_path: &Path) -> Result<PathBuf> {
     }
     set_private(&routing_path, 0o600)?;
     let template = match read_config(core_path) {
-        Ok(core_text) => astra_app::Document::routing_template_for(&core_text),
-        Err(_) => astra_app::Document::routing_template(),
+        Ok(core_text) => astra_model::config::routing_template_for(&core_text),
+        Err(_) => astra_model::config::routing_template(),
     };
     if let Err(error) = file
         .write_all(template.as_bytes())
@@ -949,7 +942,6 @@ impl Manager {
         let registry = Registry { instances };
         let runtime = RuntimeState { log_levels };
         Ok(Self {
-            updates: updates::Updates::load(&home, &bin)?,
             publisher: None,
             store,
             home,
@@ -1741,7 +1733,7 @@ impl Manager {
                 "Conflict: file changed on disk; reopen before editing"
             )
         );
-        astra_app::Document::validate_routing_structure(&text)?;
+        astra_model::config::validate_routing_text(&text)?;
         self.validate_routing_text(&instance.config, &text).await?;
         anyhow::ensure!(
             read_config(&routing_path)? == original,
@@ -1811,9 +1803,6 @@ impl Manager {
     pub(super) async fn execute(&mut self, command: SupervisorCommand) -> Result<SupervisorResult> {
         self.reap()?;
         match command {
-            SupervisorCommand::UpdateTransaction(request) => Ok(SupervisorResult::UpdateStatus(
-                Box::new(self.update_transaction(request).await?),
-            )),
             SupervisorCommand::Runtime {
                 name,
                 command,
@@ -1846,71 +1835,6 @@ impl Manager {
             }
             SupervisorCommand::Start(name) => {
                 Ok(SupervisorResult::Done(self.execute_start(name).await?))
-            }
-            SupervisorCommand::MaintenanceRestore(names) => {
-                let allowed: HashSet<_> = names.iter().cloned().collect();
-                anyhow::ensure!(
-                    allowed.len() == names.len(),
-                    "Duplicate maintenance instance"
-                );
-                for name in &names {
-                    let instance = self.instance(name)?;
-                    self.validate(instance.kind, &instance.config).await?;
-                }
-                for name in names {
-                    if self.running.contains_key(&name) {
-                        continue;
-                    }
-                    #[cfg(windows)]
-                    if let Some(process) = astra_ipc::management::maintenance::read(&self.home)?
-                        .and_then(|r| r.candidates.get(&name).cloned())
-                    {
-                        let socket = self.socket(&name);
-                        let identity = timeout(Duration::from_secs(30), async {
-                            loop {
-                                if let Ok(identity) = control::identity(&socket).await {
-                                    break Ok::<_, anyhow::Error>(identity);
-                                }
-                                anyhow::ensure!(
-                                    astra_platform::lifecycle::matches_live(&process)?,
-                                    "Authorized TUN candidate exited"
-                                );
-                                sleep(Duration::from_millis(50)).await;
-                            }
-                        })
-                        .await
-                        .context("Authorized TUN candidate did not become ready")??;
-                        anyhow::ensure!(
-                            identity.process == process,
-                            "Maintenance TUN process identity mismatch"
-                        );
-                        let instance = self.instance(&name)?;
-                        anyhow::ensure!(
-                            identity
-                                .applied
-                                .as_ref()
-                                .is_some_and(|a| fs::canonicalize(&a.path).ok()
-                                    == fs::canonicalize(&instance.config).ok()),
-                            "Maintenance TUN configuration mismatch"
-                        );
-                        self.start_with_options(
-                            &name,
-                            Some(ManagedChild::Reattached(recovery::Reattached {
-                                identity,
-                                endpoint: socket,
-                            })),
-                            false,
-                            false,
-                        )
-                        .await?;
-                    }
-                    if !self.running.contains_key(&name) {
-                        self.start_with_options(&name, None, false, false).await?;
-                    }
-                }
-                Ok(SupervisorResult::Done(
-                    "Maintenance instances restored".into(),
-                ))
             }
             SupervisorCommand::StartSilent(name) => {
                 self.start_with_policy(&name, false, false).await?;

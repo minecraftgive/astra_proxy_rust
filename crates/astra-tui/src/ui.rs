@@ -6,7 +6,6 @@ mod dns_query;
 mod drafts;
 mod event_loop;
 mod focus;
-mod installation;
 mod server;
 pub(crate) fn wake() {
     animation::wake();
@@ -19,9 +18,7 @@ mod live;
 mod monitor;
 mod node_transfer;
 mod operations;
-mod package_choice;
 mod pages;
-pub(crate) use package_choice::choose_package;
 mod settings;
 pub(crate) fn preferred_terminal(home: &std::path::Path) -> String {
     settings::load(&home.join(settings::FILE), &Session::default())
@@ -38,7 +35,6 @@ mod terminal_export;
 #[cfg(test)]
 #[path = "test/ui_test_rpc_test.rs"]
 mod test_rpc;
-mod update;
 use crate::editor::Editor;
 use crate::kit::{TerminalOptions, TerminalSession};
 use crate::logs;
@@ -47,7 +43,7 @@ use crate::{
     diagnostics::Render as _, editor::Render as _, explanation::Render as _, logs::Render as _,
 };
 use crate::{i18n::t, tr};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use monitor::Render as _;
 #[cfg(test)]
@@ -67,7 +63,6 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-use update::ViewRender as _;
 
 use astra_client::state::*;
 
@@ -111,10 +106,6 @@ struct Ui {
     /// Ctrl+Home held on the accent setting: (first press, latest press, done).
     /// Mouse capture change for the event loop, which owns the terminal.
     mouse_request: Option<bool>,
-    /// A "Not applied" update leaves the running version unchanged, so only a
-    /// failure recorded after this UI started alerts, until F6 acknowledges it.
-    update_alert_since_ms: u64,
-    acknowledged_update: Option<String>,
 }
 impl std::ops::Deref for Ui {
     type Target = Client;
@@ -221,8 +212,6 @@ impl Ui {
             settings_cursor: 0,
             settings_view: Default::default(),
             mouse_request: None,
-            update_alert_since_ms: astra_ipc::progress::now_ms(),
-            acknowledged_update: None,
         }
     }
     /// Switches the Profiles list between proxy instances and rule cores.
@@ -272,11 +261,6 @@ impl Ui {
         self.sync_overlays();
         if key.kind == KeyEventKind::Release {
             return Input::Idle;
-        }
-        if self.installation.visible() {
-            let out = self.installation_key(key);
-            self.sync_overlays();
-            return out;
         }
         if key.kind == KeyEventKind::Repeat {
             let navigation = matches!(
@@ -979,7 +963,6 @@ impl Ui {
         self.render_palette(f);
         self.render_page_help(f);
         self.render_background(f);
-        self.render_installation(f);
     }
 
     fn render_content(&self, f: &mut Frame<'_>, area: ratatui::layout::Rect) {
@@ -1190,17 +1173,9 @@ pub async fn run(
     socket: PathBuf,
     context: crate::windows::Context,
     launch: crate::windows::Launch,
-    resume_ui: bool,
-    restart_ready: Option<PathBuf>,
 ) -> Result<()> {
     tokio::task::LocalSet::new()
-        .run_until(event_loop::run_local(
-            socket,
-            context,
-            launch,
-            resume_ui,
-            restart_ready,
-        ))
+        .run_until(event_loop::run_local(socket, context, launch))
         .await
 }
 /// Ask the manager for a hand-off, run sudo on the real terminal, and wait for

@@ -1,5 +1,6 @@
 use super::*;
 use astra_ipc::management::ManagerClient;
+use std::path::PathBuf;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::{sleep, timeout},

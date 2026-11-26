@@ -119,7 +119,6 @@ fn internal_terminal_flags_reject_headless_and_conflicting_modes() {
             vec!["--terminal-child", "--terminal-native"],
             vec!["--terminal-child", "--manager"],
             vec!["--terminal-native", "--shutdown"],
-            vec!["--terminal-child", "update", "pkg.zip"],
         ] {
             let output = Command::new(executable).args(args).output().unwrap();
             assert!(!output.status.success());

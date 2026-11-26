@@ -1,7 +1,6 @@
 //! A serialized mutation actor with fast non-blocking reads and background status polling.
 use super::*;
 mod group_diagnostic;
-use astra_ipc::management::updates::UpdateStatus;
 use astra_ipc::progress;
 use futures_util::{stream, StreamExt};
 use std::sync::{
@@ -42,7 +41,6 @@ pub(super) struct Hub {
     store: crate::database::Database,
     base: watch::Sender<Base>,
     list: watch::Sender<Vec<SupervisedRow>>,
-    updates: watch::Sender<UpdateStatus>,
     generation: AtomicU64,
     log: Arc<crate::tui_log::Log>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -73,7 +71,6 @@ impl Hub {
             store: manager.store.clone(),
             base: watch::channel(initial).0,
             list: watch::channel(Vec::new()).0,
-            updates: watch::channel(manager.cached_update_status()).0,
             generation: AtomicU64::new(0),
             log: Arc::new(crate::tui_log::Log::session(&manager.home, "tui")?),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -144,24 +141,11 @@ impl Hub {
             levels: manager.runtime.log_levels.clone(),
         });
         self.list.send_replace(rows);
-        self.publish_updates(manager.cached_update_status());
-    }
-    pub(super) fn publish_updates(&self, mut status: UpdateStatus) {
-        self.updates.send_modify(|current| {
-            if status.observed_at_ms == 0 {
-                status.observed_at_ms = current.observed_at_ms;
-            }
-            *current = status.clone();
-        });
-    }
-    pub(super) fn update_status_snapshot(&self) -> UpdateStatus {
-        self.updates.borrow().clone()
     }
     fn reader(&self) -> Manager {
         let base = self.base.borrow();
         Manager {
             runtime_dir: self.runtime_dir.clone(),
-            updates: Default::default(),
             home: self.home.clone(),
             config_home: self.config.clone(),
             bin: self.bin.clone(),
@@ -403,28 +387,6 @@ impl InstanceSupervisor {
         Ok(value)
     }
 
-    pub(crate) async fn runtime_command(
-        &self,
-        name: String,
-        command: astra_model::runtime::Command,
-        expected_pid: Option<u32>,
-    ) -> Result<astra_model::runtime::Snapshot> {
-        match self
-            .execute_with_runtime_policy(
-                SupervisorCommand::Runtime {
-                    name,
-                    command,
-                    expected_pid,
-                },
-                true,
-            )
-            .await?
-        {
-            SupervisorResult::Runtime(snapshot) => Ok(snapshot),
-            _ => Err(anyhow::anyhow!("Unexpected supervisor runtime response")),
-        }
-    }
-
     pub(crate) async fn enable_tun_without_uac(
         &self,
         name: String,
@@ -500,19 +462,6 @@ impl InstanceSupervisor {
         tokio::task::spawn_blocking(move || reader.read_logs(&name))
             .await
             .unwrap_or_else(|e| Err(e.into()))
-    }
-
-    pub(crate) fn update_status(&self) -> UpdateStatus {
-        self.hub.updates.borrow().clone()
-    }
-
-    pub(crate) async fn update_operation_status(&self, operation_id: &str) -> Result<UpdateStatus> {
-        let home = self.hub.home.clone();
-        let status = self.hub.updates.borrow().clone();
-        let id = operation_id.to_owned();
-        tokio::task::spawn_blocking(move || Manager::lookup_update_operation(&home, status, &id))
-            .await
-            .unwrap_or_else(|error| Err(error.into()))
     }
 
     pub(crate) async fn wait_elevation(
@@ -908,10 +857,6 @@ fn refresh_startup_details(mut rows: Vec<SupervisedRow>) -> Result<Vec<Supervise
     }
     Ok(rows)
 }
-
-#[cfg(test)]
-#[path = "../test/manager_server_update_status_test.rs"]
-mod update_status_tests;
 
 #[cfg(test)]
 #[path = "../test/manager_server_runtime_policy_test.rs"]

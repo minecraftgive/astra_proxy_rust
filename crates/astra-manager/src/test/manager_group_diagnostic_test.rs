@@ -25,7 +25,7 @@ async fn fixture(
     .unwrap();
     let hub = Hub::new(&manager).unwrap();
     let db = crate::database::Database::open(root.path().join("jobs.sqlite"), 10000).unwrap();
-    let scheduler = crate::network::Scheduler::new(db, root.path().into());
+    let scheduler = crate::network::Scheduler::new(db);
     hub.network_scheduler.set(scheduler.clone()).ok().unwrap();
     let socket = root.path().join("core.sock");
     let listener = astra_platform::platform::bind_listener(&socket).unwrap();

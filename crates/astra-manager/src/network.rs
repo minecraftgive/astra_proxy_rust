@@ -5,7 +5,6 @@ use astra_ipc::management::v2::*;
 use std::{
     collections::HashMap,
     future::Future,
-    path::PathBuf,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -102,7 +101,6 @@ struct Job {
 }
 pub(crate) struct Scheduler {
     store: crate::database::Database,
-    state_dir: PathBuf,
     jobs: Mutex<HashMap<String, Job>>,
     running: Arc<Semaphore>,
     waiting: Arc<Semaphore>,
@@ -151,10 +149,9 @@ impl Scheduler {
         self.available()?;
         Ok((running, project))
     }
-    pub(crate) fn new(store: crate::database::Database, state_dir: PathBuf) -> Arc<Self> {
+    pub(crate) fn new(store: crate::database::Database) -> Arc<Self> {
         Arc::new(Self {
             store,
-            state_dir,
             jobs: Mutex::new(HashMap::new()),
             running: Arc::new(Semaphore::new(2)),
             waiting: Arc::new(Semaphore::new(4)),
@@ -189,14 +186,7 @@ impl Scheduler {
         anyhow::ensure!(self.cleanup_failure.lock().unwrap().is_none(), crate::error::message(ErrorCode::Conflict, "Prior diagnostic process cleanup is unconfirmed; inspect the retained failure before restarting the Agent"));
         anyhow::ensure!(
             !self.paused.load(Ordering::SeqCst),
-            crate::error::message(
-                ErrorCode::Conflict,
-                "Diagnostics suspended for program maintenance"
-            )
-        );
-        anyhow::ensure!(
-            !astra_ipc::management::maintenance::pending(&self.state_dir)?,
-            crate::error::message(ErrorCode::Conflict, "Maintenance is pending")
+            crate::error::message(ErrorCode::Conflict, "Diagnostics suspended for shutdown")
         );
         Ok(())
     }
@@ -229,7 +219,7 @@ impl Scheduler {
         if let Some(error) = self.outcome_failure(&id) {
             return Err(crate::error::message(ErrorCode::OutcomeUnknown, error));
         }
-        // Reconnects return the original outcome even during maintenance or overload.
+        // Reconnects return the original outcome even during shutdown or overload.
         if let Some(task) = self.store.network_existing(&id, &fingerprint).await? {
             return Ok(task);
         }
@@ -417,12 +407,13 @@ impl Scheduler {
                         evidence_truncated |= truncated_evidence(&event);
                         evidence_partial |= partial_evidence(&event);
                         if persistence_error.is_none() {
-                            let persisted=match serde_json::to_value(event) {
-                                Ok(value)=>self.store.append_network(id,browser_numbers(value)).await,
-                                Err(error)=>Err(error.into()),
+                            let persisted = match serde_json::to_value(event) {
+                                Ok(value) => self.store.append_network(id, value).await,
+                                Err(error) => Err(error.into()),
                             };
-                            if let Err(error)=persisted {
-                                persistence_error=Some(error);stop.send_replace(true);
+                            if let Err(error) = persisted {
+                                persistence_error = Some(error);
+                                stop.send_replace(true);
                             }
                         }
                     }
@@ -447,7 +438,7 @@ impl Scheduler {
             if persistence_error.is_none() {
                 if let Err(error) = self
                     .store
-                    .append_network(id, browser_numbers(serde_json::to_value(event)?))
+                    .append_network(id, serde_json::to_value(event)?)
                     .await
                 {
                     persistence_error = Some(error);
@@ -471,9 +462,7 @@ impl Scheduler {
                 .store
                 .append_network(
                     id,
-                    browser_numbers(serde_json::to_value(CoreEvent::Analysis(Box::new(
-                        analysis,
-                    )))?),
+                    serde_json::to_value(CoreEvent::Analysis(Box::new(analysis)))?,
                 )
                 .await
             {
@@ -581,7 +570,7 @@ impl Scheduler {
             )
         );
         // Legacy/header probes are owned outside jobs, but hold these same
-        // permits until their processes are reaped. Maintenance joins them too.
+        // permits until their processes are reaped. Shutdown joins them too.
         let running = self
             .running
             .clone()

@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicUsize;
 fn scheduler() -> (tempfile::TempDir, Arc<Scheduler>) {
     let root = tempfile::tempdir().unwrap();
     let db = crate::database::Database::open(root.path().join("jobs.sqlite"), 10000).unwrap();
-    let scheduler = Scheduler::new(db, root.path().to_path_buf());
+    let scheduler = Scheduler::new(db);
     (root, scheduler)
 }
 
@@ -588,22 +588,6 @@ async fn closed_scheduler_or_queue_is_internal_not_capacity_conflict() {
         .unwrap_err();
     assert!(matches!(crate::error::code(&error), ErrorCode::Internal));
     assert!(scheduler.store.task("closed-running").await.is_err());
-}
-
-#[tokio::test]
-async fn corrupt_maintenance_record_is_internal_not_busy() {
-    let (root, scheduler) = scheduler();
-    let directory = astra_ipc::management::maintenance::directory(root.path());
-    std::fs::create_dir_all(&directory).unwrap();
-    std::fs::write(directory.join("current.json"), "not valid JSON").unwrap();
-    let error = scheduler
-        .submit("corrupt-record".into(), "input".into(), |_, _| async {
-            panic!("corrupt maintenance state must not start work")
-        })
-        .await
-        .unwrap_err();
-    assert!(matches!(crate::error::code(&error), ErrorCode::Internal));
-    assert!(scheduler.store.task("corrupt-record").await.is_err());
 }
 
 #[tokio::test]

@@ -95,7 +95,6 @@ pub struct Preferences {
     pub mouse: bool,
     pub start_page: StartPage,
     pub terminal: String,
-    pub installation_notices: std::collections::BTreeSet<String>,
     /// The generated OS startup file is authoritative, not these preferences.
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     #[serde(skip)]
@@ -268,7 +267,6 @@ impl Default for Preferences {
             mouse: true,
             start_page: StartPage::Overview,
             terminal: "auto".into(),
-            installation_notices: Default::default(),
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             startup_enabled: false,
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]

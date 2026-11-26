@@ -2,7 +2,6 @@
 mod document;
 pub mod edit;
 pub mod editor;
-pub mod history;
 pub mod i18n;
 pub mod import;
 pub mod schema;

@@ -9,15 +9,6 @@ pub struct Feed<T> {
     handle: JoinHandle<()>,
 }
 
-pub fn update_status_signature(status: &updates::UpdateStatus) -> Result<String> {
-    let mut value = serde_json::to_value(status)?;
-    // Observing unchanged hosts is a heartbeat, not a visual change.
-    if let Some(object) = value.as_object_mut() {
-        object.remove("observed_at_ms");
-    }
-    Ok(serde_json::to_string(&value)?)
-}
-
 impl<T> Drop for Feed<T> {
     fn drop(&mut self) {
         self.handle.abort();
@@ -131,24 +122,6 @@ impl Feed<RowsSnapshot> {
     }
 }
 
-impl Feed<updates::UpdateStatus> {
-    pub fn updates(socket: PathBuf, waker: crate::waker::Waker) -> Self {
-        Self::spawn(
-            socket,
-            "update status",
-            Duration::from_millis(500),
-            waker,
-            |socket| {
-                Box::pin(async move {
-                    let status = update_status(socket).await?;
-                    let encoded = update_status_signature(&status)?;
-                    Ok((status, encoded))
-                })
-            },
-        )
-    }
-}
-
 impl Feed<astra_model::runtime::RuntimeView> {
     pub fn runtime(
         socket: PathBuf,
@@ -194,8 +167,6 @@ pub struct Feeds {
     runtime: Option<((String, u32), Feed<astra_model::runtime::RuntimeView>)>,
     metadata: Option<(String, JoinHandle<operations::Metadata>)>,
     metadata_time: Instant,
-    updates: Option<Feed<updates::UpdateStatus>>,
-    update_probe: Option<JoinHandle<Option<updates::UpdateStatus>>>,
     program_info: Option<JoinHandle<Result<v2::ProgramInfo, String>>>,
     local_info: Option<JoinHandle<Result<v2::ProgramInfo, String>>>,
     list_online: bool,
@@ -206,9 +177,6 @@ pub struct Feeds {
 impl Drop for Feeds {
     fn drop(&mut self) {
         if let Some((_, task)) = &self.metadata {
-            task.abort();
-        }
-        if let Some(task) = &self.update_probe {
             task.abort();
         }
         if let Some(task) = &self.program_info {
@@ -222,16 +190,6 @@ impl Drop for Feeds {
 
 impl Feeds {
     pub fn new(socket: &std::path::Path, waker: crate::waker::Waker) -> Self {
-        let notify = waker.clone();
-        let probe_socket = socket.to_owned();
-        let update_probe = tokio::spawn(async move {
-            let status = tokio::time::timeout(Duration::from_secs(3), update_status(&probe_socket))
-                .await
-                .ok()
-                .and_then(Result::ok);
-            notify.wake();
-            status
-        });
         Self {
             socket: socket.into(),
             list: Feed::instances(socket.into(), waker.clone()),
@@ -241,8 +199,6 @@ impl Feeds {
             runtime: None,
             metadata: None,
             metadata_time: Instant::now() - Duration::from_secs(3),
-            updates: None,
-            update_probe: Some(update_probe),
             program_info: None,
             local_info: None,
             list_online: false,
@@ -256,29 +212,6 @@ impl Feeds {
 
     pub async fn poll(&mut self, ui: &mut impl Host) -> bool {
         let mut changed = false;
-        if self
-            .update_probe
-            .as_ref()
-            .is_some_and(|task| task.is_finished())
-        {
-            if let Ok(Some(status)) = self.update_probe.take().unwrap().await {
-                ui.updates.status = Some(status);
-                self.updates = Some(Feed::updates(self.socket.clone(), self.waker.clone()));
-                changed = true;
-            }
-        }
-        if let Some(feed) = &mut self.updates {
-            if let Some(result) = feed.take() {
-                changed = true;
-                match result {
-                    Ok(status) => {
-                        ui.updates.status = Some(status);
-                        ui.tasks.update_error = None;
-                    }
-                    Err(error) => ui.tasks.update_error = Some(error),
-                }
-            }
-        }
         if let Some(result) = self.list.take() {
             changed = true;
             match result {

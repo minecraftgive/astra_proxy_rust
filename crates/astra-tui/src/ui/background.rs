@@ -117,9 +117,6 @@ impl Jobs {
                 Ok(result) => {
                     let failed = result.failed();
                     let message = result.message();
-                    if matches!(&result, operations::JobResult::Update(_)) {
-                        ui.client.tasks.details = Some(0);
-                    }
                     ui.client.tasks.event(
                         job.id,
                         Progress::new(if failed { "Failed" } else { "Completed" }, message.clone()),
@@ -196,30 +193,6 @@ impl Ui {
         self.client.tasks.notice_message(&self.client.message);
     }
 
-    /// Remote update outcomes stay visible even when this interface did not start
-    /// the operation, or its connection/log data is explicitly paused.
-    fn update_alert(&self) -> Option<String> {
-        use crate::protocol::updates::UpdatePhase;
-        if let Some(error) = &self.client.tasks.update_error {
-            return Some(tr!("Update status unavailable: {}", error));
-        }
-        let operation = self.updates.status.as_ref()?.operation.as_ref()?;
-        if operation.phase != UpdatePhase::Failed {
-            return None;
-        }
-        if operation.updated_at_ms < self.update_alert_since_ms
-            || self.acknowledged_update.as_ref() == Some(&operation.request.operation_id)
-        {
-            return None;
-        }
-        Some(tr!(
-            "Update {} · {} · {}",
-            operation.request.operation_id,
-            t(operation.phase.label()),
-            operation.error.as_deref().unwrap_or("")
-        ))
-    }
-
     pub(super) fn background_paste(&mut self, text: &str) -> bool {
         if self.client.tasks.details.is_some() {
             return true;
@@ -238,17 +211,6 @@ impl Ui {
             self.client.tasks.details = if self.client.tasks.details.is_some() {
                 None
             } else {
-                // F6 shows the full update status, which acknowledges a failure.
-                self.acknowledged_update = self
-                    .updates
-                    .status
-                    .as_ref()
-                    .and_then(|status| status.operation.as_ref())
-                    .filter(|operation| {
-                        operation.phase == crate::protocol::updates::UpdatePhase::Failed
-                    })
-                    .map(|operation| operation.request.operation_id.clone())
-                    .or(self.acknowledged_update.take());
                 Some(0)
             };
             return Some(Input::Idle);
@@ -274,7 +236,6 @@ impl Ui {
                 }
                 KeyCode::Home => *scroll = 0,
                 KeyCode::End => *scroll = max_scroll,
-                KeyCode::F(5) => return Some(Input::Run(Action::UpdateStatus, None)),
                 _ => {}
             }
             return Some(Input::Idle);
@@ -308,18 +269,7 @@ impl Ui {
             self.hits.borrow_mut().clear();
         }
         if let Some(scroll) = self.client.tasks.details {
-            let mut lines = if let Some(status) = &self.updates.status {
-                update::View::new(status.clone()).lines()
-            } else {
-                vec![Line::from(t("Update status unavailable; F5 refresh"))]
-            };
-            if let Some(error) = &self.client.tasks.update_error {
-                lines.push(Line::styled(
-                    error.clone(),
-                    Style::default().fg(Color::Yellow),
-                ));
-            }
-            lines.push(Line::from(""));
+            let mut lines = Vec::new();
             self.task_view
                 .viewport_height
                 .set(area.height.saturating_sub(2));
@@ -383,9 +333,7 @@ impl Ui {
             .iter()
             .rev()
             .find(|r| r.finished.is_none());
-        let (icon, text, color, stamp) = if let Some(alert) = self.update_alert() {
-            ("✗", alert.replace(['\n', '\r'], " "), Color::Red, None)
-        } else if let Some(record) = running {
+        let (icon, text, color, stamp) = if let Some(record) = running {
             // Events read "HH:MM:SS.mmm phase · detail"; the clock is shown on the right.
             let event = record.events.back().map(String::as_str).unwrap_or_default();
             let event = event.split_once(' ').map_or(event, |(_, rest)| rest);
@@ -480,8 +428,6 @@ impl Ui {
     }
 }
 
-#[cfg(test)]
-use astra_client::feeds::update_status_signature;
 #[cfg(test)]
 struct Feed(astra_client::feeds::Feed<RowsSnapshot>);
 #[cfg(test)]

@@ -182,8 +182,6 @@ impl Context {
         Ok(())
     }
 }
-#[cfg(windows)]
-pub mod installation;
 #[cfg(test)]
 use crate::shell::shell_quote;
 #[cfg(test)]
