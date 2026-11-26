@@ -198,7 +198,7 @@ fn path_lines(path: &ChainPath, height: usize) -> Vec<String> {
             )
         }];
     }
-    let count = ((height + 1) / 2).min(path.hops.len());
+    let count = height.div_ceil(2).min(path.hops.len());
     if count < path.hops.len() {
         let mut lines = vec![node(0)];
         for i in 1..count.saturating_sub(1) {

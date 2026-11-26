@@ -58,7 +58,7 @@ impl AgentService {
                     "Target instance not found".into(),
                 )
             })?;
-        if row.kind != InstanceKind::Core {
+        if row.kind != CoreKind::Core {
             return Err((
                 CoreQueryStatus::Unsupported,
                 "Network core observation requires a core instance".into(),

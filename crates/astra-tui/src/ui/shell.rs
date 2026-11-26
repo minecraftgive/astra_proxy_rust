@@ -6,7 +6,7 @@ use super::*;
 use astra_model::runtime::Mode;
 use ratatui::{layout::Rect, style::Modifier};
 
-pub use astra_client::navigation::{
+pub use crate::client::navigation::{
     CONNECTIONS, DNS, LOGS, OVERVIEW, PROFILES, PROXIES, RULES, SETTINGS,
 };
 // Display order is independent of the shared page IDs used by the native GUI.
@@ -80,9 +80,9 @@ impl Palette {
     }
 }
 
-use astra_client::palette::{Entry, PaletteMode};
+use crate::client::palette::{Entry, PaletteMode};
 
-pub use astra_client::format::duration;
+pub use crate::client::format::duration;
 
 impl Ui {
     fn palette_mode(&self) -> PaletteMode {
@@ -94,7 +94,7 @@ impl Ui {
             })
     }
     fn palette_entries_in(&self, language: crate::i18n::Language, mode: PaletteMode) -> Vec<Entry> {
-        use astra_client::{i18n::translate, palette::Intent};
+        use crate::client::{i18n::translate, palette::Intent};
         let mut entries = self.client.palette_entries_in(language, mode);
         if matches!(mode, PaletteMode::Commands) {
             let at = entries
@@ -119,7 +119,7 @@ impl Ui {
         entries
     }
     fn palette_matches(&self) -> Vec<Entry> {
-        use astra_client::i18n::{language, Language};
+        use crate::client::i18n::{language, Language};
         let query = self.palette.as_ref().map_or("", |p| p.query.as_str());
         let current = language();
         let entries = self.palette_entries_in(current, self.palette_mode());
@@ -127,7 +127,7 @@ impl Ui {
             return entries;
         }
         let english_entries = self.palette_entries_in(Language::English, self.palette_mode());
-        astra_client::palette::filter_and_rank_entries(entries, english_entries, current, query)
+        crate::client::palette::filter_and_rank_entries(entries, english_entries, current, query)
     }
     pub(super) fn command_help(&self) -> String {
         self.overlays.help_override.clone().unwrap_or_else(|| {
@@ -441,7 +441,6 @@ impl Ui {
         } else {
             ("○", MUTED, t("Not connected"))
         };
-        let color = self.indicator_color(color);
         let live = self.live();
         let width = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
 
@@ -503,7 +502,7 @@ impl Ui {
                     fields.push(Span::styled(format!("ip: {ip}"), muted));
                 }
                 if let Some(latency) = latency {
-                    use astra_client::overview::ExitLatency;
+                    use crate::client::overview::ExitLatency;
                     fields.push(match latency {
                         ExitLatency::Measured(ms) => live::delay_span(Some(ms), Some(true)),
                         ExitLatency::Failed => live::delay_span(None, Some(false)),

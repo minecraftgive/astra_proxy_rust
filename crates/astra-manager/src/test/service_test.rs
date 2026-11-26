@@ -134,7 +134,7 @@ async fn live_accepted_execute_survives_frontend_disconnect_and_is_not_replayed(
             operation_id: "register-proxy".into(),
             command: Command::Add {
                 name: "proxy".into(),
-                kind: InstanceKind::Core,
+                kind: CoreKind::Core,
                 config: source.clone(),
             },
         },
@@ -300,7 +300,7 @@ printf '%s\n' '{"event":"done"}'
             operation_id: "add-proxy".into(),
             command: Command::Add {
                 name: "proxy".into(),
-                kind: astra_ipc::management::v2::InstanceKind::Core,
+                kind: astra_ipc::management::v2::CoreKind::Core,
                 config: source.clone(),
             },
         },

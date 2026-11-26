@@ -1,5 +1,5 @@
 use super::*;
-use astra_client::input::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 #[test]
 fn wrapping_preserves_unicode_tail_navigation_search_and_settings() {
     let mut view = Viewer::new("test".into(), Settings::default());
@@ -12,7 +12,7 @@ fn wrapping_preserves_unicode_tail_navigation_search_and_settings() {
         level: Some(LogLevel::Info),
     });
     view.key(key('w'));
-    let screen = view.test_screen(30, 24);
+    let screen = test_screen(&view, 30, 24);
     assert!(
         screen.contains("TAIL") && screen.contains("INFO END"),
         "{screen}"
@@ -36,7 +36,7 @@ fn wrapping_preserves_unicode_tail_navigation_search_and_settings() {
     assert!(!view.settings.wrap);
     assert_eq!(view.display_len(), 2);
     for width in [10, 30, 80] {
-        view.test_screen(width, 12);
+        test_screen(&view, width, 12);
     }
 }
 #[test]
@@ -54,7 +54,7 @@ fn fixed_capture_logs_discard_pending_capture_and_keep_display_filtering() {
         view.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         Command::None
     ));
-    let screen = view.test_screen(120, 24);
+    let screen = test_screen(&view, 120, 24);
     assert!(!screen.contains("info"), "A fixed capture level is unknown");
 
     view.push("DEBUG diagnostic".into());
@@ -97,7 +97,7 @@ fn log_view_renders_filter_status_and_level_picker() {
     view.settings.search = "INFO".into();
     let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
     terminal
-        .draw(|frame| view.render(frame, frame.area()))
+        .draw(|frame| render(&view, frame, frame.area()))
         .unwrap();
     let text: String = terminal
         .backend()
@@ -113,7 +113,7 @@ fn log_view_renders_filter_status_and_level_picker() {
     assert!(text.replace(' ', "").contains("搜索:INFO"));
     view.key(key('L'));
     terminal
-        .draw(|frame| view.render(frame, frame.area()))
+        .draw(|frame| render(&view, frame, frame.area()))
         .unwrap();
     let text: String = terminal
         .backend()

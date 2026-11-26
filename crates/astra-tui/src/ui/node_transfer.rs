@@ -1,8 +1,8 @@
 //! Terminal key mapping and presentation for shared node transfer.
 use super::*;
 #[cfg(test)]
-use astra_client::node_transfer::export_path;
-use astra_client::node_transfer::TransferAction;
+use crate::client::node_transfer::export_path;
+use crate::client::node_transfer::TransferAction;
 impl Ui {
     pub(super) fn key_node_transfer(&mut self, key: event::KeyEvent) -> Option<Input> {
         self.key_node_transfer_with(key, crate::clipboard::copy)
@@ -45,7 +45,7 @@ impl Ui {
         self.client.node_transfer_with(action, copy)
     }
     pub(super) fn render_node_transfer(&self, frame: &mut Frame<'_>) {
-        use astra_client::node_transfer::{picker, Picker, PickerKind};
+        use crate::client::node_transfer::{picker, Picker, PickerKind};
         let Some(Picker {
             items,
             cursor,

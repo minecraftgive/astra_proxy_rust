@@ -21,7 +21,7 @@ pub(super) struct View {
     selected_visible: std::cell::Cell<bool>,
 }
 
-pub use astra_client::settings::*;
+pub use crate::client::settings::*;
 pub(super) trait AccentColor {
     fn color(self) -> Color;
 }
@@ -53,13 +53,10 @@ impl Ui {
     pub(super) fn apply_preferences(&mut self, previous: Option<&Preferences>) {
         let effects = effects(previous, &self.client.preferences);
         if let Some((accent, colors)) = effects.palette {
-            self.animations.set_palette(accent.color(), colors);
+            self.set_palette(accent.color(), colors);
         }
         if let Some(motion) = effects.motion {
-            self.animations.set_mode(motion);
-        }
-        if let Some(marquee) = effects.marquee {
-            self.animations.set_marquee(marquee);
+            self.motion.set(motion);
         }
         if let Some(mouse) = effects.mouse {
             self.mouse_request = Some(mouse);
@@ -70,57 +67,13 @@ impl Ui {
         self.client.choose_setting(field, index);
         self.apply_preferences(Some(&previous));
     }
-    fn marquee_hold_at(&mut self, now: Instant) {
-        let previous = self.client.preferences.clone();
-        if self.client.marquee_hold_at(now) == Some(true) {
-            self.settings_cursor = MARQUEE_ROW;
-            self.settings_view.follow_selection.set(true);
-        }
-        self.apply_preferences(Some(&previous));
-    }
     fn settings_field(&self) -> Field {
-        let fields = fields(&self.client.preferences);
-        fields[self.settings_cursor.min(fields.len() - 1)]
-    }
-
-    /// Holding Ctrl+Home for three seconds on the accent color row shows the
-    /// marquee section, or hides it again and turns it off. Any other key, a
-    /// release or a pause longer than the key-repeat delay starts over.
-    pub(super) fn marquee_hold_key(&mut self, key: event::KeyEvent) -> Option<Input> {
-        let chord = key.code == KeyCode::Home
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key
-                .modifiers
-                .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
-        let here = self.client.page == shell::SETTINGS
-            && self.settings_field() == Field::Accent
-            && self.focus.region == focus::Region::Main
-            && self.palette.is_none()
-            && self.prompt.is_none()
-            && self.menu.is_none()
-            && self.help_scroll.is_none();
-        if !(chord && here) {
-            self.overlays.marquee_hold = None;
-            return None;
-        }
-        self.marquee_hold_at(Instant::now());
-        Some(Input::Idle)
-    }
-    /// Releasing Home or Ctrl ends a hold even inside the repeat gap
-    /// (terminals that report releases).
-    pub(super) fn key_release(&mut self, key: event::KeyEvent) {
-        use event::ModifierKeyCode::{LeftControl, RightControl};
-        if matches!(
-            key.code,
-            KeyCode::Home | KeyCode::Modifier(LeftControl | RightControl)
-        ) {
-            self.overlays.marquee_hold = None;
-        }
+        ALL_FIELDS[self.settings_cursor.min(ALL_FIELDS.len() - 1)]
     }
     pub(super) fn click_setting(&mut self, row: usize, choice: Option<usize>) -> Input {
         self.focus = Default::default();
         self.settings_view.follow_selection.set(true);
-        self.settings_cursor = row.min(fields(&self.client.preferences).len() - 1);
+        self.settings_cursor = row.min(ALL_FIELDS.len() - 1);
         let field = self.settings_field();
         let current = self.setting_index(field);
         if field == Field::Terminal && choice.is_none() {
@@ -202,8 +155,7 @@ impl Ui {
                 self.settings_cursor = self.settings_cursor.saturating_sub(1)
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.settings_cursor =
-                    (self.settings_cursor + 1).min(fields(&self.client.preferences).len() - 1)
+                self.settings_cursor = (self.settings_cursor + 1).min(ALL_FIELDS.len() - 1)
             }
             KeyCode::Home | KeyCode::Char('g') => {
                 self.settings_cursor = 0;
@@ -211,9 +163,7 @@ impl Ui {
                 self.settings_view.follow_selection.set(false);
                 return Some(Input::Idle);
             }
-            KeyCode::End | KeyCode::Char('G') => {
-                self.settings_cursor = fields(&self.client.preferences).len() - 1
-            }
+            KeyCode::End | KeyCode::Char('G') => self.settings_cursor = ALL_FIELDS.len() - 1,
             KeyCode::Left | KeyCode::Char('h') if current > 0 => {
                 self.choose_setting(field, current - 1)
             }
@@ -269,9 +219,8 @@ impl Ui {
             self.settings_view.selected_visible.set(false);
             return;
         }
-        let fields = fields(&self.client.preferences);
-        let selected = self.settings_cursor.min(fields.len() - 1);
-        let label_width = fields
+        let selected = self.settings_cursor.min(ALL_FIELDS.len() - 1);
+        let label_width = ALL_FIELDS
             .iter()
             .map(|field| Line::from(t(field.label())).width())
             .max()
@@ -285,7 +234,7 @@ impl Ui {
             .collect();
         lines.push((Line::raw(""), None));
         for (index, (title, range)) in SECTIONS.iter().enumerate() {
-            if range.start >= fields.len() {
+            if range.start >= ALL_FIELDS.len() {
                 break;
             }
             if index > 0 {
@@ -303,7 +252,7 @@ impl Ui {
                 if row == selected {
                     let details = self
                         .client
-                        .setting_details(fields[row])
+                        .setting_details(ALL_FIELDS[row])
                         .into_iter()
                         .map(Line::raw)
                         .collect();
@@ -316,10 +265,10 @@ impl Ui {
             }
         }
         let mut description_lines = vec![Line::styled(
-            t(fields[selected].description()).to_owned(),
+            t(ALL_FIELDS[selected].description()).to_owned(),
             Style::default().fg(MUTED),
         )];
-        if let Some(location) = self.client.setting_save_location(fields[selected]) {
+        if let Some(location) = self.client.setting_save_location(ALL_FIELDS[selected]) {
             description_lines.push(Line::styled(location, Style::default().fg(Color::DarkGray)));
         }
         let description = Paragraph::new(description_lines).wrap(Wrap { trim: true });
@@ -398,15 +347,11 @@ impl Ui {
         let current = self.setting_index(field);
         let marker = if selected { " › " } else { "   " };
         let label = crate::kit::text::pad_cells(t(field.label()), label_width);
-        let marquee = self.animations.marquee();
         let mut spans = vec![
             Span::styled(marker, Style::default().fg(Color::Cyan)),
             Span::styled(
                 label,
-                if selected && (marquee.text || marquee.background) {
-                    // Give the item marquee something to run across here too.
-                    crate::theme::selected().add_modifier(Modifier::BOLD)
-                } else if selected {
+                if selected {
                     Style::default().add_modifier(Modifier::BOLD)
                 } else {
                     Style::default()
@@ -462,7 +407,7 @@ impl Ui {
             let mut name = field.choice_label(index).to_owned();
             if field == Field::Colors && index == 0 {
                 // Say what Auto resolved to, so a wrong detection is visible.
-                name.push_str(&match self.animations.detected_colors() {
+                name.push_str(&match self.detected_colors {
                     None => format!(" · {}", t("none")),
                     Some(u16::MAX) => " · 24-bit".into(),
                     Some(count) => format!(" · {count}"),

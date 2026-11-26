@@ -6,13 +6,13 @@ pub(super) async fn run_local(
     context: crate::windows::Context,
     launch: crate::windows::Launch,
 ) -> Result<()> {
-    let session_path = launch.session_path(&crate::protocol::session_home(&context.home)?)?;
+    let session_path = crate::protocol::session_home(&context.home)?.join("ui-session.json");
     let mut ui = restore_session(&session_path);
-    // Preferences are per user, shared by every window and remote target.
+    // Preferences are per user, shared by every launch and remote target.
     ui.load_preferences(context.home.join(settings::FILE));
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     ui.load_startup_context(&context);
-    let mut startup = startup::Instances::new(&launch);
+    let mut startup = startup::Instances::new();
     ui.client.page = ui.client.preferences.start_page.page();
     if let Some(view) = launch.view {
         if let Some(page) = view.page() {
@@ -22,23 +22,18 @@ pub(super) async fn run_local(
     if let Some(kind) = launch.kind {
         ui.kind = kind;
     }
-    // A primary launch starts a new frontend log session; detached windows
-    // keep writing to the running one.
-    if launch.window_id.is_none() {
-        if let Some(home) = socket.parent() {
-            astra_client::tui_log::begin_session(home);
-        }
+    if let Some(home) = socket.parent() {
+        crate::client::tui_log::begin_session(home);
     }
     let mut initial = Some(launch);
-    let mut opening: Vec<tokio::task::JoinHandle<Result<()>>> = Vec::new();
     ui.mouse_request = None;
     let mut screen = TerminalSession::enter(TerminalOptions {
         mouse: ui.client.preferences.mouse,
         bracketed_paste: true,
     })?;
     let mut terminal = crate::kit::frame::screen()?;
-    let mut jobs = background::Jobs::new(&socket);
-    let mut feeds = background::Feeds::new(&socket);
+    let mut jobs = background::Jobs::new(&socket, ui.notify.clone());
+    let mut feeds = background::Feeds::new(&socket, ui.notify.clone());
     if let Some(name) = ui.active_log.clone() {
         jobs.start(&mut ui, Action::Logs(name), None);
     }
@@ -69,20 +64,6 @@ pub(super) async fn run_local(
                         }
                         jobs.start(&mut ui, action, None);
                     }
-                }
-            }
-            let mut index = 0;
-            while index < opening.len() {
-                if opening[index].is_finished() {
-                    ui.client.message = match opening.remove(index).await {
-                        Ok(Ok(())) => t("Opened in a new window").into(),
-                        Ok(Err(error)) => format!("{}: {error:#}", t("Cannot open a new window")),
-                        Err(error) => error.to_string(),
-                    };
-                    ui.client.tasks.notice_message(&ui.client.message);
-                    redraw = true;
-                } else {
-                    index += 1;
                 }
             }
             let quit = jobs.poll(&mut ui).await;
@@ -149,7 +130,7 @@ pub(super) async fn run_local(
             last_health = health;
             refresh = false;
         }
-        if redraw && last_frame.elapsed() >= ui.animations.draw_interval() {
+        if redraw && last_frame.elapsed() >= ui.frame_interval {
             ui.sync_overlays();
             if let Err(error) = ui.draw(&mut terminal) {
                 break Err(error);
@@ -157,18 +138,13 @@ pub(super) async fn run_local(
             last_frame = Instant::now();
             redraw = false;
         }
-        let spinner =
-            ui.client.tasks.running() && ui.animations.mode() == animation::MotionMode::Normal;
-        let marquee = ui.animations.marquee_running();
-        let scheduled = redraw || spinner || marquee;
-        let frame_time = match (redraw, marquee) {
-            (true, true) => ui
-                .animations
-                .frame_interval()
-                .min(ui.animations.marquee_interval()),
-            (true, false) => ui.animations.frame_interval(),
-            (false, true) => ui.animations.marquee_interval(),
-            (false, false) => Duration::from_millis(80),
+        let spinner = ui.client.tasks.running()
+            && ui.motion_mode() == crate::client::preferences::MotionMode::Normal;
+        let scheduled = redraw || spinner;
+        let frame_time = if scheduled {
+            ui.frame_interval
+        } else {
+            Duration::from_millis(80)
         };
         let deadline = tokio::time::Instant::from_std(last_frame + frame_time);
         let checkpoint_deadline = tokio::time::Instant::from_std(
@@ -191,7 +167,7 @@ pub(super) async fn run_local(
                     None => break 'ui Ok(()),
                 }
             }
-            _ = animation::notify().notified() => { refresh = true; continue; }
+            _ = ui.notify.notified() => { refresh = true; continue; }
             _ = refresh_interval.tick() => { refresh = true; continue; }
             _ = tokio::time::sleep_until(connection_deadline), if connection_expiry.is_some() => {
                 redraw |= ui.expire_connection_highlights();
@@ -216,10 +192,6 @@ pub(super) async fn run_local(
                 Input::Idle
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => ui.key(key),
-            Event::Key(key) => {
-                ui.key_release(key);
-                Input::Idle
-            }
             Event::Mouse(mouse) => ui.mouse(mouse),
             _ => Input::Idle,
         };
@@ -251,20 +223,6 @@ pub(super) async fn run_local(
                 false
             }
             Input::Idle => false,
-            Input::OpenWindow(launch) => {
-                if opening.len() < 4 {
-                    let mut context = context.clone();
-                    // New windows open in the language chosen in Settings now.
-                    context.language = crate::i18n::language();
-                    let terminal = ui.client.preferences.terminal.clone();
-                    opening.push(tokio::task::spawn_blocking(move || {
-                        let result = context.open(&launch, &terminal);
-                        super::wake();
-                        result
-                    }));
-                }
-                false
-            }
             Input::ExternalEditor => {
                 drop(events.take());
                 let result = (|| -> Result<()> {

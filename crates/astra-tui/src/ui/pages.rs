@@ -42,7 +42,7 @@ impl Ui {
             .as_ref()
             .filter(|e| e.name == core.instance.name)
         {
-            editor.render(f, body);
+            crate::editor::render(editor, f, body);
         } else {
             f.render_widget(
                 Paragraph::new(t("Loading routing rules…"))
@@ -85,7 +85,7 @@ impl Ui {
         ));
         f.render_widget(Paragraph::new(Line::from(spans)), rows[0]);
         if let Some(viewer) = &self.viewer {
-            viewer.render(f, rows[1]);
+            crate::logs::render(viewer, f, rows[1]);
         } else {
             f.render_widget(
                 Paragraph::new(if core.is_some() {

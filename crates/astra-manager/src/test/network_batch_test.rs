@@ -116,7 +116,7 @@ printf '%s\n' '{{"event":"done"}}'
                 "add",
                 Command::Add {
                     name: "proxy".into(),
-                    kind: InstanceKind::Core,
+                    kind: CoreKind::Core,
                     config: source,
                 },
             ))

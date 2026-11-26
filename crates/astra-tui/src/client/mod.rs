@@ -1,0 +1,44 @@
+//! Rendering-independent services shared by Astra frontends.
+pub use crate::app::editor::{drafts, editor, export, highlight, import};
+pub use crate::app::i18n;
+pub use crate::app::tr;
+pub use astra_platform::client_os::{clipboard, network_interfaces, terminals};
+pub mod availability;
+pub mod external_editor;
+pub mod network_diagnostics;
+pub mod protocol;
+pub mod shell;
+#[cfg(windows)]
+pub mod startup;
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub mod startup_unix;
+pub mod windows;
+pub use astra_ipc::management::subscription_view;
+pub use astra_platform::tui_log;
+pub mod bootstrap;
+pub mod commands;
+pub mod connections;
+pub mod diagnostics;
+pub mod dns;
+pub mod exit_probe;
+pub mod explanation;
+pub mod feeds;
+pub mod format;
+pub mod intents;
+pub mod jobs;
+pub mod live;
+pub mod logs;
+pub mod monitor;
+pub mod navigation;
+pub mod nettools;
+pub mod node_transfer;
+pub mod operations;
+pub mod overview;
+pub mod palette;
+pub mod preferences;
+pub mod prompts;
+pub mod settings;
+pub mod startup_instances;
+pub mod state;
+pub mod tasks;
+pub mod traffic;

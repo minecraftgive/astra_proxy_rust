@@ -81,7 +81,7 @@ async fn execute_tun_carries_no_uac_policy_and_accepts_the_service_replacement_p
                     operation_id: format!("tun-{id}"),
                     command: Command::Runtime {
                         instance: instance.into(),
-                        command: RuntimeCommand::Tun(true),
+                        command: astra_model::runtime::Command::Tun(true),
                         expected_pid: Some(123),
                     },
                 },
@@ -243,7 +243,7 @@ async fn monitor_queries_resolve_instance_ids_and_are_readonly_for_core_and_serv
             "Fixture must exercise durable UUID addressing"
         );
         assert!(instance.capabilities.iter().any(|c| c == "monitor"));
-        if instance.kind == InstanceKind::Core {
+        if instance.kind == CoreKind::Core {
             assert!(instance.capabilities.iter().any(|c| c == "explain_route"));
             assert!(!instance.capabilities.iter().any(|c| c == "bind_start"));
         }
@@ -278,7 +278,7 @@ async fn monitor_queries_resolve_instance_ids_and_are_readonly_for_core_and_serv
         .await
         .unwrap()
         .into_iter()
-        .find(|i| i.kind == InstanceKind::Core)
+        .find(|i| i.kind == CoreKind::Core)
         .unwrap()
         .id;
     let stopped_explain = agent

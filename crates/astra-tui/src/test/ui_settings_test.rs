@@ -198,62 +198,6 @@ fn terminal_dropdown_renders_and_mouse_selects_only_visible_choices() {
 }
 
 #[test]
-fn numeric_marquee_settings_step_clamp_and_read_old_presets() {
-    let (mut ui, _dir) = settings_ui();
-    ui.change_preferences(|p| p.marquee.unlocked = true);
-    let speed = ALL_FIELDS
-        .iter()
-        .position(|f| *f == Field::MarqueeSpeed)
-        .unwrap();
-    ui.settings_cursor = speed;
-    press(&mut ui, KeyCode::Right);
-    assert_eq!(ui.preferences.marquee.speed, 170);
-    ui.key(event::KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
-    assert_eq!(ui.preferences.marquee.speed, 70);
-    for _ in 0..3 {
-        ui.key(event::KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
-    }
-    assert_eq!(ui.preferences.marquee.speed, 0, "clamped at the minimum");
-    assert_eq!(ui.animations.marquee().speed, 0.0);
-    press(&mut ui, KeyCode::Delete);
-    assert_eq!(ui.preferences.marquee.speed, SPEED.default);
-    // Width: clicks on the arrows.
-    ui.click_setting(speed + 1, Some(1));
-    assert_eq!(ui.preferences.marquee.width, 31);
-    ui.click_setting(speed + 1, Some(0));
-    ui.click_setting(speed + 1, Some(0));
-    assert_eq!(ui.preferences.marquee.width, 29);
-    // Frame rate reaches the animation clock.
-    ui.settings_cursor = speed + 2;
-    assert_eq!(ui.settings_field(), Field::MarqueeFps);
-    ui.key(event::KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
-    assert_eq!(ui.preferences.marquee.fps, 30);
-    assert_eq!(ui.animations.marquee().fps, 30);
-    let mut p = Preferences::default();
-    Field::MarqueeWidth.set(&mut p, 10_000);
-    assert_eq!(p.marquee.width, WIDTH.max);
-    Field::MarqueeFps.set(&mut p, 0);
-    assert_eq!(p.marquee.fps, FPS.min);
-    // Earlier builds saved preset names; numbers out of range are clamped.
-    let old: MarqueePreferences =
-        serde_json::from_str(r#"{"speed":"fast","width":"extra_wide"}"#).unwrap();
-    assert_eq!((old.speed, old.width, old.fps), (320, 120, FPS.default));
-    let big: MarqueePreferences = serde_json::from_str(r#"{"speed":99999,"width":1}"#).unwrap();
-    assert_eq!((big.speed, big.width), (SPEED.max, WIDTH.min));
-    // The row renders the value with its unit.
-    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-    ui.settings_cursor = speed;
-    terminal.draw(|f| ui.render(f)).unwrap();
-    let text: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
-    assert!(text.contains("160"), "speed value is shown");
-}
-#[test]
 fn keys_change_apply_and_persist_preferences() {
     let (mut ui, dir) = settings_ui();
     // Motion is the fourth row.
@@ -261,9 +205,9 @@ fn keys_change_apply_and_persist_preferences() {
         press(&mut ui, KeyCode::Down);
     }
     press(&mut ui, KeyCode::Right);
-    assert_eq!(ui.preferences.motion, animation::MotionMode::Reduced);
-    assert_eq!(ui.animations.mode(), animation::MotionMode::Reduced);
-    assert_eq!(ui.session.motion, animation::MotionMode::Reduced);
+    assert_eq!(ui.preferences.motion, MotionMode::Reduced);
+    assert_eq!(ui.motion_mode(), MotionMode::Reduced);
+    assert_eq!(ui.session.motion, MotionMode::Reduced);
     press(&mut ui, KeyCode::Down);
     press(&mut ui, KeyCode::Enter);
     assert!(ui.vim_keys);
@@ -271,7 +215,7 @@ fn keys_change_apply_and_persist_preferences() {
     press(&mut ui, KeyCode::Enter);
     assert_eq!(ui.mouse_request, Some(false));
     let saved = Preferences {
-        motion: animation::MotionMode::Reduced,
+        motion: MotionMode::Reduced,
         vim_keys: true,
         mouse: false,
         ..Default::default()
@@ -318,69 +262,4 @@ fn accent_and_language_choices_apply() {
     crate::i18n::with_language(crate::i18n::Language::English, || {
         assert_eq!(Field::Language.choice_label(2), "简体中文");
     });
-}
-#[test]
-fn indicator_marquee_only_marks_healthy_states() {
-    let (mut ui, _dir) = settings_ui();
-    ui.change_preferences(|p| p.marquee.indicator = true);
-    assert_eq!(
-        ui.indicator_color(Color::Green),
-        Color::Green,
-        "locked: no effect"
-    );
-    ui.change_preferences(|p| p.marquee.unlocked = true);
-    assert_eq!(ui.indicator_color(Color::Green), animation::STATUS_MARK);
-    assert_eq!(ui.indicator_color(Color::Red), Color::Red);
-    assert_eq!(ui.indicator_color(MUTED), MUTED);
-}
-#[test]
-fn holding_ctrl_home_on_accent_unlocks_and_hides_the_marquee() {
-    let (mut ui, dir) = settings_ui();
-    let ctrl_home = event::KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL);
-    // Not on the accent row: the chord does nothing here.
-    assert!(ui.marquee_hold_key(ctrl_home).is_none());
-    press(&mut ui, KeyCode::Down);
-    assert_eq!(ui.settings_field(), Field::Accent);
-    assert_eq!(
-        fields(&ui.preferences).len(),
-        MARQUEE_ROW,
-        "hidden by default"
-    );
-    let start = Instant::now();
-    let hold = |ui: &mut Ui, until: u64| {
-        for ms in (0..=until).step_by(50) {
-            ui.marquee_hold_at(start + Duration::from_millis(ms));
-        }
-    };
-    // A pause longer than the repeat gap starts over.
-    hold(&mut ui, 2500);
-    ui.marquee_hold_at(start + Duration::from_millis(3600));
-    assert!(!ui.preferences.marquee.unlocked);
-    // Another key in between starts over too.
-    ui.overlays.marquee_hold = None;
-    hold(&mut ui, 2900);
-    assert!(ui
-        .marquee_hold_key(event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
-        .is_none());
-    assert!(ui.overlays.marquee_hold.is_none());
-    ui.settings_cursor = 1;
-    hold(&mut ui, 3000);
-    assert!(ui.preferences.marquee.unlocked);
-    assert!(ui.animations.marquee().border);
-    assert_eq!(ui.settings_field(), Field::MarqueeBorder);
-    assert_eq!(fields(&ui.preferences).len(), ALL_FIELDS.len());
-    let (loaded, _) = load(&dir.path().join(FILE), &Session::default());
-    assert!(loaded.marquee.unlocked && loaded.marquee.border);
-    // Still holding after unlocking does not toggle it straight back.
-    ui.marquee_hold_at(start + Duration::from_millis(6500));
-    assert!(ui.preferences.marquee.unlocked);
-    // A new hold on the accent row hides and turns everything off.
-    ui.settings_cursor = 1;
-    ui.overlays.marquee_hold = None;
-    let start = start + Duration::from_secs(10);
-    for ms in (0..=3000).step_by(50) {
-        ui.marquee_hold_at(start + Duration::from_millis(ms));
-    }
-    assert_eq!(ui.preferences.marquee, MarqueePreferences::default());
-    assert!(!ui.animations.marquee().border);
 }

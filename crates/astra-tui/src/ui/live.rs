@@ -3,7 +3,7 @@ use super::connections::ConnectionRowKey;
 use super::dashboard::{card, Target, BLUE, MUTED};
 use super::shell::{CONNECTIONS, OVERVIEW, PROXIES};
 use super::*;
-pub(super) use astra_client::live::{bytes, exit_chain, rate_value};
+pub(super) use crate::client::live::{bytes, exit_chain, rate_value};
 use astra_model::runtime::Command;
 #[cfg(test)]
 use astra_model::runtime::Coverage;
@@ -57,6 +57,7 @@ impl Ui {
         self.client.live_rates_available()
     }
 
+    #[cfg(test)]
     pub(super) fn reset_live_identity(&mut self) {
         self.live_view = Default::default();
         self.client.reset_runtime_identity();
@@ -137,7 +138,7 @@ impl Ui {
         saved.set(offset);
         offset
     }
-    fn overview_group_cursor(&self) -> Option<usize> {
+    pub(super) fn overview_group_cursor(&self) -> Option<usize> {
         let count = self.connection_rows().len();
         (self.overview_cursor >= count && self.overview_cursor < self.overview_item_count.get())
             .then(|| self.overview_cursor - count)

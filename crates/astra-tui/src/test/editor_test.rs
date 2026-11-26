@@ -1,9 +1,9 @@
 use super::*;
+use crate::app::schema::Row;
+use crate::kit::TextInput;
 use crate::protocol::Kind as CoreKind;
-use astra_app::schema::Row;
-use astra_client::input::{KeyCode, KeyEvent, KeyModifiers};
-use astra_client::text_input::TextInput;
 use astra_model::document::DocumentPath as Path;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{backend::TestBackend, Terminal};
 
 mod node_selection_tests {
@@ -156,7 +156,7 @@ mod node_selection_tests {
             mark(&mut editor, 0);
             let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
             terminal
-                .draw(|frame| editor.render(frame, frame.area()))
+                .draw(|frame| render(&editor, frame, frame.area()))
                 .unwrap();
             let buffer = terminal.backend().buffer();
             let rows: Vec<String> = (0..40)
@@ -223,7 +223,7 @@ fn rule_set_management_renames_references_toggles_and_blocks_dangling_deletion()
         crate::i18n::with_language(language, || {
             let mut terminal = Terminal::new(TestBackend::new(56, 12)).unwrap();
             terminal
-                .draw(|frame| editor.render(frame, frame.area()))
+                .draw(|frame| render(&editor, frame, frame.area()))
                 .unwrap();
         });
     }
@@ -366,7 +366,7 @@ fn proxy_group_picker_selection_renaming_and_references_survive_draft_restore() 
                     ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
                         .unwrap();
                 terminal
-                    .draw(|frame| e.render(frame, frame.area()))
+                    .draw(|frame| render(&e, frame, frame.area()))
                     .unwrap();
             }
             press(&mut e, KeyCode::Esc);
@@ -394,7 +394,7 @@ fn reference_popup_keeps_selected_candidate_visible_in_all_locales() {
         crate::i18n::with_language(lang, || {
             for (width, height) in [(100, 28), (45, 14), (20, 8)] {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-                terminal.draw(|f| e.render(f, f.area())).unwrap();
+                terminal.draw(|f| render(&e, f, f.area())).unwrap();
                 if width == 100 {
                     let text: String = terminal
                         .backend()
@@ -459,7 +459,7 @@ fn egress_adapter_picker_selects_physical_virtual_and_automatic() {
         crate::i18n::with_language(language, || {
             let mut terminal = Terminal::new(TestBackend::new(76, 20)).unwrap();
             terminal
-                .draw(|frame| editor.render(frame, frame.area()))
+                .draw(|frame| render(&editor, frame, frame.area()))
                 .unwrap();
             let buffer = terminal.backend().buffer();
             let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
@@ -492,7 +492,7 @@ fn localized_forms_keep_credentials_hidden_and_handle_small_screens() {
             field(&mut e, "uuid", "do-not-show-this-secret");
             let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
             terminal
-                .draw(|frame| e.render(frame, frame.area()))
+                .draw(|frame| render(&e, frame, frame.area()))
                 .unwrap();
             let text: String = terminal
                 .backend()
@@ -511,7 +511,7 @@ fn localized_forms_keep_credentials_hidden_and_handle_small_screens() {
             ));
             assert!(!text.contains("do-not-show-this-secret"));
             let mut tiny = Terminal::new(TestBackend::new(20, 8)).unwrap();
-            tiny.draw(|frame| e.render(frame, frame.area())).unwrap();
+            tiny.draw(|frame| render(&e, frame, frame.area())).unwrap();
         });
     }
 }
@@ -523,7 +523,7 @@ fn visual_form_masks_credentials_and_supports_small_terminals() {
     e.form.path.extend(path(&["config"]));
     field(&mut e, "uuid", "private-credential-for-display-test");
     let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
-    terminal.draw(|f| e.render(f, f.area())).unwrap();
+    terminal.draw(|f| render(&e, f, f.area())).unwrap();
     let text: String = terminal
         .backend()
         .buffer()
@@ -538,7 +538,7 @@ fn visual_form_masks_credentials_and_supports_small_terminals() {
     let path = e.form.path.clone();
     e.focus_field(&doc, &path, "uuid");
     press(&mut e, KeyCode::Enter);
-    terminal.draw(|f| e.render(f, f.area())).unwrap();
+    terminal.draw(|f| render(&e, f, f.area())).unwrap();
     let text: String = terminal
         .backend()
         .buffer()
@@ -548,7 +548,7 @@ fn visual_form_masks_credentials_and_supports_small_terminals() {
         .collect();
     assert!(!text.contains("private-credential"));
     press(&mut e, KeyCode::F(2));
-    terminal.draw(|f| e.render(f, f.area())).unwrap();
+    terminal.draw(|f| render(&e, f, f.area())).unwrap();
     let text: String = terminal
         .backend()
         .buffer()
@@ -558,7 +558,7 @@ fn visual_form_masks_credentials_and_supports_small_terminals() {
         .collect();
     assert!(text.contains("private-credential"));
     let mut tiny = Terminal::new(TestBackend::new(12, 6)).unwrap();
-    tiny.draw(|f| e.render(f, f.area())).unwrap();
+    tiny.draw(|f| render(&e, f, f.area())).unwrap();
 }
 #[tokio::test]
 #[ignore = "run after cargo build --workspace"]
@@ -628,7 +628,7 @@ mod interaction_tests {
     }
     fn screen(editor: &Editor, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|f| editor.render(f, f.area())).unwrap();
+        terminal.draw(|f| render(editor, f, f.area())).unwrap();
         let buffer = terminal.backend().buffer();
         (0..height)
             .map(|y| {
@@ -809,7 +809,7 @@ mod interaction_tests {
         let line_colors = |e: &Editor, needle: &str| {
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
-            terminal.draw(|f| e.render(f, f.area())).unwrap();
+            terminal.draw(|f| render(e, f, f.area())).unwrap();
             let buffer = terminal.backend().buffer().clone();
             // The rule's heading repeats the value in one color; check the last match, the field.
             (0..30u16)

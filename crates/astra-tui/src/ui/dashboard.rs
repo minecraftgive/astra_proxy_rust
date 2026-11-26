@@ -43,8 +43,8 @@ fn pad_cells(text: &str, width: usize) -> String {
 
 /// Current instance state as the uppercase colour code used by the layouts.
 fn indicator_state(row: &Row) -> (&'static str, Color) {
-    use astra_client::overview::InstanceState;
-    match astra_client::overview::indicator_state(row) {
+    use crate::client::overview::InstanceState;
+    match crate::client::overview::indicator_state(row) {
         InstanceState::Starting => ("●Y", Color::Yellow),
         InstanceState::Error => ("●R", Color::Red),
         InstanceState::Running => ("●G", Color::Green),
@@ -70,7 +70,7 @@ impl Ui {
         input
     }
     fn notices(&self) -> Vec<(Color, String)> {
-        use astra_client::overview::Severity;
+        use crate::client::overview::Severity;
         self.client
             .notices()
             .into_iter()
@@ -1054,7 +1054,7 @@ impl Ui {
                 }
                 if field == 1 && self.dns_state.query_field == 1 {
                     self.dns_state.record =
-                        (self.dns_state.record + 1) % astra_client::nettools::RECORDS.len();
+                        (self.dns_state.record + 1) % crate::client::nettools::RECORDS.len();
                 }
                 self.dns_state.query_field = field;
                 Input::Idle

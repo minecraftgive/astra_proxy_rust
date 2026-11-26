@@ -480,7 +480,7 @@ fn traffic_period_shortcut_does_not_capture_text_input_or_modified_keys() {
         ui.key(event::KeyEvent::new(KeyCode::Char('b'), modifiers));
         assert_eq!(
             ui.live_state.traffic_period,
-            astra_client::traffic::Period::Session
+            crate::client::traffic::Period::Session
         );
     }
     ui.live_state.connection_filtering = true;
@@ -488,7 +488,7 @@ fn traffic_period_shortcut_does_not_capture_text_input_or_modified_keys() {
     assert_eq!(ui.live_state.connection_filter, "b");
     assert_eq!(
         ui.live_state.traffic_period,
-        astra_client::traffic::Period::Session
+        crate::client::traffic::Period::Session
     );
 }
 
@@ -960,7 +960,10 @@ fn dns_query_form_keeps_input_local_and_displays_settings_errors_and_answers() {
         assert_eq!(ui.dns_state.target, "query-1234.example");
         ui.key(key(KeyCode::Tab));
         ui.key(key(KeyCode::Right));
-        assert_eq!(astra_client::nettools::RECORDS[ui.dns_state.record], "AAAA");
+        assert_eq!(
+            crate::client::nettools::RECORDS[ui.dns_state.record],
+            "AAAA"
+        );
         ui.key(key(KeyCode::Enter));
         assert!(ui.dns_query_running(), "{:?}", ui.dns_state.query_error);
         ui.key(event::KeyEvent::new(
@@ -972,12 +975,12 @@ fn dns_query_form_keeps_input_local_and_displays_settings_errors_and_answers() {
         ui.key(key(KeyCode::Enter));
         assert!(screen(&render(&ui, 100, 30)).contains("Enter a valid DNS name"));
         ui.dns_state.query_error = None;
-        let mut view = astra_client::nettools::View::new(
+        let mut view = crate::client::nettools::View::new(
             std::path::Path::new("unused.sock"),
             "proxy-00".into(),
             &[],
         );
-        view.kind = astra_client::nettools::Kind::Dns;
+        view.kind = crate::client::nettools::Kind::Dns;
         view.target = "example.com".into();
         view.attempts.push(astra_model::nettool::Attempt {
             seq: 1,

@@ -3,15 +3,15 @@ use super::*;
 use astra_ipc::progress;
 use astra_ipc::progress::Progress;
 
-use astra_client::tasks::Record;
+use crate::client::tasks::Record;
 #[derive(Default)]
 pub(super) struct TaskView {
     viewport_height: std::cell::Cell<u16>,
     content_height: std::cell::Cell<u16>,
 }
-pub(super) struct Jobs(astra_client::jobs::Jobs);
+pub(super) struct Jobs(crate::client::jobs::Jobs);
 impl std::ops::Deref for Jobs {
-    type Target = astra_client::jobs::Jobs;
+    type Target = crate::client::jobs::Jobs;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -22,11 +22,11 @@ impl std::ops::DerefMut for Jobs {
     }
 }
 impl Jobs {
-    pub(super) fn new(socket: &std::path::Path) -> Self {
-        Self(astra_client::jobs::Jobs::new(
-            socket,
-            astra_client::waker::Waker::new(super::wake),
-        ))
+    pub(super) fn new(
+        socket: &std::path::Path,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self(crate::client::jobs::Jobs::new(socket, notify))
     }
     pub(super) fn start(&mut self, ui: &mut Ui, action: Action, origin: Option<(Prompt, String)>) {
         if let Err(error) = self.0.check(&action) {
@@ -67,7 +67,7 @@ impl Jobs {
         ui.client
             .tasks
             .event(id, Progress::new("Queued", "等待执行；界面可继续操作"));
-        let origin_context = astra_client::jobs::Origin {
+        let origin_context = crate::client::jobs::Origin {
             selected: ui.selected().map(|r| r.instance.name.clone()),
             view_context: (
                 ui.page,
@@ -147,12 +147,12 @@ impl Jobs {
                         ui.kind,
                         ui.active_core().map(|row| row.instance.name.clone()),
                     );
-                    let origin = astra_client::jobs::Origin {
+                    let origin = crate::client::jobs::Origin {
                         selected: job.selected,
                         view_context: job.view_context,
                         overlay_epoch: job.overlay_epoch,
                     };
-                    let current = astra_client::jobs::Origin {
+                    let current = crate::client::jobs::Origin {
                         selected,
                         view_context: context,
                         overlay_epoch: ui.overlays.overlay_epoch,
@@ -241,7 +241,7 @@ impl Ui {
             return Some(Input::Idle);
         }
         if let Some(viewer) = &mut self.tui_viewer {
-            match viewer.key(crate::input::key(key)) {
+            match viewer.key(key) {
                 logs::Command::Close => self.tui_viewer = None,
                 logs::Command::Reconnect => {
                     return Some(Input::Run(Action::Logs("@tui".into()), None))
@@ -265,7 +265,7 @@ impl Ui {
                 ..area
             };
             f.render_widget(Clear, log_area);
-            viewer.render(f, log_area);
+            crate::logs::render(viewer, f, log_area);
             self.hits.borrow_mut().clear();
         }
         if let Some(scroll) = self.client.tasks.details {
@@ -338,7 +338,7 @@ impl Ui {
             let event = record.events.back().map(String::as_str).unwrap_or_default();
             let event = event.split_once(' ').map_or(event, |(_, rest)| rest);
             (
-                self.animations.spinner(),
+                self.spinner(),
                 format!(
                     "{} · {} · {:.1}s",
                     record.title,
@@ -412,11 +412,6 @@ impl Ui {
             left = cut + "…";
         }
         let pad = room.saturating_sub(Line::from(left.as_str()).width());
-        let color = if self.animations.marquee().status {
-            animation::STATUS_MARK
-        } else {
-            color
-        };
         let mut spans = vec![
             Span::styled(left, Style::default().fg(color)),
             Span::raw(" ".repeat(pad)),
@@ -429,52 +424,49 @@ impl Ui {
 }
 
 #[cfg(test)]
-struct Feed(astra_client::feeds::Feed<RowsSnapshot>);
+struct Feed(crate::client::feeds::Feed<RowsSnapshot>);
 #[cfg(test)]
 impl Feed {
     fn instances(socket: PathBuf) -> Self {
-        Self(astra_client::feeds::Feed::instances(
+        Self(crate::client::feeds::Feed::instances(
             socket,
-            astra_client::waker::Waker::new(super::wake),
+            Default::default(),
         ))
     }
     fn take(&mut self) -> Option<Result<RowsSnapshot, String>> {
         self.0.take()
     }
 }
-pub(super) struct Feeds(astra_client::feeds::Feeds);
+pub(super) struct Feeds(crate::client::feeds::Feeds);
 impl std::ops::Deref for Feeds {
-    type Target = astra_client::feeds::Feeds;
+    type Target = crate::client::feeds::Feeds;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 impl Feeds {
-    pub(super) fn new(socket: &std::path::Path) -> Self {
+    pub(super) fn new(
+        socket: &std::path::Path,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Self {
         Self(
-            astra_client::feeds::Feeds::new(socket, astra_client::waker::Waker::new(super::wake))
+            crate::client::feeds::Feeds::new(socket, notify)
                 .with_local_build_info(astra_platform::build_info!()),
         )
     }
     pub(super) async fn poll(&mut self, ui: &mut Ui) -> bool {
-        self.0.poll(ui).await
-    }
-}
-impl astra_client::feeds::Host for Ui {
-    fn refresh_program_info(&mut self) {
-        Ui::refresh_program_info(self);
-    }
-    fn notice_host_restart(&mut self) {
-        Ui::notice_host_restart(self);
-    }
-    fn reset_live_identity(&mut self) {
-        Ui::reset_live_identity(self);
-    }
-    fn accept_runtime_view(&mut self, name: String, view: astra_model::runtime::RuntimeView) {
-        Ui::accept_runtime_view(self, name, view);
-    }
-    fn runtime_disconnected(&mut self, error: String) {
-        self.client.runtime_disconnected(error);
+        let group = ui.overview_group_cursor();
+        let update = self.0.poll(&mut ui.client).await;
+        if update.host_restarted {
+            ui.notice_host_restart();
+        }
+        if update.live_reset {
+            ui.live_view = Default::default();
+            ui.overview_cursor = 0;
+        } else if update.runtime_updated {
+            ui.sync_overview_cursor(group);
+        }
+        update.changed
     }
 }
 

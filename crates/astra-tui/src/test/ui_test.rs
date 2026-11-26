@@ -6,7 +6,7 @@ fn key(c: char) -> event::KeyEvent {
 #[tokio::test]
 async fn nettools_shortcuts_precede_global_navigation_but_not_overlays() {
     let mut ui = sample_ui(false);
-    let mut diagnostics = astra_client::diagnostics::View::start(
+    let mut diagnostics = crate::client::diagnostics::View::start(
         std::path::Path::new("unused-nettools-dispatch.sock"),
         "proxy".into(),
     );
@@ -236,19 +236,19 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
     let routing_text = "default_action='direct'\n[[rules]]\nkind='rule_set'\nvalue='sites'\naction='block'\n[rule_sets.sites]\nbehavior='domain'\npayload=['+.example.test']\n".to_string();
     let path = fixture.write("query-core.toml", &text);
     fixture.write("query-core.routing.toml", &routing_text);
-    astra_client::protocol::execute(
+    crate::client::protocol::execute(
         &socket,
-        astra_client::protocol::v2::Command::Add {
+        crate::client::protocol::v2::Command::Add {
             name: "core".into(),
-            kind: astra_client::protocol::v2::InstanceKind::Core,
+            kind: astra_model::CoreKind::Core,
             config: path,
         },
     )
     .await
     .unwrap();
-    astra_client::protocol::execute(
+    crate::client::protocol::execute(
         &socket,
-        astra_client::protocol::v2::Command::Start {
+        crate::client::protocol::v2::Command::Start {
             instance: "core".into(),
         },
     )
@@ -298,7 +298,7 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
     );
     assert_eq!(ui.rule_editor.as_ref().unwrap().text(), draft);
     press(&mut ui, KeyCode::Esc);
-    astra_client::protocol::save_routing_document(
+    crate::client::protocol::save_routing_document(
         &socket,
         "core".into(),
         routing_text.clone(),
@@ -306,7 +306,7 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
     )
     .await
     .unwrap();
-    let report = astra_client::protocol::explain_route(
+    let report = crate::client::protocol::explain_route(
         &socket,
         "core".into(),
         crate::explanation::request("a.example.test").unwrap(),
@@ -316,7 +316,7 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
     assert_eq!(report.action, astra_model::RouteAction::Direct);
     assert_eq!(report.path, "default_action");
     assert!(report.revision > previous_revision);
-    astra_client::protocol::execute(&socket, astra_client::protocol::v2::Command::Shutdown)
+    crate::client::protocol::execute(&socket, crate::client::protocol::v2::Command::Shutdown)
         .await
         .unwrap();
     manager.await.unwrap().unwrap();
@@ -337,11 +337,11 @@ async fn live_rule_editor_completes_a_core_node_and_saves_valid_action() {
     }
     let path = fixture.write("core.toml", "auto_start=false\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='east-node'\nserver='127.0.0.1:1081'\nusername='test-user'\npassword='do-not-show'\n");
     fixture.write("core.routing.toml", "default_action='direct'\n");
-    astra_client::protocol::execute(
+    crate::client::protocol::execute(
         &socket,
-        astra_client::protocol::v2::Command::Add {
+        crate::client::protocol::v2::Command::Add {
             name: "core".into(),
-            kind: astra_client::protocol::v2::InstanceKind::Core,
+            kind: astra_model::CoreKind::Core,
             config: path,
         },
     )
@@ -360,23 +360,14 @@ async fn live_rule_editor_completes_a_core_node_and_saves_valid_action() {
     let doc = editor.document().unwrap();
     editor.focus_field(&doc, &[], "default_action");
     editor
-        .key(crate::input::key(event::KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )))
+        .key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     editor.paste("eas");
     editor
-        .key(crate::input::key(event::KeyEvent::new(
-            KeyCode::Tab,
-            KeyModifiers::NONE,
-        )))
+        .key(event::KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
         .unwrap();
     editor
-        .key(crate::input::key(event::KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )))
+        .key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     let text = editor.text();
     assert!(!text.contains("do-not-show"));
@@ -393,14 +384,14 @@ async fn live_rule_editor_completes_a_core_node_and_saves_valid_action() {
     assert!(matches!(save, Action::SaveRouting { .. }));
     ui.execute(&socket, save, None).await;
     assert!(ui.recovery.is_none());
-    let saved = astra_client::protocol::routing_document(&socket, "core".into())
+    let saved = crate::client::protocol::routing_document(&socket, "core".into())
         .await
         .unwrap();
     assert_eq!(
         toml::from_str::<toml::Value>(&saved).unwrap()["default_action"].as_str(),
         Some("proxy:east-node")
     );
-    astra_client::protocol::execute(&socket, astra_client::protocol::v2::Command::Shutdown)
+    crate::client::protocol::execute(&socket, crate::client::protocol::v2::Command::Shutdown)
         .await
         .unwrap();
     manager.await.unwrap().unwrap();
@@ -438,15 +429,15 @@ fn profiles_and_rules_pages_search() {
     ));
     assert!(ui.overlays.search_on_open);
     ui.apply_operation(
-        astra_client::operations::JobResult::RoutingDocument {
-            prepared: astra_client::operations::OperationInput::capture(&ui).prepare_routing(
+        crate::client::operations::JobResult::RoutingDocument {
+            prepared: crate::client::operations::OperationInput::capture(&ui).prepare_routing(
                 "proxy".into(),
                 "default_action='direct'\n[[rules]]\nkind='domain_suffix'\nvalue='blocked.test'\naction='block'\n"
                     .into(),
             ),
         },
         &Action::ReadRouting("proxy".into()),
-        astra_client::operations::ApplyContext {
+        crate::client::operations::ApplyContext {
             same: true,
             log_target_current: true,
             background: false,
@@ -670,7 +661,7 @@ async fn live_import_saves_each_core_without_changing_source_or_binding() {
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     }
-    astra_client::protocol::execute(&socket, astra_client::protocol::v2::Command::Shutdown)
+    crate::client::protocol::execute(&socket, crate::client::protocol::v2::Command::Shutdown)
         .await
         .unwrap();
     manager.await.unwrap().unwrap();
@@ -930,7 +921,7 @@ async fn save_conflicts_read_disk_once_and_keep_original_and_draft() {
                     path: "proxy.toml".into(),
                     text: disk.into(),
                     revision: "disk-revision".into(),
-                    kind: InstanceKind::Core,
+                    kind: astra_model::CoreKind::Core,
                 }),
             )
             .await;
@@ -983,17 +974,11 @@ default_action = "direct"
         .into(),
     );
     editor
-        .key(crate::input::key(event::KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )))
+        .key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     editor.paste("/tmp/new.sock");
     editor
-        .key(crate::input::key(event::KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )))
+        .key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     let draft = editor.text();
     let snapshot = serde_json::to_value(&editor).unwrap();
@@ -1024,10 +1009,7 @@ fn invalid_entry_uses_c_to_resume_and_b_to_cancel_the_field_only() {
     let doc = editor.document().unwrap();
     editor.focus_field(&doc, &[], "connect_timeout_secs");
     editor
-        .key(crate::input::key(event::KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )))
+        .key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     editor.paste("0");
     let snapshot = serde_json::to_value(&editor).unwrap();
@@ -1152,10 +1134,7 @@ fn session_roundtrip_retains_draft_recovery_and_selection() {
         .editor
         .as_mut()
         .unwrap()
-        .key(crate::input::key(event::KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )))
+        .key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     session.editor.as_mut().unwrap().paste("127.0.0.1:2080");
     let form = serde_json::to_value(session.editor.as_ref().unwrap()).unwrap();
@@ -1211,17 +1190,11 @@ async fn live_recovery_and_defaults() {
     let doc = editor.document().unwrap();
     editor.focus_field(&doc, &[], "socks5_listen");
     editor
-        .key(crate::input::key(event::KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )))
+        .key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     editor.paste("invalid-addr");
     editor
-        .key(crate::input::key(event::KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )))
+        .key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     let snapshot = serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap();
     let Input::Run(save, _) = ui.key(event::KeyEvent::new(
@@ -1247,7 +1220,7 @@ async fn live_recovery_and_defaults() {
         .await;
     assert!(ui.editor.is_some());
     assert!(ui.recovery.is_none());
-    assert!(astra_client::protocol::instances(&socket)
+    assert!(crate::client::protocol::instances(&socket)
         .await
         .unwrap()
         .rows[0]
@@ -1312,10 +1285,7 @@ async fn live_recovery_and_defaults() {
         let doc = editor.document().unwrap();
         editor.focus_field(&doc, &[], "socks5_listen");
         editor
-            .key(crate::input::key(event::KeyEvent::new(
-                KeyCode::Enter,
-                KeyModifiers::NONE,
-            )))
+            .key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
         editor.paste("127.0.0.1:2080");
     }
@@ -1340,7 +1310,7 @@ async fn live_recovery_and_defaults() {
             & 0o777,
         0o600
     );
-    astra_client::protocol::execute(&socket, astra_client::protocol::v2::Command::Shutdown)
+    crate::client::protocol::execute(&socket, crate::client::protocol::v2::Command::Shutdown)
         .await
         .unwrap();
     manager.await.unwrap().unwrap();
@@ -1370,12 +1340,12 @@ fn rules_page_renders_rule_editor_edits_reorders_searches_tests_and_saves_routin
     assert!(loading_screen.contains("Loading routing rules"));
 
     let initial = "default_action='direct'\n[[rules]]\nkind='domain_suffix'\nvalue='first.test'\naction='direct'\n[[rules]]\nkind='domain_exact'\nvalue='second.test'\naction='block'\n[rule_sets.ads]\nbehavior='domain'\npayload=['+.ads.test']\n";
-    let prepared = astra_client::operations::OperationInput::capture(&ui)
+    let prepared = crate::client::operations::OperationInput::capture(&ui)
         .prepare_routing("proxy".into(), initial.into());
     ui.apply_operation(
-        astra_client::operations::JobResult::RoutingDocument { prepared },
+        crate::client::operations::JobResult::RoutingDocument { prepared },
         &Action::ReadRouting("proxy".into()),
-        astra_client::operations::ApplyContext {
+        crate::client::operations::ApplyContext {
             same: true,
             log_target_current: true,
             background: false,

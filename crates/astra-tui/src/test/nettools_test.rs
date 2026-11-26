@@ -1,8 +1,8 @@
 use super::*;
 use crate::i18n::t;
 use crate::protocol::{self, Action};
-use astra_client::input::{KeyCode, KeyEvent};
 use astra_model::nettool::{Attempt, Egress, Summary};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{backend::TestBackend, Terminal};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,7 @@ fn view() -> View {
 }
 fn screen(view: &View, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-    terminal.draw(|f| view.render(f, f.area())).unwrap();
+    terminal.draw(|f| render(view, f, f.area())).unwrap();
     terminal
         .backend()
         .buffer()
@@ -214,7 +214,7 @@ async fn narrow_terminal_scroll_keeps_wide_character_tail_reachable_in_all_secti
         view.scroll = scroll;
         let mut terminal = Terminal::new(TestBackend::new(20, 12)).unwrap();
         terminal
-            .draw(|frame| view.render(frame, frame.area()))
+            .draw(|frame| render(&view, frame, frame.area()))
             .unwrap();
         let screen = terminal
             .backend()
@@ -244,7 +244,7 @@ fn all_tools_and_fields_render_in_narrow_windows() {
             for (width, height) in [(44, 14), (22, 10), (5, 3)] {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal
-                    .draw(|frame| view.render(frame, frame.area()))
+                    .draw(|frame| render(&view, frame, frame.area()))
                     .unwrap();
                 if (width, height) == (44, 14) {
                     let screen = terminal
@@ -281,7 +281,7 @@ fn wrapped_results_keep_semantic_colors_when_scrolled() {
     for scroll in 0..12 {
         view.scroll = scroll;
         let mut terminal = Terminal::new(TestBackend::new(24, 14)).unwrap();
-        terminal.draw(|f| view.render(f, f.area())).unwrap();
+        terminal.draw(|f| render(&view, f, f.area())).unwrap();
         let content = &terminal.backend().buffer().content;
         for cell in content.iter().filter(|cell| cell.symbol() == "错") {
             assert_eq!(cell.fg, Color::Red);

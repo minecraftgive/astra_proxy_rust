@@ -47,8 +47,6 @@ libraries = (
     'astra-dns',
     'astra-nettool',
     'astra-convert',
-    'astra-app',
-    'astra-client',
 )
 application_cores = {'astra-core', 'astra-server-core', 'astra-manager'}
 for name in graph:
@@ -61,7 +59,7 @@ for name in graph:
             errors.append(f'Library/frontend depends on application core: {name}: {sorted(forbidden)}')
     if name in libraries and (all_deps & ui_crates):
         errors.append(f'Library depends on UI crate: {name}: {sorted(all_deps & ui_crates)}')
-    if name in ('astra-client', 'astra-tui', 'astra-app', 'astra-model', 'astra-convert', 'astra-dns', 'astra-protocols') and (graph.get(name, set()) & {'windows', 'windows-sys', 'libc'}):
+    if name in ('astra-tui', 'astra-model', 'astra-convert', 'astra-dns', 'astra-protocols') and (graph.get(name, set()) & {'windows', 'windows-sys', 'libc'}):
         errors.append(f'Frontend/client directly depends on OS crate: {name}: {sorted(graph.get(name, set()) & {"windows", "windows-sys", "libc"})}')
     if name == 'astra-model' and 'tokio' in all_deps:
         errors.append('astra-model must remain a synchronous data model')

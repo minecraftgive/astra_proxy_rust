@@ -1,5 +1,4 @@
 use super::*;
-use crate::windows::Launch;
 
 fn row(name: &str, kind: Kind, pid: Option<u32>) -> Row {
     Row {
@@ -40,7 +39,7 @@ fn assert_start(action: Option<Action>, name: &str) {
 fn waits_for_initial_snapshot_and_only_starts_stopped_instances_once() {
     let mut ui = Ui::new(Session::default());
     enable_all(&mut ui);
-    let mut startup = Instances::new(&Launch::default());
+    let mut startup = Instances::new();
     assert!(next(&mut startup, &ui, false).is_none());
     ui.rows = vec![
         row("running", Kind::Core, Some(12)),
@@ -58,15 +57,10 @@ fn waits_for_initial_snapshot_and_only_starts_stopped_instances_once() {
 }
 
 #[test]
-fn detached_windows_and_unselected_instances_never_queue_starts() {
+fn unselected_instances_never_queue_starts() {
     let mut ui = Ui::new(Session::default());
     ui.rows.push(row("core", Kind::Core, None));
-    let launch = Launch::detached(crate::windows::View::Dashboard, None, Kind::Core);
-    enable_all(&mut ui);
-    let mut detached = Instances::new(&launch);
-    assert!(next(&mut detached, &ui, true).is_none());
-    ui.details.clear();
-    let mut disabled = Instances::new(&Launch::default());
+    let mut disabled = Instances::new();
     assert!(next(&mut disabled, &ui, true).is_none());
 }
 
@@ -128,13 +122,13 @@ fn only_configs_with_auto_start_and_healthy_states_are_selected() {
             ..Default::default()
         },
     );
-    let mut startup = Instances::new(&Launch::default());
+    let mut startup = Instances::new();
     assert_start(next(&mut startup, &ui, true), "core");
     assert_start(next(&mut startup, &ui, true), "server");
     assert!(next(&mut startup, &ui, true).is_none());
     ui.details.get_mut("default-off").unwrap().auto_start = true;
     assert!(next(&mut startup, &ui, true).is_none());
-    let mut reopened = Instances::new(&Launch::default());
+    let mut reopened = Instances::new();
     ui.details.get_mut("core").unwrap().auto_start = false;
     assert_start(next(&mut reopened, &ui, true), "default-off");
 }
@@ -149,7 +143,7 @@ fn rechecks_running_and_removed_instances_before_dispatch() {
         row("last", Kind::Server, None),
     ];
     enable_all(&mut ui);
-    let mut startup = Instances::new(&Launch::default());
+    let mut startup = Instances::new();
     assert_start(next(&mut startup, &ui, true), "first");
     ui.rows[1].pid = Some(24);
     ui.rows.retain(|row| row.instance.name != "removed");
@@ -165,7 +159,7 @@ fn disabling_cancels_pending_starts_and_reenabling_does_not_rearm() {
         row("second", Kind::Core, None),
     ];
     enable_all(&mut ui);
-    let mut startup = Instances::new(&Launch::default());
+    let mut startup = Instances::new();
     assert_start(next(&mut startup, &ui, true), "first");
     ui.details.get_mut("second").unwrap().auto_start = false;
     assert!(next(&mut startup, &ui, true).is_none());
@@ -181,7 +175,7 @@ fn a_recovery_prompt_pauses_pending_starts_until_dismissed() {
         row("second", Kind::Core, None),
     ];
     enable_all(&mut ui);
-    let mut startup = Instances::new(&Launch::default());
+    let mut startup = Instances::new();
     assert_start(next(&mut startup, &ui, true), "first");
     ui.fail(
         "Invalid saved configuration",
@@ -200,7 +194,7 @@ fn configuration_review_pauses_remaining_starts() {
         row("second", Kind::Core, None),
     ];
     enable_all(&mut ui);
-    let mut startup = Instances::new(&Launch::default());
+    let mut startup = Instances::new();
     assert_start(next(&mut startup, &ui, true), "first");
     ui.editor = Some(Editor::new("first".into(), "auto_start=true\n".into()));
     assert!(next(&mut startup, &ui, true).is_none());
@@ -215,10 +209,7 @@ fn snapshot(rows: Vec<Row>) -> astra_ipc::management::v2::ResponseBody {
             .map(|row| v::Instance {
                 id: row.instance.name.clone(),
                 name: row.instance.name,
-                kind: match row.instance.kind {
-                    Kind::Core => v::InstanceKind::Core,
-                    Kind::Server => v::InstanceKind::Server,
-                },
+                kind: row.instance.kind,
                 config: row.instance.config,
                 pid: row.pid,
                 state: row.state,
@@ -274,7 +265,7 @@ async fn refresh_after_each_start_skips_externally_started_instances_even_when_u
     let mut ui = Ui::new(Session::default());
     ui.rows = initial;
     enable_all(&mut ui);
-    let mut startup = Instances::new(&Launch::default());
+    let mut startup = Instances::new();
     assert!(startup.poll(&mut ui, &socket, true).await.is_none());
     wait_refresh(&mut startup).await;
     assert_start(startup.poll(&mut ui, &socket, true).await, "first");
@@ -308,7 +299,7 @@ async fn refresh_failure_cancels_remaining_startup_requests() {
         row("second", Kind::Core, None),
     ];
     enable_all(&mut ui);
-    let mut startup = Instances::new(&Launch::default());
+    let mut startup = Instances::new();
     assert!(startup.poll(&mut ui, &socket, true).await.is_none());
     wait_refresh(&mut startup).await;
     assert!(startup.poll(&mut ui, &socket, true).await.is_none());
@@ -344,7 +335,7 @@ async fn refreshed_config_cancels_start_even_when_the_ui_still_shows_auto_start(
     let mut ui = Ui::new(Session::default());
     ui.rows = vec![row("proxy", Kind::Core, None)];
     enable_all(&mut ui);
-    let mut startup = Instances::new(&Launch::default());
+    let mut startup = Instances::new();
     assert!(startup.poll(&mut ui, &socket, true).await.is_none());
     wait_refresh(&mut startup).await;
     assert!(startup.poll(&mut ui, &socket, true).await.is_none());

@@ -200,45 +200,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b34d609dfbaf33d6889b2b7106d3ca345eacad44200913df5ba02bfd31d2ba9"
 
 [[package]]
-name = "astra-app"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "astra-convert",
- "astra-model",
- "astra-platform",
- "serde",
- "serde_json",
- "toml",
- "toml_edit",
- "unicode-segmentation",
-]
-
-[[package]]
-name = "astra-client"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "astra-app",
- "astra-convert",
- "astra-ipc",
- "astra-manager",
- "astra-model",
- "astra-platform",
- "chrono",
- "futures-util",
- "rcgen",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tokio-rustls",
- "toml",
- "unicode-segmentation",
- "unicode-width 0.2.0",
-]
-
-[[package]]
 name = "astra-convert"
 version = "0.1.0"
 dependencies = [
@@ -508,8 +469,7 @@ name = "astra-tui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "astra-app",
- "astra-client",
+ "astra-convert",
  "astra-ipc",
  "astra-manager",
  "astra-model",
@@ -518,12 +478,16 @@ dependencies = [
  "crossterm",
  "futures-util",
  "ratatui",
+ "rcgen",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
+ "tokio-rustls",
  "toml",
  "toml_edit",
  "unicode-segmentation",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]

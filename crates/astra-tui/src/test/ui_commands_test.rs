@@ -327,10 +327,7 @@ fn f2_inside_editor_field_toggles_secret_reveal_instead_of_opening_palette() {
     let path = editor.form.path.clone();
     editor.focus_field(&doc, &path, "uuid");
     editor
-        .key(astra_client::input::Key::new(
-            astra_client::input::KeyCode::Enter,
-            astra_client::input::KeyModifiers::NONE,
-        ))
+        .key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     ui.editor = Some(editor);
     press(&mut ui, KeyCode::F(2));

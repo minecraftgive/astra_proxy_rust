@@ -1,13 +1,7 @@
 //! Shared global command descriptions, dispatch, palette and help bindings.
 use super::*;
 
-pub use astra_client::commands::*;
-fn shortcut(key: event::KeyEvent) -> Option<Id> {
-    astra_client::commands::shortcut(crate::input::key(key))
-}
-pub(super) fn repeatable(key: event::KeyEvent) -> bool {
-    astra_client::commands::repeatable(crate::input::key(key))
-}
+pub use crate::client::commands::*;
 impl Ui {
     pub(super) fn text_input_active(&self) -> bool {
         self.prompt
@@ -89,10 +83,6 @@ impl Ui {
                 if !was_open {
                     self.client.open_monitor();
                 }
-            }
-            Id::Debug => {
-                self.client.message =
-                    t("Memory composition is available in the desktop interface").into();
             }
             Id::Settings => {
                 self.close_replaceable_overlays();

@@ -162,7 +162,7 @@ async fn exercise(case: String) {
         }
     });
     let mut ui = Ui::new(Session::default());
-    let mut jobs = background::Jobs::new(&socket);
+    let mut jobs = background::Jobs::new(&socket, ui.notify.clone());
     let action = match case.as_str() {
         "connect" => Action::Start("isolated".into()),
         "logs" => Action::Logs("isolated".into()),

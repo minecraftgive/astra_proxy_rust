@@ -1,4 +1,4 @@
-pub use astra_client::windows::*;
+pub use crate::client::windows::*;
 #[cfg(all(windows, test))]
 use astra_platform::client_os::console::attach_console_io;
 #[cfg(windows)]

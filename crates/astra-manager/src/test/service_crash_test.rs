@@ -116,7 +116,7 @@ async fn live_manager_crash_preserves_committed_cores_and_reaps_uncommitted_cand
             &client,
             Command::Add {
                 name: "core".into(),
-                kind: InstanceKind::Core,
+                kind: CoreKind::Core,
                 config: core,
             },
         )

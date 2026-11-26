@@ -47,7 +47,7 @@ async fn slow_save_keeps_navigation_live_and_preserves_newer_draft() {
         });
         let mut ui=Ui::new(Session::default());
         ui.editor=Some(Editor::new("proxy".into(),"auto_start=true\n".into()).with_kind(Kind::Core));
-        let mut jobs=Jobs::new(&path);
+        let mut jobs=Jobs::new(&path, ui.notify.clone());
         jobs.start(&mut ui,Action::Save{name:"proxy".into(),original:"auto_start=false\n".into(),text:"auto_start=true\n".into()},None);
         tokio::time::timeout(Duration::from_secs(2),started.notified()).await.unwrap();
         assert!(!jobs.jobs[0].handle.is_finished());
@@ -88,7 +88,7 @@ async fn state_feed_reconnects_after_server_disconnects() {
                 ResponseBody::Instances(vec![Instance {
                     id: name.into(),
                     name: name.into(),
-                    kind: InstanceKind::Core,
+                    kind: astra_model::CoreKind::Core,
                     config: "proxy.toml".into(),
                     pid: None,
                     state: "Stopped".into(),

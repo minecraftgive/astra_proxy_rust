@@ -1,4 +1,4 @@
-//! Typed management v4. All counters and revisions crossing JSON are decimal strings.
+//! Typed management v5. All counters and revisions crossing JSON are decimal strings.
 pub use astra_model::{logging::LogLevel, CoreKind, SubscriptionNodes};
 pub use astra_platform::program_info::ProgramInfo;
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ pub use network::*;
 mod core_network;
 pub use core_network::*;
 
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,28 +123,6 @@ pub enum Query {
         limit: Option<u16>,
     },
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum InstanceKind {
-    Core,
-    Server,
-}
-impl From<CoreKind> for InstanceKind {
-    fn from(kind: CoreKind) -> Self {
-        match kind {
-            CoreKind::Core => Self::Core,
-            CoreKind::Server => Self::Server,
-        }
-    }
-}
-impl From<InstanceKind> for CoreKind {
-    fn from(kind: InstanceKind) -> Self {
-        match kind {
-            InstanceKind::Core => Self::Core,
-            InstanceKind::Server => Self::Server,
-        }
-    }
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Command {
@@ -153,11 +131,11 @@ pub enum Command {
     },
     Create {
         name: String,
-        kind: InstanceKind,
+        kind: CoreKind,
     },
     Add {
         name: String,
-        kind: InstanceKind,
+        kind: CoreKind,
         config: PathBuf,
     },
     Remove {
@@ -191,7 +169,7 @@ pub enum Command {
     },
     Runtime {
         instance: String,
-        command: RuntimeCommand,
+        command: astra_model::runtime::Command,
         expected_pid: Option<u32>,
     },
     UpdateSubscriptions {
@@ -239,26 +217,6 @@ pub enum Command {
     Shutdown,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum RuntimeCommand {
-    Snapshot,
-    SetMode(astra_model::runtime::Mode),
-    Select {
-        group: String,
-        member: String,
-    },
-    TestGroup(String),
-    Disconnect(Option<String>),
-    SystemProxy(bool),
-    Tun(bool),
-    Reset,
-    AllowLan(bool),
-    /// Ordered runtime relay. None restores the group's configured behavior.
-    SetChain {
-        group: String,
-        members: Option<Vec<String>>,
-    },
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkDiagnosticsRequest {
     pub egress: astra_model::nettool::Egress,
     pub probe: astra_model::nettool::Probe,
@@ -300,23 +258,6 @@ impl From<astra_model::nettool::Request> for NetworkDiagnosticsRequest {
             resolver: None,
             family: None,
         }
-    }
-}
-impl RuntimeCommand {
-    pub fn into_core(self) -> anyhow::Result<astra_model::runtime::Command> {
-        use astra_model::runtime::Command as C;
-        Ok(match self {
-            Self::Snapshot => C::Snapshot,
-            Self::SetMode(v) => C::SetMode(v),
-            Self::Select { group, member } => C::Select { group, member },
-            Self::TestGroup(v) => C::TestGroup(v),
-            Self::Disconnect(v) => C::Disconnect(v.map(|v| v.parse()).transpose()?),
-            Self::SystemProxy(v) => C::SystemProxy(v),
-            Self::Tun(v) => C::Tun(v),
-            Self::Reset => C::Reset,
-            Self::AllowLan(v) => C::AllowLan(v),
-            Self::SetChain { group, members } => C::SetChain { group, members },
-        })
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -460,7 +401,7 @@ pub enum Cancellation {
 pub struct Instance {
     pub id: String,
     pub name: String,
-    pub kind: InstanceKind,
+    pub kind: CoreKind,
     pub config: PathBuf,
     pub pid: Option<u32>,
     pub state: String,
@@ -572,7 +513,7 @@ pub struct Document {
     pub path: PathBuf,
     pub text: String,
     pub revision: String,
-    pub kind: InstanceKind,
+    pub kind: CoreKind,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

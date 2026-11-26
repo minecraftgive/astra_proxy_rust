@@ -16,13 +16,13 @@ impl Drop for Instances {
     }
 }
 
-use astra_client::startup_instances::*;
-pub(crate) use astra_client::startup_instances::{log_startup, run_silent};
+use crate::client::startup_instances::*;
+pub(crate) use crate::client::startup_instances::{log_startup, run_silent};
 
 impl Instances {
-    pub(super) fn new(launch: &crate::windows::Launch) -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            awaiting_snapshot: launch.window_id.is_none(),
+            awaiting_snapshot: true,
             pending: VecDeque::new(),
             refresh: None,
         }
@@ -83,9 +83,10 @@ impl Instances {
             // Fetch a fresh list before every dispatch without blocking input;
             // keep this private snapshot out of the subscription-owned UI rows.
             let socket = socket.to_owned();
+            let notify = ui.notify.clone();
             self.refresh = Some(tokio::spawn(async move {
                 let result = instances(&socket).await;
-                super::wake();
+                notify.notify_one();
                 result
             }));
             return None;

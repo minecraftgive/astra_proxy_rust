@@ -1,10 +1,10 @@
+#[cfg(all(unix, test))]
+use crate::client::bootstrap::configure_manager_background;
+#[cfg(test)]
+use crate::client::bootstrap::{finish_launch, validate_silent_launch};
+use crate::client::bootstrap::{headless_options, is_host_binary, manager_executable};
 use crate::{i18n, protocol, ui, windows};
 use anyhow::{Context, Result};
-#[cfg(all(unix, test))]
-use astra_client::bootstrap::configure_manager_background;
-#[cfg(test)]
-use astra_client::bootstrap::{finish_launch, validate_silent_launch};
-use astra_client::bootstrap::{headless_options, is_host_binary, manager_executable};
 #[cfg(all(unix, test))]
 use std::process::{Command, Stdio};
 use std::{path::PathBuf, time::Duration};
@@ -157,9 +157,9 @@ async fn launch_terminal(
 
 async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> Result<()> {
     i18n::init()?;
-    let options = astra_client::bootstrap::Options::parse(default_kind, std::env::args().skip(1))?;
+    let options = crate::client::bootstrap::Options::parse(default_kind, std::env::args().skip(1))?;
     *silent = options.silent;
-    let astra_client::bootstrap::Options {
+    let crate::client::bootstrap::Options {
         executable,
         mut home,
         mut config_home,
@@ -192,7 +192,7 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
         println!("--endpoint PATH: connect to a trusted local manager IPC endpoint");
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         println!("--silent: start the manager and configured auto-start instances without opening the TUI; errors are saved to STATE_DIR/startup.log");
-        println!("--view overview|proxies|connections|rules|logs|profiles|settings|dns|tui-log|diagnostics [--instance NAME] [--core core|server] [--window-id ID]\nF8: current page in a new window · Alt+1–8: page in a new window");
+        println!("--view overview|proxies|connections|rules|logs|profiles|settings|dns|tui-log|diagnostics [--instance NAME] [--core core|server]");
 
         return Ok(());
     }
@@ -210,7 +210,7 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
         .await?;
         if let astra_ipc::management::v2::ResponseBody::Hello(hello) = hello {
             anyhow::ensure!(hello.role == "agent", "Unsupported manager endpoint role");
-            astra_client::protocol::check_hello(&hello)?;
+            crate::client::protocol::check_hello(&hello)?;
         }
         if shutdown {
             println!(
@@ -245,7 +245,7 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
     );
     let manager_binary = manager_executable(&executable);
     bin = std::fs::canonicalize(bin)?;
-    let socket = astra_client::bootstrap::local_endpoint(&home);
+    let socket = crate::client::bootstrap::local_endpoint(&home);
     astra_platform::platform::validate_state_directory(&home)?;
     if daemon && !shutdown {
         anyhow::ensure!(
@@ -271,7 +271,7 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
         println!("{}", i18n::t(&message));
         return Ok(());
     }
-    astra_client::bootstrap::ensure_manager(
+    crate::client::bootstrap::ensure_manager(
         &socket,
         &manager_binary,
         &windows::Context {

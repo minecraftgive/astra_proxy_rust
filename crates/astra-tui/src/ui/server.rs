@@ -3,7 +3,7 @@ use super::*;
 use ratatui::layout::Rect;
 impl Ui {
     pub(super) fn server_key(&mut self, key: event::KeyEvent) -> Option<Input> {
-        use astra_client::intents::ServerAction;
+        use crate::client::intents::ServerAction;
         let action = match key.code {
             KeyCode::Char('q') => ServerAction::Quit,
             KeyCode::Char('c') => ServerAction::Toggle,

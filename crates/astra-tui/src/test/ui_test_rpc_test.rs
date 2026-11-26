@@ -95,7 +95,7 @@ pub(super) async fn save_request(
 
 #[tokio::test]
 async fn save_request_handles_save_config_and_save_outcome() {
-    let fixture = astra_client::import::tests::Fixture::new();
+    let fixture = crate::client::import::tests::Fixture::new();
     let socket = fixture.0.join("rpc-save-ok.sock");
     let listener = LocalListener::bind(&socket).unwrap();
     let server = tokio::spawn(async move {
@@ -114,7 +114,7 @@ async fn save_request_handles_save_config_and_save_outcome() {
         )
         .await;
     });
-    let message = astra_client::protocol::save_document(
+    let message = crate::client::protocol::save_document(
         &socket,
         "proxy".into(),
         "orig".into(),
@@ -129,7 +129,7 @@ async fn save_request_handles_save_config_and_save_outcome() {
 
 #[tokio::test]
 async fn save_request_surfaces_conflict_error_with_save_outcome_details() {
-    let fixture = astra_client::import::tests::Fixture::new();
+    let fixture = crate::client::import::tests::Fixture::new();
     let socket = fixture.0.join("rpc-save-conflict.sock");
     let listener = LocalListener::bind(&socket).unwrap();
     let server = tokio::spawn(async move {
@@ -140,7 +140,7 @@ async fn save_request_surfaces_conflict_error_with_save_outcome_details() {
         outcome.runtime_applied = Some(false);
         save_error(stream, request, ErrorCode::Conflict, outcome).await;
     });
-    let err = astra_client::protocol::save_document(
+    let err = crate::client::protocol::save_document(
         &socket,
         "proxy".into(),
         "orig".into(),

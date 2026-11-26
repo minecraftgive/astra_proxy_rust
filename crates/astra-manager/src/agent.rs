@@ -329,7 +329,11 @@ impl AgentService {
     async fn handle_inner(&self, request: Request) -> Response {
         let id = request.id.clone();
         if request.version != VERSION {
-            return Response::error(id, ErrorCode::VersionMismatch, "Management v2 is required");
+            return Response::error(
+                id,
+                ErrorCode::VersionMismatch,
+                format!("management protocol v{VERSION} required"),
+            );
         }
         let result = match request.body {
             RequestBody::Local(command) => self.local(command).await,
@@ -696,7 +700,7 @@ impl AgentService {
                     changed: r.changed,
                     id: r.instance.name.clone(),
                     name: r.instance.name,
-                    kind: r.instance.kind.into(),
+                    kind: r.instance.kind,
                     config: r.instance.config,
                     pid: r.pid,
                     state: r.state,
@@ -738,7 +742,7 @@ impl AgentService {
                 changed: false,
                 id: name.clone(),
                 name,
-                kind: InstanceKind::Server,
+                kind: CoreKind::Server,
                 config,
                 pid: status.as_ref().map(|s| s.pid),
                 state: state.into(),
@@ -768,7 +772,7 @@ impl AgentService {
         let resolved = self.registry.resolve(name)?;
         let name = resolved.as_str();
         let (path, kind) = if let Some(path) = self.server_path(name)? {
-            (path, InstanceKind::Server)
+            (path, CoreKind::Server)
         } else {
             let row = self
                 .supervisor()?
@@ -777,7 +781,7 @@ impl AgentService {
                 .into_iter()
                 .find(|r| r.instance.name == name)
                 .ok_or_else(|| crate::error::message(ErrorCode::NotFound, "instance not found"))?;
-            (row.instance.config, row.instance.kind.into())
+            (row.instance.config, row.instance.kind)
         };
         let path = std::fs::canonicalize(path)?;
         let text = bounded_text(&path)?;
@@ -824,7 +828,7 @@ impl AgentService {
             path,
             revision: registry::revision(&text),
             text,
-            kind: InstanceKind::Core,
+            kind: CoreKind::Core,
         })
     }
     async fn submit_network(&self, id: String, command: Command) -> Result<Task> {
@@ -1009,7 +1013,7 @@ impl AgentService {
             }
             Command::Create {
                 name,
-                kind: InstanceKind::Server,
+                kind: CoreKind::Server,
             } => {
                 validate_name(&name)?;
                 self.ensure_unused(&name).await?;
@@ -1028,7 +1032,7 @@ impl AgentService {
             }
             Command::Add {
                 name,
-                kind: InstanceKind::Server,
+                kind: CoreKind::Server,
                 config,
             } => {
                 validate_name(&name)?;
@@ -1042,18 +1046,11 @@ impl AgentService {
             }
             Command::Create { name, kind } => {
                 self.ensure_unused(&name).await?;
-                SupervisorCommand::Create {
-                    name,
-                    kind: model_kind(kind),
-                }
+                SupervisorCommand::Create { name, kind }
             }
             Command::Add { name, kind, config } => {
                 self.ensure_unused(&name).await?;
-                SupervisorCommand::Add(SupervisedInstance {
-                    name,
-                    kind: model_kind(kind),
-                    config,
-                })
+                SupervisorCommand::Add(SupervisedInstance { name, kind, config })
             }
             Command::Remove { instance } => SupervisorCommand::Remove(instance),
             Command::Start { instance } => SupervisorCommand::Start(instance),
@@ -1069,7 +1066,6 @@ impl AgentService {
                 command,
                 expected_pid,
             } => {
-                let command = command.into_core()?;
                 // Execute requests may use an already-authorized local service.
                 // The actor carries a no-UAC policy through the actual spawn,
                 // including a service disappearing during the request.
@@ -1637,12 +1633,6 @@ impl AgentService {
                 "Server configuration saved; applies on next start"
             },
         ))
-    }
-}
-fn model_kind(kind: InstanceKind) -> astra_model::CoreKind {
-    match kind {
-        InstanceKind::Core => astra_model::CoreKind::Core,
-        InstanceKind::Server => astra_model::CoreKind::Server,
     }
 }
 pub(crate) fn bounded_text(path: &Path) -> Result<String> {

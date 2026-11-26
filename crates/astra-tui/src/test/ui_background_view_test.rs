@@ -20,7 +20,7 @@ async fn late_tui_log_failure_does_not_reopen_a_replaced_overlay_and_current_fai
                 let mut ui = Ui::new(Session::default());
                 ui.editor = Some(Editor::new("draft".into(), "auto_start=true\n".into()));
                 let draft = serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap();
-                let mut jobs = Jobs::new(&socket);
+                let mut jobs = Jobs::new(&socket, ui.notify.clone());
                 let Input::Run(action, origin) =
                     ui.key(event::KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE))
                 else {

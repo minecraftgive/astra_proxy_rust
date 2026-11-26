@@ -30,11 +30,11 @@ fn terminal_handoff_resolves_paths_and_preserves_language_override_intent() {
         bin: "relative bin".into(),
         language: i18n::Language::Traditional,
     };
-    let launch = windows::Launch::detached(
-        windows::View::Logs,
-        Some("selected-instance".into()),
-        protocol::Kind::Core,
-    );
+    let launch = windows::Launch {
+        view: Some(windows::View::Logs),
+        instance: Some("selected-instance".into()),
+        kind: Some(protocol::Kind::Core),
+    };
     let args = terminal_arguments(&context, &launch, false).unwrap();
     assert!(!args.iter().any(|arg| arg == "--lang"));
     for (option, relative) in [
@@ -44,11 +44,7 @@ fn terminal_handoff_resolves_paths_and_preserves_language_override_intent() {
         let value = args.windows(2).find(|pair| pair[0] == option).unwrap();
         assert_eq!(value[1], std::path::absolute(relative).unwrap());
     }
-    for (option, value) in [
-        ("--view", "logs"),
-        ("--instance", "selected-instance"),
-        ("--window-id", launch.window_id.as_deref().unwrap()),
-    ] {
+    for (option, value) in [("--view", "logs"), ("--instance", "selected-instance")] {
         assert!(args
             .windows(2)
             .any(|pair| pair[0] == option && pair[1] == value));
@@ -86,7 +82,6 @@ fn headless_flags_are_known_before_errors_but_option_values_are_not_flags() {
         "--view",
         "--instance",
         "--core",
-        "--window-id",
     ] {
         assert_eq!(flags(&[option, "--silent"]), (false, false), "{option}");
         assert_eq!(
@@ -112,8 +107,12 @@ fn silent_launch_cannot_accidentally_open_a_window() {
     ] {
         assert!(validate_silent_launch(true, daemon, shutdown, console, &launch).is_err());
     }
-    let detached = windows::Launch::detached(windows::View::Profiles, None, protocol::Kind::Core);
-    assert!(validate_silent_launch(true, false, false, false, &detached).is_err());
+    let targeted = windows::Launch {
+        view: Some(windows::View::Profiles),
+        instance: None,
+        kind: Some(protocol::Kind::Core),
+    };
+    assert!(validate_silent_launch(true, false, false, false, &targeted).is_err());
 }
 
 #[cfg(unix)]
@@ -139,42 +138,18 @@ fn silent_manager_gets_an_independent_session_without_process_group_conflicts() 
 }
 
 #[test]
-fn server_default_view_is_primary_but_explicit_view_is_detached() {
+fn server_default_view_is_profiles_and_explicit_view_is_preserved() {
     let mut primary = windows::Launch {
         kind: Some(protocol::Kind::Server),
         ..Default::default()
     };
-    finish_launch(&mut primary, Some(protocol::Kind::Server), false);
+    finish_launch(&mut primary, Some(protocol::Kind::Server));
     assert_eq!(primary.view, Some(windows::View::Profiles));
-    assert!(primary.window_id.is_none());
-    // The terminal receives this prepared default as an explicit --view;
-    // it must retain the main window identity rather than allocate a new one.
-    finish_launch(&mut primary, Some(protocol::Kind::Server), true);
-    assert_eq!(primary.view, Some(windows::View::Profiles));
-    assert!(primary.window_id.is_none());
-    let mut detached = windows::Launch {
-        view: Some(windows::View::Profiles),
+    let mut explicit = windows::Launch {
+        view: Some(windows::View::Connections),
         kind: Some(protocol::Kind::Server),
         ..Default::default()
     };
-    finish_launch(&mut detached, Some(protocol::Kind::Server), false);
-    assert!(detached.window_id.is_some());
-    let existing = detached.window_id.clone();
-    finish_launch(&mut detached, Some(protocol::Kind::Server), false);
-    assert_eq!(detached.window_id, existing);
-}
-
-#[test]
-fn resumed_primary_and_detached_windows_keep_the_same_session() {
-    for id in [None, Some("existing-window".into())] {
-        let mut launch = windows::Launch {
-            view: Some(windows::View::Connections),
-            kind: Some(protocol::Kind::Server),
-            window_id: id.clone(),
-            ..Default::default()
-        };
-        finish_launch(&mut launch, Some(protocol::Kind::Server), true);
-        assert_eq!(launch.window_id, id);
-        assert_eq!(launch.view, Some(windows::View::Connections));
-    }
+    finish_launch(&mut explicit, Some(protocol::Kind::Server));
+    assert_eq!(explicit.view, Some(windows::View::Connections));
 }

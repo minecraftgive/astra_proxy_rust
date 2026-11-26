@@ -1,22 +1,23 @@
-use astra_client::clipboard;
-pub use astra_client::tr;
+pub mod app;
+pub mod client;
+use client::clipboard;
 mod diagnostics;
 mod editor;
 mod entry;
 mod explanation;
-use astra_client::external_editor;
+use client::external_editor;
 mod help;
 mod highlight;
-use astra_client::i18n;
+pub use app::i18n;
 #[cfg(test)]
-use astra_client::import;
+use client::import;
 mod logs;
 #[cfg(test)]
 #[path = "test/lib_manager_test.rs"]
 mod manager;
 mod nettools;
-use astra_client::protocol;
-use astra_client::terminals;
+use client::protocol;
+use client::terminals;
 mod theme;
 use astra_platform::tui_log;
 mod ui;
@@ -30,5 +31,4 @@ pub async fn run() -> anyhow::Result<()> {
 pub async fn run_server() -> anyhow::Result<()> {
     entry::run(Some(protocol::Kind::Server)).await
 }
-mod input;
 pub mod kit;

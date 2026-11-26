@@ -1,24 +1,19 @@
-mod animation;
+mod background;
+mod chain;
 mod commands;
 mod connections;
+mod dashboard;
 mod dns;
 mod dns_query;
 mod drafts;
 mod event_loop;
 mod focus;
-mod server;
-pub(crate) fn wake() {
-    animation::wake();
-}
-mod background;
-mod chain;
-mod dashboard;
-mod detached;
 mod live;
 mod monitor;
 mod node_transfer;
 mod operations;
 mod pages;
+mod server;
 mod settings;
 pub(crate) fn preferred_terminal(home: &std::path::Path) -> String {
     settings::load(&home.join(settings::FILE), &Session::default())
@@ -39,13 +34,9 @@ use crate::editor::Editor;
 use crate::kit::{TerminalOptions, TerminalSession};
 use crate::logs;
 use crate::protocol::*;
-use crate::{
-    diagnostics::Render as _, editor::Render as _, explanation::Render as _, logs::Render as _,
-};
 use crate::{i18n::t, tr};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use monitor::Render as _;
 #[cfg(test)]
 use ratatui::Terminal;
 use ratatui::{
@@ -59,12 +50,68 @@ use ratatui::{
 use serde::Deserialize;
 use shell::{LOGS, PROFILES};
 use std::{
+    cell::Cell,
     collections::HashMap,
     path::PathBuf,
     time::{Duration, Instant},
 };
 
-use astra_client::state::*;
+use crate::client::{preferences::MotionMode, state::*};
+
+#[derive(Clone, Copy)]
+struct Palette {
+    accent: Option<Color>,
+    no_color: bool,
+    color_count: u16,
+}
+
+fn detect_colors() -> Option<u16> {
+    if cfg!(test) {
+        Some(u16::MAX)
+    } else {
+        std::env::var_os("NO_COLOR")
+            .is_none()
+            .then(crossterm::style::available_color_count)
+    }
+}
+
+fn terminal_color(color: Color, count: u16) -> Color {
+    let Color::Rgb(r, g, b) = color else {
+        return color;
+    };
+    let dist = |c: (u8, u8, u8)| {
+        (r as i32 - c.0 as i32).pow(2)
+            + (g as i32 - c.1 as i32).pow(2)
+            + (b as i32 - c.2 as i32).pow(2)
+    };
+    if count < 256 {
+        const ANSI: [(Color, (u8, u8, u8)); 8] = [
+            (Color::Black, (0, 0, 0)),
+            (Color::Red, (205, 0, 0)),
+            (Color::Green, (0, 205, 0)),
+            (Color::Yellow, (205, 205, 0)),
+            (Color::Blue, (0, 0, 238)),
+            (Color::Magenta, (205, 0, 205)),
+            (Color::Cyan, (0, 205, 205)),
+            (Color::Gray, (229, 229, 229)),
+        ];
+        return ANSI.iter().min_by_key(|(_, c)| dist(*c)).unwrap().0;
+    }
+    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    let near = |v: u8| {
+        (0..6)
+            .min_by_key(|&i| (v as i32 - LEVELS[i] as i32).abs())
+            .unwrap()
+    };
+    let (ri, gi, bi) = (near(r), near(g), near(b));
+    let gray = (((r as i32 + g as i32 + b as i32) / 3 - 8 + 5) / 10).clamp(0, 23) as u8;
+    let lv = 8 + gray * 10;
+    if dist((lv, lv, lv)) < dist((LEVELS[ri], LEVELS[gi], LEVELS[bi])) {
+        Color::Indexed(232 + gray)
+    } else {
+        Color::Indexed((16 + 36 * ri + 6 * gi + bi) as u8)
+    }
+}
 
 struct Ui {
     client: Client,
@@ -73,7 +120,11 @@ struct Ui {
     synced_help_open: bool,
     synced_scroll_reset_epoch: u64,
     focus: focus::Focus,
-    animations: animation::Motion,
+    motion: Cell<MotionMode>,
+    frame_epoch: Instant,
+    frame_interval: Duration,
+    detected_colors: Option<u16>,
+    theme_palette: Cell<Palette>,
     live_view: live::Viewports,
     dns_viewport: std::cell::Cell<usize>,
     dns_detail_max: std::cell::Cell<u16>,
@@ -103,7 +154,6 @@ struct Ui {
     /// Open the editor's search as soon as a requested editor arrives.
     settings_cursor: usize,
     settings_view: settings::View,
-    /// Ctrl+Home held on the accent setting: (first press, latest press, done).
     /// Mouse capture change for the event loop, which owns the terminal.
     mouse_request: Option<bool>,
 }
@@ -157,7 +207,7 @@ impl Ui {
     }
 
     fn recover_key(&mut self, key: KeyCode) -> Input {
-        use astra_client::prompts::RecoveryAction;
+        use crate::client::prompts::RecoveryAction;
         let out = match key {
             KeyCode::Esc | KeyCode::Char('b') => self.client.recover(RecoveryAction::Back),
             KeyCode::Char('c') => self.client.recover(RecoveryAction::Continue),
@@ -176,9 +226,16 @@ impl Ui {
     }
 
     fn new(session: Session) -> Self {
-        let animations = animation::Motion::new(session.motion);
-        let client =
-            Client::from_session(session).with_waker(astra_client::waker::Waker::new(wake));
+        let remote =
+            std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some();
+        let detected_colors = detect_colors();
+        let theme_palette = Palette {
+            accent: None,
+            no_color: detected_colors.is_none(),
+            color_count: detected_colors.unwrap_or(u16::MAX),
+        };
+        let motion = Cell::new(session.motion);
+        let client = Client::from_session(session);
         let help_scroll = client.overlays.help_open.then_some(0);
         let synced_help_open = client.overlays.help_open;
         let synced_scroll_reset_epoch = client.overlays.scroll_reset_epoch;
@@ -189,7 +246,11 @@ impl Ui {
             synced_help_open,
             synced_scroll_reset_epoch,
             focus: Default::default(),
-            animations,
+            motion,
+            frame_epoch: Instant::now(),
+            frame_interval: Duration::from_millis(if remote { 67 } else { 34 }),
+            detected_colors,
+            theme_palette: Cell::new(theme_palette),
             live_view: Default::default(),
             dns_viewport: Default::default(),
             dns_detail_max: Default::default(),
@@ -212,6 +273,58 @@ impl Ui {
             settings_cursor: 0,
             settings_view: Default::default(),
             mouse_request: None,
+        }
+    }
+    pub(super) fn motion_mode(&self) -> MotionMode {
+        self.motion.get()
+    }
+    pub(super) fn spinner(&self) -> &'static str {
+        const FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+        if self.motion.get() != MotionMode::Normal {
+            return "⟳";
+        }
+        let step = (self.frame_epoch.elapsed().as_millis() / 80) as usize;
+        FRAMES[step % FRAMES.len()]
+    }
+    pub(super) fn set_palette(&self, accent: Color, depth: settings::ColorDepth) {
+        let (no_color, color_count) = match depth {
+            settings::ColorDepth::Auto => (
+                self.detected_colors.is_none(),
+                self.detected_colors.unwrap_or(u16::MAX),
+            ),
+            settings::ColorDepth::TrueColor => (false, u16::MAX),
+            settings::ColorDepth::Ansi256 => (false, 256),
+            settings::ColorDepth::Ansi16 => (false, 16),
+            settings::ColorDepth::Monochrome => (true, 0),
+        };
+        self.theme_palette.set(Palette {
+            accent: (accent != crate::theme::BLUE).then_some(accent),
+            no_color,
+            color_count,
+        });
+    }
+    fn apply_palette(&self, f: &mut Frame<'_>) {
+        let palette = self.theme_palette.get();
+        let downsample = palette.no_color || palette.color_count < u16::MAX;
+        if palette.accent.is_none() && !downsample {
+            return;
+        }
+        let map = |c: Color| -> Color {
+            let c = match palette.accent {
+                Some(accent) if c == crate::theme::BLUE => accent,
+                _ => c,
+            };
+            if palette.no_color {
+                Color::Reset
+            } else if palette.color_count < u16::MAX {
+                terminal_color(c, palette.color_count)
+            } else {
+                c
+            }
+        };
+        for cell in &mut f.buffer_mut().content {
+            cell.fg = map(cell.fg);
+            cell.bg = map(cell.bg);
         }
     }
     /// Switches the Profiles list between proxy instances and rule cores.
@@ -284,10 +397,6 @@ impl Ui {
                 return Input::Idle;
             }
         }
-        if let Some(input) = self.marquee_hold_key(key) {
-            self.sync_overlays();
-            return input;
-        }
         if self.keymap_notice_pending
             && matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::F(1))
         {
@@ -332,18 +441,12 @@ impl Ui {
                             | KeyCode::Right
                     )
                 {
-                    tools.key(crate::input::key(key));
+                    tools.key(key);
                     return Input::Idle;
                 }
             }
         }
-        // Window shortcuts are global, including when task/log overlays own input.
-        if let Some(input) = self.window_key(key) {
-            self.sync_overlays();
-            return input;
-        }
-        // Alt-page chords above are the only Alt bindings. Do not reinterpret
-        // other modifier combinations as unmodified page actions or text.
+        // Do not reinterpret Alt/Super/Hyper/Meta chords as unmodified page actions or text.
         if key.modifiers.intersects(
             KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
         ) {
@@ -359,7 +462,7 @@ impl Ui {
                 self.overlays.monitor = None;
             } else {
                 view.max_scroll = max_scroll;
-                view.key(crate::input::key(key));
+                view.key(key);
             }
             return Input::Idle;
         }
@@ -513,7 +616,7 @@ impl Ui {
             if key.code == KeyCode::Esc && !view.handles_escape() {
                 self.overlays.diagnostics = None;
             } else {
-                view.key(crate::input::key(key));
+                view.key(key);
                 if view.closed() {
                     self.overlays.diagnostics = None;
                 }
@@ -655,7 +758,7 @@ impl Ui {
     }
 
     fn key_editor_focus(&mut self, key: event::KeyEvent) -> Input {
-        use astra_client::intents::EditorAction;
+        use crate::client::intents::EditorAction;
         let routing = self.editor.is_none() && self.editing_routing();
         let Some(editor) = self.active_editor() else {
             return Input::Idle;
@@ -674,7 +777,7 @@ impl Ui {
                 _ => {}
             }
         }
-        let action = if !routing && editor.requests_subscription_update(crate::input::key(key)) {
+        let action = if !routing && editor.requests_subscription_update(key) {
             Some(EditorAction::UpdateSubscriptions)
         } else if ctrl && key.code == KeyCode::Char('o') {
             Some(EditorAction::Import)
@@ -703,7 +806,7 @@ impl Ui {
             return self.client.editor_action(action);
         }
         if let Some(editor) = self.active_editor_mut() {
-            if let Err(error) = editor.key(crate::input::key(key)) {
+            if let Err(error) = editor.key(key) {
                 self.fail(format!("{error:#}"), Resume::Editor);
             }
         }
@@ -711,7 +814,7 @@ impl Ui {
     }
 
     fn key_log_focus(&mut self, key: event::KeyEvent) -> Input {
-        let command = self.viewer.as_mut().unwrap().key(crate::input::key(key));
+        let command = self.viewer.as_mut().unwrap().key(key);
         self.client.log_command(command)
     }
 
@@ -768,7 +871,7 @@ impl Ui {
             KeyCode::Char('n') => {
                 return self
                     .client
-                    .profile_action(astra_client::intents::ProfileAction::Create)
+                    .profile_action(crate::client::intents::ProfileAction::Create)
             }
             KeyCode::Enter if name.is_some() => self.menu = Some(0),
             KeyCode::Char(c)
@@ -782,7 +885,7 @@ impl Ui {
                     'c' => {
                         return self
                             .client
-                            .profile_action(astra_client::intents::ProfileAction::Toggle)
+                            .profile_action(crate::client::intents::ProfileAction::Toggle)
                     }
                     's' => Operation::Start,
                     'x' => Operation::Stop,
@@ -792,7 +895,7 @@ impl Ui {
                     't' => {
                         return self
                             .client
-                            .profile_action(astra_client::intents::ProfileAction::Inspect)
+                            .profile_action(crate::client::intents::ProfileAction::Inspect)
                     }
                     'd' => Operation::Remove,
                     'y' => Operation::Copy,
@@ -801,7 +904,7 @@ impl Ui {
                     'v' => {
                         return self
                             .client
-                            .profile_action(astra_client::intents::ProfileAction::Validate)
+                            .profile_action(crate::client::intents::ProfileAction::Validate)
                     }
                     _ => return Input::Idle,
                 };
@@ -845,7 +948,7 @@ impl Ui {
     fn draw(&self, terminal: &mut crate::kit::Screen) -> Result<()> {
         crate::kit::frame::draw(terminal, |frame| {
             self.render(frame);
-            self.animations.finish_frame(frame);
+            self.apply_palette(frame);
         })?;
         Ok(())
     }
@@ -908,11 +1011,12 @@ impl Ui {
     fn render(&self, f: &mut Frame<'_>) {
         self.hits.borrow_mut().clear();
         if let Some(view) = &self.overlays.monitor {
-            self.monitor_max_scroll.set(view.render(f, f.area()));
+            self.monitor_max_scroll
+                .set(monitor::render(view, f, f.area()));
             return;
         }
         if let Some(view) = &self.overlays.diagnostics {
-            view.render(f, f.area());
+            crate::diagnostics::render(view, f, f.area());
             self.render_palette(f);
             if let Some(scroll) = self.help_scroll {
                 let text = self.command_help();
@@ -954,10 +1058,10 @@ impl Ui {
         self.render_force_start_confirmation(f);
         self.render_node_transfer(f);
         if let Some(view) = &self.overlays.diagnostics {
-            view.render(f, f.area());
+            crate::diagnostics::render(view, f, f.area());
         }
         if let Some(view) = &self.overlays.explanation {
-            view.render(f, f.area());
+            crate::explanation::render(view, f, f.area());
         }
         self.render_selection_menu(f);
         self.render_palette(f);
@@ -976,11 +1080,11 @@ impl Ui {
                 area,
             );
         } else if let Some(editor) = &self.editor {
-            editor.render(f, area);
+            crate::editor::render(editor, f, area);
         } else if self.page == LOGS {
             self.render_logs_page(f, area);
         } else if let Some(viewer) = &self.viewer {
-            viewer.render(f, area);
+            logs::render(viewer, f, area);
         } else if self.page == shell::SETTINGS {
             self.render_settings(f, area);
         } else if self.kind == Kind::Server && self.page != PROFILES {
@@ -1158,7 +1262,7 @@ impl Ui {
     }
 }
 
-pub use astra_client::operations::action_description;
+pub use crate::client::operations::action_description;
 
 fn uptime(seconds: u64) -> String {
     format!(
