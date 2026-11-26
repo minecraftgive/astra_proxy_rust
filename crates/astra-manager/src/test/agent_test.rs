@@ -143,23 +143,18 @@ async fn remote_instance_metadata_refreshes_per_config_auto_start_for_every_core
     std::fs::create_dir_all(&config.config_dir).unwrap();
     std::fs::write(&core_path, "auto_start = true\n").unwrap();
     agent
-        .store
-        .add_instance(crate::store::StoredInstance {
+        .registry
+        .add_instance(crate::registry::StoredInstance {
             name: "core".into(),
             kind: astra_model::CoreKind::Core,
             config: core_path.clone(),
             log_level: Default::default(),
         })
-        .await
         .unwrap();
     let native = agent.start_native().await.unwrap();
     let server_path = config.config_dir.join("server.toml");
     std::fs::write(&server_path, "auto_start = true\n").unwrap();
-    agent
-        .store
-        .add_server("server", &server_path)
-        .await
-        .unwrap();
+    agent.registry.add_server("server", &server_path).unwrap();
     let paths = vec![core_path, server_path];
 
     for (text, expected, unavailable) in [
@@ -225,22 +220,20 @@ async fn monitor_queries_resolve_instance_ids_and_are_readonly_for_core_and_serv
     )
     .unwrap();
     agent
-        .store
-        .add_instance(crate::store::StoredInstance {
+        .registry
+        .add_instance(crate::registry::StoredInstance {
             name: "core-monitor".into(),
             kind: astra_model::CoreKind::Core,
             config: core_path,
             log_level: Default::default(),
         })
-        .await
         .unwrap();
     let native = agent.start_native().await.unwrap();
     let server_path = config.config_dir.join("server-monitor.toml");
     std::fs::write(&server_path, "# monitor fixture").unwrap();
     agent
-        .store
+        .registry
         .add_server("server-monitor", &server_path)
-        .await
         .unwrap();
     let instances = agent.instances().await.unwrap();
     assert_eq!(instances.len(), 2);
@@ -328,17 +321,16 @@ async fn failed_final_checkpoint_is_queryable_as_unknown_and_never_replayed() {
     };
     let agent = AgentService::new(config.clone()).unwrap();
     let command = Command::Shutdown;
-    let fingerprint = store::revision(&serde_json::to_string(&command).unwrap());
-    agent.store.begin("once", &fingerprint).await.unwrap();
-    let connection =
-        rusqlite::Connection::open(config.state_dir.join("management.sqlite")).unwrap();
-    connection.execute_batch("CREATE TRIGGER fail_finish BEFORE UPDATE ON operations BEGIN SELECT RAISE(FAIL, 'injected disk failure'); END;").unwrap();
+    let fingerprint = registry::revision(&serde_json::to_string(&command).unwrap());
+    agent.registry.begin("once", &fingerprint).unwrap();
+    agent
+        .registry
+        .fail_finish_for_test(Some("once"), "injected persistence failure");
     let result = Ok(ResponseBody::Done {
         message: "side effect completed".into(),
     });
     assert!(agent
         .finish_operation("once", &result)
-        .await
         .unwrap_err()
         .to_string()
         .contains("outcome unknown for operation once"));
@@ -365,24 +357,26 @@ async fn failed_final_checkpoint_is_queryable_as_unknown_and_never_replayed() {
             ..
         })
     ));
-    connection
-        .execute_batch("DROP TRIGGER fail_finish;")
-        .unwrap();
 }
+
 #[test]
-fn established_identity_database_cannot_be_silently_recreated() {
+fn corrupt_instances_registry_cannot_be_silently_overwritten() {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("state");
     std::fs::create_dir(&state).unwrap();
-    std::fs::write(state.join("management-state-v2"), b"2\n").unwrap();
+    std::fs::write(state.join("instances.toml"), b"instances = [corrupt").unwrap();
     let result = AgentService::new(ManagerConfig {
         state_dir: state.clone(),
         config_dir: root.path().join("config"),
         ..Default::default()
     });
     assert!(result.is_err());
-    assert!(!state.join("management.sqlite").exists());
+    assert_eq!(
+        std::fs::read(state.join("instances.toml")).unwrap(),
+        b"instances = [corrupt"
+    );
 }
+
 #[tokio::test]
 async fn in_process_actor_has_no_legacy_endpoint_and_list_is_readable() {
     let root = tempfile::tempdir().unwrap();
@@ -417,59 +411,211 @@ async fn in_process_actor_has_no_legacy_endpoint_and_list_is_readable() {
 }
 
 #[tokio::test]
-async fn draft_edit_persists_across_restart_and_stale_revision_is_rejected() {
+async fn save_config_routes_core_and_server_with_conflict_and_idempotency() {
     let root = tempfile::tempdir().unwrap();
+    let config_dir = root.path().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
     let config = ManagerConfig {
         state_dir: root.path().join("state"),
-        config_dir: root.path().join("config"),
-        bin_dir: root.path().into(),
+        config_dir: config_dir.clone(),
+        bin_dir: root.path().join("bin"),
         ..Default::default()
     };
     let agent = AgentService::new(config.clone()).unwrap();
-    let text = astra_model::config::template(astra_model::CoreKind::Server);
-    let path = config.config_dir.join("source.toml");
-    std::fs::write(&path, &text).unwrap();
-    agent.store.add_server("server", &path).await.unwrap();
-    let opened = agent
-        .draft(DraftCommand::Open {
-            instance: "server".into(),
-            draft_id: "shared".into(),
-        })
-        .await
-        .unwrap();
-    let ResponseBody::Draft(draft) = opened else {
-        panic!()
-    };
-    let updated = agent
-        .draft(DraftCommand::Edit {
-            draft_id: draft.id.clone(),
-            expected_revision: draft.revision.clone(),
-            text: format!("# retained comment\n{text}"),
-        })
-        .await
-        .unwrap();
-    assert!(matches!(updated, ResponseBody::Draft(_)));
-    let error = agent
-        .draft(DraftCommand::Edit {
-            draft_id: draft.id.clone(),
-            expected_revision: draft.revision,
-            text: "bad".into(),
-        })
-        .await
-        .unwrap_err();
-    assert!(matches!(crate::error::code(&error), ErrorCode::Conflict));
-    assert_eq!(std::fs::read_to_string(path).unwrap(), text);
-    let identity = draft.instance;
+    let server_text = astra_model::config::template(astra_model::CoreKind::Server);
+    let server_path = config_dir.join("server.toml");
+    std::fs::write(&server_path, &server_text).unwrap();
+    agent.registry.add_server("server", &server_path).unwrap();
+    let server_id = agent.registry.identity("server").unwrap();
+
+    // Server conflict check must reject stale `original` without modifying disk.
+    let conflict = agent
+        .handle(Request::new(
+            "srv-conflict",
+            RequestBody::Execute {
+                operation_id: "srv-conflict".into(),
+                command: Command::SaveConfig {
+                    instance: server_id.clone(),
+                    original: "stale".into(),
+                    text: format!("# edited\n{server_text}"),
+                },
+            },
+        ))
+        .await;
+    let err = conflict.result.unwrap_err();
+    assert!(matches!(err.code, ErrorCode::Conflict));
+    let outcome = err.details.unwrap();
+    assert!(matches!(outcome.state, SaveState::Rejected));
+    assert_eq!(outcome.operation_id, "srv-conflict");
+    assert_eq!(std::fs::read_to_string(&server_path).unwrap(), server_text);
+
+    // Server syntax error is rejected with SaveOutcome details and disk untouched.
+    let bad_toml = agent
+        .handle(Request::new(
+            "srv-bad-toml",
+            RequestBody::Execute {
+                operation_id: "srv-bad-toml".into(),
+                command: Command::SaveConfig {
+                    instance: "server".into(),
+                    original: server_text.clone(),
+                    text: "invalid = [".into(),
+                },
+            },
+        ))
+        .await;
+    let err = bad_toml.result.unwrap_err();
+    assert!(matches!(err.code, ErrorCode::Internal));
+    assert_eq!(err.details.unwrap().operation_id, "srv-bad-toml");
+    assert_eq!(std::fs::read_to_string(&server_path).unwrap(), server_text);
+
+    // Server identity persists across restart in instances.toml.
     drop(agent);
     let restored = AgentService::new(config).unwrap();
-    assert_eq!(restored.store.identity("server").await.unwrap(), identity);
-    assert!(restored
-        .store
-        .draft("shared")
-        .await
-        .unwrap()
-        .text
-        .starts_with("# retained comment"));
+    assert_eq!(restored.registry.identity("server").unwrap(), server_id);
+    assert_eq!(restored.registry.resolve(&server_id).unwrap(), "server");
+
+    // Core save routes to SupervisorCommand::Save with operation_id, error mapping, and idempotence.
+    let core_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_calls = core_calls.clone();
+    let (client, actor) = crate::manager::InstanceSupervisor::with_test_actor(
+        root.path().join("actor"),
+        move |command, _| {
+            let SupervisorCommand::Save {
+                name,
+                original,
+                text,
+            } = command
+            else {
+                anyhow::bail!("unexpected supervisor command");
+            };
+            seen_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if original != "orig" {
+                return Err(crate::error::message(
+                    ErrorCode::Conflict,
+                    "Conflict: file changed on disk",
+                ));
+            }
+            assert_eq!(name, "core");
+            assert_eq!(text, "new-text");
+            Ok(SupervisorResult::Save(crate::save::outcome(
+                SaveState::NextStart,
+                Some(true),
+                Some(false),
+                "Core configuration saved",
+            )))
+        },
+    )
+    .await
+    .unwrap();
+    restored
+        .registry
+        .add_instance(crate::registry::StoredInstance {
+            name: "core".into(),
+            kind: astra_model::CoreKind::Core,
+            config: config_dir.join("core.toml"),
+            log_level: Default::default(),
+        })
+        .unwrap();
+    assert!(restored.native.set(client).is_ok());
+    let core_id = restored.registry.identity("core").unwrap();
+
+    let save_req = || {
+        Request::new(
+            "core-save",
+            RequestBody::Execute {
+                operation_id: "core-save-op".into(),
+                command: Command::SaveConfig {
+                    instance: core_id.clone(),
+                    original: "orig".into(),
+                    text: "new-text".into(),
+                },
+            },
+        )
+    };
+    let ok = restored.handle(save_req()).await;
+    let ResponseBody::SaveOutcome(outcome) = ok.result.unwrap() else {
+        panic!("expected SaveOutcome");
+    };
+    assert!(matches!(outcome.state, SaveState::NextStart));
+    assert_eq!(outcome.operation_id, "core-save-op");
+    assert_eq!(core_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Idempotent retry returns the recorded outcome without calling the actor again.
+    let replay = restored.handle(save_req()).await;
+    assert!(matches!(replay.result, Ok(ResponseBody::SaveOutcome(_))));
+    assert_eq!(core_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Conflict from supervisor is annotated with operation_id and SaveOutcome details.
+    let core_conflict = restored
+        .handle(Request::new(
+            "core-save-conflict",
+            RequestBody::Execute {
+                operation_id: "core-conflict-op".into(),
+                command: Command::SaveConfig {
+                    instance: core_id,
+                    original: "stale".into(),
+                    text: "new-text".into(),
+                },
+            },
+        ))
+        .await;
+    let err = core_conflict.result.unwrap_err();
+    assert!(matches!(err.code, ErrorCode::Conflict));
+    assert_eq!(err.details.unwrap().operation_id, "core-conflict-op");
+    actor.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn save_config_validates_backs_up_and_writes_server_config_atomically() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let bin_dir = root.path().join("bin");
+    let config_dir = root.path().join("config");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let mock_server = bin_dir.join(astra_platform::platform::executable("astra-server-core"));
+    std::fs::write(&mock_server, "#!/bin/sh\ncat >/dev/null\nexit 0\n").unwrap();
+    std::fs::set_permissions(&mock_server, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let agent = AgentService::new(ManagerConfig {
+        state_dir: root.path().join("state"),
+        config_dir: config_dir.clone(),
+        bin_dir,
+        ..Default::default()
+    })
+    .unwrap();
+    let original = astra_model::config::template(astra_model::CoreKind::Server);
+    let updated = format!("# saved via SaveConfig\n{original}");
+    let path = config_dir.join("srv.server.toml");
+    std::fs::write(&path, &original).unwrap();
+    agent.registry.add_server("srv", &path).unwrap();
+
+    let response = agent
+        .handle(Request::new(
+            "save-srv",
+            RequestBody::Execute {
+                operation_id: "save-srv-op".into(),
+                command: Command::SaveConfig {
+                    instance: "srv".into(),
+                    original: original.clone(),
+                    text: updated.clone(),
+                },
+            },
+        ))
+        .await;
+    let ResponseBody::SaveOutcome(outcome) = response.result.unwrap() else {
+        panic!("expected SaveOutcome");
+    };
+    assert!(matches!(outcome.state, SaveState::NextStart));
+    assert_eq!(outcome.disk_saved, Some(true));
+    assert_eq!(outcome.runtime_applied, Some(false));
+    assert_eq!(outcome.operation_id, "save-srv-op");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), updated);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("state/backups/srv.server.toml.bak")).unwrap(),
+        original
+    );
 }
 
 #[tokio::test]
@@ -485,8 +631,8 @@ async fn server_logs_remain_readable_without_log_level_control() {
     let native = agent.start_native().await.unwrap();
     let path = config.config_dir.join("server.toml");
     std::fs::write(&path, "# registered server fixture").unwrap();
-    agent.store.add_server("server", &path).await.unwrap();
-    let identity = agent.store.identity("server").await.unwrap();
+    agent.registry.add_server("server", &path).unwrap();
+    let identity = agent.registry.identity("server").unwrap();
     let ResponseBody::Capabilities(capabilities) = agent
         .query(Query::Capabilities {
             instance: identity.clone(),
@@ -616,8 +762,8 @@ async fn live_server_prepare_starts_existing_profile_and_streams_logs() {
     let text = format!("shutdown_timeout_secs=0\n[[listeners]]\ntag='local'\nprotocol='socks5'\nlisten='{address}'\n[[listeners.users]]\nname='test'\npassword='local-test-password'\n");
     std::fs::write(&path, &text).unwrap();
     drop(listener);
-    agent.store.add_server("server", &path).await.unwrap();
-    let instance = agent.store.identity("server").await.unwrap();
+    agent.registry.add_server("server", &path).unwrap();
+    let instance = agent.registry.identity("server").unwrap();
     let result: Result<()> = async {
         let prepared = agent
             .execute(
@@ -757,7 +903,7 @@ async fn shutdown_preserves_uncertainty_from_native_receipt_loss() {
         })
     ));
     assert!(matches!(
-        agent.store.task("shutdown-once").await.unwrap().state,
+        agent.registry.task("shutdown-once").unwrap().state,
         TaskState::OutcomeUnknown
     ));
     actor.abort();
@@ -781,7 +927,7 @@ async fn routing_document_and_save_routing_enforce_scope_conflict_and_validation
         astra_model::config::template(astra_model::CoreKind::Server),
     )
     .unwrap();
-    agent.store.add_server("srv", &server_path).await.unwrap();
+    agent.registry.add_server("srv", &server_path).unwrap();
 
     let core_config = config_dir.join("core.toml");
     std::fs::write(
@@ -790,14 +936,13 @@ async fn routing_document_and_save_routing_enforce_scope_conflict_and_validation
     )
     .unwrap();
     agent
-        .store
-        .add_instance(crate::store::StoredInstance {
+        .registry
+        .add_instance(crate::registry::StoredInstance {
             name: "core".into(),
             kind: astra_model::CoreKind::Core,
             config: core_config.clone(),
             log_level: Default::default(),
         })
-        .await
         .unwrap();
 
     let task = agent.start_native().await.unwrap();
@@ -893,7 +1038,7 @@ async fn routing_document_and_save_routing_enforce_scope_conflict_and_validation
         .await;
     assert!(invalid_save.result.is_err());
 
-    let task_record = agent.store.task("core-save-invalid").await.unwrap();
+    let task_record = agent.registry.task("core-save-invalid").unwrap();
     assert!(matches!(task_record.state, TaskState::Failed));
 
     supervisor.shutdown().await.unwrap();

@@ -154,3 +154,130 @@ async fn ordinary_dns_telemetry_survives_runtime_query_and_live_subscription() {
     core_task.await.unwrap();
     actor.abort();
 }
+
+#[tokio::test]
+async fn idle_status_polling_pauses_after_three_seconds_and_wakes_on_activity() {
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join("state");
+    private_dir(&state).unwrap();
+    let config_file = home.path().join("core.toml");
+    std::fs::write(&config_file, "socks5_listen = '127.0.0.1:1080'\n").unwrap();
+    let mut manager = Manager::load_with_runtime(
+        state,
+        home.path().join("config"),
+        home.path().join("bin"),
+        Some(home.path().join("runtime")),
+    )
+    .await
+    .unwrap();
+    manager
+        .insert_test_instance(SupervisedInstance {
+            name: "core".into(),
+            kind: CoreKind::Core,
+            config: config_file,
+        })
+        .await
+        .unwrap();
+    let socket = manager.socket("core");
+    let listener = astra_platform::platform::bind_listener(&socket).unwrap();
+    let polls = Arc::new(AtomicU64::new(0));
+    let observed_polls = polls.clone();
+    let pid = std::process::id();
+    let mock_core = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let hello = astra_ipc::receive_management::<astra_model::control::Request>(&mut stream)
+            .await
+            .unwrap();
+        assert!(matches!(
+            hello.command,
+            astra_model::control::Command::Session
+        ));
+        astra_ipc::send_management(
+            &mut stream,
+            &astra_ipc::session::Event::<astra_model::control::Response>::Ready(
+                astra_ipc::API_VERSION,
+            ),
+        )
+        .await
+        .unwrap();
+        loop {
+            let Ok(request) =
+                astra_ipc::receive_management::<astra_model::control::Request>(&mut stream).await
+            else {
+                break;
+            };
+            match request.command {
+                astra_model::control::Command::Status => {
+                    let count = observed_polls.fetch_add(1, Ordering::SeqCst) + 1;
+                    astra_ipc::send_management(
+                        &mut stream,
+                        &astra_ipc::session::Event::Reply(astra_model::control::Response::Status(
+                            astra_model::control::Status {
+                                api_version: astra_ipc::API_VERSION,
+                                pid,
+                                uptime_secs: count,
+                                error: None,
+                                applied: None,
+                            },
+                        )),
+                    )
+                    .await
+                    .unwrap();
+                }
+                other => panic!("unexpected control command: {other:?}"),
+            }
+        }
+    });
+    let identity = astra_platform::lifecycle::identity(None).unwrap();
+    manager.running.insert(
+        "core".into(),
+        crate::manager::Running {
+            child: crate::manager::ManagedChild::Reattached(crate::manager::recovery::Reattached {
+                identity,
+                endpoint: socket.clone(),
+            }),
+            config: String::new(),
+            routing_config: None,
+            config_path: home.path().join("core.toml"),
+        },
+    );
+    let activity = Arc::new(ActivityTracker::new());
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let server_task = tokio::spawn(run(manager, Some(ready_tx), activity.clone()));
+    let _supervisor = ready_rx.await.unwrap();
+
+    // Active period polls Status.
+    timeout(Duration::from_secs(2), async {
+        while polls.load(Ordering::SeqCst) == 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Mark idle > 3s and ensure polling pauses completely across > 1 UI refresh interval.
+    activity.set_idle_for_test(Duration::from_secs(5));
+    sleep(Duration::from_millis(100)).await;
+    let paused_count = polls.load(Ordering::SeqCst);
+    sleep(Duration::from_millis(700)).await;
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        paused_count,
+        "status polling should remain paused while idle > 3s"
+    );
+
+    // Touching activity wakes the polling loop immediately.
+    activity.touch();
+    timeout(Duration::from_millis(400), async {
+        while polls.load(Ordering::SeqCst) <= paused_count {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("status polling must wake promptly on frontend activity");
+
+    server_task.abort();
+    let _ = server_task.await;
+    mock_core.abort();
+    let _ = mock_core.await;
+}

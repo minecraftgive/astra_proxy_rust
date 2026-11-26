@@ -39,8 +39,8 @@ printf '%s\n' '{{"event":"done"}}'
     fs::write(&binary, script).unwrap();
     fs::set_permissions(binary, fs::Permissions::from_mode(0o700)).unwrap();
     let hub = Hub::new(&manager).unwrap();
-    let db = crate::database::Database::open(root.join("jobs.sqlite"), 10000).unwrap();
-    let scheduler = crate::network::Scheduler::new(db);
+    let registry = crate::registry::Registry::open(&root, 2048).unwrap();
+    let scheduler = crate::network::Scheduler::new(registry);
     hub.network_scheduler.set(scheduler.clone()).ok().unwrap();
     (hub, scheduler, marker)
 }

@@ -63,7 +63,7 @@ async fn read_only_core_bridge_rejects_oversized_requests_before_contacting_a_co
     assert_eq!(reply.status, CoreQueryStatus::InvalidRequest);
     assert!(reply.mappings.is_empty());
     assert!(reply.boot_id.is_none());
-    assert!(agent.store.tasks(10).await.unwrap().is_empty());
+    assert!(agent.registry.tasks(10).unwrap().is_empty());
     let response = agent
         .handle(Request::new(
             "core",
@@ -96,8 +96,9 @@ async fn local_storage_failure_is_not_a_core_communication_error() {
         .await
         .unwrap();
     assert!(agent.native.set(client).is_ok());
-    let db = rusqlite::Connection::open(agent.config.state_dir.join("management.sqlite")).unwrap();
-    db.execute("DROP TABLE instances", []).unwrap();
+    agent
+        .registry
+        .fail_reads_for_test(Some("injected registry failure"));
     for query in [
         Query::NetworkCore {
             instance: "proxy".into(),

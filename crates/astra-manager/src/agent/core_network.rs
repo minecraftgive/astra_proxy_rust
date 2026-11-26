@@ -81,7 +81,7 @@ impl AgentService {
         let mut reply = NetworkCoreReply {
             schema_version: 1,
             instance: instance.clone(),
-            sampled_at_ms: store::now(),
+            sampled_at_ms: registry::now(),
             status: CoreQueryStatus::Ok,
             message: None,
             identity: None,
@@ -128,7 +128,7 @@ impl AgentService {
         let mut reply = FakeIpLookupReply {
             schema_version: 1,
             instance: instance.clone(),
-            sampled_at_ms: store::now(),
+            sampled_at_ms: registry::now(),
             status: CoreQueryStatus::Ok,
             message: None,
             boot_id: None,

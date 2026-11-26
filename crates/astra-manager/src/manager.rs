@@ -395,7 +395,7 @@ impl ManagedChild {
 }
 pub struct Manager {
     publisher: Option<std::sync::Arc<server::Hub>>,
-    store: crate::database::Database,
+    state: crate::registry::Registry,
     home: PathBuf,
     config_home: PathBuf,
     runtime_dir: PathBuf,
@@ -925,15 +925,15 @@ impl Manager {
         runtime_dir: Option<PathBuf>,
     ) -> Result<Self> {
         private_dir(&home)?;
-        let store = crate::database::Database::open(home.join("management.sqlite"), 10000)?;
-        Self::load_with_store(home, config_home, bin, runtime_dir, store).await
+        let state = crate::registry::Registry::open(&home, 2048)?;
+        Self::load_with_registry(home, config_home, bin, runtime_dir, state)
     }
-    async fn load_with_store(
+    fn load_with_registry(
         home: PathBuf,
         config_home: PathBuf,
         bin: PathBuf,
         runtime_dir: Option<PathBuf>,
-        store: crate::database::Database,
+        state: crate::registry::Registry,
     ) -> Result<Self> {
         let runtime_dir = runtime_dir.map_or_else(astra_platform::storage::runtime_root, Ok)?;
         private_dir(&runtime_dir)?;
@@ -941,7 +941,7 @@ impl Manager {
         private_dir(&config_home)?;
         private_dir(&config_home.join("configs"))?;
         // Manager state opened without legacy registry migration.
-        let stored = store.instances().await?;
+        let stored = state.instances()?;
         let mut instances = Vec::new();
         let mut log_levels = HashMap::new();
         for item in stored {
@@ -961,7 +961,7 @@ impl Manager {
         let runtime = RuntimeState { log_levels };
         Ok(Self {
             publisher: None,
-            store,
+            state,
             home,
             config_home,
             runtime,
@@ -978,14 +978,12 @@ impl Manager {
     }
     #[cfg(test)]
     async fn insert_test_instance(&mut self, instance: SupervisedInstance) -> Result<()> {
-        self.store
-            .add_instance(crate::store::StoredInstance {
-                name: instance.name.clone(),
-                kind: instance.kind,
-                config: instance.config.clone(),
-                log_level: self.level(&instance.name),
-            })
-            .await?;
+        self.state.add_instance(crate::registry::StoredInstance {
+            name: instance.name.clone(),
+            kind: instance.kind,
+            config: instance.config.clone(),
+            log_level: self.level(&instance.name),
+        })?;
         self.registry.instances.push(instance);
         Ok(())
     }
@@ -1664,14 +1662,14 @@ impl Manager {
         ensure_config(i.kind, &i.config)?;
         i.config = fs::canonicalize(&i.config)?;
         self.validate(i.kind, &i.config).await?;
-        let stored = crate::store::StoredInstance {
+        let stored = crate::registry::StoredInstance {
             name: i.name.clone(),
             kind: i.kind,
             config: i.config.clone(),
             log_level: self.level(&i.name),
         };
         self.registry.instances.push(i);
-        if let Err(e) = self.store.add_instance(stored).await {
+        if let Err(e) = self.state.add_instance(stored) {
             self.registry.instances.pop();
             return Err(e);
         }
@@ -1696,7 +1694,13 @@ impl Manager {
         original: String,
         text: String,
     ) -> Result<astra_ipc::management::v2::SaveOutcome> {
-        anyhow::ensure!(text.len() <= CONFIG_LIMIT, "Configuration exceeds 480 KiB");
+        anyhow::ensure!(
+            text.len() <= CONFIG_LIMIT,
+            crate::error::message(
+                astra_ipc::management::v2::ErrorCode::InvalidRequest,
+                "Configuration exceeds 480 KiB"
+            )
+        );
         let instance = self.instance(&name)?;
         anyhow::ensure!(
             read_config(&instance.config)? == original,
@@ -1705,6 +1709,7 @@ impl Manager {
                 "Conflict: file changed on disk; reopen before editing"
             )
         );
+        astra_model::config::validate_core_text(instance.kind, &text)?;
         self.validate_text(instance.kind, &instance.config, &text)
             .await?;
         anyhow::ensure!(
@@ -1734,7 +1739,13 @@ impl Manager {
         original: String,
         text: String,
     ) -> Result<astra_ipc::management::v2::SaveOutcome> {
-        anyhow::ensure!(text.len() <= CONFIG_LIMIT, "Configuration exceeds 480 KiB");
+        anyhow::ensure!(
+            text.len() <= CONFIG_LIMIT,
+            crate::error::message(
+                astra_ipc::management::v2::ErrorCode::InvalidRequest,
+                "Configuration exceeds 480 KiB"
+            )
+        );
         let instance = self.instance(&name)?;
         anyhow::ensure!(
             instance.kind == CoreKind::Core,
@@ -1787,12 +1798,17 @@ impl Manager {
         if running {
             if let Err(error) = self.reload(name, core_path).await {
                 if let Err(restore) = atomic_write(write_path, original.as_bytes()) {
-                    return Err(failed(SaveState::RecoveryFailed,None,None,format!("Reload failed: {error:#}; source restoration failed: {restore:#}. Draft and backup retained")));
+                    return Err(failed(SaveState::RecoveryFailed,None,None,format!("Reload failed: {error:#}; source restoration failed: {restore:#}. Backup retained")));
                 }
                 if let Err(restore) = self.reload(name, core_path).await {
-                    return Err(failed(SaveState::OutcomeUnknown,Some(false),None,format!("Reload failed: {error:#}; original file restored, but runtime restoration could not be confirmed: {restore:#}. Draft retained")));
+                    return Err(failed(SaveState::OutcomeUnknown,Some(false),None,format!("Reload failed: {error:#}; original file restored, but runtime restoration could not be confirmed: {restore:#}. Backup retained")));
                 }
-                let mut failure=outcome(SaveState::Restored,Some(false),Some(false),format!("Reload failed: {error:#}; original file and runtime restored; draft retained"));
+                let mut failure = outcome(
+                    SaveState::Restored,
+                    Some(false),
+                    Some(false),
+                    format!("Reload failed: {error:#}; original file and runtime restored"),
+                );
                 failure.recovery = Some("Previous source and runtime confirmed".into());
                 return Err(crate::save::SaveFailure {
                     outcome: failure,
@@ -2050,7 +2066,7 @@ impl Manager {
                 .context("Update core log level")?;
         }
         self.runtime.log_levels.insert(name.clone(), level);
-        if let Err(error) = self.store.set_instance_log_level(&name, level).await {
+        if let Err(error) = self.state.set_instance_log_level(&name, level) {
             self.runtime.log_levels.insert(name.clone(), previous);
             if self.running.contains_key(&name) {
                 let _ = control::request(&self.socket(&name), Command::SetLogLevel(previous)).await;
@@ -2070,7 +2086,7 @@ impl Manager {
         let old = self.registry.clone();
         self.registry.instances.retain(|i| i.name != name);
         let previous_level = self.runtime.log_levels.remove(&name);
-        if let Err(e) = self.store.remove_instance(&name).await {
+        if let Err(e) = self.state.remove_instance(&name) {
             self.registry = old;
             if let Some(level) = previous_level {
                 self.runtime.log_levels.insert(name.clone(), level);
@@ -2139,7 +2155,7 @@ impl Manager {
             .position(|i| i.name == name)
             .unwrap();
         self.registry.instances[index].config = path.clone();
-        if let Err(e) = self.store.set_instance_config(&name, path.clone()).await {
+        if let Err(e) = self.state.set_instance_config(&name, path.clone()) {
             self.registry.instances[index] = i;
             return Err(e);
         }
@@ -2147,9 +2163,8 @@ impl Manager {
             if let Err(error) = self.reload(&name, &path).await {
                 let old_path = i.config.clone();
                 self.registry.instances[index] = i;
-                self.store
+                self.state
                     .set_instance_config(&name, old_path)
-                    .await
                     .context("restore previous configuration selection")?;
                 return Err(error);
             }
@@ -2351,19 +2366,20 @@ impl Manager {
     }
 }
 
-pub(crate) use server::InstanceSupervisor;
+pub(crate) use server::{ActivityTracker, InstanceSupervisor};
 pub(crate) async fn start_native(
     home: PathBuf,
     config_home: PathBuf,
     bin: PathBuf,
     runtime_dir: Option<PathBuf>,
-    store: crate::database::Database,
+    state: crate::registry::Registry,
+    activity: std::sync::Arc<ActivityTracker>,
 ) -> Result<(InstanceSupervisor, tokio::task::JoinHandle<Result<()>>)> {
-    let mut manager = Manager::load_with_store(home, config_home, bin, runtime_dir, store).await?;
+    let mut manager = Manager::load_with_registry(home, config_home, bin, runtime_dir, state)?;
     manager.recover_processes().await?;
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
-        let result = server::run(manager, Some(sender)).await;
+        let result = server::run(manager, Some(sender), activity).await;
         tokio::time::sleep(Duration::from_millis(250)).await;
         result
     });

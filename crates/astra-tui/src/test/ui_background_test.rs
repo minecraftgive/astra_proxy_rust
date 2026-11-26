@@ -43,7 +43,7 @@ async fn slow_save_keeps_navigation_live_and_preserves_newer_draft() {
         let server=tokio::spawn(async move {
             let (stream, request)=test_rpc::save_request(&listener,"auto_start=false\n","auto_start=true\n").await;
             entered.notify_one();finish.notified().await;
-            test_rpc::reply(stream,request,astra_ipc::management::v2::ResponseBody::Draft(test_rpc::draft("auto_start=true\n","auto_start=true\n","2"))).await;
+            test_rpc::reply(stream,request,astra_ipc::management::v2::ResponseBody::SaveOutcome(test_rpc::save_outcome(""))).await;
         });
         let mut ui=Ui::new(Session::default());
         ui.editor=Some(Editor::new("proxy".into(),"auto_start=true\n".into()).with_kind(Kind::Core));

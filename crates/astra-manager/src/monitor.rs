@@ -10,7 +10,7 @@ use std::{
 pub(crate) fn stopped(name: &str) -> MonitorSnapshot {
     MonitorSnapshot {
         instance: name.into(),
-        sampled_at_ms: crate::store::now(),
+        sampled_at_ms: crate::registry::now(),
         uptime_secs: "0".into(),
         ..Default::default()
     }
@@ -77,7 +77,7 @@ pub(crate) async fn core(
             let result =
                 tokio::time::timeout(Duration::from_secs(2), network(socket, pid)).await??;
             anyhow::ensure!(result.pid == pid, "Core PID changed");
-            Ok::<_, anyhow::Error>(Some((result, crate::store::now())))
+            Ok::<_, anyhow::Error>(Some((result, crate::registry::now())))
         },
         tokio::time::timeout(Duration::from_secs(3), astra_ipc::control::monitor(socket)),
     );
@@ -133,7 +133,7 @@ pub(crate) async fn server(name: &str, socket: &Path) -> anyhow::Result<MonitorS
         }
     };
     snapshot.pid = Some(status.pid);
-    snapshot.sampled_at_ms = crate::store::now();
+    snapshot.sampled_at_ms = crate::registry::now();
     snapshot.uptime_secs = status.uptime_secs.to_string();
     snapshot.upload_bytes = Some(status.upload.to_string());
     snapshot.download_bytes = Some(status.download.to_string());

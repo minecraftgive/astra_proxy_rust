@@ -23,17 +23,35 @@ pub(super) async fn error(mut stream: LocalStream, request: Request, message: &s
     .await
     .unwrap();
 }
-pub(super) fn draft(original: &str, text: &str, revision: &str) -> Draft {
-    Draft {
-        last_save: None,
-        id: "test-draft".into(),
-        instance: "proxy".into(),
-        path: "proxy.toml".into(),
-        original: original.into(),
-        text: text.into(),
-        revision: revision.into(),
-        source_revision: "test-source-revision".into(),
-        kind: InstanceKind::Core,
+pub(super) async fn save_error(
+    mut stream: LocalStream,
+    request: Request,
+    code: ErrorCode,
+    outcome: SaveOutcome,
+) {
+    send(
+        &mut stream,
+        &Response {
+            version: VERSION,
+            id: request.id,
+            result: Err(ApiError {
+                code,
+                message: outcome.message.clone(),
+                details: Some(outcome),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+}
+pub(super) fn save_outcome(message: &str) -> SaveOutcome {
+    SaveOutcome {
+        state: SaveState::Applied,
+        disk_saved: Some(true),
+        runtime_applied: Some(true),
+        recovery: None,
+        operation_id: "op".into(),
+        message: message.into(),
     }
 }
 pub(super) async fn save_request(
@@ -41,31 +59,101 @@ pub(super) async fn save_request(
     original: &str,
     text: &str,
 ) -> (LocalStream, Request) {
-    let (stream, request) = next(listener).await;
-    assert!(matches!(
-        request.body,
-        RequestBody::Drafts(DraftCommand::Open { .. })
-    ));
-    reply(
-        stream,
-        request,
-        ResponseBody::Draft(draft(original, original, "0")),
+    loop {
+        let (stream, request) = next(listener).await;
+        if matches!(request.body, RequestBody::Query(Query::Events { .. })) {
+            reply(
+                stream,
+                request,
+                ResponseBody::Events(EventBatch {
+                    events: vec![],
+                    cursor: "0".into(),
+                    resync_required: false,
+                }),
+            )
+            .await;
+            continue;
+        }
+        assert!(
+            matches!(
+                &request.body,
+                RequestBody::Execute {
+                    command: Command::SaveConfig {
+                        original: actual_original,
+                        text: actual_text,
+                        ..
+                    },
+                    ..
+                } if actual_original == original && actual_text == text
+            ),
+            "expected SaveConfig request, got {:?}",
+            request.body
+        );
+        return (stream, request);
+    }
+}
+
+#[tokio::test]
+async fn save_request_handles_save_config_and_save_outcome() {
+    let fixture = astra_client::import::tests::Fixture::new();
+    let socket = fixture.0.join("rpc-save-ok.sock");
+    let listener = LocalListener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, request) = save_request(&listener, "orig", "edited").await;
+        assert!(matches!(
+            &request.body,
+            RequestBody::Execute {
+                command: Command::SaveConfig { instance, .. },
+                ..
+            } if instance == "proxy"
+        ));
+        reply(
+            stream,
+            request,
+            ResponseBody::SaveOutcome(save_outcome("Saved directly")),
+        )
+        .await;
+    });
+    let message = astra_client::protocol::save_document(
+        &socket,
+        "proxy".into(),
+        "orig".into(),
+        "edited".into(),
     )
-    .await;
-    let (stream, request) = next(listener).await;
+    .await
+    .unwrap();
+    assert_eq!(message, "Saved directly");
+    server.await.unwrap();
+    astra_platform::platform::remove_socket(&socket);
+}
+
+#[tokio::test]
+async fn save_request_surfaces_conflict_error_with_save_outcome_details() {
+    let fixture = astra_client::import::tests::Fixture::new();
+    let socket = fixture.0.join("rpc-save-conflict.sock");
+    let listener = LocalListener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, request) = save_request(&listener, "orig", "edited").await;
+        let mut outcome = save_outcome("File changed on disk; reopen before editing");
+        outcome.state = SaveState::Rejected;
+        outcome.disk_saved = Some(false);
+        outcome.runtime_applied = Some(false);
+        save_error(stream, request, ErrorCode::Conflict, outcome).await;
+    });
+    let err = astra_client::protocol::save_document(
+        &socket,
+        "proxy".into(),
+        "orig".into(),
+        "edited".into(),
+    )
+    .await
+    .unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("Conflict"), "{text}");
     assert!(
-        matches!(&request.body,RequestBody::Drafts(DraftCommand::Edit{text:actual,..}) if actual==text)
+        text.contains("File changed on disk; reopen before editing"),
+        "{text}"
     );
-    reply(
-        stream,
-        request,
-        ResponseBody::Draft(draft(original, text, "1")),
-    )
-    .await;
-    let (stream, request) = next(listener).await;
-    assert!(matches!(
-        request.body,
-        RequestBody::Drafts(DraftCommand::Save { .. })
-    ));
-    (stream, request)
+    server.await.unwrap();
+    astra_platform::platform::remove_socket(&socket);
 }

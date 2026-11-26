@@ -9,6 +9,68 @@ use std::sync::{
 };
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 
+const IDLE_PAUSE_AFTER: Duration = Duration::from_secs(3);
+const MONOTONIC_BASE_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+
+static MONOTONIC_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn monotonic_ms() -> u64 {
+    let origin = MONOTONIC_EPOCH.get_or_init(std::time::Instant::now);
+    MONOTONIC_BASE_MS.saturating_add(origin.elapsed().as_millis() as u64)
+}
+
+#[derive(Debug)]
+pub(crate) struct ActivityTracker {
+    last_rpc_ms: AtomicU64,
+    wake: tokio::sync::Notify,
+}
+
+impl Default for ActivityTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ActivityTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            last_rpc_ms: AtomicU64::new(monotonic_ms()),
+            wake: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub(crate) fn touch(&self) {
+        self.last_rpc_ms.store(monotonic_ms(), Ordering::Release);
+        self.wake.notify_one();
+    }
+
+    pub(crate) fn idle_elapsed(&self) -> Duration {
+        let now = monotonic_ms();
+        let last = self.last_rpc_ms.load(Ordering::Acquire);
+        Duration::from_millis(now.saturating_sub(last))
+    }
+
+    pub(crate) async fn wait_if_idle(&self, idle_limit: Duration) -> bool {
+        let mut paused = false;
+        while self.idle_elapsed() > idle_limit {
+            paused = true;
+            let notified = self.wake.notified();
+            tokio::pin!(notified);
+            if self.idle_elapsed() > idle_limit {
+                notified.await;
+            }
+        }
+        paused
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_idle_for_test(&self, idle: Duration) {
+        let now = monotonic_ms();
+        let past = now.saturating_sub(idle.as_millis() as u64);
+        self.last_rpc_ms.store(past, Ordering::Release);
+    }
+}
+
 struct AbortTasks(Vec<tokio::task::AbortHandle>);
 impl Drop for AbortTasks {
     fn drop(&mut self) {
@@ -38,7 +100,7 @@ pub(super) struct Hub {
     home: PathBuf,
     config: PathBuf,
     bin: PathBuf,
-    store: crate::database::Database,
+    state: crate::registry::Registry,
     base: watch::Sender<Base>,
     list: watch::Sender<Vec<SupervisedRow>>,
     generation: AtomicU64,
@@ -68,7 +130,7 @@ impl Hub {
             home: manager.home.clone(),
             config: manager.config_home.clone(),
             bin: manager.bin.clone(),
-            store: manager.store.clone(),
+            state: manager.state.clone(),
             base: watch::channel(initial).0,
             list: watch::channel(Vec::new()).0,
             generation: AtomicU64::new(0),
@@ -149,7 +211,7 @@ impl Hub {
             home: self.home.clone(),
             config_home: self.config.clone(),
             bin: self.bin.clone(),
-            store: self.store.clone(),
+            state: self.state.clone(),
             registry: base.registry.clone(),
             runtime: RuntimeState {
                 log_levels: base.levels.clone(),
@@ -687,6 +749,7 @@ impl InstanceSupervisor {
 pub(super) async fn run(
     mut manager: Manager,
     ready: Option<oneshot::Sender<InstanceSupervisor>>,
+    activity: Arc<ActivityTracker>,
 ) -> Result<()> {
     let hub = Hub::new(&manager)?;
     manager.publisher = Some(hub.clone());
@@ -751,11 +814,19 @@ pub(super) async fn run(
     });
     owned_tasks.0.push(actor.abort_handle());
     let poll_hub = hub.clone();
+    let poll_activity = activity;
     let mut polling = tokio::spawn(async move {
         let mut tick = tokio::time::interval(crate::UI_REFRESH_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tick.tick().await;
+            if poll_activity.wait_if_idle(IDLE_PAUSE_AFTER).await {
+                tick.reset();
+            } else {
+                tick.tick().await;
+                if poll_activity.wait_if_idle(IDLE_PAUSE_AFTER).await {
+                    tick.reset();
+                }
+            }
             let base = poll_hub.base.borrow().clone();
             let rows = base.rows;
             let routes = &base.routes;

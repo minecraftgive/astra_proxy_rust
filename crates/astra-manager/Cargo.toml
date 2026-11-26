@@ -21,7 +21,6 @@ futures-util = "0.3"
 astra-ipc = { path = "../astra-ipc" }
 astra-model = { path = "../astra-model" }
 astra-nettool = { path = "../astra-nettool" }
-rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"

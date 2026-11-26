@@ -36,7 +36,6 @@ pub enum RequestBody {
         operation_id: String,
         command: Command,
     },
-    Drafts(DraftCommand),
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -223,6 +222,11 @@ pub enum Command {
         original: String,
         text: String,
     },
+    SaveConfig {
+        instance: String,
+        original: String,
+        text: String,
+    },
     /// Accepted asynchronously; query NetworkReport for progress and the outcome.
     NetworkDiagnostics {
         instance: String,
@@ -325,25 +329,6 @@ pub struct RouteQuery {
     pub process: Option<astra_model::ProcessInfo>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
-pub enum DraftCommand {
-    Open {
-        instance: String,
-        draft_id: String,
-    },
-    Edit {
-        draft_id: String,
-        expected_revision: String,
-        text: String,
-    },
-    Save {
-        draft_id: String,
-        expected_revision: String,
-        expected_source_revision: String,
-        operation_id: String,
-    },
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response {
     pub version: u16,
     pub id: String,
@@ -418,7 +403,6 @@ pub enum ResponseBody {
     },
     LogLevel(LogLevel),
     StoragePaths(StoragePaths),
-    Draft(Draft),
     Task(Task),
     Tasks(Vec<Task>),
     Events(EventBatch),
@@ -591,20 +575,6 @@ pub struct Document {
     pub kind: InstanceKind,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Draft {
-    pub id: String,
-    pub instance: String,
-    pub path: PathBuf,
-    pub original: String,
-    pub text: String,
-    pub revision: String,
-    pub source_revision: String,
-    pub kind: InstanceKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_save: Option<SaveOutcome>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SaveState {
     Applied,
@@ -666,3 +636,7 @@ pub struct EventBatch {
 #[cfg(test)]
 #[path = "test/network_request_test.rs"]
 mod network_request_tests;
+
+#[cfg(test)]
+#[path = "test/save_config_test.rs"]
+mod save_config_tests;

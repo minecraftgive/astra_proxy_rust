@@ -95,10 +95,10 @@ impl AgentService {
             .get()
             .cloned()
             .context("Native actor not initialized")?;
-        let store = self.store.clone();
+        let registry = self.registry.clone();
         let scheduler = self.diagnostics.clone();
         self.diagnostics.submit_mode(id, fingerprint, false, move |output, cancel| async move {
-            let instance = store.resolve(&instance).await?;
+            let instance = registry.resolve(&instance)?;
             let (stop, local_cancel)=watch::channel(*cancel.borrow());
             let mut parent_cancel=cancel;
             let runner = Runner { native, scheduler, instance, output, cancel:local_cancel, stop:stop.clone(), comparison: batch.comparison };

@@ -16,6 +16,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import tomllib
 
 from astra_tools.artifacts import ArtifactIndex, ROLES, role_binaries, sha256
 from astra_tools.net import Echo, EchoServer, exact, free_port, socks_connect
@@ -110,10 +111,14 @@ def verify_manager_lifecycle(manager, directory, bin_dir, agent_id, passed):
         subprocess.run([str(manager), '--config', str(config), '--shutdown'], check=True, capture_output=True, timeout=15)
         assert child.wait(timeout=15) == 0, log.read_text(encoding='utf-8')
     assert not endpoint.exists(), 'manager left stale management endpoint'
-    assert (directory / 'state/management.sqlite').is_file()
-    assert (directory / 'state/management-state-v2').read_bytes() == b'2\n'
+    instances_path = directory / 'state/instances.toml'
+    assert instances_path.is_file(), 'manager did not persist state/instances.toml'
+    persisted = tomllib.loads(instances_path.read_text(encoding='utf-8'))
+    assert isinstance(persisted, dict), persisted
+    persisted_instances = persisted.get('instances', [])
+    assert isinstance(persisted_instances, list) and persisted_instances == [], persisted
 
-    # Restart against the persisted management database and verify a fresh boot_id.
+    # Restart against the persisted state/instances.toml registry and verify a fresh boot_id.
     with process([str(manager), '--config', str(config)], directory, f'manager-{agent_id}-restart', stop=stop) as (child, log):
         wait_socket(endpoint, child, log, timeout=20)
         second = query_status()
@@ -121,6 +126,9 @@ def verify_manager_lifecycle(manager, directory, bin_dir, agent_id, passed):
         subprocess.run([str(manager), '--config', str(config), '--shutdown'], check=True, capture_output=True, timeout=15)
         assert child.wait(timeout=15) == 0, log.read_text(encoding='utf-8')
     assert not endpoint.exists(), 'restarted manager left stale management endpoint'
+    assert instances_path.is_file(), 'restarted manager lost state/instances.toml'
+    restarted = tomllib.loads(instances_path.read_text(encoding='utf-8'))
+    assert isinstance(restarted, dict) and restarted.get('instances', []) == persisted_instances, restarted
     passed(f'{agent_id}: local management startup, --status, endpoint guard, --shutdown, persisted restart')
 
 

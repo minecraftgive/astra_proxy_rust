@@ -100,7 +100,7 @@ struct Job {
     handle: tokio::task::JoinHandle<()>,
 }
 pub(crate) struct Scheduler {
-    store: crate::database::Database,
+    registry: crate::registry::Registry,
     jobs: Mutex<HashMap<String, Job>>,
     running: Arc<Semaphore>,
     waiting: Arc<Semaphore>,
@@ -149,9 +149,9 @@ impl Scheduler {
         self.available()?;
         Ok((running, project))
     }
-    pub(crate) fn new(store: crate::database::Database) -> Arc<Self> {
+    pub(crate) fn new(registry: crate::registry::Registry) -> Arc<Self> {
         Arc::new(Self {
-            store,
+            registry,
             jobs: Mutex::new(HashMap::new()),
             running: Arc::new(Semaphore::new(2)),
             waiting: Arc::new(Semaphore::new(4)),
@@ -220,7 +220,7 @@ impl Scheduler {
             return Err(crate::error::message(ErrorCode::OutcomeUnknown, error));
         }
         // Reconnects return the original outcome even during shutdown or overload.
-        if let Some(task) = self.store.network_existing(&id, &fingerprint).await? {
+        if let Some(task) = self.registry.network_existing(&id, &fingerprint)? {
             return Ok(task);
         }
         self.available()?;
@@ -251,7 +251,7 @@ impl Scheduler {
         } else {
             None
         };
-        let task = self.store.begin_network(&id, &fingerprint).await?;
+        let task = self.registry.begin_network(&id, &fingerprint)?;
         let nat_ticket = exclusive.then(|| {
             self.nat_pending.fetch_add(1, Ordering::SeqCst);
             NatTicket(self.nat_pending.clone())
@@ -328,63 +328,50 @@ impl Scheduler {
             queued,
         } = reservation;
         if tokio::time::Instant::now() >= deadline {
-            return self
-                .store
-                .network_state(
-                    id,
-                    NetworkState::Partial,
-                    "Diagnostic deadline exceeded while queued; no probe started",
-                )
-                .await;
+            return self.registry.network_state(
+                id,
+                NetworkState::Partial,
+                "Diagnostic deadline exceeded while queued; no probe started",
+            );
         }
         if admission.waiting() && self.nat_pending.load(Ordering::SeqCst) > 0 {
-            self.store
-                .network_state(
-                    id,
-                    NetworkState::Queued,
-                    if units == 2 {
-                        "NAT is waiting for active diagnostics to finish"
-                    } else {
-                        "等待 NAT 检测完成"
-                    },
-                )
-                .await?;
+            self.registry.network_state(
+                id,
+                NetworkState::Queued,
+                if units == 2 {
+                    "NAT is waiting for active diagnostics to finish"
+                } else {
+                    "等待 NAT 检测完成"
+                },
+            )?;
         }
         let permit = tokio::select! {
             biased;
-            _ = cancelled(&mut cancel) => return self.store.network_state(id, NetworkState::Cancelled, "Cancelled while queued; no probe started").await,
-            _ = tokio::time::sleep_until(deadline) => return self.store.network_state(id, NetworkState::Partial, "Diagnostic deadline exceeded while queued; no probe started").await,
+            _ = cancelled(&mut cancel) => return self.registry.network_state(id, NetworkState::Cancelled, "Cancelled while queued; no probe started"),
+            _ = tokio::time::sleep_until(deadline) => return self.registry.network_state(id, NetworkState::Partial, "Diagnostic deadline exceeded while queued; no probe started"),
             permit = admission.acquire() => permit?,
         };
         drop(queued);
         if *cancel.borrow() {
-            return self
-                .store
-                .network_state(
-                    id,
-                    NetworkState::Cancelled,
-                    "Cancelled before probe started",
-                )
-                .await;
+            return self.registry.network_state(
+                id,
+                NetworkState::Cancelled,
+                "Cancelled before probe started",
+            );
         }
         if let Err(error) = self.available() {
             return self
-                .store
-                .network_state(id, NetworkState::Interrupted, &error.to_string())
-                .await;
+                .registry
+                .network_state(id, NetworkState::Interrupted, &error.to_string());
         }
-        self.store
-            .network_state(id, NetworkState::Running, "Diagnostic running")
-            .await?;
+        self.registry
+            .network_state(id, NetworkState::Running, "Diagnostic running")?;
         if tokio::time::Instant::now() >= deadline {
-            return self
-                .store
-                .network_state(
-                    id,
-                    NetworkState::Partial,
-                    "Diagnostic deadline exceeded before probe started",
-                )
-                .await;
+            return self.registry.network_state(
+                id,
+                NetworkState::Partial,
+                "Diagnostic deadline exceeded before probe started",
+            );
         }
         let (output, mut events) = mpsc::channel(16);
         let operation = run(output, cancel.clone());
@@ -408,7 +395,7 @@ impl Scheduler {
                         evidence_partial |= partial_evidence(&event);
                         if persistence_error.is_none() {
                             let persisted = match serde_json::to_value(event) {
-                                Ok(value) => self.store.append_network(id, value).await,
+                                Ok(value) => self.registry.append_network(id, value),
                                 Err(error) => Err(error.into()),
                             };
                             if let Err(error) = persisted {
@@ -437,16 +424,15 @@ impl Scheduler {
             evidence_partial |= partial_evidence(&event);
             if persistence_error.is_none() {
                 if let Err(error) = self
-                    .store
+                    .registry
                     .append_network(id, serde_json::to_value(event)?)
-                    .await
                 {
                     persistence_error = Some(error);
                 }
             }
         }
         if persistence_error.is_none() && analysis.relevant() {
-            let retained = self.store.network_report(id, None).await?;
+            let retained = self.registry.network_report(id, None)?;
             let analysis = analysis.finish(
                 evidence_truncated
                     || retained.truncated
@@ -458,14 +444,10 @@ impl Scheduler {
             if analysis.truncated {
                 evidence_truncated = true;
             }
-            if let Err(error) = self
-                .store
-                .append_network(
-                    id,
-                    serde_json::to_value(CoreEvent::Analysis(Box::new(analysis)))?,
-                )
-                .await
-            {
+            if let Err(error) = self.registry.append_network(
+                id,
+                serde_json::to_value(CoreEvent::Analysis(Box::new(analysis)))?,
+            ) {
                 persistence_error = Some(error);
             }
         }
@@ -491,9 +473,9 @@ impl Scheduler {
             Ok(()) => (NetworkState::Complete, "Diagnostic completed".into()),
         };
         if evidence_truncated {
-            self.store.network_truncated(id).await?;
+            self.registry.network_truncated(id)?;
         }
-        self.store.network_state(id, state, &message).await?;
+        self.registry.network_state(id, state, &message)?;
         if let Some(error) = cleanup_failed {
             return Err(CleanupUnconfirmed(error).into());
         }
@@ -524,7 +506,7 @@ impl Scheduler {
         if let Some(error) = completion.borrow().as_ref().unwrap().error() {
             return Err(error);
         }
-        Ok(Some(self.store.network_report(id, None).await?))
+        Ok(Some(self.registry.network_report(id, None)?))
     }
 
     /// Block admission before cancelling, then join every worker before replacement.

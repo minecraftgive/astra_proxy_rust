@@ -291,74 +291,48 @@ async fn monitor_maps_durable_v2_identity_to_the_tui_request_name() {
 }
 
 #[tokio::test]
-async fn save_document_uses_drafts_open_edit_save_directly() {
+async fn save_document_executes_save_config_and_returns_save_outcome() {
     let fixture = crate::import::tests::Fixture::new();
     let socket = fixture.0.join("save-v2.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
     let server = tokio::spawn(async move {
-        let draft = |original: &str, text: &str, revision: &str, last_save| v::Draft {
-            id: "d1".into(),
-            instance: "proxy".into(),
-            path: PathBuf::from("proxy.toml"),
-            original: original.into(),
-            text: text.into(),
-            revision: revision.into(),
-            source_revision: "src-1".into(),
-            kind: v::InstanceKind::Core,
-            last_save,
-        };
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let req: v::Request = astra_ipc::management::client::receive(&mut stream)
-            .await
-            .unwrap();
-        assert!(matches!(
-            req.body,
-            v::RequestBody::Drafts(v::DraftCommand::Open { .. })
-        ));
-        astra_ipc::management::client::send(
-            &mut stream,
-            &v::Response::success(
-                req.id,
-                v::ResponseBody::Draft(draft("orig", "orig", "1", None)),
-            ),
-        )
-        .await
-        .unwrap();
-
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let req: v::Request = astra_ipc::management::client::receive(&mut stream)
-            .await
-            .unwrap();
-        assert!(
-            matches!(req.body, v::RequestBody::Drafts(v::DraftCommand::Edit { ref text, .. }) if text == "edited")
-        );
-        astra_ipc::management::client::send(
-            &mut stream,
-            &v::Response::success(
-                req.id,
-                v::ResponseBody::Draft(draft("orig", "edited", "2", None)),
-            ),
-        )
-        .await
-        .unwrap();
-
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let req: v::Request = astra_ipc::management::client::receive(&mut stream)
-            .await
-            .unwrap();
-        assert!(matches!(
-            req.body,
-            v::RequestBody::Drafts(v::DraftCommand::Save { .. })
-        ));
-        astra_ipc::management::client::send(
-            &mut stream,
-            &v::Response::success(
-                req.id,
-                v::ResponseBody::Draft(draft(
-                    "orig",
-                    "edited",
-                    "3",
-                    Some(v::SaveOutcome {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req: v::Request = astra_ipc::management::client::receive(&mut stream)
+                .await
+                .unwrap();
+            if matches!(req.body, v::RequestBody::Query(v::Query::Events { .. })) {
+                astra_ipc::management::client::send(
+                    &mut stream,
+                    &v::Response::success(
+                        req.id,
+                        v::ResponseBody::Events(v::EventBatch {
+                            events: vec![],
+                            cursor: "0".into(),
+                            resync_required: false,
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
+                continue;
+            }
+            assert!(matches!(
+                req.body,
+                v::RequestBody::Execute {
+                    command: v::Command::SaveConfig {
+                        ref instance,
+                        ref original,
+                        ref text,
+                    },
+                    ..
+                } if instance == "proxy" && original == "orig" && text == "edited"
+            ));
+            astra_ipc::management::client::send(
+                &mut stream,
+                &v::Response::success(
+                    req.id,
+                    v::ResponseBody::SaveOutcome(v::SaveOutcome {
                         state: v::SaveState::Applied,
                         disk_saved: Some(true),
                         runtime_applied: Some(true),
@@ -366,17 +340,154 @@ async fn save_document_uses_drafts_open_edit_save_directly() {
                         operation_id: "op".into(),
                         message: "Saved directly".into(),
                     }),
-                )),
-            ),
-        )
-        .await
-        .unwrap();
+                ),
+            )
+            .await
+            .unwrap();
+            break;
+        }
     });
     let message = save_document(&socket, "proxy".into(), "orig".into(), "edited".into())
         .await
         .unwrap();
     assert_eq!(message, "Saved directly");
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn save_document_surfaces_conflict_api_error_with_save_outcome_details() {
+    let fixture = crate::import::tests::Fixture::new();
+    let socket = fixture.0.join("save-conflict-v2.sock");
+    let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req: v::Request = astra_ipc::management::client::receive(&mut stream)
+                .await
+                .unwrap();
+            if matches!(req.body, v::RequestBody::Query(v::Query::Events { .. })) {
+                astra_ipc::management::client::send(
+                    &mut stream,
+                    &v::Response::success(
+                        req.id,
+                        v::ResponseBody::Events(v::EventBatch {
+                            events: vec![],
+                            cursor: "0".into(),
+                            resync_required: false,
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
+                continue;
+            }
+            assert!(matches!(
+                req.body,
+                v::RequestBody::Execute {
+                    command: v::Command::SaveConfig {
+                        ref instance,
+                        ref original,
+                        ref text,
+                    },
+                    ..
+                } if instance == "proxy" && original == "orig" && text == "edited"
+            ));
+            astra_ipc::management::client::send(
+                &mut stream,
+                &v::Response {
+                    version: v::VERSION,
+                    id: req.id,
+                    result: Err(v::ApiError {
+                        code: v::ErrorCode::Conflict,
+                        message: "File changed on disk; reopen before editing".into(),
+                        details: Some(v::SaveOutcome {
+                            state: v::SaveState::Rejected,
+                            disk_saved: Some(false),
+                            runtime_applied: Some(false),
+                            recovery: None,
+                            operation_id: "op-conflict".into(),
+                            message: "File changed on disk; reopen before editing".into(),
+                        }),
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+            break;
+        }
+    });
+    let err = save_document(&socket, "proxy".into(), "orig".into(), "edited".into())
+        .await
+        .unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("Conflict"), "{text}");
+    assert!(
+        text.contains("File changed on disk; reopen before editing"),
+        "{text}"
+    );
+    server.await.unwrap();
+}
+
+#[test]
+fn save_outcome_handles_next_start_and_failure_fallbacks() {
+    let outcome = |state, message: &str| {
+        v::ResponseBody::SaveOutcome(v::SaveOutcome {
+            state,
+            disk_saved: Some(true),
+            runtime_applied: None,
+            recovery: None,
+            operation_id: "op".into(),
+            message: message.into(),
+        })
+    };
+
+    let msg = save_outcome(
+        outcome(v::SaveState::NextStart, ""),
+        "Save configuration failed",
+        "saved outcome",
+    )
+    .unwrap();
+    assert_eq!(
+        msg,
+        "Validated and saved; configuration applied where supported"
+    );
+
+    let err = save_outcome(
+        outcome(v::SaveState::Rejected, ""),
+        "Save configuration failed",
+        "saved outcome",
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "Save configuration failed");
+
+    let err = save_outcome(
+        outcome(v::SaveState::Rejected, ""),
+        "Save routing configuration failed",
+        "saved routing outcome",
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "Save routing configuration failed");
+
+    let err = save_outcome(
+        outcome(v::SaveState::RecoveryFailed, "restore failed"),
+        "Save configuration failed",
+        "saved outcome",
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "restore failed");
+
+    let err = save_outcome(
+        v::ResponseBody::Done {
+            message: "ok".into(),
+        },
+        "Save routing configuration failed",
+        "saved routing outcome",
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("Expected saved routing outcome"),
+        "{err}"
+    );
 }
 
 #[test]

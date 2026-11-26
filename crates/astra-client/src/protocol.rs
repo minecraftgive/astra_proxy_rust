@@ -274,7 +274,8 @@ pub fn execute_id(
             },
         );
         tokio::pin!(operation);
-        let mut timer = tokio::time::interval(Duration::from_millis(500));
+        let period = Duration::from_millis(500);
+        let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         let mut cursor = None;
         loop {
             tokio::select! {
@@ -393,22 +394,12 @@ pub async fn routing_document(socket: &Path, instance: String) -> Result<String>
     }
 }
 
-pub async fn save_routing_document(
-    p: &Path,
-    name: String,
-    original: String,
-    text: String,
+fn save_outcome(
+    body: v::ResponseBody,
+    failure_fallback: &str,
+    expected_label: &str,
 ) -> Result<String> {
-    match execute(
-        p,
-        v::Command::SaveRouting {
-            instance: name,
-            original,
-            text,
-        },
-    )
-    .await?
-    {
+    match body {
         v::ResponseBody::SaveOutcome(outcome) => {
             if matches!(
                 outcome.state,
@@ -423,15 +414,36 @@ pub async fn save_routing_document(
                 anyhow::bail!(
                     "{}",
                     if outcome.message.is_empty() {
-                        "Save routing configuration failed"
+                        failure_fallback
                     } else {
                         &outcome.message
                     }
                 )
             }
         }
-        other => anyhow::bail!("Expected saved routing outcome, received {other:?}"),
+        other => anyhow::bail!("Expected {expected_label}, received {other:?}"),
     }
+}
+
+pub async fn save_routing_document(
+    p: &Path,
+    name: String,
+    original: String,
+    text: String,
+) -> Result<String> {
+    save_outcome(
+        execute(
+            p,
+            v::Command::SaveRouting {
+                instance: name,
+                original,
+                text,
+            },
+        )
+        .await?,
+        "Save routing configuration failed",
+        "saved routing outcome",
+    )
 }
 
 pub fn save_document(
@@ -441,54 +453,19 @@ pub fn save_document(
     text: String,
 ) -> futures_util::future::BoxFuture<'_, Result<String>> {
     Box::pin(async move {
-        let draft_id = id();
-        let v::ResponseBody::Draft(d) = request(
-            p,
-            v::RequestBody::Drafts(v::DraftCommand::Open {
-                instance: name,
-                draft_id: draft_id.clone(),
-            }),
+        save_outcome(
+            execute(
+                p,
+                v::Command::SaveConfig {
+                    instance: name,
+                    original,
+                    text,
+                },
+            )
+            .await?,
+            "Save configuration failed",
+            "saved outcome",
         )
-        .await?
-        else {
-            anyhow::bail!("Expected draft")
-        };
-        anyhow::ensure!(
-            d.original == original,
-            "File changed on disk; reopen before editing"
-        );
-        let v::ResponseBody::Draft(d) = request(
-            p,
-            v::RequestBody::Drafts(v::DraftCommand::Edit {
-                draft_id: draft_id.clone(),
-                expected_revision: d.revision,
-                text,
-            }),
-        )
-        .await?
-        else {
-            anyhow::bail!("Expected draft")
-        };
-        match request(
-            p,
-            v::RequestBody::Drafts(v::DraftCommand::Save {
-                draft_id,
-                expected_revision: d.revision,
-                expected_source_revision: d.source_revision,
-                operation_id: id(),
-            }),
-        )
-        .await?
-        {
-            v::ResponseBody::Draft(d) => Ok(d
-                .last_save
-                .filter(|s| !s.message.is_empty())
-                .map(|s| s.message)
-                .unwrap_or_else(|| {
-                    "Validated and saved; configuration applied where supported".into()
-                })),
-            other => anyhow::bail!("Expected saved draft, received {other:?}"),
-        }
     })
 }
 

@@ -43,7 +43,7 @@ fn execute(id: &str, command: Command) -> Request {
 async fn finished_report(agent: &AgentService, id: &str) -> NetworkReport {
     timeout(Duration::from_secs(3), async {
         loop {
-            let report = agent.store.network_report(id, None).await.unwrap();
+            let report = agent.registry.network_report(id, None).unwrap();
             if report.state.terminal() {
                 return report;
             }
@@ -70,7 +70,7 @@ async fn diagnostics_bypass_mutation_lock_while_configuration_commands_remain_se
         .await
         .is_err());
     // Persisting a mutating operation also remains behind its original lock.
-    assert!(agent.store.task("config-change").await.is_err());
+    assert!(agent.registry.task("config-change").is_err());
     let response = timeout(
         Duration::from_secs(2),
         agent.handle(execute("diagnostic", diagnostic())),
@@ -84,7 +84,7 @@ async fn diagnostics_bypass_mutation_lock_while_configuration_commands_remain_se
             ..
         }))
     ));
-    assert!(agent.store.task("diagnostic").await.is_ok());
+    assert!(agent.registry.task("diagnostic").is_ok());
     drop(serial);
     // This fixture has no native actor; failure must occur only after dispatch.
     assert!(timeout(Duration::from_secs(2), &mut mutation)
@@ -93,7 +93,7 @@ async fn diagnostics_bypass_mutation_lock_while_configuration_commands_remain_se
         .result
         .is_err());
     assert!(matches!(
-        agent.store.task("config-change").await.unwrap().state,
+        agent.registry.task("config-change").unwrap().state,
         TaskState::Failed
     ));
     assert_eq!(
@@ -112,7 +112,7 @@ async fn duplicate_diagnostic_returns_original_task_and_input_changes_conflict()
         .result
         .is_ok());
     let original = finished_report(&agent, "once").await;
-    let task = agent.store.task("once").await.unwrap();
+    let task = agent.registry.task("once").unwrap();
     let retry = agent
         .handle(execute("once", diagnostic()))
         .await
@@ -125,7 +125,7 @@ async fn duplicate_diagnostic_returns_original_task_and_input_changes_conflict()
         serde_json::to_value(retry).unwrap(),
         serde_json::to_value(task).unwrap()
     );
-    let after = agent.store.network_report("once", None).await.unwrap();
+    let after = agent.registry.network_report("once", None).unwrap();
     assert_eq!(
         serde_json::to_value(original).unwrap(),
         serde_json::to_value(after).unwrap()
@@ -197,9 +197,8 @@ async fn cancel_task_waits_for_cleanup_and_durable_terminal_report_outside_mutat
         .await
         .is_err());
     assert!(!agent
-        .store
+        .registry
         .network_report("running", None)
-        .await
         .unwrap()
         .state
         .terminal());
@@ -217,30 +216,117 @@ async fn cancel_task_waits_for_cleanup_and_durable_terminal_report_outside_mutat
         .items
         .iter()
         .any(|item| item.data["detail"] == "evidence-must-not-be-copied-into-cancel-operation"));
-    let db = rusqlite::Connection::open_with_flags(
-        agent.config.state_dir.join("management.sqlite"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    let receipt: String = db
-        .query_row(
-            "SELECT response FROM operations WHERE id='cancel'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(!receipt.contains("evidence-must-not-be-copied-into-cancel-operation"));
+    let receipt = agent.registry.operation_response("cancel").unwrap();
+    let receipt_json = serde_json::to_string(&receipt).unwrap();
+    assert!(!receipt_json.contains("evidence-must-not-be-copied-into-cancel-operation"));
     assert!(matches!(
-        serde_json::from_str::<ResponseBody>(&receipt).unwrap(),
+        receipt,
         ResponseBody::Cancellation(Cancellation::AlreadyFinished(_))
     ));
     assert!(
-        receipt.len() < 2048,
+        receipt_json.len() < 2048,
         "cancellation receipts must stay compact"
     );
     assert!(matches!(
-        agent.store.task("running").await.unwrap().state,
+        agent.registry.task("running").unwrap().state,
         TaskState::Failed
     ));
     drop(serial);
+}
+
+#[tokio::test]
+async fn terminal_storage_failure_is_queryable_and_blocks_new_admission() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = test_agent(root.path());
+    agent.registry.fail_network_state_for_test(
+        Some(("storage-failure", NetworkState::Complete)),
+        "fixture terminal storage failure",
+    );
+
+    let fingerprint = registry::revision(&serde_json::to_string(&diagnostic()).unwrap());
+    agent
+        .diagnostics
+        .submit(
+            "storage-failure".into(),
+            fingerprint,
+            |output, _| async move {
+                output
+                    .send(astra_model::nettool::Event::Attempt(
+                        astra_model::nettool::Attempt {
+                            seq: 1,
+                            rtt_ms: Some(1.0),
+                            detail: "local fixture evidence".into(),
+                            error: None,
+                        },
+                    ))
+                    .await?;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while agent
+            .diagnostics
+            .outcome_failure("storage-failure")
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    for response in [
+        agent
+            .handle(Request::new(
+                "query-task",
+                RequestBody::Query(Query::Task {
+                    operation_id: "storage-failure".into(),
+                }),
+            ))
+            .await,
+        agent
+            .handle(Request::new(
+                "query-report",
+                RequestBody::Query(Query::NetworkReport {
+                    operation_id: "storage-failure".into(),
+                    cursor: None,
+                }),
+            ))
+            .await,
+        agent.handle(execute("storage-failure", diagnostic())).await,
+    ] {
+        let Err(ApiError { code, message, .. }) = response.result else {
+            panic!("Expected an explicit unknown outcome, not a stale running task");
+        };
+        assert!(matches!(code, ErrorCode::OutcomeUnknown));
+        assert!(message.contains("fixture terminal storage failure"));
+    }
+
+    let response = agent
+        .handle(Request::new(
+            "query-tasks",
+            RequestBody::Query(Query::Tasks { limit: Some(10) }),
+        ))
+        .await;
+    let Ok(ResponseBody::Tasks(tasks)) = response.result else {
+        panic!("Expected compatible task list");
+    };
+    let task = tasks
+        .iter()
+        .find(|task| task.id == "storage-failure")
+        .unwrap();
+    assert!(matches!(task.state, TaskState::OutcomeUnknown));
+    assert!(task.message.contains("fixture terminal storage failure"));
+
+    let rejected = agent.handle(execute("new-job", diagnostic())).await;
+    assert!(matches!(
+        rejected.result,
+        Err(ApiError {
+            code: ErrorCode::Conflict,
+            ..
+        })
+    ));
+    assert!(agent.registry.task("new-job").is_err());
 }

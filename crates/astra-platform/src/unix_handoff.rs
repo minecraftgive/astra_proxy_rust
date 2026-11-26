@@ -150,24 +150,33 @@ pub fn ensure_root_controlled(path: &std::path::Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+fn checked_frame_len(length: usize) -> io::Result<u32> {
+    if length == 0 || length > MAX_FRAME_BYTES as usize {
+        return Err(invalid("invalid hand-off frame length"));
+    }
+    Ok(length as u32)
+}
+
+fn frame_buffer(length: u32) -> io::Result<Vec<u8>> {
+    let len = checked_frame_len(length as usize)? as usize;
+    Ok(vec![0u8; len])
 }
 
 fn frame<T: Serialize>(message: &T) -> io::Result<Vec<u8>> {
-    let body = bincode::serialize(message)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    if body.is_empty() || body.len() > MAX_FRAME_BYTES as usize {
-        return Err(invalid("invalid hand-off frame length"));
-    }
+    let body = bincode::serialize(message).map_err(invalid)?;
+    let length = checked_frame_len(body.len())?;
     let mut frame = Vec::with_capacity(4 + body.len());
-    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&length.to_be_bytes());
     frame.extend_from_slice(&body);
     Ok(frame)
 }
 
 fn decode<T: DeserializeOwned>(body: &[u8]) -> io::Result<T> {
-    bincode::deserialize(body).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    bincode::deserialize(body).map_err(invalid)
 }
 
 pub fn send_sync<T: Serialize>(
@@ -182,11 +191,7 @@ pub fn receive_sync<T: DeserializeOwned>(
 ) -> io::Result<T> {
     let mut length = [0u8; 4];
     stream.read_exact(&mut length)?;
-    let length = u32::from_be_bytes(length);
-    if length == 0 || length > MAX_FRAME_BYTES {
-        return Err(invalid("invalid hand-off frame length"));
-    }
-    let mut body = vec![0u8; length as usize];
+    let mut body = frame_buffer(u32::from_be_bytes(length))?;
     stream.read_exact(&mut body)?;
     decode(&body)
 }
@@ -201,11 +206,7 @@ pub async fn send_async<T: Serialize>(
 pub async fn receive_async<T: DeserializeOwned>(
     stream: &mut tokio::net::UnixStream,
 ) -> io::Result<T> {
-    let length = stream.read_u32().await?;
-    if length == 0 || length > MAX_FRAME_BYTES {
-        return Err(invalid("invalid hand-off frame length"));
-    }
-    let mut body = vec![0u8; length as usize];
+    let mut body = frame_buffer(stream.read_u32().await?)?;
     stream.read_exact(&mut body).await?;
     decode(&body)
 }

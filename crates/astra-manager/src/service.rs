@@ -131,7 +131,6 @@ pub async fn run_config(mut config: ManagerConfig) -> Result<()> {
     let result = tokio::select! {
         result = &mut native => { completed = true; result.context("native actor task")? },
         result = local => result,
-        error = agent.database_closed() => Err(error),
         result = agent.retain_network() => result,
     };
     let diagnostic_cleanup = agent.stop_network().await;

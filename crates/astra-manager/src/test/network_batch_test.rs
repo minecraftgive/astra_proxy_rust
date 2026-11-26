@@ -136,7 +136,7 @@ printf '%s\n' '{{"event":"done"}}'
     async fn finish(agent: &AgentService, id: &str) -> NetworkReport {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let report = agent.store.network_report(id, None).await.unwrap();
+                let report = agent.registry.network_report(id, None).unwrap();
                 if report.state.terminal() {
                     return report;
                 }
