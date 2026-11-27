@@ -220,7 +220,7 @@ impl Resolver {
         raw: &[u8],
         select: impl FnOnce(String) -> F,
     ) -> Result<Vec<u8>> {
-        let operation = astra_observe::operation!("dns.answer", "DNS 应答");
+        let operation = astra_model::observe::operation!("dns.answer", "DNS 应答");
         let query = Message::from_vec(raw).map_err(Into::into);
         let mut trace = super::query_log::Query::new(&self.query_log, query.as_ref().ok());
         let result = match self.answer_inner(query, select, &mut trace).await {
@@ -253,8 +253,11 @@ impl Resolver {
             .clone()
             .try_acquire_owned()
             .inspect_err(|_| {
-                astra_observe::counter!("dns.request_limit_rejections", "DNS 请求并发上限拒绝")
-                    .add(1);
+                astra_model::observe::counter!(
+                    "dns.request_limit_rejections",
+                    "DNS 请求并发上限拒绝"
+                )
+                .add(1);
             })
             .context("DNS concurrent request limit reached")?;
         let query = query?;
@@ -277,7 +280,7 @@ impl Resolver {
             // Prevent HTTPS/SVCB address hints bypassing Fake IP domain routing.
             if matches!(q.query_type(), RecordType::HTTPS | RecordType::SVCB) {
                 trace.source("fake_ip");
-                astra_observe::counter!(
+                astra_model::observe::counter!(
                     "dns.fake_ip.suppressed_hints",
                     "Fake-IP 屏蔽 HTTPS/SVCB 地址提示"
                 )
@@ -303,7 +306,7 @@ impl Resolver {
                         data,
                     ));
                 }
-                astra_observe::counter!("dns.fake_ip.replies", "Fake-IP 应答").add(1);
+                astra_model::observe::counter!("dns.fake_ip.replies", "Fake-IP 应答").add(1);
                 return Ok(reply);
             }
         }
@@ -419,7 +422,7 @@ impl Resolver {
         trace: &mut super::query_log::Query,
         scope: LookupScope,
     ) -> Result<Message> {
-        let operation = astra_observe::operation!("dns.resolve", "DNS 真实解析（含缓存）");
+        let operation = astra_model::observe::operation!("dns.resolve", "DNS 真实解析（含缓存）");
         let result = self.real_inner(query, transport, trace, scope).await;
         operation.finish(result.is_ok());
         result
@@ -438,7 +441,7 @@ impl Resolver {
         self.maintenance.start(&self.cache);
         let cached = self.cache.lock().unwrap().get(&key, Instant::now());
         if let Some((wire, age)) = cached {
-            astra_observe::counter!("dns.cache.hits", "DNS 缓存命中").add(1);
+            astra_model::observe::counter!("dns.cache.hits", "DNS 缓存命中").add(1);
             trace.source("cache");
             let mut message = Message::from_vec(&wire)?;
             message.metadata.id = query.metadata.id;
@@ -452,14 +455,17 @@ impl Resolver {
             }
             return Ok(message);
         }
-        astra_observe::counter!("dns.cache.misses", "DNS 缓存未命中").add(1);
+        astra_model::observe::counter!("dns.cache.misses", "DNS 缓存未命中").add(1);
         let _permit = self
             .permits
             .clone()
             .try_acquire_owned()
             .inspect_err(|_| {
-                astra_observe::counter!("dns.query_limit_rejections", "DNS 上游查询并发上限拒绝")
-                    .add(1);
+                astra_model::observe::counter!(
+                    "dns.query_limit_rejections",
+                    "DNS 上游查询并发上限拒绝"
+                )
+                .add(1);
             })
             .context("DNS concurrent query limit reached")?;
         let domain = query.queries[0]
@@ -485,7 +491,7 @@ impl Resolver {
                 // Defense in depth for configs built without validate(): an
                 // encrypted-only resolver never downgrades to plaintext.
                 if !upstream.is_encrypted() && !self.config.plaintext_allowed(&domain) {
-                    astra_observe::counter!(
+                    astra_model::observe::counter!(
                         "dns.upstream.plaintext_blocked",
                         "DNS 明文上游被加密策略拦截"
                     )
@@ -497,7 +503,7 @@ impl Resolver {
                 }
                 trace.upstream(raw);
                 let packet = query.to_vec()?;
-                let attempt = astra_observe::operation!("dns.upstream", "DNS 上游交换");
+                let attempt = astra_model::observe::operation!("dns.upstream", "DNS 上游交换");
                 let result = match tokio::time::timeout(
                     Duration::from_millis(self.config.query_timeout_ms).min(
                         deadline.saturating_duration_since(tokio::time::Instant::now())
@@ -520,7 +526,8 @@ impl Resolver {
                         Ok(message)
                     }),
                     Err(_) => {
-                        astra_observe::counter!("dns.upstream.timeouts", "DNS 上游超时").add(1);
+                        astra_model::observe::counter!("dns.upstream.timeouts", "DNS 上游超时")
+                            .add(1);
                         Err(anyhow::anyhow!("DNS upstream timed out"))
                     }
                 };
@@ -538,7 +545,8 @@ impl Resolver {
         )
         .await
         .inspect_err(|_| {
-            astra_observe::counter!("dns.query_deadline_exceeded", "DNS 解析总截止时间超时").add(1);
+            astra_model::observe::counter!("dns.query_deadline_exceeded", "DNS 解析总截止时间超时")
+                .add(1);
         })
         .context("DNS query deadline exceeded")??;
         if message.metadata.truncation {

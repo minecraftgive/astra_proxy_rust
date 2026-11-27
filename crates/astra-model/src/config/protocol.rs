@@ -107,39 +107,11 @@ pub enum OutboundConfig {
         #[serde(default)]
         password: Option<String>,
     },
-    TrojanTls {
-        tag: String,
-        #[serde(
-            default,
-            alias = "dialer-proxy",
-            skip_serializing_if = "Option::is_none"
-        )]
-        dialer_proxy: Option<String>,
-        server: String,
-        sni: String,
-        password: String,
-    },
-    VlessTls {
-        tag: String,
-        #[serde(
-            default,
-            alias = "dialer-proxy",
-            skip_serializing_if = "Option::is_none"
-        )]
-        dialer_proxy: Option<String>,
-        server: String,
-        sni: String,
-        uuid: String,
-    },
 }
 impl OutboundConfig {
     pub fn tag(&self) -> &str {
         match self {
-            Self::Native { tag, .. }
-            | Self::Http { tag, .. }
-            | Self::Socks5 { tag, .. }
-            | Self::TrojanTls { tag, .. }
-            | Self::VlessTls { tag, .. } => tag,
+            Self::Native { tag, .. } | Self::Http { tag, .. } | Self::Socks5 { tag, .. } => tag,
         }
     }
 }
@@ -149,17 +121,13 @@ impl OutboundConfig {
         match self {
             Self::Native { dialer_proxy, .. }
             | Self::Socks5 { dialer_proxy, .. }
-            | Self::Http { dialer_proxy, .. }
-            | Self::TrojanTls { dialer_proxy, .. }
-            | Self::VlessTls { dialer_proxy, .. } => dialer_proxy.as_deref(),
+            | Self::Http { dialer_proxy, .. } => dialer_proxy.as_deref(),
         }
     }
     pub fn protocol_name(&self) -> &'static str {
         match self {
             Self::Socks5 { .. } => "SOCKS5",
             Self::Http { .. } => "HTTP",
-            Self::TrojanTls { .. } => "Trojan",
-            Self::VlessTls { .. } => "VLESS",
             Self::Native { config, .. } => match config.protocol {
                 Protocol::Tuic => "TUIC",
                 Protocol::Hysteria2 => "Hysteria2",

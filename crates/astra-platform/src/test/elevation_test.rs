@@ -200,7 +200,7 @@ fn wait_for_exit_returns_once_the_process_is_gone() {
 #[test]
 fn user_writable_program_is_allowed_with_warning() {
     let directory = tempfile::tempdir().unwrap();
-    let exe = directory.path().join("astra-proxy.exe");
+    let exe = directory.path().join("astra-core.exe");
     std::fs::write(&exe, b"").unwrap();
     let mut warnings = Vec::new();
     assert_eq!(
@@ -213,7 +213,7 @@ fn user_writable_program_is_allowed_with_warning() {
 #[test]
 fn unreadable_installation_acl_is_advisory() {
     let directory = tempfile::tempdir().unwrap();
-    let exe = directory.path().join("astra-proxy.exe");
+    let exe = directory.path().join("astra-core.exe");
     std::fs::write(&exe, b"").unwrap();
     let inspected = inspect_admin_controlled_with(&exe, |_, _| {
         Err(io::Error::new(
@@ -234,7 +234,7 @@ fn unreadable_installation_acl_is_advisory() {
 #[test]
 fn writable_installation_ancestor_is_advisory() {
     let directory = tempfile::tempdir().unwrap();
-    let exe = directory.path().join("astra-proxy.exe");
+    let exe = directory.path().join("astra-core.exe");
     std::fs::write(&exe, b"").unwrap();
     let parent = std::fs::canonicalize(directory.path()).unwrap();
     let inspected = inspect_admin_controlled_with(&exe, |path, _| {
@@ -248,7 +248,7 @@ fn writable_installation_ancestor_is_advisory() {
 #[test]
 fn trusted_installation_has_no_warning() {
     let directory = tempfile::tempdir().unwrap();
-    let exe = directory.path().join("astra-proxy.exe");
+    let exe = directory.path().join("astra-core.exe");
     std::fs::write(&exe, b"").unwrap();
     let canonical = std::fs::canonicalize(&exe).unwrap();
     let mut inspected_paths = Vec::new();

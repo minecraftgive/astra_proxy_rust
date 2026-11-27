@@ -7,10 +7,6 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 errors = []
-from astra_tools.build_inputs import render_inputs
-metadata_inputs = ROOT / 'crates/astra-platform/build_metadata_inputs.rs'
-if not metadata_inputs.exists() or metadata_inputs.read_text() != render_inputs(ROOT):
-    errors.append('Metadata dependency watches are stale: run python scripts/build_metadata_inputs.py')
 workspace = tomllib.loads((ROOT / 'Cargo.toml').read_text(encoding='utf-8'))
 packages = {}
 for member in workspace['workspace']['members']:
@@ -41,16 +37,35 @@ def reachable(name, visiting=()):
     return result
 
 
-frontends = {'astra-tui', 'astra-tui-kit', 'ratatui', 'crossterm'}
-application_cores = {'astra-proxy', 'astra-server-core', 'astra-rule', 'astra-manager'}
+frontends = {'astra-tui', 'ratatui', 'crossterm'}
+ui_crates = {'astra-tui'}
+libraries = (
+    'astra-model',
+    'astra-platform',
+    'astra-ipc',
+    'astra-protocols',
+    'astra-dns',
+    'astra-nettool',
+    'astra-convert',
+)
+application_cores = {'astra-core', 'astra-server-core', 'astra-manager'}
+core_binaries = {'astra-core', 'astra-server-core'}
 for name in graph:
     all_deps = reachable(name)
-    if name not in ('astra-tui', 'astra-tui-kit') and all_deps & frontends:
+    if name not in ui_crates and all_deps & frontends:
         errors.append(f'Non-TUI package depends on terminal rendering: {name}: {sorted(all_deps & frontends)}')
-    if name in ('astra-model', 'astra-platform', 'astra-resource', 'astra-protocols', 'astra-management', 'astra-app', 'astra-tui', 'astra-web', 'astra-tui-kit'):
+    if name in libraries:
         forbidden = all_deps & application_cores
         if forbidden:
-            errors.append(f'Library/frontend depends on application core: {name}: {sorted(forbidden)}')
+            errors.append(f'Library depends on application core: {name}: {sorted(forbidden)}')
+    if name in ui_crates:
+        forbidden = all_deps & core_binaries
+        if forbidden:
+            errors.append(f'Frontend depends on core binary crate: {name}: {sorted(forbidden)}')
+    if name in libraries and (all_deps & ui_crates):
+        errors.append(f'Library depends on UI crate: {name}: {sorted(all_deps & ui_crates)}')
+    if name in ('astra-tui', 'astra-model', 'astra-convert', 'astra-dns', 'astra-protocols') and (graph.get(name, set()) & {'windows', 'windows-sys', 'libc'}):
+        errors.append(f'Frontend/client directly depends on OS crate: {name}: {sorted(graph.get(name, set()) & {"windows", "windows-sys", "libc"})}')
     if name == 'astra-model' and 'tokio' in all_deps:
         errors.append('astra-model must remain a synchronous data model')
 
@@ -67,23 +82,16 @@ for path in scripts.rglob('*.py'):
             if module.split('.')[0] in entrypoints:
                 errors.append(f'Script imports executable scenario: {path.relative_to(ROOT)} -> {module}')
 
-web = ROOT / 'apps/web/src'
-for path in web.rglob('*') if web.exists() else []:
-    if path.suffix not in ('.ts', '.tsx', '.js', '.jsx') or any(part in ('__tests__', 'fixtures') for part in path.parts):
-        continue
-    text = path.read_text(encoding='utf-8')
-    if re.search(r'from\s+[\"\x27][^\"\x27]*(?:/sim(?:\.|[\"\x27])|/model/data(?:\.|[\"\x27]))', text):
-        errors.append(f'Production web imports simulated state: {path.relative_to(ROOT)}')
 protocols = ROOT / "crates/astra-protocols"
 manifest = tomllib.loads((protocols / "Cargo.toml").read_text(encoding="utf-8"))
-for forbidden in ("astra-proxy", "astra-server-core", "astra-server-api"):
+for forbidden in ("astra-core", "astra-server-core", "astra-server-api"):
     if forbidden in manifest.get("dependencies", {}):
         errors.append(f"protocol library depends on application: {forbidden}")
 for name in ("socks5", "http", "trojan", "vless", "vmess", "shadowsocks", "tuic", "hysteria2"):
     if not any(p.exists() for p in (protocols / "src" / f"{name}.rs", protocols / "src" / name / "mod.rs")):
         errors.append(f"missing protocol module: {name}")
 os_pattern = re.compile(r"std::os::|windows_sys::|#\[cfg\([^\n]*(?:windows|unix|target_os)|cfg!\([^)]*(?:windows|unix|target_os)")
-for package in ("astra-protocols", "astra-proxy", "astra-server-core"):
+for package in ("astra-protocols", "astra-core", "astra-server-core", "astra-nettool"):
     source = ROOT / "crates" / package / "src"
     for path in source.rglob("*.rs"):
         if any(part in ('platform', 'test') for part in path.relative_to(source).parts):
@@ -94,7 +102,7 @@ for package in ("astra-protocols", "astra-proxy", "astra-server-core"):
         text = re.split(r'#\[cfg\((?:test\b|all\(test\b)', text, maxsplit=1)[0]
         if os_pattern.search(text):
             errors.append(f"OS dependency outside adaptation layer: {path.relative_to(ROOT)}")
-    if package != "astra-protocols":
+    if package in ("astra-core", "astra-server-core"):
         entry = (source / "main.rs").read_text(encoding="utf-8")
         if len(entry.splitlines()) > 8 or "mod " in entry:
             errors.append(f"entrypoint must only start the application library: {package}")

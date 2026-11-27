@@ -1,10 +1,10 @@
 # 异常退出与恢复
 
-核心发生关键任务错误、panic 或意外返回时会退出并记录任务及原因，不自动重启。单个连接的协议或网络错误只影响该连接；监听器的暂时错误限速重试。规则服务不可用时仍使用既有路由策略，不增加直连回退。
+核心发生关键任务错误、panic 或意外返回时会退出并记录任务及原因，不自动重启。单个连接的协议或网络错误只影响该连接；监听器的暂时错误限速重试。
 
 ## 管理器与核心的生命周期
 
-关闭 TUI 或 Web 不会停止后台核心。显式停止实例或停止全部时，先排空代理，再停止规则服务，并尝试停止全部受管服务端和在线更新代际；单个停止错误不会跳过其他实例。
+关闭 TUI 不会停止后台核心。显式停止实例或停止全部时，分别停止受管核心与服务端实例；单个停止错误不会跳过其他实例。
 
 启动中的核心是候选服务，只有身份验证、运行清单持久化及就绪提交成功后才成为已提交服务。候选的启动方退出时，候选自行退出。已提交服务不依赖管理器连接的存活；管理器崩溃或被强杀后，健康核心继续服务。
 
@@ -23,7 +23,7 @@ network_recovery = true
 
 开关在核心启动时读取，修改后需重启核心生效。关闭时不会处理此前遗留的记录，仍可使用下文的 `--recover-network` 手动恢复。以下内容仅适用于开启后。
 
-真正持有网络设置的代理核心在修改系统代理或 TUN 资源前，启动同一二进制的恢复助手并完成就绪检查。在线更新模式由网络宿主持有助手，worker 代际不接管它。助手失效会触发核心受控清理和故障退出。
+真正持有网络设置的 `astra-core` 在修改系统代理或 TUN 资源前，启动同一二进制的恢复助手并完成就绪检查。助手失效会触发核心受控清理和故障退出。
 
 恢复日志保存在运行目录的 `network-recovery/<运行ID>.json`；运行目录可由 `ASTRA_RUNTIME_DIR` 指定。日志按版本和类型记录原值、预期值、资源身份及提交状态。助手诊断输出在相邻的 `.log` 文件。文件为私有文件，不能删除尚未处理完成的记录。
 
@@ -42,24 +42,22 @@ DNS 按属性记录目标身份、原值和预期写入值。macOS 保留已有�
 需要重试时，以原用户及所需权限执行：
 
 ```sh
-astra-proxy --recover-network /absolute/path/to/network-recovery/<运行ID>.json
+astra-core --recover-network /absolute/path/to/network-recovery/<运行ID>.json
 ```
 
 该命令拒绝恢复仍有活跃所有者的记录。旧版系统代理记录继续使用：
 
 ```sh
-astra-proxy --restore-system-proxy /absolute/path/to/proxy.system-proxy-state.toml
+astra-core --restore-system-proxy /absolute/path/to/core.system-proxy-state.toml
 ```
 
 系统代理和 TUN 的持久化开关不会因崩溃被清除。恢复旧设置后，手动启动仍按保存的开关执行。Windows 系统代理监控不覆盖运行期间的外部修改。
 
 ## 操作结果与界面恢复
 
-已接受操作的进度写库失败不会取消执行。终态无法持久化时返回 `OutcomeUnknown`，保留原操作 ID；应查询原 ID 的状态，不重新提交写操作。进程重启后，未能确认的操作仍保持不确定，不自动重放。
+已接受操作的进度跟踪保存在有界内存状态中，不会因事件缓冲淘汰而取消执行。终态未能确认时返回 `OutcomeUnknown`，保留原操作 ID；应在同一管理会话中查询原 ID 的状态，而不重新提交写操作。配置修改通过单次 `SaveConfig` / `SaveRouting` RPC 提交保存与热应用，失败时完整回滚并绝不静默覆盖外部改动；遇到外部修改冲突时提示覆盖（`o`）或重新载入（`l`）。启动实例通过 `StartOutcome` 合并配置检查、启动结果与 `StaleSession` 强制启动提示，需要确认时以 `y`/`n` 交互决定（`Enter` 默认安全取消）。管理进程重启后不保留跨会话历史任务或未确认终态，但已提交核心仍按运行清单重新校验接管。
 
-Web 在发送保存前保存操作 ID。响应体断流、JSON 截断或无效响应均按结果不确定处理；恢复页面后可继续查询原操作。401 在解析响应体前使登录失效。存储不可用时界面降级并提示，恢复动作保留草稿；渲染错误边界提供重新加载入口。
-
-TUI 在系统信号、输入 EOF、输入错误和绘制错误后统一尝试保存草稿并恢复终端。强杀进程无法执行终端收尾。Web 网关停止接受新请求后有界等待已有请求结束。
+TUI 在系统信号、输入 EOF、输入错误和绘制错误后恢复终端状态；已移除 `ui-session.json` 跨启动会话持久化与恢复，以及全屏「已暂停」错误恢复页面。编辑器字段校验错误直接内联显示在输入框下方，保存错误显示在编辑器顶部错误条并保留内存草稿供修正重存；退出界面时若存在未保存草稿，会弹出确认框（`y` 保存 / `n` 丢弃 / `Esc` 取消）。强杀进程无法执行终端收尾。
 
 ## 重载期限与锁故障
 
@@ -69,37 +67,23 @@ SIGHUP 重载通过统一 tracing 日志记录接受、完成、拒绝和超过 
 
 已加载配置身份与运行开关使用不可变原子快照，发布方 panic 不会使后续读取发生锁中毒。选择、活动连接等可重建索引中毒时先取消受影响租约再清理；TUIC 关联表故障关闭受影响会话，防止复用不确定的关联 ID。宿主事务状态中毒进入故障退出；清理路径只取回锁中的资源用于释放，不继续使用不确定状态。
 
-## 管理数据库故障
+## 管理状态与实例注册表故障
 
-管理数据库由单独的 SQLite 线程处理。线程 panic 是管理服务的致命故障，Agent 和 Controller 都会停止服务，不会自动重启数据库线程或重放队列中的写操作。已提交核心仍按进程接管策略保留；待完成操作在下次显式启动后保持 `OutcomeUnknown`。普通 SQL 错误会返回给调用者，不等同于线程崩溃。
+管理服务（`astra-manager` 库，由 `astra-tui --manager` / `astra-server-tui --manager` 运行）已移除 SQLite（不再使用 `management.sqlite` / `rusqlite`）。受管实例注册表通过写入临时文件、同步刷盘与原子重命名持久化到 `<state_dir>/instances.toml`；操作记录（上限 256 条）、事件流（上限 2,048 条，受 `event_buffer` 钳位在 16..2,048 之间）与诊断报告保存在有界内存中，重启后从干净会话开始。
 
-SQLite 的锁等待明确设为每次最多累计 5 秒，与当前 rusqlite 的既有默认值一致。短暂锁竞争可在期限内等待释放；持续占锁返回错误，不会无限重试。数据库工作线程与异步运行时分离，锁等待不占用 Tokio 工作线程。
-
-数据库损坏或格式无效时拒绝启动，并显示文件路径和 SQLite 原因，不自动修复或重建。非空文件先以只读方式检查 SQLite 文件头；文件头明确无效时，在打开 SQLite 写连接之前拒绝启动，保留数据库及旁边 WAL/SHM 的原始内容。新建、空数据库和有效的活跃 WAL 不会被此检查拒绝。更深层的损坏仍由 SQLite 检测：失败初始化禁用关闭时自动 checkpoint，但 SQLite 打开过程中仍可能重建 SHM 索引，不能保证所有损坏情况的 SHM 字节不变。先停止所有使用该状态目录的程序，将 `management.sqlite`（Controller 为 `controller.sqlite`）及仍存在的 `-wal`、`-shm` 文件作为一组复制保留，再在副本上检查或恢复经过验证的配套备份。不要单独删除 WAL/SHM、删除数据库以绕过错误，或用新操作 ID 重试结果不确定的写操作。若错误是数据库被锁定，先确认占锁进程及其事务是否仍在运行，待锁释放后再启动管理器。
+`<state_dir>/instances.toml` 若为非常规文件（例如目录或符号链接）、包含无效 UTF-8、TOML 语法损坏、存在重名或非法实例条目，或非服务端实例数量超过上限（64 个），管理器会拒绝启动并输出文件路径与解析原因，同时保留原文件不变，不自动修复、清空或覆写。先停止所有使用该状态目录的程序并保留原 `instances.toml` 副本，再基于经过验证的备份修复后重启；不要用新操作 ID 重试结果不确定的写操作。
 
 ## 超时与协议
 
-核心连接排空沿用 `shutdown_timeout_secs`。每次外部系统命令最多等待 5 秒，超时终止并回收子进程。日志写入使用有界非阻塞队列，统计丢弃行数；退出刷新最多等待 2 秒。Web 网关优雅退出最多等待 5 秒。
+核心连接排空沿用 `shutdown_timeout_secs`。每次外部系统命令最多等待 5 秒，超时终止并回收子进程。日志写入使用有界非阻塞队列，统计丢弃行数；退出刷新最多等待 2 秒。
 
-本轮核心与本地管理 bincode API 为 **5**，独立服务端管理协议为 **2**，Unix 提权交接协议为 **3**，生命周期身份结构版本为 **1**。请将管理器、核心和界面随同一构建包更新；不兼容版本必须更换配套程序，不能通过修改运行清单版本绕过检查。
+核心控制 bincode API（`API_VERSION`）为 **5**，本地管理协议（`v2::VERSION`）为 **6**，独立服务端管理协议为 **2**，Unix 提权交接协议为 **3**，生命周期身份结构版本为 **1**。请将核心和界面（含内嵌 `--manager` 模式）随同一构建包更新；不兼容版本必须更换配套程序，不能通过修改运行清单版本绕过检查。
 
 ## 验证边界
 
-自动化回归覆盖关键任务错误/panic/提前返回、原操作 ID 查询、日志拥塞、系统命令超时、进程身份不符、候选退出、管理器强杀接管、恢复助手存活，以及不确定网络记录的保留。Windows 和 Linux 编译/测试不能替代真实网络设置验收。
+历史实现验证说明：2026-11-03 的早期全量/故障注入验证记录针对精简重构前的旧架构（现已全面精简为单进程 `astra-core`、`<state_dir>/instances.toml` 原子注册表与 TUI-only 架构），当时延续至今的核心恢复逻辑包括操作 ID 幂等与 `OutcomeUnknown` 保护、日志有界队列、系统命令超时、进程身份校验、候选退出、管理器崩溃后在位核心接管以及恢复助手存活性与不确定网络记录保留；SQLite 已在精简重构中移除并由 `<state_dir>/instances.toml` 原子注册表替代。
 
-2026-11-03 初次实现验证结果（追加重载/锁中毒审查前；Rust 库及 live 测试使用串行测试调度）：
-
-| 环境 | 已通过 |
-|---|---|
-| Windows | 完整工作区二进制构建；工作区单元、集成和文档测试；TUI live 6 项、Manager live 9 项；服务端协议及生命周期回归；真实 TLS 管理集成 14 项检查 |
-| Linux / WSL | 工作区全目标编译；Platform 20、IPC 21、Proxy 104、Rule 17、Server 9、管理器接管恢复 1 项测试 |
-| Python / Web | Python 20 项测试和架构检查；Web 27 项测试、类型检查、构建，以及 Rust/TypeScript 契约一致性检查 |
-
-Linux 的两项既有进程归属测试在并行编译的高负载下触及查询时限，单独执行及完整串行复跑均通过。忽略项中的恢复助手子进程入口由父测试实际启动；手动基准不计入验收。本轮未改变宿主机真实系统代理或路由。
-
-追加重载/锁中毒审查验证：Windows IPC 26、Protocols 21、Proxy 124、管理存储 10、数据库执行线程 2 项通过；3 项真实进程回归覆盖运行开关与重载、当前/排空代际切组断连，以及更新失败回滚和 A→B→A 切换保留连接。Linux Proxy 121、管理存储 10、数据库执行线程 2 项通过。Proxy 的 2 个既有 fixture 忽略；Linux 另有 1 个最大 UDP 包用例单独标记为环境受限，Windows 已通过该用例。WSL 中独立 Python 原生 UDP loopback 同样无法收到 65507 字节数据报，小包正常，因此该平台结果不包含最大数据报验收；未降低生产包长度限制或更改该用例断言。
-
-新增故障注入覆盖重载等待期限、队列满日志、发布方 panic、锁中毒时的会话取消与清理、提交前取消、确认丢失、回滚失败、数据库锁竞争和无效文件保留。并行任务在同一工作区修改监控接口及运行构建，因此追加验证使用已经生成并确认包含对应测试的程序直接执行；重复排队的本任务构建已取消，不将其列为新的全工作区构建通过记录。
+自动化回归在当前工作区继续覆盖上述异常与恢复路径；Windows 和 Linux 编译/单元测试不能替代真实网络设置验收。
 
 发布前仍须在隔离 Windows、macOS、Linux 环境分别执行系统代理、真实 TUN、提权接管和故障检查点强杀测试，检查外部修改冲突和共享路由引用。掉电期间无法立即执行清理；恢复依赖幸存助手或下一次启动。
 
@@ -108,7 +92,7 @@ Linux 的两项既有进程归属测试在并行编译的高负载下触及查�
 在具备 root、iproute2 和 util-linux 的 Linux 测试虚拟机内运行。脚本为每个场景创建独立的网络、挂载和 PID 命名空间。提供 systemd-resolved、resolvectl 和 dbus-daemon 时，还会用独立 DNS 服务检查原始服务器顺序、路由域、外部修改、分步写入时强杀和并发恢复。
 
 ```sh
-sudo python3 scripts/network_recovery_linux.py --binary /absolute/path/to/astra-proxy \
+sudo python3 scripts/network_recovery_linux.py --binary /absolute/path/to/astra-core \
   --resolved /usr/lib/systemd/systemd-resolved --resolvectl /usr/bin/resolvectl
 ```
 
@@ -116,15 +100,15 @@ sudo python3 scripts/network_recovery_linux.py --binary /absolute/path/to/astra-
 
 ### Windows 完整核心与原生验收
 
-2026-11-19 在具有单一物理出口的 Windows 11 x64 上验证了全局 TUN 接管后的正常退出和强杀恢复。强杀用例开启了 `experimental.network_recovery`，恢复助手报告 `recovered`，31 个网卡条目的 DNS、搜索后缀及 81 条路由与测试前一致。[Windows 全局 TUN 验收记录](WINDOWS_MODES_VERIFICATION.md)
+2026-11-19 在具有单一物理出口的 Windows 11 x64 上验证了全局 TUN 接管后的正常退出和强杀恢复（归档于 [Windows 全局 TUN 验收记录](history/WINDOWS_MODES_VERIFICATION.md)）。强杀用例开启了 `experimental.network_recovery`，恢复助手报告 `recovered`，31 个网卡条目的 DNS、搜索后缀及 81 条路由与测试前一致。
 
-2026-11-19 在 Windows x64 MSVC 上完成 `cargo build --locked -p astra-proxy` 的 dev 构建和链接，并运行 `astra-proxy --program-info` 核对产物可启动。在基于提交 `6b4be6b`、只叠加本次恢复改动的源码副本上，31 项定向回归通过，3 个标记为 ignored 的子进程入口由父测试调用。回归使用临时文件、子进程及内存中的设置；没有运行下述实机网络用例。另在 WSL2 独立网络、挂载和 PID 命名空间中，以真实 TUN、iproute2 和私有 systemd-resolved 完成 Linux 脚本的 15 个场景。该结果不包含 Linux 桌面系统代理、Windows 或 macOS 原生网络验收。
+当前单进程核心使用 `cargo build --locked -p astra-core` 构建并通过 `astra-core --program-info` 核对；相关跨平台恢复回归已迁入 `astra-core` 与 `astra-platform`。原双核阶段基于提交 `6b4be6b` 的定向验证记录中，31 项恢复回归与 WSL2 命名空间 15 场景均在对应隔离环境下验证通过（不包含当时未测的 Linux 桌面系统代理或 macOS 实机验收）。
 
 **仅在可还原快照的专用 Windows VM 内运行。** 需要管理员 PowerShell、Python 3、`psutil`、与核心同架构的可信 Wintun DLL。用专用账户预设四个 WinINet 项：开关组合与接管值 3 不同，非默认代理地址、自定义绕过列表和非空 PAC URL。保持一个由测试夹具创建的 `AstraRecoveryTest*` Wintun 网卡存在，但不要占用它的数据会话。记下其 GUID、原出口接口索引和 IPv4 默认网关。一次使用两条有明确顺序的不同静态 IPv4 DNS 和手动后缀；再改为自动 DNS 和自动后缀，重复验收。每轮从预置基线开始。
 
 ```powershell
 python scripts/network_recovery_windows.py --disposable-vm --case on-stop --dns-mode static `
-  --binary C:\test\astra-proxy.exe --wintun C:\test\wintun.dll --adapter-guid $testGuid `
+  --binary C:\test\astra-core.exe --wintun C:\test\wintun.dll --adapter-guid $testGuid `
   --egress-index $egressIndex --gateway $gateway --output-dir C:\test\evidence\static-on-stop
 ```
 
@@ -145,5 +129,5 @@ python scripts/network_recovery_windows.py --disposable-vm --case on-stop --dns-
 在专用 macOS 测试机上，为一次性网络服务预设两条手动 DNS、一个搜索域，并启用指向 `127.0.0.1:37891` 的 HTTP 代理。将服务名放入 `ASTRA_TEST_MACOS_SERVICE`。具有该服务写权限的用户可运行以下两项原生测试，逐项核对退出前后的设置。测试会启动服务级接管，也会检查重复接管被拒绝。
 
 ```sh
-cargo test --locked -p astra-proxy --lib -- macos_disposable_service --ignored --test-threads=1
+cargo test --locked -p astra-core --lib -- macos_disposable_service --ignored --test-threads=1
 ```

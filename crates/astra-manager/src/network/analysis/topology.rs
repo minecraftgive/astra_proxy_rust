@@ -221,17 +221,6 @@ impl Collector {
             Event::TraceSummary(summary) if !summary.capability.supported || !summary.completed => {
                 attachment(path, "path_limit", &summary.message, reference);
             }
-            Event::Nat(astra_model::network_nat::Event::Report { report }) => {
-                attachment(
-                    path,
-                    "nat",
-                    &format!(
-                        "网卡 {}；映射 {:?}；过滤 {:?}；所测目标间 {:?}。不推断 NAT 设备数量。",
-                        report.interface_name, report.mapping, report.filtering, report.comparison
-                    ),
-                    reference,
-                );
-            }
             Event::Echo { observation, .. }
                 if observation.tun_local || !observation.proves_reachability =>
             {

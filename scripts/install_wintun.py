@@ -19,7 +19,7 @@ SHA256 = '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--archive', type=pathlib.Path, help='use a previously downloaded official ZIP')
-    parser.add_argument('--bin-dir', type=pathlib.Path, help='also copy files beside a built astra-proxy.exe')
+    parser.add_argument('--bin-dir', type=pathlib.Path, help='also copy files beside a built astra-core.exe')
     args = parser.parse_args()
     if args.archive:
         data = args.archive.read_bytes()

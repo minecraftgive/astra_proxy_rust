@@ -3,7 +3,7 @@ use super::{
     dashboard::{card, Target, MUTED},
     *,
 };
-use astra_client::nettools::{OutputTone, RECORDS};
+use crate::client::nettools::{OutputTone, RECORDS};
 use ratatui::layout::Rect;
 
 impl Ui {

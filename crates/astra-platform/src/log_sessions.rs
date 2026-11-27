@@ -64,9 +64,8 @@ fn stamp(time: std::time::SystemTime) -> String {
         .to_string()
 }
 
-/// Sort key: timestamp text, migrated legacy files before sessions of the same
-/// instant, then a numeric clash suffix (`-1`, `-2`, …).
-fn key(id: &str) -> Option<(String, bool, u32)> {
+/// Sort key: timestamp text, then a numeric clash suffix (`-1`, `-2`, …).
+fn key(id: &str) -> Option<(String, u32)> {
     let (base, rest) = id.split_at(id.find('Z')? + 1);
     chrono::NaiveDateTime::parse_from_str(base, STAMP).ok()?;
     let suffix = rest
@@ -74,12 +73,12 @@ fn key(id: &str) -> Option<(String, bool, u32)> {
         .next()
         .and_then(|n| n.parse().ok())
         .unwrap_or(0);
-    Some((base.to_owned(), !rest.starts_with("-legacy"), suffix))
+    Some((base.to_owned(), suffix))
 }
 
 fn started_ms(id: &str) -> u64 {
     key(id)
-        .and_then(|(base, _, _)| chrono::NaiveDateTime::parse_from_str(&base, STAMP).ok())
+        .and_then(|(base, _)| chrono::NaiveDateTime::parse_from_str(&base, STAMP).ok())
         .map(|time| time.and_utc().timestamp_millis().max(0) as u64)
         .unwrap_or(0)
 }
@@ -90,10 +89,6 @@ pub fn list(home: &Path, source: &str) -> Vec<Session> {
         return vec![];
     }
     let directory = session_dir(home, source);
-    // Logs written before sessions existed stay readable after an upgrade.
-    if home.join(format!("{source}.log")).is_file() && create_private_dir(&directory).is_ok() {
-        migrate_legacy(home, source, &directory);
-    }
     let Ok(entries) = fs::read_dir(&directory) else {
         return vec![];
     };
@@ -148,7 +143,6 @@ pub fn new_session(home: &Path, source: &str) -> io::Result<PathBuf> {
     }
     let directory = session_dir(home, source);
     create_private_dir(&directory)?;
-    migrate_legacy(home, source, &directory);
     let base = stamp(std::time::SystemTime::now());
     let mut attempt = 0u32;
     let path = loop {
@@ -200,35 +194,6 @@ pub fn prune(home: &Path, source: &str, keep: usize) {
                     session.path.display()
                 );
             }
-        }
-    }
-}
-
-/// Move a pre-session `<home>/<source>.log` (and its `.1` rotation) into the
-/// session directory, named after its modification time, so it stays listed.
-fn migrate_legacy(home: &Path, source: &str, directory: &Path) {
-    for name in [format!("{source}.log.1"), format!("{source}.log")] {
-        let legacy = home.join(name);
-        let Ok(metadata) = fs::symlink_metadata(&legacy) else {
-            continue;
-        };
-        if !metadata.is_file() {
-            continue;
-        }
-        let base = stamp(metadata.modified().unwrap_or(std::time::UNIX_EPOCH));
-        let target = (0..1000)
-            .map(|attempt| {
-                directory.join(if attempt == 0 {
-                    format!("{base}-legacy.log")
-                } else {
-                    format!("{base}-legacy-{attempt}.log")
-                })
-            })
-            .find(|path| !path.exists());
-        if let Some(target) = target {
-            // A file another process still holds open may refuse to move on
-            // Windows; it is then left in place and retried next session.
-            let _ = fs::rename(&legacy, &target);
         }
     }
 }

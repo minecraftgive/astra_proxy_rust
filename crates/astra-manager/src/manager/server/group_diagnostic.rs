@@ -13,13 +13,13 @@ impl Hub {
         name: String,
         group: String,
         expected_pid: Option<u32>,
-    ) -> Result<Reply> {
+    ) -> Result<astra_model::runtime::Snapshot> {
         let hub = self.clone();
         self.spawn_legacy(async move {
             let route = hub.route(&name)?;
             anyhow::ensure!(
-                route.instance.kind == Kind::Proxy && route.pid.is_some(),
-                "Select a running proxy"
+                route.instance.kind == CoreKind::Core && route.pid.is_some(),
+                "Select a running core"
             );
             anyhow::ensure!(
                 expected_pid.is_none() || expected_pid == route.pid,
@@ -88,9 +88,7 @@ impl Hub {
                             .find(|value| value.name == group)
                             .context("Group disappeared before idle state could be confirmed")?;
                         if !current.testing {
-                            return Ok::<_, anyhow::Error>(Reply::text(serde_json::to_string(
-                                &snapshot,
-                            )?));
+                            return Ok::<_, anyhow::Error>(snapshot);
                         }
                         sleep(Duration::from_millis(100)).await;
                     }

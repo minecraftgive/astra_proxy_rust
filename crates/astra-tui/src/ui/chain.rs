@@ -40,15 +40,15 @@ impl Ui {
         };
         let mut saved = self.chain_focus.borrow_mut();
         if saved.as_ref().is_none_or(|(instance, pid, _)| {
-            instance != &self.runtime_instance || *pid != snapshot.pid
+            instance != &self.runtime.instance || *pid != snapshot.pid
         }) {
-            *saved = Some((self.runtime_instance.clone(), snapshot.pid, default()));
+            *saved = Some((self.runtime.instance.clone(), snapshot.pid, default()));
         }
         if let Some(source) = source {
             saved.as_mut().unwrap().2 = source;
         }
         let source = &saved.as_ref().unwrap().2;
-        let telemetry = self.runtime_telemetry.as_ref();
+        let telemetry = self.runtime.telemetry.as_ref();
         let chains = telemetry.and_then(|meta| meta.chains.as_deref());
         let (label, path, detail) = match source {
             Source::Connection(id) => {
@@ -75,9 +75,10 @@ impl Ui {
                 t("Select a connection to view its path").into(),
             ),
         };
-        let stale = !self.runtime_error.is_empty()
+        let stale = !self.runtime.error.is_empty()
             || self
-                .runtime_received
+                .runtime
+                .received
                 .is_none_or(|at| at.elapsed() > Duration::from_secs(3))
             || telemetry.is_some_and(|meta| {
                 meta.coverage != astra_model::runtime::Coverage::Complete
@@ -124,7 +125,7 @@ impl Ui {
         let lines: Vec<Line> = lines
             .into_iter()
             .map(|line| {
-                Line::from(astra_tui_kit::text::truncate_cells(
+                Line::from(crate::kit::text::truncate_cells(
                     &line,
                     area.width as usize,
                     "…",
@@ -152,9 +153,8 @@ fn compact_path(path: &ChainPath, width: usize) -> String {
         String::new()
     };
     let name_width = width.saturating_sub(17 + middle.len()) / 2;
-    let first = astra_tui_kit::text::truncate_cells(&path.hops[0].name, name_width, "…");
-    let last =
-        astra_tui_kit::text::truncate_cells(&path.hops.last().unwrap().name, name_width, "…");
+    let first = crate::kit::text::truncate_cells(&path.hops[0].name, name_width, "…");
+    let last = crate::kit::text::truncate_cells(&path.hops.last().unwrap().name, name_width, "…");
     format!("entry {first} → {middle}exit {last}")
 }
 
@@ -198,7 +198,7 @@ fn path_lines(path: &ChainPath, height: usize) -> Vec<String> {
             )
         }];
     }
-    let count = ((height + 1) / 2).min(path.hops.len());
+    let count = height.div_ceil(2).min(path.hops.len());
     if count < path.hops.len() {
         let mut lines = vec![node(0)];
         for i in 1..count.saturating_sub(1) {

@@ -107,7 +107,7 @@ async fn monitor_records_cache_failure_timeout_cancellation_fake_ip_and_saturati
         RData::A(_)
     ));
 
-    let snapshot = astra_observe::snapshot("dns-test");
+    let snapshot = astra_model::observe::snapshot("dns-test");
     // Other concurrently running resolvers may increase counters; assertions
     // only require evidence of these paths, never a process-global exact delta.
     for name in [
@@ -130,7 +130,7 @@ async fn monitor_records_cache_failure_timeout_cancellation_fake_ip_and_saturati
             .find(|metric| metric.name == name)
             .unwrap();
         assert!(metric.value.parse::<u64>().unwrap() > 0, "{name}");
-        assert_eq!(metric.kind, astra_observe::Kind::Counter);
+        assert_eq!(metric.kind, astra_model::observe::Kind::Counter);
         assert_eq!(metric.unit, "count");
     }
     let duration = snapshot
@@ -143,7 +143,7 @@ async fn monitor_records_cache_failure_timeout_cancellation_fake_ip_and_saturati
         .metrics
         .iter()
         .any(|metric| metric.name == "dns.answer.in_flight"
-            && metric.kind == astra_observe::Kind::Gauge));
+            && metric.kind == astra_model::observe::Kind::Gauge));
 }
 
 #[tokio::test]

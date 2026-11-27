@@ -1,11 +1,10 @@
 //! Agent-owned diagnostic jobs. Transport lifetimes never own probe lifetimes.
 use anyhow::{Context, Result};
 mod analysis;
-use astra_management::v2::*;
+use astra_ipc::management::v2::*;
 use std::{
     collections::HashMap,
     future::Future,
-    path::PathBuf,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -101,8 +100,7 @@ struct Job {
     handle: tokio::task::JoinHandle<()>,
 }
 pub(crate) struct Scheduler {
-    store: crate::database::Database,
-    state_dir: PathBuf,
+    registry: crate::registry::Registry,
     jobs: Mutex<HashMap<String, Job>>,
     running: Arc<Semaphore>,
     waiting: Arc<Semaphore>,
@@ -151,10 +149,9 @@ impl Scheduler {
         self.available()?;
         Ok((running, project))
     }
-    pub(crate) fn new(store: crate::database::Database, state_dir: PathBuf) -> Arc<Self> {
+    pub(crate) fn new(registry: crate::registry::Registry) -> Arc<Self> {
         Arc::new(Self {
-            store,
-            state_dir,
+            registry,
             jobs: Mutex::new(HashMap::new()),
             running: Arc::new(Semaphore::new(2)),
             waiting: Arc::new(Semaphore::new(4)),
@@ -189,14 +186,7 @@ impl Scheduler {
         anyhow::ensure!(self.cleanup_failure.lock().unwrap().is_none(), crate::error::message(ErrorCode::Conflict, "Prior diagnostic process cleanup is unconfirmed; inspect the retained failure before restarting the Agent"));
         anyhow::ensure!(
             !self.paused.load(Ordering::SeqCst),
-            crate::error::message(
-                ErrorCode::Conflict,
-                "Diagnostics suspended for program maintenance"
-            )
-        );
-        anyhow::ensure!(
-            !astra_management::maintenance::pending(&self.state_dir)?,
-            crate::error::message(ErrorCode::Conflict, "Maintenance is pending")
+            crate::error::message(ErrorCode::Conflict, "Diagnostics suspended for shutdown")
         );
         Ok(())
     }
@@ -229,8 +219,8 @@ impl Scheduler {
         if let Some(error) = self.outcome_failure(&id) {
             return Err(crate::error::message(ErrorCode::OutcomeUnknown, error));
         }
-        // Reconnects return the original outcome even during maintenance or overload.
-        if let Some(task) = self.store.network_existing(&id, &fingerprint).await? {
+        // Reconnects return the original outcome even during shutdown or overload.
+        if let Some(task) = self.registry.network_existing(&id, &fingerprint)? {
             return Ok(task);
         }
         self.available()?;
@@ -261,7 +251,7 @@ impl Scheduler {
         } else {
             None
         };
-        let task = self.store.begin_network(&id, &fingerprint).await?;
+        let task = self.registry.begin_network(&id, &fingerprint)?;
         let nat_ticket = exclusive.then(|| {
             self.nat_pending.fetch_add(1, Ordering::SeqCst);
             NatTicket(self.nat_pending.clone())
@@ -338,63 +328,50 @@ impl Scheduler {
             queued,
         } = reservation;
         if tokio::time::Instant::now() >= deadline {
-            return self
-                .store
-                .network_state(
-                    id,
-                    NetworkState::Partial,
-                    "Diagnostic deadline exceeded while queued; no probe started",
-                )
-                .await;
+            return self.registry.network_state(
+                id,
+                NetworkState::Partial,
+                "Diagnostic deadline exceeded while queued; no probe started",
+            );
         }
         if admission.waiting() && self.nat_pending.load(Ordering::SeqCst) > 0 {
-            self.store
-                .network_state(
-                    id,
-                    NetworkState::Queued,
-                    if units == 2 {
-                        "NAT is waiting for active diagnostics to finish"
-                    } else {
-                        "等待 NAT 检测完成"
-                    },
-                )
-                .await?;
+            self.registry.network_state(
+                id,
+                NetworkState::Queued,
+                if units == 2 {
+                    "NAT is waiting for active diagnostics to finish"
+                } else {
+                    "等待 NAT 检测完成"
+                },
+            )?;
         }
         let permit = tokio::select! {
             biased;
-            _ = cancelled(&mut cancel) => return self.store.network_state(id, NetworkState::Cancelled, "Cancelled while queued; no probe started").await,
-            _ = tokio::time::sleep_until(deadline) => return self.store.network_state(id, NetworkState::Partial, "Diagnostic deadline exceeded while queued; no probe started").await,
+            _ = cancelled(&mut cancel) => return self.registry.network_state(id, NetworkState::Cancelled, "Cancelled while queued; no probe started"),
+            _ = tokio::time::sleep_until(deadline) => return self.registry.network_state(id, NetworkState::Partial, "Diagnostic deadline exceeded while queued; no probe started"),
             permit = admission.acquire() => permit?,
         };
         drop(queued);
         if *cancel.borrow() {
-            return self
-                .store
-                .network_state(
-                    id,
-                    NetworkState::Cancelled,
-                    "Cancelled before probe started",
-                )
-                .await;
+            return self.registry.network_state(
+                id,
+                NetworkState::Cancelled,
+                "Cancelled before probe started",
+            );
         }
         if let Err(error) = self.available() {
             return self
-                .store
-                .network_state(id, NetworkState::Interrupted, &error.to_string())
-                .await;
+                .registry
+                .network_state(id, NetworkState::Interrupted, &error.to_string());
         }
-        self.store
-            .network_state(id, NetworkState::Running, "Diagnostic running")
-            .await?;
+        self.registry
+            .network_state(id, NetworkState::Running, "Diagnostic running")?;
         if tokio::time::Instant::now() >= deadline {
-            return self
-                .store
-                .network_state(
-                    id,
-                    NetworkState::Partial,
-                    "Diagnostic deadline exceeded before probe started",
-                )
-                .await;
+            return self.registry.network_state(
+                id,
+                NetworkState::Partial,
+                "Diagnostic deadline exceeded before probe started",
+            );
         }
         let (output, mut events) = mpsc::channel(16);
         let operation = run(output, cancel.clone());
@@ -417,12 +394,13 @@ impl Scheduler {
                         evidence_truncated |= truncated_evidence(&event);
                         evidence_partial |= partial_evidence(&event);
                         if persistence_error.is_none() {
-                            let persisted=match serde_json::to_value(event) {
-                                Ok(value)=>self.store.append_network(id,browser_numbers(value)).await,
-                                Err(error)=>Err(error.into()),
+                            let persisted = match serde_json::to_value(event) {
+                                Ok(value) => self.registry.append_network(id, value),
+                                Err(error) => Err(error.into()),
                             };
-                            if let Err(error)=persisted {
-                                persistence_error=Some(error);stop.send_replace(true);
+                            if let Err(error) = persisted {
+                                persistence_error = Some(error);
+                                stop.send_replace(true);
                             }
                         }
                     }
@@ -446,16 +424,15 @@ impl Scheduler {
             evidence_partial |= partial_evidence(&event);
             if persistence_error.is_none() {
                 if let Err(error) = self
-                    .store
-                    .append_network(id, browser_numbers(serde_json::to_value(event)?))
-                    .await
+                    .registry
+                    .append_network(id, serde_json::to_value(event)?)
                 {
                     persistence_error = Some(error);
                 }
             }
         }
         if persistence_error.is_none() && analysis.relevant() {
-            let retained = self.store.network_report(id, None).await?;
+            let retained = self.registry.network_report(id, None)?;
             let analysis = analysis.finish(
                 evidence_truncated
                     || retained.truncated
@@ -467,16 +444,10 @@ impl Scheduler {
             if analysis.truncated {
                 evidence_truncated = true;
             }
-            if let Err(error) = self
-                .store
-                .append_network(
-                    id,
-                    browser_numbers(serde_json::to_value(CoreEvent::Analysis(Box::new(
-                        analysis,
-                    )))?),
-                )
-                .await
-            {
+            if let Err(error) = self.registry.append_network(
+                id,
+                serde_json::to_value(CoreEvent::Analysis(Box::new(analysis)))?,
+            ) {
                 persistence_error = Some(error);
             }
         }
@@ -502,9 +473,9 @@ impl Scheduler {
             Ok(()) => (NetworkState::Complete, "Diagnostic completed".into()),
         };
         if evidence_truncated {
-            self.store.network_truncated(id).await?;
+            self.registry.network_truncated(id)?;
         }
-        self.store.network_state(id, state, &message).await?;
+        self.registry.network_state(id, state, &message)?;
         if let Some(error) = cleanup_failed {
             return Err(CleanupUnconfirmed(error).into());
         }
@@ -535,7 +506,7 @@ impl Scheduler {
         if let Some(error) = completion.borrow().as_ref().unwrap().error() {
             return Err(error);
         }
-        Ok(Some(self.store.network_report(id, None).await?))
+        Ok(Some(self.registry.network_report(id, None)?))
     }
 
     /// Block admission before cancelling, then join every worker before replacement.
@@ -581,7 +552,7 @@ impl Scheduler {
             )
         );
         // Legacy/header probes are owned outside jobs, but hold these same
-        // permits until their processes are reaped. Maintenance joins them too.
+        // permits until their processes are reaped. Shutdown joins them too.
         let running = self
             .running
             .clone()
@@ -617,17 +588,6 @@ fn truncated_evidence(event: &CoreEvent) -> bool {
             }
             _ => false,
         },
-        CoreEvent::Tls { detail, .. } => match detail.as_ref() {
-            astra_model::network_tls::TlsDetail::Trust {
-                load_errors_truncated,
-                ..
-            } => *load_errors_truncated,
-            astra_model::network_tls::TlsDetail::Handshake { truncated, .. } => *truncated,
-            astra_model::network_tls::TlsDetail::Certificate {
-                metadata_truncated, ..
-            } => *metadata_truncated,
-            _ => false,
-        },
         CoreEvent::Http { detail, .. } => matches!(
             detail.as_ref(),
             astra_model::network_tls::HttpDetail::Response {
@@ -642,7 +602,6 @@ fn truncated_evidence(event: &CoreEvent) -> bool {
 fn partial_evidence(event: &CoreEvent) -> bool {
     matches!(event, CoreEvent::Project { detail, .. } if partial_evidence(detail))
         || matches!(event, CoreEvent::ProjectStatus { state, .. } if matches!(state.as_str(), "failed" | "skipped"))
-        || matches!(event, CoreEvent::Nat(astra_model::network_nat::Event::Report { report }) if report.partial)
         || matches!(event, CoreEvent::TraceSummary(summary) if !summary.completed)
 }
 
@@ -739,18 +698,7 @@ pub(crate) fn validate(request: &NetworkDiagnosticsRequest) -> Result<()> {
                 "TCP requires 1–16 unique nonzero ports"
             )
         ),
-        Probe::Tls {
-            host,
-            port,
-            server_name,
-            ..
-        } => anyhow::ensure!(
-            valid_text(host)
-                && *port != 0
-                && server_name.as_ref().is_none_or(|name| valid_text(name)),
-            crate::error::message(ErrorCode::InvalidRequest, "Invalid TLS target")
-        ),
-        Probe::Http { url, method, .. } => {
+        Probe::Http { url, method } => {
             anyhow::ensure!(
                 valid_endpoint(url) && (url.starts_with("https://") || url.starts_with("http://")),
                 crate::error::message(
@@ -766,42 +714,13 @@ pub(crate) fn validate(request: &NetworkDiagnosticsRequest) -> Result<()> {
                 )
             );
         }
-        Probe::HttpsIp { url, .. } => anyhow::ensure!(
+        Probe::HttpsIp { url } => anyhow::ensure!(
             valid_endpoint(url) && url.starts_with("https://"),
             crate::error::message(
                 ErrorCode::InvalidRequest,
                 "Public IP observation requires HTTPS without URL credentials"
             )
         ),
-        Probe::Stun { server } => anyhow::ensure!(
-            valid_text(server) && !server.contains(['@', '?', '#']),
-            crate::error::message(ErrorCode::InvalidRequest, "Invalid STUN endpoint")
-        ),
-        Probe::Nat { request: nat } => {
-            nat.validate()
-                .map_err(|message| crate::error::message(ErrorCode::InvalidRequest, message))?;
-            anyhow::ensure!(
-                request.count == 1,
-                crate::error::message(
-                    ErrorCode::InvalidRequest,
-                    "NAT is one bounded session; count must be 1"
-                )
-            );
-            anyhow::ensure!(
-                request.egress == Egress::Interface(nat.interface_id.clone()),
-                crate::error::message(
-                    ErrorCode::InvalidRequest,
-                    "NAT must use its separately selected physical interface"
-                )
-            );
-            anyhow::ensure!(
-                request.family.is_none_or(|family| family == nat.family),
-                crate::error::message(
-                    ErrorCode::InvalidRequest,
-                    "NAT address family differs from the physical selection"
-                )
-            );
-        }
         Probe::Trace {
             host,
             max_hops,

@@ -1,9 +1,9 @@
 use super::*;
+use crate::app::schema::Row;
+use crate::kit::TextInput;
 use crate::protocol::Kind as CoreKind;
-use astra_app::schema::Row;
-use astra_client::input::{KeyCode, KeyEvent, KeyModifiers};
-use astra_client::text_input::TextInput;
 use astra_model::document::DocumentPath as Path;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{backend::TestBackend, Terminal};
 
 mod node_selection_tests {
@@ -12,17 +12,16 @@ mod node_selection_tests {
     fn editor() -> Editor {
         Editor::new(
             "proxy".into(),
-            format!(
-                "standalone=true\n{}",
-                ["first", "second", "third"]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, tag)| format!(
+            ["first", "second", "third"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, tag)| {
+                    format!(
                         "[[outbounds]]\ntag='{tag}'\nkind='socks5'\nserver='127.0.0.1:{}'\n",
                         1234 + index
-                    ))
-                    .collect::<String>()
-            ),
+                    )
+                })
+                .collect::<String>(),
         )
     }
 
@@ -130,9 +129,6 @@ mod node_selection_tests {
         editor.restore(true).unwrap();
         assert!(editor.form.marked_nodes.is_empty());
         mark(&mut editor, 0);
-        let restored: Editor =
-            serde_json::from_str(&serde_json::to_string(&editor).unwrap()).unwrap();
-        assert!(restored.form.marked_nodes.is_empty());
         editor
             .import(editor.text().replace("first", "imported"))
             .unwrap();
@@ -157,7 +153,7 @@ mod node_selection_tests {
             mark(&mut editor, 0);
             let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
             terminal
-                .draw(|frame| editor.render(frame, frame.area()))
+                .draw(|frame| render(&editor, frame, frame.area()))
                 .unwrap();
             let buffer = terminal.backend().buffer();
             let rows: Vec<String> = (0..40)
@@ -176,7 +172,7 @@ mod node_selection_tests {
 
 #[test]
 fn rule_set_management_renames_references_toggles_and_blocks_dangling_deletion() {
-    let mut editor = Editor::new("rules".into(), "socket='r'\ndefault_action='direct'\nrules=[{kind='rule_set',value='ads',action='block'},{kind='rule_set',value='ads',action='direct'}]\n[rule_sets.ads]\nbehavior='domain'\npayload=['+.ads.test']\n[rule_sets.other]\npayload=[]\n".into());
+    let mut editor = Editor::new_routing("core".into(), "default_action='direct'\nrules=[{kind='rule_set',value='ads',action='block'},{kind='rule_set',value='ads',action='direct'}]\n[rule_sets.ads]\nbehavior='domain'\npayload=['+.ads.test']\n[rule_sets.other]\npayload=[]\n".into());
     let original = editor.text();
     assert!(editor.rename_rule_set("ads", "other").is_err());
     assert_eq!(editor.text(), original);
@@ -185,8 +181,6 @@ fn rule_set_management_renames_references_toggles_and_blocks_dangling_deletion()
     editor.focus_field(&doc, &set_path, "enabled");
     press(&mut editor, KeyCode::Char('r'));
     editor.paste("renamed");
-    let saved = serde_json::to_string(&editor).unwrap();
-    editor = serde_json::from_str(&saved).unwrap();
     press(&mut editor, KeyCode::Enter);
     let doc = editor.document().unwrap();
     assert!(doc["rule_sets"].get("ads").is_none());
@@ -198,7 +192,13 @@ fn rule_set_management_renames_references_toggles_and_blocks_dangling_deletion()
         Some(false)
     );
     let doc = editor.document().unwrap();
-    editor.form.selected = editor.visible_rows(&doc).iter().position(|row| matches!(row, FlatRow::Section { path, .. } if rule_set_name(path) == Some("renamed"))).unwrap();
+    editor.form.selected = editor
+        .visible_rows(&doc)
+        .iter()
+        .position(
+            |row| matches!(row, FlatRow::Section { path, .. } if rule_set_name(path) == Some("renamed")),
+        )
+        .unwrap();
     assert!(editor.key(key(KeyCode::Char('d'))).is_err());
     assert_eq!(
         rule_set_references(&editor.document().unwrap(), Some("renamed")),
@@ -218,7 +218,7 @@ fn rule_set_management_renames_references_toggles_and_blocks_dangling_deletion()
         crate::i18n::with_language(language, || {
             let mut terminal = Terminal::new(TestBackend::new(56, 12)).unwrap();
             terminal
-                .draw(|frame| editor.render(frame, frame.area()))
+                .draw(|frame| render(&editor, frame, frame.area()))
                 .unwrap();
         });
     }
@@ -269,7 +269,7 @@ fn open_field(editor: &mut Editor, name: &str) {
 }
 #[test]
 fn proxy_group_picker_selection_renaming_and_references_survive_draft_restore() {
-    let mut e = Editor::new("p".into(), "standalone=true\nstandalone_outbound='main'\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\ntag='a'\nkind='socks5'\nserver='127.0.0.1:1081'\n[[outbounds]]\ntag='b'\nkind='socks5'\nserver='127.0.0.1:1082'\n[proxy_groups.main]\nmode='select'\nmembers=['a','b']\nselected='b'".into());
+    let mut e = Editor::new("p".into(), "socks5_listen='127.0.0.1:1080'\n[process_bindings.'C:\\app.exe']\nkind='proxy'\ntag='main'\n[[outbounds]]\ntag='a'\nkind='socks5'\nserver='127.0.0.1:1081'\n[[outbounds]]\ntag='b'\nkind='socks5'\nserver='127.0.0.1:1082'\n[proxy_groups.main]\nmode='select'\nmembers=['a','b']\nselected='b'".into());
     e.form.path = vec![Part::Key("proxy_groups".into()), Part::Key("main".into())];
     for flag in [
         "disconnect_on_manual",
@@ -308,8 +308,6 @@ fn proxy_group_picker_selection_renaming_and_references_survive_draft_restore() 
         panic!("expected member picker");
     }
     press(&mut e, KeyCode::Char(' '));
-    let encoded = serde_json::to_string(&e).unwrap();
-    let mut e: Editor = serde_json::from_str(&encoded).unwrap();
     e.normalize();
     press(&mut e, KeyCode::Enter);
     assert_eq!(
@@ -320,7 +318,7 @@ fn proxy_group_picker_selection_renaming_and_references_survive_draft_restore() 
     e.paste("renamed");
     press(&mut e, KeyCode::Enter);
     assert_eq!(
-        e.document().unwrap()["standalone_outbound"].as_str(),
+        e.document().unwrap()["process_bindings"]["C:\\app.exe"]["tag"].as_str(),
         Some("renamed")
     );
     assert!(e.document().unwrap()["proxy_groups"].get("main").is_none());
@@ -361,7 +359,7 @@ fn proxy_group_picker_selection_renaming_and_references_survive_draft_restore() 
                     ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
                         .unwrap();
                 terminal
-                    .draw(|frame| e.render(frame, frame.area()))
+                    .draw(|frame| render(&e, frame, frame.area()))
                     .unwrap();
             }
             press(&mut e, KeyCode::Esc);
@@ -370,11 +368,8 @@ fn proxy_group_picker_selection_renaming_and_references_survive_draft_restore() 
 }
 #[test]
 fn reference_popup_keeps_selected_candidate_visible_in_all_locales() {
-    let mut e = Editor::new(
-        "rules".into(),
-        "socket='r'\ndefault_action='direct'\n".into(),
-    )
-    .with_kind(CoreKind::Rule);
+    let mut e = Editor::new_routing("core".into(), "default_action='direct'\n".into());
+    e.form.path = vec![];
     e.set_node_tags((0..30).map(|i| format!("node-{i:02}")).collect());
     open_field(&mut e, "default_action");
     for _ in 0..25 {
@@ -392,7 +387,7 @@ fn reference_popup_keeps_selected_candidate_visible_in_all_locales() {
         crate::i18n::with_language(lang, || {
             for (width, height) in [(100, 28), (45, 14), (20, 8)] {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-                terminal.draw(|f| e.render(f, f.area())).unwrap();
+                terminal.draw(|f| render(&e, f, f.area())).unwrap();
                 if width == 100 {
                     let text: String = terminal
                         .backend()
@@ -436,7 +431,11 @@ fn egress_adapter_picker_selects_physical_virtual_and_automatic() {
     editor.focus_field(&doc, &path(&["tun"]), "interface");
     press(&mut editor, KeyCode::Enter);
     editor.paste("not-a-local-adapter");
-    assert!(editor.key(key(KeyCode::Enter)).is_err());
+    assert!(editor.key(key(KeyCode::Enter)).is_ok());
+    assert!(matches!(
+        editor.form.mode,
+        crate::editor::Mode::Field { error: Some(_), .. }
+    ));
     press(&mut editor, KeyCode::Esc);
     assert_eq!(
         editor.document().unwrap()["tun"]["interface"].as_str(),
@@ -457,7 +456,7 @@ fn egress_adapter_picker_selects_physical_virtual_and_automatic() {
         crate::i18n::with_language(language, || {
             let mut terminal = Terminal::new(TestBackend::new(76, 20)).unwrap();
             terminal
-                .draw(|frame| editor.render(frame, frame.area()))
+                .draw(|frame| render(&editor, frame, frame.area()))
                 .unwrap();
             let buffer = terminal.backend().buffer();
             let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
@@ -490,7 +489,7 @@ fn localized_forms_keep_credentials_hidden_and_handle_small_screens() {
             field(&mut e, "uuid", "do-not-show-this-secret");
             let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
             terminal
-                .draw(|frame| e.render(frame, frame.area()))
+                .draw(|frame| render(&e, frame, frame.area()))
                 .unwrap();
             let text: String = terminal
                 .backend()
@@ -509,7 +508,7 @@ fn localized_forms_keep_credentials_hidden_and_handle_small_screens() {
             ));
             assert!(!text.contains("do-not-show-this-secret"));
             let mut tiny = Terminal::new(TestBackend::new(20, 8)).unwrap();
-            tiny.draw(|frame| e.render(frame, frame.area())).unwrap();
+            tiny.draw(|frame| render(&e, frame, frame.area())).unwrap();
         });
     }
 }
@@ -521,7 +520,7 @@ fn visual_form_masks_credentials_and_supports_small_terminals() {
     e.form.path.extend(path(&["config"]));
     field(&mut e, "uuid", "private-credential-for-display-test");
     let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
-    terminal.draw(|f| e.render(f, f.area())).unwrap();
+    terminal.draw(|f| render(&e, f, f.area())).unwrap();
     let text: String = terminal
         .backend()
         .buffer()
@@ -536,7 +535,7 @@ fn visual_form_masks_credentials_and_supports_small_terminals() {
     let path = e.form.path.clone();
     e.focus_field(&doc, &path, "uuid");
     press(&mut e, KeyCode::Enter);
-    terminal.draw(|f| e.render(f, f.area())).unwrap();
+    terminal.draw(|f| render(&e, f, f.area())).unwrap();
     let text: String = terminal
         .backend()
         .buffer()
@@ -546,7 +545,7 @@ fn visual_form_masks_credentials_and_supports_small_terminals() {
         .collect();
     assert!(!text.contains("private-credential"));
     press(&mut e, KeyCode::F(2));
-    terminal.draw(|f| e.render(f, f.area())).unwrap();
+    terminal.draw(|f| render(&e, f, f.area())).unwrap();
     let text: String = terminal
         .backend()
         .buffer()
@@ -556,7 +555,7 @@ fn visual_form_masks_credentials_and_supports_small_terminals() {
         .collect();
     assert!(text.contains("private-credential"));
     let mut tiny = Terminal::new(TestBackend::new(12, 6)).unwrap();
-    tiny.draw(|f| e.render(f, f.area())).unwrap();
+    tiny.draw(|f| render(&e, f, f.area())).unwrap();
 }
 #[tokio::test]
 #[ignore = "run after cargo build --workspace"]
@@ -565,11 +564,11 @@ async fn live_visual_outbound_templates_pass_core_validation() {
     std::fs::create_dir_all(&directory).unwrap();
     astra_platform::platform::set_private(&directory, 0o700).unwrap();
     let bin =
-        crate::manager::test_binaries().join(astra_platform::platform::executable("astra-proxy"));
+        crate::manager::test_binaries().join(astra_platform::platform::executable("astra-core"));
     for (selected, kind) in OUTBOUND_KINDS.iter().enumerate() {
         let mut e = Editor::new(
-            "proxy".into(),
-            include_str!("../../../../configs/proxy.toml").into(),
+            "core".into(),
+            include_str!("../../../../configs/native.toml").into(),
         );
         e.form.path = path(&["outbounds"]);
         e.form.mode = Mode::NewOutbound(selected);
@@ -597,17 +596,16 @@ async fn live_visual_outbound_templates_pass_core_validation() {
 mod runtime_profile_tests {
     use super::*;
     #[test]
-    fn saving_removes_runtime_switch_but_keeps_network_parameters_and_conflict_base() {
-        let source="standalone=true\nallow_lan=true\nhttp_listen='127.0.0.1:8080'\n[system_proxy]\n[tun]\nmtu=1400\n";
-        let mut editor = Editor::new("proxy".into(), source.into()).with_kind(CoreKind::Proxy);
+    fn saving_keeps_network_parameters_and_conflict_base() {
+        let source = "http_listen='127.0.0.1:8080'\n[system_proxy]\n[tun]\nmtu=1400\n";
+        let mut editor = Editor::new("proxy".into(), source.into()).with_kind(CoreKind::Core);
         let doc = editor.document().unwrap();
         assert!(!editor
             .schema_rows(&doc, &[])
             .iter()
-            .any(|row| matches!(row,Row::Field(spec)if spec.key=="allow_lan")));
+            .any(|row| matches!(row, Row::Field(spec) if spec.key == "allow_lan")));
         let text = editor.prepare_save().unwrap();
         let saved: toml::Value = toml::from_str(&text).unwrap();
-        assert!(saved.get("allow_lan").is_none());
         assert_eq!(saved["tun"]["mtu"].as_integer(), Some(1400));
         assert!(saved.get("system_proxy").is_some());
         assert_eq!(editor.original, source);
@@ -627,7 +625,7 @@ mod interaction_tests {
     }
     fn screen(editor: &Editor, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|f| editor.render(f, f.area())).unwrap();
+        terminal.draw(|f| render(editor, f, f.area())).unwrap();
         let buffer = terminal.backend().buffer();
         (0..height)
             .map(|y| {
@@ -644,7 +642,7 @@ mod interaction_tests {
             "proxy".into(),
             include_str!("../../../../configs/native.toml").into(),
         )
-        .with_kind(CoreKind::Proxy)
+        .with_kind(CoreKind::Core)
     }
     #[test]
     fn booleans_toggle_in_place_and_every_edit_can_be_undone_and_redone() {
@@ -685,12 +683,32 @@ mod interaction_tests {
         press(&mut e, KeyCode::Char('u'));
         assert_eq!(e.text(), original);
         // A blocked delete leaves no confirmation dialog behind.
-        let doc = e.document().unwrap();
-        e.focus_field(&doc, &[], "rule_socket");
-        assert!(e
+        let mut routing = Editor::new_routing("core".into(), "default_action='direct'\n".into());
+        let doc = routing.document().unwrap();
+        routing.focus_field(&doc, &[], "default_action");
+        assert!(routing
             .key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE))
             .is_err());
-        assert!(matches!(e.form.mode, Mode::Browse));
+        assert!(matches!(routing.form.mode, Mode::Browse));
+    }
+    #[test]
+    fn modal_core_editor_omits_routing_and_rejects_routing_table() {
+        let mut e = Editor::new("core".into(), "socks5_listen='127.0.0.1:1080'\n".into())
+            .with_kind(CoreKind::Core);
+        let doc = e.document().unwrap();
+        assert!(!e.visible_rows(&doc).iter().any(|row| {
+            matches!(
+                row,
+                FlatRow::Section { path, .. }
+                    if path.iter().any(|p| matches!(p, Part::Key(k) if k == "routing"))
+            )
+        }));
+        let text = screen(&e, 100, 30);
+        assert!(!text.contains("default_action"));
+        assert!(!text.contains("rule_sets"));
+        assert!(e
+            .import("[routing]\ndefault_action='direct'\n".into())
+            .is_err());
     }
     #[test]
     fn new_node_walks_through_template_values_then_stops() {
@@ -741,12 +759,9 @@ mod interaction_tests {
     }
     #[test]
     fn new_rule_opens_kind_value_and_action_in_turn() {
-        let mut e = Editor::new(
-            "rules".into(),
-            include_str!("../../../../configs/rule.toml").into(),
-        )
-        .with_kind(CoreKind::Rule);
-        e.form.path = vec![Part::Key("rules".into())];
+        let mut e = Editor::new_routing("core".into(), "default_action='direct'\n".into());
+        let doc = e.document().unwrap();
+        e.focus_field(&doc, &[], "default_action");
         press(&mut e, KeyCode::Char('n'));
         press(&mut e, KeyCode::Enter);
         e.paste("video.example");
@@ -784,15 +799,14 @@ mod interaction_tests {
     #[test]
     fn field_values_and_the_input_line_are_highlighted() {
         use ratatui::style::Color;
-        let mut e = Editor::new(
-            "rules".into(),
-            "socket='/tmp/r.sock'\ndefault_action='direct'\n[[rules]]\nkind='ip_cidr'\nvalue='10.0.0.0/8'\naction='proxy:PROXY'\n".into(),
-        )
-        .with_kind(CoreKind::Rule);
+        let mut e = Editor::new_routing(
+            "core".into(),
+            "default_action='direct'\n[[rules]]\nkind='ip_cidr'\nvalue='10.0.0.0/8'\naction='proxy:PROXY'\n".into(),
+        );
         let line_colors = |e: &Editor, needle: &str| {
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
-            terminal.draw(|f| e.render(f, f.area())).unwrap();
+            terminal.draw(|f| render(e, f, f.area())).unwrap();
             let buffer = terminal.backend().buffer().clone();
             // The rule's heading repeats the value in one color; check the last match, the field.
             (0..30u16)
@@ -833,12 +847,12 @@ mod interaction_tests {
     }
     #[test]
     fn search_reaches_fields_inside_collapsed_entries_and_wraps() {
-        let mut e = Editor::new(
-            "rules".into(),
-            include_str!("../../../../configs/rule.toml").into(),
-        )
-        .with_kind(CoreKind::Rule);
-        assert!(!e.form.expanded_collections.contains(&"rules".into()));
+        let mut e = Editor::new_routing(
+            "core".into(),
+            "default_action='direct'\n[[rules]]\nkind='domain_suffix'\nvalue='allowed.test'\naction='direct'\n[[rules]]\nkind='domain_exact'\nvalue='blocked.test'\naction='block'\n".into(),
+        );
+        assert!(e.form.expanded_collections.contains(&"rules".into()));
+        e.form.expanded_collections.clear();
         press(&mut e, KeyCode::Char('/'));
         e.paste("blocked.test");
         press(&mut e, KeyCode::Enter);

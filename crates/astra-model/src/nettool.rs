@@ -2,7 +2,6 @@
 use serde::{Deserialize, Serialize};
 
 /// Where probe traffic leaves the machine.
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "name", rename_all = "snake_case")]
 pub enum Egress {
@@ -50,7 +49,6 @@ fn non_empty(text: &str) -> Result<String, String> {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum AddressFamily {
     #[default]
@@ -66,7 +64,6 @@ impl AddressFamily {
     }
 }
 
-#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Probe {
@@ -83,32 +80,16 @@ pub enum Probe {
     Icmp {
         host: String,
     },
-    // Append only: the first three discriminants belong to the legacy bincode
-    // interface. New kinds are admitted exclusively by capability-gated jobs.
     TcpPorts {
         host: String,
         ports: Vec<u16>,
     },
-    Tls {
-        host: String,
-        port: u16,
-        server_name: Option<String>,
-        compare_bundled: bool,
-    },
     Http {
         url: String,
         method: String,
-        compare_bundled: bool,
     },
     HttpsIp {
         url: String,
-        compare_bundled: bool,
-    },
-    Stun {
-        server: String,
-    },
-    Nat {
-        request: crate::network_nat::Request,
     },
     Trace {
         host: String,
@@ -128,18 +109,15 @@ impl std::fmt::Display for Probe {
             Probe::Tcp { host, port } => write!(f, "TCP {host}:{port}"),
             Probe::Icmp { host } => write!(f, "ICMP {host}"),
             Probe::TcpPorts { host, ports } => write!(f, "TCP {host} · {} ports", ports.len()),
-            Probe::Tls { host, port, .. } => write!(f, "TLS {host}:{port}"),
             Probe::Http { method, .. } => write!(f, "HTTP {method}"),
             Probe::HttpsIp { .. } => f.write_str("HTTPS public IP"),
-            Probe::Stun { .. } => f.write_str("UDP/STUN egress"),
-            Probe::Nat { .. } => f.write_str("Physical-interface NAT"),
             Probe::Trace { host, .. } => write!(f, "Trace {host}"),
         }
     }
 }
 
 pub const MAX_COUNT: u32 = 50;
-/// Stdin payload for `--nettool-stream`; the manager fills `config`.
+/// Probe target and timing parameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     #[serde(default)]
@@ -151,8 +129,7 @@ pub struct Request {
     pub timeout_ms: u64,
 }
 
-/// Separate JSON envelope for the versioned diagnostic entry point. The legacy
-/// Request and its bincode layout remain unchanged.
+/// Diagnostic request payload for `--network-diagnostics-stream`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetailedRequest {
     #[serde(flatten)]
@@ -271,14 +248,14 @@ pub enum Event {
     Attempt(Attempt),
     Summary(Summary),
     Done,
-    /// Emitted only by the versioned detailed diagnostic entry point.
+    /// Detailed DNS query response and record evidence.
     Dns {
         seq: u32,
         detail: Box<DnsDetail>,
     },
-    /// Added only by the manager's versioned job runner, never the legacy stream.
+    /// Added by the manager's diagnostic job runner.
     Context(Box<DiagnosticContext>),
-    /// Versioned diagnostics only. A separate record for each resolver boundary.
+    /// A separate record for each resolver boundary.
     Resolution {
         seq: u32,
         purpose: String,
@@ -287,10 +264,6 @@ pub enum Event {
         resolver: Option<String>,
         addresses: Vec<String>,
         interface: Option<String>,
-    },
-    Tls {
-        seq: u32,
-        detail: Box<crate::network_tls::TlsDetail>,
     },
     Http {
         seq: u32,
@@ -302,8 +275,6 @@ pub enum Event {
         source: String,
         service: String,
     },
-    Nat(crate::network_nat::Event),
-    Stun(crate::network_nat::StunResult),
     Trace {
         seq: u32,
         sample: crate::network_path::TraceSample,
@@ -382,8 +353,6 @@ pub struct DiagnosticContext {
     pub effective_interface: Option<String>,
     pub interface_source: Option<String>,
     pub probe_binary: ProbeBinaryIdentity,
-    /// Older compatible streams contain attempts and summary, without DNS detail.
-    pub legacy_details: bool,
 }
 
 /// Executable identity sampled from its own `--program-info` subprocess.

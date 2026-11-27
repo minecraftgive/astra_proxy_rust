@@ -1,7 +1,6 @@
 //! Offline mihomo YAML -> Astra TOML conversion, independent of the proxy core.
 mod dns;
 pub mod share;
-mod source;
 pub mod subscription;
 use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
@@ -15,7 +14,6 @@ use toml::{Table, Value as T};
 #[derive(Default)]
 pub struct Options {
     pub selections: BTreeMap<String, String>,
-    pub rule_socket: Option<String>,
     pub base_dir: PathBuf,
     pub geoip_database: Option<String>,
     pub geosite_database: Option<String>,
@@ -26,8 +24,8 @@ pub struct Options {
 }
 
 pub struct Converted {
-    pub proxy: String,
-    pub rules: String,
+    pub core: String,
+    pub routing: String,
     pub warnings: Vec<String>,
     pub nodes: usize,
     pub rule_count: usize,
@@ -40,8 +38,7 @@ struct Rule {
     action: String,
 }
 #[derive(Serialize)]
-struct Rules {
-    socket: String,
+struct Routing {
     default_action: String,
     direct_local: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -465,7 +462,6 @@ fn native_groups(
 
 pub fn convert(input: &str, options: &Options) -> Result<Converted> {
     let mut root: Y = serde_yaml::from_str(input).context("无法解析 mihomo YAML")?;
-    let locations = source::Source::parse(input);
     root.apply_merge().context("无效 YAML 合并键")?;
     ensure!(root.is_mapping(), "配置根节点必须是映射");
     for key in ["proxies", "proxy-groups", "rules"] {
@@ -474,14 +470,8 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
             "{key} 必须是数组"
         );
     }
-    let socket = options
-        .rule_socket
-        .clone()
-        .unwrap_or_else(|| "/tmp/astra-rule.sock".into());
-    ensure!(!socket.is_empty(), "rule socket 不可为空");
     let mut warnings = vec!["仅转换有对应能力的字段；其他字段忽略，未执行节点连通性检查".into()];
-    let mut proxy = Table::new();
-    put(&mut proxy, "rule_socket", &socket);
+    let mut core = Table::new();
     // Preserve explicit LAN access and inbound authentication.
     let host = if !yes(&root, "allow-lan") {
         "127.0.0.1".to_owned()
@@ -509,7 +499,7 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
                         .context("inbound prefixes must be strings")
                 })
                 .collect::<Result<Vec<_>>>()?;
-            proxy.insert(target.into(), toml::Value::Array(prefixes));
+            core.insert(target.into(), toml::Value::Array(prefixes));
         }
     }
     for key in [
@@ -517,7 +507,7 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
         "lan_disallowed_ips",
         "skip_auth_prefixes",
     ] {
-        if let Some(prefixes) = proxy.get(key).and_then(toml::Value::as_array) {
+        if let Some(prefixes) = core.get(key).and_then(toml::Value::as_array) {
             ensure!(prefixes.len() <= 256, "too many inbound ACL prefixes");
             for prefix in prefixes {
                 prefix
@@ -532,18 +522,18 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
     let socks = port(&root, "socks-port")?;
     let http = port(&root, "port")?;
     if let Some(port) = socks {
-        put(&mut proxy, "socks5_listen", address(&host, port));
+        put(&mut core, "socks5_listen", address(&host, port));
     }
     if let Some(port) = http {
         ensure!(Some(port) != socks, "SOCKS5 和 HTTP 不能共用端口");
-        put(&mut proxy, "http_listen", address(&host, port));
+        put(&mut core, "http_listen", address(&host, port));
     }
     if let Some(port) = mixed {
         ensure!(
             Some(port) != socks && Some(port) != http,
             "mixed-port 必须与 socks-port / port 不同"
         );
-        put(&mut proxy, "mixed_listen", address(&host, port));
+        put(&mut core, "mixed_listen", address(&host, port));
     }
     let authentication = seq(&root, "authentication")
         .iter()
@@ -554,17 +544,17 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
         })
         .collect::<Result<Vec<_>>>()?;
     if !authentication.is_empty() {
-        proxy.insert(
+        core.insert(
             "authentication".into(),
             toml::Value::try_from(authentication)?,
         );
     }
     if socks.is_none() && http.is_none() && mixed.is_none() {
-        put(&mut proxy, "socks5_listen", "127.0.0.1:1080");
+        put(&mut core, "socks5_listen", "127.0.0.1:1080");
         warnings.push("无可转换入站，使用 SOCKS5 127.0.0.1:1080".into());
     }
     if !get(&root, "dns").is_null() {
-        proxy.insert(
+        core.insert(
             "dns".into(),
             dns::convert(get(&root, "dns"), &mut warnings)?,
         );
@@ -580,10 +570,7 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
         "external-controller",
     ] {
         if !get(&root, key).is_null() {
-            warnings.push(source::at(
-                locations.top(key),
-                format!("忽略顶层配置 {key}"),
-            ));
+            warnings.push(format!("忽略顶层配置 {key}"));
         }
     }
     let mut nodes = HashSet::new();
@@ -610,38 +597,26 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
         }
         let mut node_warnings = Vec::new();
         let parsed = node(v, &mut node_warnings);
-        warnings.extend(
-            node_warnings
-                .into_iter()
-                .map(|warning| source::at(locations.item("proxies", i), warning)),
-        );
+        warnings.extend(node_warnings);
         match parsed {
             Ok(outbound) => {
                 nodes.insert(name);
                 outbounds.push(T::Table(outbound));
             }
-            Err(err) => warnings.push(source::at(
-                locations.item("proxies", i),
-                format!("跳过节点 {name}: {err}"),
-            )),
+            Err(err) => warnings.push(format!("跳过节点 {name}: {err}")),
         }
     }
     let mut groups = BTreeMap::new();
-    let mut group_lines = BTreeMap::new();
-    for (index, group) in seq(&root, "proxy-groups").iter().enumerate() {
+    for group in seq(&root, "proxy-groups") {
         if let Some(name) = s(group, "name") {
             ensure!(names.insert(name.clone()), "重复名称 {name}");
             ensure!(
                 !matches!(name.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP"),
                 "代理组名称与内置策略冲突"
             );
-            group_lines.insert(name.clone(), locations.item("proxy-groups", index));
             groups.insert(name, group);
         } else {
-            warnings.push(source::at(
-                locations.item("proxy-groups", index),
-                "跳过无名称代理组",
-            ));
+            warnings.push("跳过无名称代理组".into());
         }
     }
     let mut resolver = Resolver {
@@ -656,7 +631,7 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
         if s(source, "type").as_deref() == Some("load-balance")
             && s(source, "strategy").as_deref() != Some("round-robin")
         {
-            warnings.push(source::at(group_lines.get(name).copied().flatten(), format!("代理组 {name}: load-balance 使用健康节点轮询，未保留 consistent-hashing / sticky-sessions 策略")));
+            warnings.push(format!("代理组 {name}: load-balance 使用健康节点轮询，未保留 consistent-hashing / sticky-sessions 策略"));
         }
     }
     astra_model::groups::validate(&proxy_groups, &nodes)
@@ -664,10 +639,7 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
         .context("代理组配置超过原生限制或包含无效引用")?;
     resolver.preserved.extend(proxy_groups.keys().cloned());
     for (name, error) in group_errors {
-        warnings.push(source::at(
-            group_lines.get(&name).copied().flatten(),
-            format!("代理组 {name} 无法保留: {error}"),
-        ));
+        warnings.push(format!("代理组 {name} 无法保留: {error}"));
     }
     for (group, selected) in &options.selections {
         let spec = resolver
@@ -689,15 +661,12 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
         if resolver.preserved.contains(name) {
             continue;
         }
-        warnings.push(source::at(
-            group_lines.get(name).copied().flatten(),
-            match resolver.action(name) {
-                Some(action) => {
-                    format!("代理组 {name} 固定为 {action}，不保留测速/故障转移/负载均衡")
-                }
-                None => format!("跳过代理组 {name}: 无可用成员、循环或类型不支持"),
-            },
-        ));
+        warnings.push(match resolver.action(name) {
+            Some(action) => {
+                format!("代理组 {name} 固定为 {action}，不保留测速/故障转移/负载均衡")
+            }
+            None => format!("跳过代理组 {name}: 无可用成员、循环或类型不支持"),
+        });
     }
     let mut providers = BTreeMap::new();
     if let Some(mapping) = get(&root, "rule-providers").as_mapping() {
@@ -750,9 +719,8 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
                             Some(format!("rule-cache/provider-{index}.{}", source.format));
                         for key in ["proxy", "header", "path-in-bundle", "size-limit"] {
                             if !get(provider, key).is_null() {
-                                warnings.push(source::at(
-                                    locations.named("rule-providers", &name),
-                                    format!("规则集 {name}: 未映射 {key}，资源由规则核心直接下载"),
+                                warnings.push(format!(
+                                    "规则集 {name}: 未映射 {key}，资源由规则核心直接下载"
                                 ));
                             }
                         }
@@ -768,21 +736,14 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
                 }
                 Err(error) => {
                     if options.strict_rules {
-                        return Err(error).context(source::at(
-                            locations.named("rule-providers", &name),
-                            format!("rule-provider {name}"),
-                        ));
+                        return Err(error).context(format!("rule-provider {name}"));
                     }
-                    warnings.push(source::at(
-                        locations.named("rule-providers", &name),
-                        format!("规则集 {name} 不可转换: {error}"),
-                    ));
+                    warnings.push(format!("规则集 {name} 不可转换: {error}"));
                 }
             }
         }
     }
-    let mut rules = Rules {
-        socket,
+    let mut routing = Routing {
         default_action: "block".into(),
         direct_local: false,
         geoip_database: options.geoip_database.clone(),
@@ -800,28 +761,20 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
         .unwrap_or_else(|| "rule".into())
         .to_ascii_lowercase();
     match mode.as_str() {
-        "direct" => rules.default_action = "direct".into(),
+        "direct" => routing.default_action = "direct".into(),
         "global" => {
-            rules.default_action = resolver.action("GLOBAL").unwrap_or_else(|| "block".into());
+            routing.default_action = resolver.action("GLOBAL").unwrap_or_else(|| "block".into());
             warnings.push(format!(
                 "global 模式固定为 {}；可用 --select GLOBAL=成员 指定",
-                rules.default_action
+                routing.default_action
             ));
         }
         "rule" => {
             let mut matched = false;
             for (i, spec) in seq(&root, "rules").iter().enumerate() {
-                let line = locations.item("rules", i);
                 let Some(spec) = spec.as_str() else {
-                    ensure!(
-                        !options.strict_rules,
-                        "{}",
-                        source::at(line, format!("规则 {} 必须为字符串", i + 1))
-                    );
-                    warnings.push(source::at(
-                        line,
-                        format!("跳过规则 {}: 必须为字符串", i + 1),
-                    ));
+                    ensure!(!options.strict_rules, "规则 {} 必须为字符串", i + 1);
+                    warnings.push(format!("跳过规则 {}: 必须为字符串", i + 1));
                     continue;
                 };
                 let parts: Vec<_> = spec.split(',').map(str::trim).collect();
@@ -835,17 +788,14 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
                 let Some(action) = action else {
                     ensure!(
                         !options.strict_rules,
-                        "{}",
-                        source::at(line, format!("规则 {} 的策略不存在或不可转换", i + 1))
+                        "规则 {} 的策略不存在或不可转换",
+                        i + 1
                     );
-                    warnings.push(source::at(
-                        line,
-                        format!("跳过规则 {}: 策略不存在或不可转换", i + 1),
-                    ));
+                    warnings.push(format!("跳过规则 {}: 策略不存在或不可转换", i + 1));
                     continue;
                 };
                 if final_rule && parts.len() == 2 {
-                    rules.default_action = action;
+                    routing.default_action = action;
                     matched = true;
                     break;
                 }
@@ -858,23 +808,20 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
                     Ok(rule) => {
                         if rule.kind == "rule_set" {
                             let source = providers.get(&rule.value).with_context(|| {
-                                source::at(
-                                    line,
-                                    format!(
-                                        "RULE-SET references missing or unsupported provider: {}",
-                                        rule.value
-                                    ),
+                                format!(
+                                    "RULE-SET references missing or unsupported provider: {}",
+                                    rule.value
                                 )
                             })?;
-                            rules.rule_sets.insert(rule.value.clone(), source.clone());
+                            routing.rule_sets.insert(rule.value.clone(), source.clone());
                         }
-                        rules.rules.push(rule);
+                        routing.rules.push(rule);
                     }
                     Err(err) => {
                         if options.strict_rules {
-                            return Err(err).context(source::at(line, format!("rule {}", i + 1)));
+                            return Err(err).context(format!("rule {}", i + 1));
                         }
-                        warnings.push(source::at(line, format!("跳过规则 {}: {err}", i + 1)));
+                        warnings.push(format!("跳过规则 {}: {err}", i + 1));
                     }
                 }
             }
@@ -884,15 +831,15 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
         }
         _ => bail!("不支持的 mode: {mode}"),
     }
-    let has_geoip = rules
+    let has_geoip = routing
         .rules
         .iter()
         .any(|rule| rule.kind == "geoip" && rule.value != "LAN");
-    let custom_geoip = rules
+    let custom_geoip = routing
         .rules
         .iter()
         .any(|rule| rule.kind == "geoip" && rule.value != "LAN" && rule.value.len() != 2)
-        || rules
+        || routing
             .rule_sets
             .values()
             .filter(|set| set.behavior == "classical")
@@ -908,22 +855,22 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
         || (s(geox, "mmdb").is_none() && (custom_geoip || s(geox, "geoip").is_some()));
     // An explicit local database must not be replaced by a remote source.
     if options.geoip_database.is_none() {
-        rules.geoip_url = s(geox, if use_dat { "geoip" } else { "mmdb" });
+        routing.geoip_url = s(geox, if use_dat { "geoip" } else { "mmdb" });
     }
-    if rules.geoip_database.is_none()
+    if routing.geoip_database.is_none()
         && (has_geoip
-            || rules.geoip_url.is_some()
-            || rules
+            || routing.geoip_url.is_some()
+            || routing
                 .rule_sets
                 .values()
                 .any(|set| set.behavior == "classical"))
     {
         let filename = if use_dat { "geoip.dat" } else { "Country.mmdb" };
         let local = astra_model::config::resolve(&options.base_dir, filename);
-        rules.geoip_database = Some(if rules.geoip_url.is_some() {
+        routing.geoip_database = Some(if routing.geoip_url.is_some() {
             format!("geoip/{filename}")
         } else if use_dat && !local.is_file() {
-            rules.geoip_url = Some(
+            routing.geoip_url = Some(
                 "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat"
                     .into(),
             );
@@ -931,25 +878,25 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
         } else {
             local.to_string_lossy().into_owned()
         });
-        if has_geoip && rules.geoip_url.is_none() {
+        if has_geoip && routing.geoip_url.is_none() {
             warnings.push(format!(
                 "GEOIP 默认读取源配置旁的 {filename}，可用 --geoip-db 指定 MMDB 或 geoip.dat"
             ));
         }
     }
-    let needs_geosite = rules.rules.iter().any(|r| r.kind == "geosite")
-        || rules
+    let needs_geosite = routing.rules.iter().any(|r| r.kind == "geosite")
+        || routing
             .rule_sets
             .values()
             .any(|source| source.behavior == "classical");
-    if rules.geosite_database.is_none() && (needs_geosite || rules.geosite_url.is_some()) {
+    if routing.geosite_database.is_none() && (needs_geosite || routing.geosite_url.is_some()) {
         let local = astra_model::config::resolve(&options.base_dir, "geosite.dat");
-        if rules.geosite_url.is_none() && local.is_file() {
-            rules.geosite_database = Some(local.to_string_lossy().into_owned());
+        if routing.geosite_url.is_none() && local.is_file() {
+            routing.geosite_database = Some(local.to_string_lossy().into_owned());
         } else {
-            rules.geosite_database = Some("geosite/geosite.dat".into());
-            if rules.geosite_url.is_none() {
-                rules.geosite_url=Some("https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat".into());
+            routing.geosite_database = Some("geosite/geosite.dat".into());
+            if routing.geosite_url.is_none() {
+                routing.geosite_url=Some("https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat".into());
             }
         }
     }
@@ -968,25 +915,174 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
     let node_count = outbounds.len();
     astra_model::groups::ensure_default(&mut proxy_groups, &nodes).map_err(anyhow::Error::msg)?;
     astra_model::groups::validate(&proxy_groups, &nodes).map_err(anyhow::Error::msg)?;
-    for rule in &mut rules.rules {
+    for rule in &mut routing.rules {
         if rule.action.starts_with("proxy:") {
             rule.action = "proxy:PROXY".into();
         }
     }
-    if rules.default_action.starts_with("proxy:") {
-        rules.default_action = "proxy:PROXY".into();
+    if routing.default_action.starts_with("proxy:") {
+        routing.default_action = "proxy:PROXY".into();
     }
-    proxy.insert("outbounds".into(), T::Array(outbounds));
+    let rule_count = routing.rules.len();
+    core.insert("outbounds".into(), T::Array(outbounds));
     if !proxy_groups.is_empty() {
-        proxy.insert("proxy_groups".into(), T::try_from(&proxy_groups)?);
+        core.insert("proxy_groups".into(), T::try_from(&proxy_groups)?);
     }
+    let core_toml = toml::to_string_pretty(&core)?;
+    let routing_toml = toml::to_string_pretty(&routing)?;
+    let parsed: astra_model::config::proxy::ProxyConfig = toml::from_str(&core_toml)?;
+    let parsed_routing: astra_model::config::routing::RoutingConfig =
+        toml::from_str(&routing_toml)?;
+    parsed.validate_with_routing(Some(&parsed_routing))?;
     Ok(Converted {
-        proxy: toml::to_string_pretty(&proxy)?,
-        rules: toml::to_string_pretty(&rules)?,
+        core: core_toml,
+        routing: routing_toml,
         nodes: node_count,
-        rule_count: rules.rules.len(),
+        rule_count,
         warnings,
     })
+}
+
+/// Migrate legacy `proxy.toml` + `rule.toml` into `(core_toml, routing_toml)` while preserving comments.
+pub fn merge_legacy(proxy_toml: &str, rule_toml: &str) -> Result<(String, String)> {
+    let mut core: toml_edit::DocumentMut = proxy_toml.parse().context("解析 proxy TOML 失败")?;
+    ensure!(
+        !core.contains_key("routing"),
+        "proxy 配置已包含 [routing]，请先移除后再迁移"
+    );
+    for key in [
+        "rule_socket",
+        "rule_file",
+        "ipc_connections",
+        "decision_timeout_ms",
+    ] {
+        take_key_preserving_comments(core.as_table_mut(), key);
+    }
+    let standalone = match take_key_preserving_comments(core.as_table_mut(), "standalone") {
+        Some(item) => item
+            .as_bool()
+            .context("proxy 配置中的 standalone 必须是布尔值")?,
+        None => false,
+    };
+    let standalone_outbound =
+        match take_key_preserving_comments(core.as_table_mut(), "standalone_outbound") {
+            Some(item) => Some(
+                item.as_str()
+                    .context("proxy 配置中的 standalone_outbound 必须是字符串")?
+                    .to_owned(),
+            ),
+            None => None,
+        };
+    ensure!(
+        standalone || standalone_outbound.is_none(),
+        "standalone_outbound 需要同时设置 standalone = true"
+    );
+
+    let mut rule: toml_edit::DocumentMut = rule_toml.parse().context("解析 rule TOML 失败")?;
+    take_key_preserving_comments(rule.as_table_mut(), "socket");
+    take_key_preserving_comments(rule.as_table_mut(), "auto_start");
+    if let Some(watch) = take_key_preserving_comments(rule.as_table_mut(), "watch_config") {
+        let enabled = watch
+            .as_bool()
+            .context("rule 配置中的 watch_config 必须是布尔值")?;
+        if enabled {
+            let current = core
+                .get("watch_config")
+                .and_then(|item| item.as_bool())
+                .unwrap_or(false);
+            if !current {
+                core.insert("watch_config", toml_edit::value(true));
+            }
+        }
+    }
+
+    let core_out = core.to_string();
+    let parsed_core: astra_model::config::proxy::ProxyConfig =
+        toml::from_str(&core_out).context("迁移后的 core 配置格式无效")?;
+    if standalone {
+        let action = if let Some(tag) = standalone_outbound {
+            match tag.as_str() {
+                "DIRECT" => "direct".to_owned(),
+                "REJECT" => "block".to_owned(),
+                _ => format!("proxy:{tag}"),
+            }
+        } else if !parsed_core.subscriptions.is_empty()
+            && parsed_core.proxy_groups.contains_key("PROXY")
+        {
+            "proxy:PROXY".to_owned()
+        } else if parsed_core.outbounds.len() == 1 {
+            format!("proxy:{}", parsed_core.outbounds[0].tag())
+        } else if parsed_core.outbounds.is_empty() && parsed_core.proxy_groups.len() == 1 {
+            format!("proxy:{}", parsed_core.proxy_groups.keys().next().unwrap())
+        } else if parsed_core.outbounds.is_empty() && parsed_core.proxy_groups.is_empty() {
+            "direct".to_owned()
+        } else {
+            bail!("standalone 配置存在多个出站或代理组且未指定 standalone_outbound");
+        };
+        rule.remove("rules");
+        rule.remove("rule_sets");
+        rule["default_action"] = toml_edit::value(action);
+    }
+    let routing_out = rule.to_string();
+    let parsed_routing: astra_model::config::routing::RoutingConfig =
+        toml::from_str(&routing_out).context("迁移后的 routing 配置格式无效")?;
+    parsed_core
+        .validate_with_routing(Some(&parsed_routing))
+        .context("迁移后的配置校验失败")?;
+    parsed_routing
+        .validate_structure()
+        .context("迁移后的 routing 配置校验失败")?;
+    parsed_routing
+        .validate_actions(&parsed_core.outbounds, &parsed_core.proxy_groups)
+        .context("迁移后的 routing 配置校验失败")?;
+    Ok((core_out, routing_out))
+}
+
+fn take_key_preserving_comments(
+    table: &mut toml_edit::Table,
+    key: &str,
+) -> Option<toml_edit::Item> {
+    let comment = table
+        .key(key)
+        .and_then(|k| k.leaf_decor().prefix())
+        .and_then(|raw| raw.as_str())
+        .filter(|text| text.contains('#'))
+        .map(str::to_owned);
+    let next_key = table
+        .iter()
+        .skip_while(|(k, _)| *k != key)
+        .nth(1)
+        .map(|(k, _)| k.to_owned());
+    let removed = table.remove(key)?;
+    if let Some(comment) = comment {
+        if let Some(next_key) = next_key {
+            match table.get_mut(&next_key) {
+                Some(toml_edit::Item::Table(sub)) => {
+                    prepend_decor_prefix(sub.decor_mut(), &comment);
+                    return Some(removed);
+                }
+                Some(toml_edit::Item::ArrayOfTables(arr)) => {
+                    if let Some(first) = arr.get_mut(0) {
+                        prepend_decor_prefix(first.decor_mut(), &comment);
+                        return Some(removed);
+                    }
+                }
+                _ => {
+                    if let Some(mut next) = table.key_mut(&next_key) {
+                        prepend_decor_prefix(next.leaf_decor_mut(), &comment);
+                        return Some(removed);
+                    }
+                }
+            }
+        }
+        prepend_decor_prefix(table.decor_mut(), &comment);
+    }
+    Some(removed)
+}
+
+fn prepend_decor_prefix(decor: &mut toml_edit::Decor, comment: &str) {
+    let existing = decor.prefix().and_then(|raw| raw.as_str()).unwrap_or("");
+    decor.set_prefix(format!("{comment}{existing}"));
 }
 
 fn parse_rule(parts: &[&str]) -> Result<(String, String)> {

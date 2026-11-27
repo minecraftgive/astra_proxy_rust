@@ -19,7 +19,7 @@ from astra_tools.package_checks import verify_manifest
 from astra_tools.platform import executable
 from astra_tools.processes import StopPolicy, process, stop_process, wait_ready
 from astra_tools.runner import Step, run_steps
-from astra_tools.workspace import BuildLayout, resolve_binary_dir, _windows_toolchain
+from astra_tools.workspace import BuildLayout, resolve_binary_dir, _windows_toolchain, build_environment
 
 
 class LayoutTests(unittest.TestCase):
@@ -40,14 +40,130 @@ class LayoutTests(unittest.TestCase):
             env = {'ProgramFiles(x86)': str(root), 'PATH': 'original',
                    'VS180COMNTOOLS': str(removed / 'Common7/Tools')}
             replies = [Mock(stdout=json.dumps(instances)), Mock(stdout='Path=compiler-path\nINCLUDE=include-path\nPRIVATE_TOKEN=must-not-copy\n')]
-            with patch('astra_tools.workspace.subprocess.run', side_effect=replies), patch('astra_tools.workspace.platform.machine', return_value='AMD64'):
+            with patch('astra_tools.workspace.subprocess.run', side_effect=replies) as run_mock, patch('astra_tools.workspace.platform.machine', return_value='AMD64'):
                 _windows_toolchain(env)
+            self.assertIn('-prerelease', run_mock.call_args_list[0].args[0])
             self.assertEqual(env['CC'], str(compiler))
             self.assertEqual(env['CMAKE_GENERATOR_INSTANCE'], str(actual))
             self.assertEqual(env['CMAKE_GENERATOR'], 'Visual Studio 18 2026')
             self.assertEqual(env['VS180COMNTOOLS'], str(actual / 'Common7/Tools'))
             self.assertEqual(env['PATH'], 'compiler-path')
             self.assertNotIn('PRIVATE_TOKEN', env)
+
+    def test_windows_discovery_supports_prerelease_and_prefers_stable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            installer = root / 'Microsoft Visual Studio/Installer/vswhere.exe'
+            installer.parent.mkdir(parents=True)
+            installer.touch()
+            insiders, stable = root / 'Insiders', root / 'Community'
+            compilers = {}
+            for name, instance_root in (('insiders', insiders), ('stable', stable)):
+                compiler = instance_root / 'VC/Tools/MSVC/14.52/bin/Hostx64/x64/cl.exe'
+                setup = instance_root / 'Common7/Tools/VsDevCmd.bat'
+                for file in (compiler, setup):
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.touch()
+                compilers[name] = compiler
+
+            cases = [
+                (
+                    'prerelease-only',
+                    [{'installationVersion': '18.13.12412.241', 'installationPath': str(insiders), 'isPrerelease': True}],
+                    insiders,
+                    compilers['insiders'],
+                ),
+                (
+                    'prefer-stable-over-newer-prerelease',
+                    [
+                        {'installationVersion': '18.13.0', 'installationPath': str(insiders), 'isPrerelease': True},
+                        {'installationVersion': '18.1.0', 'installationPath': str(stable), 'isPrerelease': False},
+                    ],
+                    stable,
+                    compilers['stable'],
+                ),
+            ]
+            for label, instances, expected_root, expected_compiler in cases:
+                with self.subTest(case=label):
+                    env = {'ProgramFiles(x86)': str(root), 'PATH': 'original'}
+                    replies = [Mock(stdout=json.dumps(instances)), Mock(stdout='Path=compiler-path\n')]
+                    with patch('astra_tools.workspace.subprocess.run', side_effect=replies) as run_mock, \
+                         patch('astra_tools.workspace.platform.machine', return_value='AMD64'):
+                        _windows_toolchain(env)
+                    self.assertIn('-prerelease', run_mock.call_args_list[0].args[0])
+                    self.assertEqual(env['CC'], str(expected_compiler))
+                    self.assertEqual(env['CXX'], str(expected_compiler))
+                    self.assertEqual(env['CMAKE_GENERATOR'], 'Visual Studio 18 2026')
+                    self.assertEqual(env['CMAKE_GENERATOR_INSTANCE'], str(expected_root))
+                    self.assertEqual(env['VS180COMNTOOLS'], str(expected_root / 'Common7/Tools'))
+
+    def test_windows_discovery_falls_back_to_program_dirs_when_vswhere_returns_empty(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            installer = root / 'Microsoft Visual Studio/Installer/vswhere.exe'
+            installer.parent.mkdir(parents=True)
+            installer.touch()
+            program_files = root / 'Program Files'
+            incomplete = program_files / 'Microsoft Visual Studio/2022/BuildTools/Common7/Tools/VsDevCmd.bat'
+            incomplete.parent.mkdir(parents=True)
+            incomplete.touch()
+            insiders = program_files / 'Microsoft Visual Studio/18/Insiders'
+            compiler = insiders / 'VC/Tools/MSVC/14.52.37025/bin/Hostx64/x64/cl.exe'
+            setup = insiders / 'Common7/Tools/VsDevCmd.bat'
+            for file in (compiler, setup):
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+            for ninja, expected_generator in ((r'C:\VS\ninja.exe', 'Ninja'), (None, 'NMake Makefiles')):
+                with self.subTest(generator=expected_generator):
+                    env = {'ProgramFiles(x86)': str(root), 'ProgramFiles': str(program_files), 'PATH': 'original'}
+                    replies = [Mock(stdout='[]'), Mock(stdout='Path=compiler-path\n')]
+                    with patch('astra_tools.workspace.subprocess.run', side_effect=replies) as run_mock, \
+                         patch('astra_tools.workspace.platform.machine', return_value='AMD64'), \
+                         patch('astra_tools.workspace._windows_program_dirs', return_value=[program_files]) as dirs_mock, \
+                         patch('astra_tools.workspace.shutil.which', return_value=ninja) as which_mock:
+                        _windows_toolchain(env)
+                    dirs_mock.assert_called_once_with(env)
+                    which_mock.assert_called_once_with('ninja', path='compiler-path')
+                    self.assertEqual(run_mock.call_count, 2)
+                    self.assertEqual(env['CC'], str(compiler))
+                    self.assertEqual(env['CXX'], str(compiler))
+                    self.assertEqual(env['CMAKE_GENERATOR'], expected_generator)
+                    self.assertNotIn('CMAKE_GENERATOR_INSTANCE', env)
+                    self.assertEqual(env['PATH'], 'compiler-path')
+
+    def test_windows_build_environment_discovers_nasm_and_libclang_on_program_files_dirs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            program_files = root / 'Program Files'
+            nasm_global = program_files / 'NASM/nasm.exe'
+            libclang_global = program_files / 'LLVM/bin/libclang.dll'
+            for file in (nasm_global, libclang_global):
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+
+            with self.subTest(case='program-files'), \
+                 patch.dict(os.environ, {'ProgramFiles': str(program_files), 'PATH': 'original'}, clear=True), \
+                 patch('astra_tools.workspace.ROOT', root), \
+                 patch('astra_tools.workspace.os.name', 'nt'), \
+                 patch('astra_tools.workspace._windows_toolchain'):
+                env = build_environment()
+                self.assertEqual(env['PATH'].split(os.pathsep)[0], str(nasm_global.parent))
+                self.assertEqual(env['LIBCLANG_PATH'], str(libclang_global.parent))
+
+            nasm_local = root / '.build-tools/windows/nasm-2.16/nasm.exe'
+            libclang_local = root / '.build-tools/windows/python/clang/native/libclang.dll'
+            for file in (nasm_local, libclang_local):
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+
+            with self.subTest(case='prefers-local-build-tools'), \
+                 patch.dict(os.environ, {'ProgramFiles': str(program_files), 'PATH': 'original'}, clear=True), \
+                 patch('astra_tools.workspace.ROOT', root), \
+                 patch('astra_tools.workspace.os.name', 'nt'), \
+                 patch('astra_tools.workspace._windows_toolchain'):
+                env = build_environment()
+                self.assertEqual(env['PATH'].split(os.pathsep)[0], str(nasm_local.parent))
+                self.assertEqual(env['LIBCLANG_PATH'], str(libclang_local.parent))
 
     def test_explicit_target_and_profile(self):
         layout = BuildLayout(Path('/custom/target'), 'x86_64-pc-windows-msvc')
@@ -61,10 +177,19 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual(resolve_binary_dir('somewhere'), Path('somewhere').resolve())
 
     def test_binary_ownership_and_roles(self):
-        self.assertEqual(set(ROLES['client'].binaries), {'astra-rule','astra-proxy','astra-tui','astra-host','astra-manager','astra-convert'})
-        self.assertEqual(set(ROLES['server'].binaries), {'astra-server-core','astra-server-tui','astra-host','astra-manager'})
-        self.assertEqual(ROLES['controller'].binaries, ('astra-manager',))
-        self.assertEqual(role_packages(['server']), ['astra-manager','astra-server-core','astra-tui'])
+        self.assertEqual(set(ROLES['client'].binaries), {'astra-core', 'astra-tui', 'astra-convert'})
+        self.assertEqual(ROLES['client'].windows_binaries, ('astra-service',))
+        self.assertEqual(set(ROLES['server'].binaries), {'astra-server-core', 'astra-server-tui'})
+        self.assertEqual(set(ROLES), {'client', 'server'})
+        self.assertEqual(role_packages(['server']), ['astra-server-core', 'astra-tui'])
+        self.assertEqual(
+            role_packages(['client'], target='x86_64-pc-windows-msvc'),
+            ['astra-convert', 'astra-core', 'astra-manager', 'astra-tui'],
+        )
+        self.assertEqual(
+            role_packages(['client'], target='x86_64-unknown-linux-gnu'),
+            ['astra-convert', 'astra-core', 'astra-tui'],
+        )
 
 
 class ArtifactTests(unittest.TestCase):
@@ -77,26 +202,42 @@ class ArtifactTests(unittest.TestCase):
             root = root / 'alias' / '..'
             binaries = root / 'target/host/debug'
             binaries.mkdir(parents=True)
-            (binaries / executable('astra-manager')).write_bytes(b'controller executable fixture')
+            for binary in ROLES['server'].binaries:
+                (binaries / executable(binary)).write_bytes(b'server executable fixture')
+            versions = {pkg: '7.8.9' for pkg in role_packages(('server',))}
             run = root / 'dist/run-1'
-            staged = stage('controller', binaries, run / 'debug/controller', target='test-target',
-                           versions={'astra-manager':'7.8.9'}, label='7.8.9')
-            manifest = verify_manifest(staged, 'controller')
-            self.assertEqual(manifest['components'], {'astra-manager':'7.8.9'})
-            archive = package('controller', staged, run / 'debug', '7.8.9', target='test-target')
+            staged = stage('server', binaries, run / 'debug/server', target='test-target',
+                           versions=versions, label='7.8.9')
+            manifest = verify_manifest(staged, 'server')
+            self.assertEqual(set(manifest['components']), set(ROLES['server'].binaries))
+            archive = package('server', staged, run / 'debug', '7.8.9', target='test-target')
             index = ArtifactIndex(run, 'test-target', 'abc123')
-            index.add(role='controller', profile='debug', binary_dir=binaries, staged=staged, archive=archive)
+            index.add(role='server', profile='debug', binary_dir=binaries, staged=staged, archive=archive)
             index.save()
             loaded = discover_index(root / 'dist')
             self.assertNotEqual(archive, archive.resolve())
             self.assertEqual(loaded.directory, run.resolve())
-            self.assertEqual(loaded.archives(profile='debug'), [('controller', archive.resolve())])
+            self.assertEqual(loaded.archives(profile='debug'), [('server', archive.resolve())])
             self.assertEqual(resolve_binary_dir(artifact_dir=run, profile='debug'), binaries.resolve())
             with self.assertRaises(ValueError):
                 loaded.select(profile='release')
             archive.write_bytes(b'tampered')
             with self.assertRaisesRegex(ValueError, 'checksum'):
                 loaded.archives()
+
+    def test_stage_client_includes_companion_routing_example(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binaries = root / 'target/host/debug'
+            binaries.mkdir(parents=True)
+            for binary in ROLES['client'].binaries + (ROLES['client'].windows_binaries if os.name == 'nt' else ()):
+                (binaries / executable(binary)).write_bytes(b'client executable fixture')
+            staged = stage('client', binaries, root / 'dist/client', target='test-target',
+                           versions={pkg: '0.1.0' for pkg in role_packages(('client',))}, label='0.1.0')
+            manifest = verify_manifest(staged, 'client')
+            self.assertTrue((staged / 'client.example.toml').is_file())
+            self.assertTrue((staged / 'client.example.routing.toml').is_file())
+            self.assertIn('client.example.routing.toml', {entry['path'] for entry in manifest['files']})
 
     def test_multiple_runs_require_an_explicit_selection(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -110,11 +251,15 @@ class ArtifactTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             index = ArtifactIndex(root, 'test-target')
-            index.entries = [{'role':'web','profile':'release','staged':'../outside','archive':None}]
+            index.entries = [{'role':'server','profile':'release','staged':'../outside','archive':None}]
             index.save()
             with self.assertRaisesRegex(ValueError, 'escapes'):
                 ArtifactIndex.load(root)
-            index.entries = [{'role':'web','profile':'release','staged':'web','archive':None}] * 2
+            index.entries = [{'role':'server','profile':'release','staged':'server','archive':'../outside.tar.gz'}]
+            index.save()
+            with self.assertRaisesRegex(ValueError, 'escapes'):
+                ArtifactIndex.load(root)
+            index.entries = [{'role':'server','profile':'release','staged':'server','archive':None}] * 2
             index.save()
             with self.assertRaisesRegex(ValueError, 'duplicate'):
                 ArtifactIndex.load(root)

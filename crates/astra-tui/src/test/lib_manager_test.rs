@@ -13,7 +13,7 @@ pub fn test_binaries() -> std::path::PathBuf {
         })
 }
 pub async fn serve(home: std::path::PathBuf, bin: std::path::PathBuf) -> anyhow::Result<()> {
-    astra_manager::run_config(astra_management::config::ManagerConfig {
+    astra_manager::run_config(astra_ipc::management::config::ManagerConfig {
         config_dir: home.with_extension("configs"),
         state_dir: home,
         bin_dir: bin,

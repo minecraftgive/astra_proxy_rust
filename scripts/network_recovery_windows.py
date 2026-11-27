@@ -101,6 +101,7 @@ class Core:
         self.control = args.output_dir / (name + ".ctl")
         profile = self.control.with_suffix(".toml")
         profile.write_text(config, encoding="utf-8")
+        profile.with_name(name + ".routing.toml").write_text('default_action="proxy:direct"\n', encoding="utf-8")
         self.env = dict(os.environ, ASTRA_RUNTIME_DIR=str(runtime), ASTRA_CONTROL_SOCKET=str(self.control),
                         ASTRA_WINTUN_DLL=str(args.wintun))
         with self.control.with_suffix(".log").open("wb") as log:
@@ -174,9 +175,7 @@ def exercise(args, report):
     owned_proxy = dict(flags=3, server=f"127.0.0.1:{port}", bypass="<local>", pac="")
     require(proxy["server"] != owned_proxy["server"], "proxy fixture matches takeover endpoint")
     recovery = case != "off-stop"
-    config = f"""standalone=true
-standalone_outbound="direct"
-mixed_listen="127.0.0.1:{port}"
+    config = f"""mixed_listen="127.0.0.1:{port}"
 shutdown_timeout_secs=1
 [proxy_groups.direct]
 members=["DIRECT"]

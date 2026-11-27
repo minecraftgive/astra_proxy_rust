@@ -1,8 +1,8 @@
 //! Lexical highlighting for single field values: lists, addresses, URLs, rule
 //! matchers and actions. It never validates; half-typed input still colors sensibly.
 #[cfg(test)]
-use astra_client::highlight::flavor;
-pub use astra_client::highlight::Flavor;
+use crate::client::highlight::flavor;
+pub use crate::client::highlight::Flavor;
 use ratatui::{
     style::{Color, Modifier, Style},
     text::Span,
@@ -11,8 +11,8 @@ const PUNCT: Color = Color::Gray;
 const NUMBER: Color = Color::Yellow;
 const ADDRESS: Color = Color::Cyan;
 const MARK: Color = Color::Magenta;
-fn render(tokens: Vec<astra_client::highlight::Token>) -> Vec<Span<'static>> {
-    use astra_client::highlight::TokenKind;
+fn render(tokens: Vec<crate::client::highlight::Token>) -> Vec<Span<'static>> {
+    use crate::client::highlight::TokenKind;
     tokens
         .into_iter()
         .map(|token| {
@@ -39,30 +39,30 @@ fn render(tokens: Vec<astra_client::highlight::Token>) -> Vec<Span<'static>> {
         .collect()
 }
 pub fn spans(text: &str, flavor: Flavor) -> Vec<Span<'static>> {
-    render(astra_client::highlight::spans(text, flavor))
+    render(crate::client::highlight::spans(text, flavor))
 }
 #[cfg(test)]
 pub fn item(text: &str, flavor: Flavor) -> Vec<Span<'static>> {
-    render(astra_client::highlight::item(text, flavor))
+    render(crate::client::highlight::item(text, flavor))
 }
 #[cfg(test)]
 fn action(text: &str) -> Vec<Span<'static>> {
-    render(astra_client::highlight::action(text))
+    render(crate::client::highlight::action(text))
 }
 #[cfg(test)]
 fn geosite(text: &str) -> Vec<Span<'static>> {
-    render(astra_client::highlight::geosite(text))
+    render(crate::client::highlight::geosite(text))
 }
 #[cfg(test)]
 fn regex(text: &str) -> Vec<Span<'static>> {
-    render(astra_client::highlight::regex(text))
+    render(crate::client::highlight::regex(text))
 }
 #[cfg(test)]
 fn marks(text: &str, chars: &[char], _: Color) -> Vec<Span<'static>> {
-    render(astra_client::highlight::marks(
+    render(crate::client::highlight::marks(
         text,
         chars,
-        astra_client::highlight::TokenKind::Mark,
+        crate::client::highlight::TokenKind::Mark,
     ))
 }
 /// Inserts the text cursor `▏` before the `cursor`-th character.

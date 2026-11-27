@@ -1,121 +1,8 @@
 use super::*;
 
-#[tokio::test]
-async fn remote_process_picker_reads_target_agent_and_filters_before_limiting() {
-    let root = tempfile::tempdir().unwrap();
-    let agent = AgentService::new(ManagerConfig {
-        state_dir: root.path().join("state"),
-        config_dir: root.path().join("config"),
-        ..Default::default()
-    }).unwrap();
-    let exe = std::env::current_exe().unwrap();
-    let mut request = Request::new("picker", RequestBody::Query(Query::RunningProcesses {
-        filter: exe.file_name().unwrap().to_string_lossy().into_owned(),
-    }));
-    request.agent_id = Some(agent.identity.id.clone());
-    let Ok(ResponseBody::RunningProcesses { programs, .. }) = agent.handle_remote(request.clone()).await.result else {
-        panic!("expected executable identities from the selected Agent");
-    };
-    assert!(programs.len() <= 128);
-    let own = programs.iter().find(|p| p.pid == std::process::id()).unwrap();
-    assert_eq!(Path::new(&own.path).canonicalize().unwrap(), exe.canonicalize().unwrap());
-    request.agent_id = Some("different-host".into());
-    assert!(matches!(agent.handle_remote(request).await.result, Err(ApiError { code: ErrorCode::NotFound, .. })));
-}
-
-#[tokio::test]
-async fn installation_capability_is_read_only_and_remote_helpers_are_rejected() {
-    let root = tempfile::tempdir().unwrap();
-    let agent = AgentService::new(ManagerConfig {
-        state_dir: root.path().join("state"),
-        config_dir: root.path().join("config"),
-        bin_dir: root.path().join("absent-package"),
-        ..Default::default()
-    })
-    .unwrap();
-    let hello = agent
-        .handle(Request::new("hello", RequestBody::Query(Query::Hello)))
-        .await;
-    assert!(
-        matches!(hello.result, Ok(ResponseBody::Hello(Hello { capabilities, .. })) if capabilities.contains(&"installation".into()))
-    );
-    let status = agent
-        .handle_remote(Request::new(
-            "status",
-            RequestBody::Query(Query::InstallationStatus),
-        ))
-        .await;
-    assert!(
-        matches!(status.result, Ok(ResponseBody::InstallationStatus(InstallationStatus { packages, .. })) if packages.is_empty())
-    );
-    let launch = agent
-        .handle_remote(Request::new(
-            "remote-helper",
-            RequestBody::Local(LocalCommand::PrepareInstallation {
-                package_id: "untrusted".into(),
-                expected_release_id: "version".into(),
-                scope: InstallationScope::System,
-            }),
-        ))
-        .await;
-    assert!(matches!(
-        launch.result,
-        Err(ApiError {
-            code: ErrorCode::RequiresLocalAction,
-            ..
-        })
-    ));
-    assert!(!agent.config.bin_dir.exists());
-}
-
-#[tokio::test]
-async fn stale_installation_selection_has_a_durable_failed_task_and_is_not_replayed() {
-    let root = tempfile::tempdir().unwrap();
-    let agent = AgentService::new(ManagerConfig {
-        state_dir: root.path().join("state"),
-        config_dir: root.path().join("config"),
-        bin_dir: root.path().join("absent-package"),
-        ..Default::default()
-    })
-    .unwrap();
-    let command = Command::InstallCurrentPackage {
-        package_id: "stale".into(),
-        expected_release_id: "version".into(),
-        scope: InstallationScope::User,
-    };
-    let response = agent
-        .handle(Request::new(
-            "install",
-            RequestBody::Execute {
-                operation_id: "installation-once".into(),
-                command: command.clone(),
-            },
-        ))
-        .await;
-    assert!(matches!(
-        response.result,
-        Err(ApiError {
-            code: ErrorCode::Conflict,
-            ..
-        })
-    ));
-    let replay = agent
-        .execute("installation-once".into(), command)
-        .await
-        .unwrap();
-    assert!(matches!(
-        replay,
-        ResponseBody::Task(Task {
-            state: TaskState::Failed,
-            ..
-        })
-    ));
-    assert!(!agent.config.bin_dir.exists());
-}
-
 #[cfg(windows)]
 #[tokio::test]
-async fn execute_tun_carries_no_uac_policy_and_accepts_the_service_replacement_pid() {
+async fn local_enable_tun_executes_runtime_command_and_returns_snapshot() {
     let root = tempfile::tempdir().unwrap();
     let agent = AgentService::new(ManagerConfig {
         state_dir: root.path().join("state"),
@@ -126,14 +13,14 @@ async fn execute_tun_carries_no_uac_policy_and_accepts_the_service_replacement_p
     .unwrap();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = seen.clone();
-    let (client, actor) = crate::manager::NativeClient::with_test_runtime_actor(
+    let (client, actor) = crate::manager::InstanceSupervisor::with_test_actor(
         root.path().join("actor"),
-        move |action, allow_uac| {
-            let old::Action::Runtime {
+        move |command, allow_uac| {
+            let SupervisorCommand::Runtime {
                 name,
                 command: astra_model::runtime::Command::Tun(true),
                 expected_pid,
-            } = action
+            } = command
             else {
                 anyhow::bail!("unexpected actor action");
             };
@@ -144,75 +31,31 @@ async fn execute_tun_carries_no_uac_policy_and_accepts_the_service_replacement_p
             if name == "missing-service" {
                 anyhow::bail!("Windows privilege service is not registered");
             }
-            Ok(old::Reply::text(serde_json::to_string(
-                &astra_model::runtime::Snapshot {
-                    pid: 456,
-                    tun: true,
-                    ..Default::default()
-                },
-            )?))
+            Ok(SupervisorResult::Runtime(astra_model::runtime::Snapshot {
+                pid: 456,
+                tun: true,
+                ..Default::default()
+            }))
         },
     )
+    .await
     .unwrap();
     assert!(agent.native.set(client).is_ok());
 
-    for (id, instance) in [("enabled", "proxy"), ("missing", "missing-service")] {
-        let response = agent
-            .handle_remote(Request::new(
-                id,
-                RequestBody::Execute {
-                    operation_id: format!("tun-{id}"),
-                    command: Command::Runtime {
-                        instance: instance.into(),
-                        command: RuntimeCommand::Tun(true),
-                        expected_pid: Some(123),
-                    },
-                },
-            ))
-            .await;
-        if instance == "proxy" {
-            let ResponseBody::Runtime(RuntimeSnapshot::Client(snapshot)) = response.result.unwrap()
-            else {
-                panic!("expected runtime snapshot");
-            };
-            assert_eq!(snapshot["pid"], "456");
-            assert_eq!(snapshot["tun"], true);
-        } else {
-            assert!(matches!(
-                response.result,
-                Err(ApiError {
-                    code: ErrorCode::RequiresLocalAction,
-                    ..
-                })
-            ));
-        }
-    }
-
-    let local = || {
-        Request::new(
-            "local-tun",
-            RequestBody::Local(LocalCommand::EnableTun {
-                instance: "proxy".into(),
-                expected_pid: Some(123),
-            }),
-        )
-    };
-    assert!(agent.handle(local()).await.result.is_ok());
-    assert!(matches!(
-        agent.handle_remote(local()).await.result,
-        Err(ApiError {
-            code: ErrorCode::RequiresLocalAction,
-            ..
-        })
-    ));
-    assert_eq!(
-        *seen.lock().unwrap(),
-        vec![
-            ("proxy".into(), Some(123), false),
-            ("missing-service".into(), Some(123), false),
-            ("proxy".into(), Some(123), true),
-        ]
+    let local = Request::new(
+        "local-tun",
+        RequestBody::Local(LocalCommand::EnableTun {
+            instance: "proxy".into(),
+            expected_pid: Some(123),
+        }),
     );
+    let response = agent.handle(local).await;
+    let ResponseBody::Local(snapshot) = response.result.unwrap() else {
+        panic!("expected local runtime snapshot");
+    };
+    assert_eq!(snapshot["pid"], 456);
+    assert_eq!(snapshot["tun"], true);
+    assert_eq!(*seen.lock().unwrap(), vec![("proxy".into(), Some(123), true)]);
     drop(agent);
     tokio::time::timeout(std::time::Duration::from_secs(1), actor)
         .await
@@ -231,36 +74,23 @@ async fn remote_instance_metadata_refreshes_per_config_auto_start_for_every_core
         ..Default::default()
     };
     let agent = AgentService::new(config.clone()).unwrap();
-    #[derive(serde::Serialize)]
-    struct RegistryFixture {
-        instances: Vec<old::Instance>,
-    }
-    let instances: Vec<_> = [("proxy", old::Kind::Proxy), ("rule", old::Kind::Rule)]
-        .into_iter()
-        .map(|(name, kind)| old::Instance {
-            name: name.into(),
-            kind,
-            config: config.config_dir.join(format!("{name}.toml")),
+    let core_path = config.config_dir.join("core.toml");
+    std::fs::create_dir_all(&config.config_dir).unwrap();
+    std::fs::write(&core_path, "auto_start = true\n").unwrap();
+    agent
+        .registry
+        .add_instance(crate::registry::StoredInstance {
+            name: "core".into(),
+            kind: astra_model::CoreKind::Core,
+            config: core_path.clone(),
+            log_level: Default::default(),
         })
-        .collect();
-    for instance in &instances {
-        std::fs::write(&instance.config, "auto_start = true\n").unwrap();
-    }
-    let mut paths: Vec<_> = instances.iter().map(|i| i.config.clone()).collect();
-    std::fs::write(
-        config.config_dir.join("instances.toml"),
-        toml::to_string(&RegistryFixture { instances }).unwrap(),
-    )
-    .unwrap();
+        .unwrap();
     let native = agent.start_native().await.unwrap();
     let server_path = config.config_dir.join("server.toml");
     std::fs::write(&server_path, "auto_start = true\n").unwrap();
-    agent
-        .store
-        .add_server("server", &server_path)
-        .await
-        .unwrap();
-    paths.push(server_path);
+    agent.registry.add_server("server", &server_path).unwrap();
+    let paths = vec![core_path, server_path];
 
     for (text, expected, unavailable) in [
         (Some("auto_start = true\n"), true, false),
@@ -279,7 +109,7 @@ async fn remote_instance_metadata_refreshes_per_config_auto_start_for_every_core
             }
         }
         let response = agent
-            .handle_remote(Request::new(
+            .handle(Request::new(
                 "instances",
                 RequestBody::Query(Query::Instances),
             ))
@@ -290,7 +120,7 @@ async fn remote_instance_metadata_refreshes_per_config_auto_start_for_every_core
         let ResponseBody::Instances(rows) = response.result.unwrap() else {
             panic!("Expected instance list");
         };
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 2);
         for row in rows {
             let details = row.details.unwrap();
             assert_eq!(details.auto_start, expected, "{}: {text:?}", row.name);
@@ -302,12 +132,12 @@ async fn remote_instance_metadata_refreshes_per_config_auto_start_for_every_core
             assert!(row.pid.is_none());
         }
     }
-    agent.call(old::Action::Shutdown).await.unwrap();
+    agent.supervisor().unwrap().shutdown().await.unwrap();
     native.await.unwrap().unwrap();
 }
 
 #[tokio::test]
-async fn monitor_queries_resolve_instance_ids_and_are_readonly_for_rule_and_server() {
+async fn instances_query_resolves_uuids_and_start_exposes_config_and_socket_details() {
     let root = tempfile::tempdir().unwrap();
     let config = ManagerConfig {
         state_dir: root.path().join("state"),
@@ -317,72 +147,100 @@ async fn monitor_queries_resolve_instance_ids_and_are_readonly_for_rule_and_serv
         ..Default::default()
     };
     let agent = AgentService::new(config.clone()).unwrap();
-    let rule_path = config.config_dir.join("rule-monitor.toml");
-    std::fs::write(
-        &rule_path,
-        astra_app::Document::template(astra_model::CoreKind::Rule),
-    )
-    .unwrap();
-    #[derive(serde::Serialize)]
-    struct RegistryFixture {
-        instances: Vec<old::Instance>,
+    let missing_core_path = config.config_dir.join("core-missing.toml");
+    let silent_missing_path = config.config_dir.join("core-silent-missing.toml");
+    std::fs::create_dir_all(&config.config_dir).unwrap();
+    for (name, path) in [
+        ("core-missing", &missing_core_path),
+        ("core-silent", &silent_missing_path),
+    ] {
+        agent
+            .registry
+            .add_instance(crate::registry::StoredInstance {
+                name: name.into(),
+                kind: astra_model::CoreKind::Core,
+                config: path.clone(),
+                log_level: Default::default(),
+            })
+            .unwrap();
     }
-    std::fs::write(
-        config.config_dir.join("instances.toml"),
-        toml::to_string(&RegistryFixture {
-            instances: vec![old::Instance {
-                name: "rule-monitor".into(),
-                kind: old::Kind::Rule,
-                config: rule_path,
-            }],
-        })
-        .unwrap(),
-    )
-    .unwrap();
     let native = agent.start_native().await.unwrap();
     let server_path = config.config_dir.join("server-monitor.toml");
-    std::fs::create_dir_all(&config.config_dir).unwrap();
-    std::fs::write(&server_path, "# monitor fixture").unwrap();
+    std::fs::write(&server_path, "# server fixture").unwrap();
     agent
-        .store
+        .registry
         .add_server("server-monitor", &server_path)
-        .await
         .unwrap();
     let instances = agent.instances().await.unwrap();
-    assert_eq!(instances.len(), 2);
-    for instance in instances {
+    assert_eq!(instances.len(), 3);
+    for instance in &instances {
         assert_ne!(
             instance.id, instance.name,
             "Fixture must exercise durable UUID addressing"
         );
-        assert!(instance.capabilities.iter().any(|c| c == "monitor"));
-        let response = agent
-            .handle_remote(Request::new(
-                "monitor",
-                RequestBody::Query(Query::Monitor {
-                    instance: instance.id.clone(),
-                }),
-            ))
-            .await;
-        let ResponseBody::Monitor(sample) = response.result.unwrap() else {
-            panic!("Expected monitor response");
+        let details = instance.details.as_ref().unwrap();
+        let expected_socket = if instance.kind == CoreKind::Server {
+            config
+                .state_dir
+                .join(format!("server-{}.sock", instance.name))
+        } else {
+            config.state_dir.join(format!("{}.sock", instance.name))
         };
-        assert_eq!(sample.instance, instance.id);
-        assert_eq!(sample.pid, None);
-        assert_eq!(sample.cpu_percent, None);
-        assert_eq!(sample.upload_bytes, None);
-        assert_eq!(sample.error, None);
+        assert_eq!(details.control_socket.as_ref(), Some(&expected_socket));
+        assert_eq!(details.boot_id, None);
     }
-    assert!(
-        matches!(agent.query(Query::Tasks { limit: None }).await.unwrap(), ResponseBody::Tasks(tasks) if tasks.is_empty())
-    );
-    assert!(agent
-        .query(Query::Monitor {
-            instance: "unknown-monitor".into()
-        })
-        .await
-        .is_err());
-    agent.call(old::Action::Shutdown).await.unwrap();
+
+    let core_id = instances
+        .iter()
+        .find(|i| i.name == "core-missing")
+        .unwrap()
+        .id
+        .clone();
+    let silent_id = instances
+        .iter()
+        .find(|i| i.name == "core-silent")
+        .unwrap()
+        .id
+        .clone();
+
+    let start_response = agent
+        .handle(Request::new(
+            "start-missing",
+            RequestBody::Execute {
+                operation_id: "start-missing".into(),
+                command: Command::Start {
+                    instance: core_id.clone(),
+                },
+            },
+        ))
+        .await;
+    let ResponseBody::StartOutcome(StartOutcome::ConfigRegenerated(doc)) =
+        start_response.result.unwrap()
+    else {
+        panic!("expected ConfigRegenerated start outcome");
+    };
+    assert_eq!(doc.instance, core_id);
+    assert_eq!(doc.kind, CoreKind::Core);
+    assert_eq!(doc.path, std::fs::canonicalize(&missing_core_path).unwrap());
+    assert!(!doc.text.is_empty());
+    assert!(!doc.revision.is_empty());
+    assert!(missing_core_path.exists());
+
+    let silent_response = agent
+        .handle(Request::new(
+            "silent-missing",
+            RequestBody::Execute {
+                operation_id: "silent-missing".into(),
+                command: Command::StartSilent {
+                    instance: silent_id,
+                },
+            },
+        ))
+        .await;
+    assert!(silent_response.result.is_err());
+    assert!(!silent_missing_path.exists());
+
+    agent.supervisor().unwrap().shutdown().await.unwrap();
     native.await.unwrap().unwrap();
 }
 
@@ -397,17 +255,16 @@ async fn failed_final_checkpoint_is_queryable_as_unknown_and_never_replayed() {
     };
     let agent = AgentService::new(config.clone()).unwrap();
     let command = Command::Shutdown;
-    let fingerprint = store::revision(&serde_json::to_string(&command).unwrap());
-    agent.store.begin("once", &fingerprint).await.unwrap();
-    let connection =
-        rusqlite::Connection::open(config.state_dir.join("management.sqlite")).unwrap();
-    connection.execute_batch("CREATE TRIGGER fail_finish BEFORE UPDATE ON operations BEGIN SELECT RAISE(FAIL, 'injected disk failure'); END;").unwrap();
+    let fingerprint = registry::revision(&serde_json::to_string(&command).unwrap());
+    agent.registry.begin("once", &fingerprint).unwrap();
+    agent
+        .registry
+        .fail_finish_for_test(Some("once"), "injected persistence failure");
     let result = Ok(ResponseBody::Done {
         message: "side effect completed".into(),
     });
     assert!(agent
         .finish_operation("once", &result)
-        .await
         .unwrap_err()
         .to_string()
         .contains("outcome unknown for operation once"));
@@ -434,26 +291,28 @@ async fn failed_final_checkpoint_is_queryable_as_unknown_and_never_replayed() {
             ..
         })
     ));
-    connection
-        .execute_batch("DROP TRIGGER fail_finish;")
-        .unwrap();
 }
+
 #[test]
-fn established_identity_database_cannot_be_silently_recreated() {
+fn corrupt_instances_registry_cannot_be_silently_overwritten() {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("state");
     std::fs::create_dir(&state).unwrap();
-    std::fs::write(state.join("management-state-v2"), b"2\n").unwrap();
+    std::fs::write(state.join("instances.toml"), b"instances = [corrupt").unwrap();
     let result = AgentService::new(ManagerConfig {
         state_dir: state.clone(),
         config_dir: root.path().join("config"),
         ..Default::default()
     });
     assert!(result.is_err());
-    assert!(!state.join("management.sqlite").exists());
+    assert_eq!(
+        std::fs::read(state.join("instances.toml")).unwrap(),
+        b"instances = [corrupt"
+    );
 }
+
 #[tokio::test]
-async fn in_process_actor_has_no_legacy_endpoint_and_remote_elevation_is_refused() {
+async fn in_process_actor_has_no_legacy_endpoint_and_list_is_readable() {
     let root = tempfile::tempdir().unwrap();
     let config = ManagerConfig {
         state_dir: root.path().join("state"),
@@ -468,22 +327,6 @@ async fn in_process_actor_has_no_legacy_endpoint_and_remote_elevation_is_refused
         .handle(Request::new("list", RequestBody::Query(Query::Instances)))
         .await;
     assert!(matches!(reply.result,Ok(ResponseBody::Instances(items))if items.is_empty()));
-    let reply = agent
-        .handle_remote(Request::new(
-            "local",
-            RequestBody::Local(LocalCommand::EnableTun {
-                instance: "untrusted".into(),
-                expected_pid: None,
-            }),
-        ))
-        .await;
-    assert!(matches!(
-        reply.result,
-        Err(ApiError {
-            code: ErrorCode::RequiresLocalAction,
-            ..
-        })
-    ));
     let reply = agent
         .handle(Request::new(
             "shutdown",
@@ -502,73 +345,215 @@ async fn in_process_actor_has_no_legacy_endpoint_and_remote_elevation_is_refused
 }
 
 #[tokio::test]
-async fn draft_schema_uses_current_document_and_stale_apply_is_rejected() {
+async fn save_config_routes_core_and_server_with_conflict_and_idempotency() {
     let root = tempfile::tempdir().unwrap();
+    let config_dir = root.path().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
     let config = ManagerConfig {
         state_dir: root.path().join("state"),
-        config_dir: root.path().join("config"),
-        bin_dir: root.path().into(),
+        config_dir: config_dir.clone(),
+        bin_dir: root.path().join("bin"),
         ..Default::default()
     };
     let agent = AgentService::new(config.clone()).unwrap();
-    let text = astra_app::Document::template(astra_model::CoreKind::Server);
-    let path = config.config_dir.join("source.toml");
-    std::fs::write(&path, &text).unwrap();
-    agent.store.add_server("server", &path).await.unwrap();
-    let opened = agent
-        .draft(DraftCommand::Open {
-            instance: "server".into(),
-            draft_id: "shared".into(),
-        })
-        .await
-        .unwrap();
-    let ResponseBody::Draft(draft) = opened else {
-        panic!()
-    };
-    let updated = agent
-        .draft(DraftCommand::Edit {
-            draft_id: draft.id.clone(),
-            expected_revision: draft.revision.clone(),
-            text: format!("# retained comment\n{text}"),
-        })
-        .await
-        .unwrap();
-    assert!(matches!(updated, ResponseBody::Draft(_)));
-    let error = agent
-        .draft(DraftCommand::Edit {
-            draft_id: draft.id.clone(),
-            expected_revision: draft.revision,
-            text: "bad".into(),
-        })
-        .await
-        .unwrap_err();
-    assert!(matches!(crate::error::code(&error), ErrorCode::Conflict));
-    assert!(matches!(
-        agent
-            .draft(DraftCommand::Schema {
-                draft_id: draft.id.clone(),
-                path: vec![]
-            })
-            .await
-            .unwrap(),
-        ResponseBody::Schema(_)
-    ));
-    assert_eq!(std::fs::read_to_string(path).unwrap(), text);
-    let identity = draft.instance;
+    let server_text = astra_model::config::template(astra_model::CoreKind::Server);
+    let server_path = config_dir.join("server.toml");
+    std::fs::write(&server_path, &server_text).unwrap();
+    agent.registry.add_server("server", &server_path).unwrap();
+    let server_id = agent.registry.identity("server").unwrap();
+
+    // Server conflict check must reject stale `original` without modifying disk.
+    let conflict = agent
+        .handle(Request::new(
+            "srv-conflict",
+            RequestBody::Execute {
+                operation_id: "srv-conflict".into(),
+                command: Command::SaveConfig {
+                    instance: server_id.clone(),
+                    original: "stale".into(),
+                    text: format!("# edited\n{server_text}"),
+                },
+            },
+        ))
+        .await;
+    let err = conflict.result.unwrap_err();
+    assert!(matches!(err.code, ErrorCode::Conflict));
+    let outcome = err.details.unwrap();
+    assert!(matches!(outcome.state, SaveState::Rejected));
+    assert_eq!(outcome.operation_id, "srv-conflict");
+    assert_eq!(std::fs::read_to_string(&server_path).unwrap(), server_text);
+
+    // Server syntax error is rejected with SaveOutcome details and disk untouched.
+    let bad_toml = agent
+        .handle(Request::new(
+            "srv-bad-toml",
+            RequestBody::Execute {
+                operation_id: "srv-bad-toml".into(),
+                command: Command::SaveConfig {
+                    instance: "server".into(),
+                    original: server_text.clone(),
+                    text: "invalid = [".into(),
+                },
+            },
+        ))
+        .await;
+    let err = bad_toml.result.unwrap_err();
+    assert!(matches!(err.code, ErrorCode::Internal));
+    assert_eq!(err.details.unwrap().operation_id, "srv-bad-toml");
+    assert_eq!(std::fs::read_to_string(&server_path).unwrap(), server_text);
+
+    // Server identity persists across restart in instances.toml.
     drop(agent);
     let restored = AgentService::new(config).unwrap();
-    assert_eq!(restored.store.identity("server").await.unwrap(), identity);
-    assert!(restored
-        .store
-        .draft("shared")
-        .await
-        .unwrap()
-        .text
-        .starts_with("# retained comment"));
+    assert_eq!(restored.registry.identity("server").unwrap(), server_id);
+    assert_eq!(restored.registry.resolve(&server_id).unwrap(), "server");
+
+    // Core save routes to SupervisorCommand::Save with operation_id, error mapping, and idempotence.
+    let core_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_calls = core_calls.clone();
+    let (client, actor) = crate::manager::InstanceSupervisor::with_test_actor(
+        root.path().join("actor"),
+        move |command, _| {
+            let SupervisorCommand::Save {
+                name,
+                original,
+                text,
+            } = command
+            else {
+                anyhow::bail!("unexpected supervisor command");
+            };
+            seen_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if original != "orig" {
+                return Err(crate::error::message(
+                    ErrorCode::Conflict,
+                    "Conflict: file changed on disk",
+                ));
+            }
+            assert_eq!(name, "core");
+            assert_eq!(text, "new-text");
+            Ok(SupervisorResult::Save(crate::save::outcome(
+                SaveState::NextStart,
+                Some(true),
+                Some(false),
+                "Core configuration saved",
+            )))
+        },
+    )
+    .await
+    .unwrap();
+    restored
+        .registry
+        .add_instance(crate::registry::StoredInstance {
+            name: "core".into(),
+            kind: astra_model::CoreKind::Core,
+            config: config_dir.join("core.toml"),
+            log_level: Default::default(),
+        })
+        .unwrap();
+    assert!(restored.native.set(client).is_ok());
+    let core_id = restored.registry.identity("core").unwrap();
+
+    let save_req = || {
+        Request::new(
+            "core-save",
+            RequestBody::Execute {
+                operation_id: "core-save-op".into(),
+                command: Command::SaveConfig {
+                    instance: core_id.clone(),
+                    original: "orig".into(),
+                    text: "new-text".into(),
+                },
+            },
+        )
+    };
+    let ok = restored.handle(save_req()).await;
+    let ResponseBody::SaveOutcome(outcome) = ok.result.unwrap() else {
+        panic!("expected SaveOutcome");
+    };
+    assert!(matches!(outcome.state, SaveState::NextStart));
+    assert_eq!(outcome.operation_id, "core-save-op");
+    assert_eq!(core_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Idempotent retry returns the recorded outcome without calling the actor again.
+    let replay = restored.handle(save_req()).await;
+    assert!(matches!(replay.result, Ok(ResponseBody::SaveOutcome(_))));
+    assert_eq!(core_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Conflict from supervisor is annotated with operation_id and SaveOutcome details.
+    let core_conflict = restored
+        .handle(Request::new(
+            "core-save-conflict",
+            RequestBody::Execute {
+                operation_id: "core-conflict-op".into(),
+                command: Command::SaveConfig {
+                    instance: core_id,
+                    original: "stale".into(),
+                    text: "new-text".into(),
+                },
+            },
+        ))
+        .await;
+    let err = core_conflict.result.unwrap_err();
+    assert!(matches!(err.code, ErrorCode::Conflict));
+    assert_eq!(err.details.unwrap().operation_id, "core-conflict-op");
+    actor.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn save_config_validates_backs_up_and_writes_server_config_atomically() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let bin_dir = root.path().join("bin");
+    let config_dir = root.path().join("config");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let mock_server = bin_dir.join(astra_platform::platform::executable("astra-server-core"));
+    std::fs::write(&mock_server, "#!/bin/sh\ncat >/dev/null\nexit 0\n").unwrap();
+    std::fs::set_permissions(&mock_server, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let agent = AgentService::new(ManagerConfig {
+        state_dir: root.path().join("state"),
+        config_dir: config_dir.clone(),
+        bin_dir,
+        ..Default::default()
+    })
+    .unwrap();
+    let original = astra_model::config::template(astra_model::CoreKind::Server);
+    let updated = format!("# saved via SaveConfig\n{original}");
+    let path = config_dir.join("srv.server.toml");
+    std::fs::write(&path, &original).unwrap();
+    agent.registry.add_server("srv", &path).unwrap();
+
+    let response = agent
+        .handle(Request::new(
+            "save-srv",
+            RequestBody::Execute {
+                operation_id: "save-srv-op".into(),
+                command: Command::SaveConfig {
+                    instance: "srv".into(),
+                    original: original.clone(),
+                    text: updated.clone(),
+                },
+            },
+        ))
+        .await;
+    let ResponseBody::SaveOutcome(outcome) = response.result.unwrap() else {
+        panic!("expected SaveOutcome");
+    };
+    assert!(matches!(outcome.state, SaveState::NextStart));
+    assert_eq!(outcome.disk_saved, Some(true));
+    assert_eq!(outcome.runtime_applied, Some(false));
+    assert_eq!(outcome.operation_id, "save-srv-op");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), updated);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("state/backups/srv.server.toml.bak")).unwrap(),
+        original
+    );
 }
 
 #[tokio::test]
-async fn server_logs_remain_readable_without_log_level_control() {
+async fn server_rejects_log_level_control_as_unsupported() {
     let root = tempfile::tempdir().unwrap();
     let config = ManagerConfig {
         state_dir: root.path().join("state"),
@@ -580,19 +565,8 @@ async fn server_logs_remain_readable_without_log_level_control() {
     let native = agent.start_native().await.unwrap();
     let path = config.config_dir.join("server.toml");
     std::fs::write(&path, "# registered server fixture").unwrap();
-    agent.store.add_server("server", &path).await.unwrap();
-    let identity = agent.store.identity("server").await.unwrap();
-    let ResponseBody::Capabilities(capabilities) = agent
-        .query(Query::Capabilities {
-            instance: identity.clone(),
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("Expected server capabilities");
-    };
-    assert!(capabilities.iter().any(|c| c == "logs"));
-    assert!(!capabilities.iter().any(|c| c == "log_level"));
+    agent.registry.add_server("server", &path).unwrap();
+    let identity = agent.registry.identity("server").unwrap();
     for body in [
         RequestBody::Query(Query::LogLevel {
             instance: identity.clone(),
@@ -601,7 +575,7 @@ async fn server_logs_remain_readable_without_log_level_control() {
             operation_id: "server-capture-level".into(),
             command: Command::SetLogLevel {
                 instance: identity.clone(),
-                level: old::LogLevel::Debug,
+                level: LogLevel::Debug,
             },
         },
     ] {
@@ -611,70 +585,13 @@ async fn server_logs_remain_readable_without_log_level_control() {
         assert!(error.message.contains("log capture level"));
         assert!(!error.message.contains("Unknown instance"));
     }
-    let text = b"Server ready: saved log remains available\n";
-    std::fs::write(config.state_dir.join("server-server.log"), text).unwrap();
-    let ResponseBody::LogChunk(LogChunk::Data { bytes, .. }) = agent
-        .query(Query::LogChunk {
-            instance: identity.clone(),
-            cursor: None,
-            session: None,
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("Stopped servers must retain access to their log file");
-    };
-    assert_eq!(bytes.as_slice(), text);
-    // A later session becomes current; the earlier one stays selectable.
-    let newer =
-        astra_platform::log_sessions::new_session(&config.state_dir, "server-server").unwrap();
-    std::fs::write(&newer, b"second session\n").unwrap();
-    let ResponseBody::LogSessions(sessions) = agent
-        .query(Query::LogSessions {
-            instance: identity.clone(),
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("Log sessions must be listed");
-    };
-    assert_eq!(sessions.len(), 2);
-    assert!(sessions[0].current && !sessions[1].current);
-    assert!(sessions[1].id.contains("-legacy"));
-    for (session, expected) in [
-        (None, b"second session\n".as_slice()),
-        (Some(sessions[1].id.clone()), text.as_slice()),
-    ] {
-        let ResponseBody::LogChunk(LogChunk::Data { bytes, more, .. }) = agent
-            .query(Query::LogChunk {
-                instance: identity.clone(),
-                cursor: None,
-                session,
-            })
-            .await
-            .unwrap()
-        else {
-            panic!("Selected sessions must be readable");
-        };
-        assert_eq!(bytes.as_slice(), expected);
-        assert!(!more);
-    }
-    let error = agent
-        .query(Query::LogChunk {
-            instance: identity,
-            cursor: None,
-            session: Some("../manager".into()),
-        })
-        .await
-        .unwrap_err();
-    assert!(format!("{error:#}").contains("log session not found"));
-    agent.call(old::Action::Shutdown).await.unwrap();
+    agent.supervisor().unwrap().shutdown().await.unwrap();
     native.await.unwrap().unwrap();
 }
 
 #[tokio::test]
 #[ignore = "requires freshly built server core binary"]
-async fn live_server_prepare_starts_existing_profile_and_streams_logs() {
+async fn live_server_start_returns_start_outcome_and_exposes_socket_and_boot_id() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let binaries = std::env::var_os("ASTRA_UPDATE_TEST_BIN")
         .map(PathBuf::from)
@@ -710,26 +627,10 @@ async fn live_server_prepare_starts_existing_profile_and_streams_logs() {
     let text = format!("shutdown_timeout_secs=0\n[[listeners]]\ntag='local'\nprotocol='socks5'\nlisten='{address}'\n[[listeners.users]]\nname='test'\npassword='local-test-password'\n");
     std::fs::write(&path, &text).unwrap();
     drop(listener);
-    agent.store.add_server("server", &path).await.unwrap();
-    let instance = agent.store.identity("server").await.unwrap();
+    agent.registry.add_server("server", &path).unwrap();
+    let instance = agent.registry.identity("server").unwrap();
     let result: Result<()> = async {
-        let prepared = agent
-            .execute(
-                "prepare-server".into(),
-                Command::PrepareConfig {
-                    instance: instance.clone(),
-                },
-            )
-            .await?;
-        anyhow::ensure!(
-            matches!(prepared, ResponseBody::Done { message } if message.is_empty()),
-            "A valid existing server profile must not be returned as a new document"
-        );
-        anyhow::ensure!(
-            std::fs::read_to_string(&path)? == text,
-            "Preparation changed the profile"
-        );
-        agent
+        let started = agent
             .execute(
                 "start-server".into(),
                 Command::Start {
@@ -737,6 +638,34 @@ async fn live_server_prepare_starts_existing_profile_and_streams_logs() {
                 },
             )
             .await?;
+        anyhow::ensure!(
+            matches!(
+                started,
+                ResponseBody::StartOutcome(StartOutcome::Started { .. })
+            ),
+            "Server start must return StartOutcome::Started"
+        );
+        let instances = agent.instances().await?;
+        let server_row = instances
+            .iter()
+            .find(|row| row.id == instance)
+            .context("running server missing from instances")?;
+        let details = server_row
+            .details
+            .as_ref()
+            .context("running server missing details")?;
+        anyhow::ensure!(
+            details.control_socket.as_ref()
+                == Some(&config.state_dir.join("server-server.sock")),
+            "server control_socket missing"
+        );
+        anyhow::ensure!(
+            details
+                .boot_id
+                .as_deref()
+                .is_some_and(|boot| !boot.is_empty()),
+            "running server boot_id missing"
+        );
         let mut connection = tokio::net::TcpStream::connect(address).await?;
         connection.write_all(&[5, 1, 2]).await?;
         let mut method = [0; 2];
@@ -750,18 +679,6 @@ async fn live_server_prepare_starts_existing_profile_and_streams_logs() {
             "Server did not negotiate SOCKS authentication"
         );
         drop(connection);
-        let logs = agent
-            .query(Query::LogChunk {
-                instance: instance.clone(),
-                cursor: None,
-                session: None,
-            })
-            .await?;
-        anyhow::ensure!(
-            matches!(logs, ResponseBody::LogChunk(LogChunk::Data { bytes, .. })
-            if String::from_utf8_lossy(&bytes).contains("Server ready: 1 listeners")),
-            "Server startup log was not streamed"
-        );
         Ok(())
     }
     .await;
@@ -770,7 +687,7 @@ async fn live_server_prepare_starts_existing_profile_and_streams_logs() {
     let stop = agent
         .execute("stop-server".into(), Command::Stop { instance })
         .await;
-    let shutdown = agent.call(old::Action::Shutdown).await;
+    let shutdown = agent.supervisor().unwrap().shutdown().await;
     native.await.unwrap().unwrap();
     result.unwrap();
     stop.unwrap();
@@ -825,12 +742,13 @@ async fn shutdown_preserves_uncertainty_from_native_receipt_loss() {
     })
     .unwrap();
     let (client, actor) =
-        crate::manager::NativeClient::with_test_runtime_actor(root.path().join("actor"), |_, _| {
+        crate::manager::InstanceSupervisor::with_test_actor(root.path().join("actor"), |_, _| {
             Err(crate::error::message(
                 ErrorCode::OutcomeUnknown,
                 "关闭确认丢失",
             ))
         })
+        .await
         .unwrap();
     assert!(agent.native.set(client).is_ok());
     let response = agent
@@ -850,46 +768,144 @@ async fn shutdown_preserves_uncertainty_from_native_receipt_loss() {
         })
     ));
     assert!(matches!(
-        agent.store.task("shutdown-once").await.unwrap().state,
+        agent.registry.task("shutdown-once").unwrap().state,
         TaskState::OutcomeUnknown
     ));
     actor.abort();
 }
 
-#[test]
-fn maintenance_selected_overrides_keeps_only_select_groups() {
-    use astra_model::runtime::Group;
-    let groups = vec![
-        Group {
-            name: "PROXY".into(),
-            mode: "select".into(),
-            selected: Some("Auto".into()),
-            testing: false,
-            members: vec![],
-        },
-        Group {
-            name: "Auto".into(),
-            mode: "url-test".into(),
-            selected: Some("node-a".into()),
-            testing: false,
-            members: vec![],
-        },
-        Group {
-            name: "Fallback".into(),
-            mode: "fallback".into(),
-            selected: Some("node-b".into()),
-            testing: false,
-            members: vec![],
-        },
-        Group {
-            name: "LB".into(),
-            mode: "load-balance".into(),
-            selected: Some("node-c".into()),
-            testing: false,
-            members: vec![],
-        },
-    ];
-    let selected = maintenance::selected_overrides(groups);
-    assert_eq!(selected.len(), 1);
-    assert_eq!(selected.get("PROXY").map(String::as_str), Some("Auto"));
+#[tokio::test]
+async fn routing_document_and_save_routing_enforce_scope_conflict_and_validation() {
+    let root = tempfile::tempdir().unwrap();
+    let config_dir = root.path().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let agent = AgentService::new(ManagerConfig {
+        state_dir: root.path().join("state"),
+        config_dir: config_dir.clone(),
+        bin_dir: root.path().join("bin"),
+        ..Default::default()
+    })
+    .unwrap();
+    let server_path = config_dir.join("edge.server.toml");
+    std::fs::write(
+        &server_path,
+        astra_model::config::template(astra_model::CoreKind::Server),
+    )
+    .unwrap();
+    agent.registry.add_server("srv", &server_path).unwrap();
+
+    let core_config = config_dir.join("core.toml");
+    std::fs::write(
+        &core_config,
+        astra_model::config::template(astra_model::CoreKind::Core),
+    )
+    .unwrap();
+    agent
+        .registry
+        .add_instance(crate::registry::StoredInstance {
+            name: "core".into(),
+            kind: astra_model::CoreKind::Core,
+            config: core_config.clone(),
+            log_level: Default::default(),
+        })
+        .unwrap();
+
+    let task = agent.start_native().await.unwrap();
+    let supervisor = agent.supervisor().unwrap().clone();
+
+    let server_query = agent
+        .handle(Request::new(
+            "srv-routing",
+            RequestBody::Query(Query::RoutingDocument {
+                instance: "srv".into(),
+            }),
+        ))
+        .await;
+    assert!(matches!(
+        server_query.result,
+        Err(ApiError {
+            code: ErrorCode::Unsupported,
+            ..
+        })
+    ));
+
+    let server_save = agent
+        .handle(Request::new(
+            "srv-save-routing",
+            RequestBody::Execute {
+                operation_id: "srv-save-routing".into(),
+                command: Command::SaveRouting {
+                    instance: "srv".into(),
+                    original: String::new(),
+                    text: "default_action = 'direct'\n".into(),
+                },
+            },
+        ))
+        .await;
+    assert!(matches!(
+        server_save.result,
+        Err(ApiError {
+            code: ErrorCode::Unsupported,
+            ..
+        })
+    ));
+
+    let routing_path = astra_model::config::routing::routing_path_for(&core_config);
+    assert!(!routing_path.exists());
+
+    let doc_reply = agent
+        .handle(Request::new(
+            "core-routing",
+            RequestBody::Query(Query::RoutingDocument {
+                instance: "core".into(),
+            }),
+        ))
+        .await;
+    let Ok(ResponseBody::Document(doc)) = doc_reply.result else {
+        panic!("expected routing Document, got {:?}", doc_reply.result);
+    };
+    assert_eq!(doc.path, std::fs::canonicalize(&routing_path).unwrap());
+    assert!(doc.text.contains("default_action"));
+
+    let conflict_save = agent
+        .handle(Request::new(
+            "core-save-conflict",
+            RequestBody::Execute {
+                operation_id: "core-save-conflict".into(),
+                command: Command::SaveRouting {
+                    instance: "core".into(),
+                    original: "stale".into(),
+                    text: "default_action = 'direct'\n".into(),
+                },
+            },
+        ))
+        .await;
+    assert!(matches!(
+        conflict_save.result,
+        Err(ApiError {
+            code: ErrorCode::Conflict,
+            ..
+        })
+    ));
+
+    let invalid_save = agent
+        .handle(Request::new(
+            "core-save-invalid",
+            RequestBody::Execute {
+                operation_id: "core-save-invalid".into(),
+                command: Command::SaveRouting {
+                    instance: "core".into(),
+                    original: doc.text.clone(),
+                    text: "[routing]\ndefault_action = 'direct'\n".into(),
+                },
+            },
+        ))
+        .await;
+    assert!(invalid_save.result.is_err());
+
+    let task_record = agent.registry.task("core-save-invalid").unwrap();
+    assert!(matches!(task_record.state, TaskState::Failed));
+
+    supervisor.shutdown().await.unwrap();
+    task.await.unwrap().unwrap();
 }

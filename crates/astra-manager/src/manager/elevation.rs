@@ -26,14 +26,14 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub(super) enum Outcome {
-    Ready(String),
+    Ready(astra_model::runtime::Snapshot),
     Failed(String),
 }
 
 impl Outcome {
-    pub(super) fn into_reply(self) -> Result<Reply> {
+    pub(super) fn into_result(self) -> Result<astra_model::runtime::Snapshot> {
         match self {
-            Self::Ready(snapshot) => Ok(Reply::text(snapshot)),
+            Self::Ready(snapshot) => Ok(snapshot),
             Self::Failed(message) => bail!("{message}"),
         }
     }
@@ -43,6 +43,7 @@ pub(super) struct Pending {
     ticket: String,
     digest: u64,
     config_text: String,
+    routing_config: Option<String>,
     previous_pid: Option<u32>,
     /// Dropping the sender aborts a hand-off that is still waiting for sudo.
     _cancel: Option<oneshot::Sender<()>>,
@@ -99,15 +100,15 @@ pub(super) async fn prepare(
     manager: &mut Manager,
     name: String,
     expected_pid: Option<u32>,
-) -> Result<Reply> {
+) -> Result<serde_json::Value> {
     anyhow::ensure!(
         supported(),
         "Astra already runs with administrator permissions; retry the TUN switch"
     );
     let instance = manager.instance(&name)?;
     anyhow::ensure!(
-        instance.kind == Kind::Proxy,
-        "TUN requires a proxy instance"
+        instance.kind == CoreKind::Core,
+        "TUN requires a core instance"
     );
     let running = manager
         .running
@@ -152,8 +153,8 @@ pub(super) async fn prepare(
         .clone()
         .context("Elevation is unavailable outside the manager service")?;
     let sudo = find_sudo()?;
-    let program = unix_handoff::inspect_program(&manager.bin.join(Kind::Proxy.binary()))
-        .context("Resolve the proxy core for elevation")?;
+    let program = unix_handoff::inspect_program(&manager.bin.join(CoreKind::Core.binary()))
+        .context("Resolve the core binary for elevation")?;
     // Created here, as the user, so the root core never has to create
     // directories on a path the user controls.
     let runtime_dir = manager.runtime_dir.clone();
@@ -189,12 +190,16 @@ pub(super) async fn prepare(
     }
     let (cancel, cancelled) = oneshot::channel();
     let digest = control::config_digest(&active.text);
+    let routing_config = read_routing_text_if_needed(&instance.config, &active.text)
+        .ok()
+        .flatten();
     manager.elevations.insert(
         name.clone(),
         Pending {
             ticket: ticket.clone(),
             digest,
             config_text: active.text,
+            routing_config,
             previous_pid: pid,
             _cancel: Some(cancel),
         },
@@ -211,7 +216,6 @@ pub(super) async fn prepare(
         digest,
         uid: unsafe { libc::geteuid() },
         gid: unsafe { libc::getegid() },
-        hosted: std::env::var_os("ASTRA_HOSTED_EXPERIMENTAL").is_some(),
     };
     tokio::spawn(async move {
         let result = tokio::select! {
@@ -234,7 +238,7 @@ pub(super) async fn prepare(
         };
         let _ = sender.send(event);
     });
-    Ok(Reply::text(serde_json::to_string(&offer)?))
+    Ok(serde_json::to_value(&offer)?)
 }
 
 async fn exchange(
@@ -498,7 +502,9 @@ async fn commit(
                                     lifeline,
                                 )),
                                 config: pending.config_text,
+                                routing_config: pending.routing_config,
                                 config_path: instance.config,
+                                boot_id: None,
                             },
                         );
                         manager.exits.remove(name);
@@ -507,10 +513,7 @@ async fn commit(
                             return Outcome::Failed(format!("Could not persist elevated core identity: {error:#}; candidate cleanup: {cleanup:?}"));
                         }
                         manager.notify();
-                        return match serde_json::to_string(&snapshot) {
-                            Ok(snapshot) => Outcome::Ready(snapshot),
-                            Err(error) => Outcome::Failed(format!("{error:#}")),
-                        };
+                        return Outcome::Ready(snapshot);
                     }
                     Ok(_) => last_error = "elevated core reported a different PID".into(),
                     Err(error) => last_error = format!("{error:#}"),
@@ -550,12 +553,12 @@ fn finish(manager: &Manager, name: &str, ticket: &str, outcome: Outcome) {
     }
 }
 
-pub(super) fn cancel(manager: &mut Manager, name: &str, ticket: &str) -> Result<Reply> {
+pub(super) fn cancel(manager: &mut Manager, name: &str, ticket: &str) -> Result<String> {
     let Some(pending) = manager.elevations.get(name) else {
         if let Some(hub) = &manager.publisher {
             hub.finish_elevation(name, ticket, Outcome::Failed("Elevation cancelled".into()));
         }
-        return Ok(Reply::text("Elevation cancelled"));
+        return Ok("Elevation cancelled".into());
     };
     anyhow::ensure!(
         unix_handoff::ticket_eq(&pending.ticket, ticket),
@@ -569,7 +572,7 @@ pub(super) fn cancel(manager: &mut Manager, name: &str, ticket: &str) -> Result<
         ticket,
         Outcome::Failed("Elevation cancelled".into()),
     );
-    Ok(Reply::text("Elevation cancelled"))
+    Ok("Elevation cancelled".into())
 }
 
 pub(super) struct AdoptedChild {

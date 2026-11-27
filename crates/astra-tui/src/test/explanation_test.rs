@@ -27,7 +27,7 @@ fn active_route_explanation_renders_in_three_languages_and_small_windows() {
             for (width, height) in [(100, 24), (32, 8)] {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal
-                    .draw(|frame| view.render(frame, frame.area()))
+                    .draw(|frame| render(&view, frame, frame.area()))
                     .unwrap();
             }
         });

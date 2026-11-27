@@ -3,7 +3,7 @@ use super::*;
 use ratatui::layout::Rect;
 impl Ui {
     pub(super) fn server_key(&mut self, key: event::KeyEvent) -> Option<Input> {
-        use astra_client::intents::ServerAction;
+        use crate::client::intents::ServerAction;
         let action = match key.code {
             KeyCode::Char('q') => ServerAction::Quit,
             KeyCode::Char('c') => ServerAction::Toggle,
@@ -40,7 +40,7 @@ impl Ui {
     }
     pub(super) fn render_server(&self, f: &mut Frame<'_>, area: Rect) {
         let Some(row) = self.selected() else {
-            f.render_widget(Paragraph::new("No server selected. Open Profiles (7), select Servers and press n to initialize a configuration.").wrap(Wrap{trim:false}).block(self.focused_card("Server",focus::Region::Main)),area);
+            f.render_widget(Paragraph::new("No server selected. Open Profiles (7) or the command palette (F2 / Ctrl-K) to create a server.").wrap(Wrap{trim:false}).block(self.focused_card("Server",focus::Region::Main)),area);
             return;
         };
         let mut lines = vec![
@@ -82,7 +82,9 @@ impl Ui {
         lines.push(Line::from(
             "c Start / stop · r Reload · e Edit listeners and users · v Validate · L Logs",
         ));
-        lines.push(Line::from("Lifecycle, document conflicts and background tasks use the same Agent service as the web."));
+        lines.push(Line::from(
+            "Lifecycle, document conflicts and background tasks use the same local manager service.",
+        ));
         f.render_widget(
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })

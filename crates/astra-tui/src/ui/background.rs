@@ -3,15 +3,15 @@ use super::*;
 use astra_ipc::progress;
 use astra_ipc::progress::Progress;
 
-use astra_client::tasks::Record;
+use crate::client::tasks::Record;
 #[derive(Default)]
 pub(super) struct TaskView {
-    viewport_height: std::cell::Cell<u16>,
-    content_height: std::cell::Cell<u16>,
+    pub(super) viewport_height: std::cell::Cell<u16>,
+    pub(super) content_height: std::cell::Cell<u16>,
 }
-pub(super) struct Jobs(astra_client::jobs::Jobs);
+pub(super) struct Jobs(crate::client::jobs::Jobs);
 impl std::ops::Deref for Jobs {
-    type Target = astra_client::jobs::Jobs;
+    type Target = crate::client::jobs::Jobs;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -22,11 +22,11 @@ impl std::ops::DerefMut for Jobs {
     }
 }
 impl Jobs {
-    pub(super) fn new(socket: &std::path::Path) -> Self {
-        Self(astra_client::jobs::Jobs::new(
-            socket,
-            astra_client::waker::Waker::new(super::wake),
-        ))
+    pub(super) fn new(
+        socket: &std::path::Path,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self(crate::client::jobs::Jobs::new(socket, notify))
     }
     pub(super) fn start(&mut self, ui: &mut Ui, action: Action, origin: Option<(Prompt, String)>) {
         if let Err(error) = self.0.check(&action) {
@@ -34,11 +34,10 @@ impl Jobs {
             return;
         }
         if matches!(&action,Action::Logs(name) if name=="@tui") && ui.tui_viewer.is_none() {
-            let mut viewer = logs::Viewer::new(
+            let viewer = logs::Viewer::new(
                 "@tui".into(),
                 ui.log_settings.get("@tui").cloned().unwrap_or_default(),
             );
-            viewer.set_vim_navigation(ui.vim_keys);
             ui.tui_viewer = Some(viewer);
         }
         let id = self.next + 1;
@@ -67,14 +66,14 @@ impl Jobs {
         ui.client
             .tasks
             .event(id, Progress::new("Queued", "等待执行；界面可继续操作"));
-        let origin_context = astra_client::jobs::Origin {
+        let origin_context = crate::client::jobs::Origin {
             selected: ui.selected().map(|r| r.instance.name.clone()),
             view_context: (
                 ui.page,
                 ui.kind,
-                ui.active_proxy().map(|row| row.instance.name.clone()),
+                ui.active_core().map(|row| row.instance.name.clone()),
             ),
-            overlay_epoch: ui.overlay_epoch,
+            overlay_epoch: ui.overlays.overlay_epoch,
         };
         let input = operations::OperationInput::capture(ui);
         if let Err(error) = self.0.start(input, action, origin, origin_context) {
@@ -117,9 +116,6 @@ impl Jobs {
                 Ok(result) => {
                     let failed = result.failed();
                     let message = result.message();
-                    if matches!(&result, operations::JobResult::Update(_)) {
-                        ui.client.tasks.details = Some(0);
-                    }
                     ui.client.tasks.event(
                         job.id,
                         Progress::new(if failed { "Failed" } else { "Completed" }, message.clone()),
@@ -148,17 +144,17 @@ impl Jobs {
                     let context = (
                         ui.page,
                         ui.kind,
-                        ui.active_proxy().map(|row| row.instance.name.clone()),
+                        ui.active_core().map(|row| row.instance.name.clone()),
                     );
-                    let origin = astra_client::jobs::Origin {
+                    let origin = crate::client::jobs::Origin {
                         selected: job.selected,
                         view_context: job.view_context,
                         overlay_epoch: job.overlay_epoch,
                     };
-                    let current = astra_client::jobs::Origin {
+                    let current = crate::client::jobs::Origin {
                         selected,
                         view_context: context,
-                        overlay_epoch: ui.overlay_epoch,
+                        overlay_epoch: ui.overlays.overlay_epoch,
                     };
                     let apply =
                         origin.apply_context(&job.action, &current, ui.tui_viewer.is_some());
@@ -166,7 +162,7 @@ impl Jobs {
                 }
                 Err(error) => {
                     if matches!(&job.action,Action::Logs(name) if name=="@tui")
-                        && job.overlay_epoch == ui.overlay_epoch
+                        && job.overlay_epoch == ui.overlays.overlay_epoch
                         && ui.tui_viewer.is_some()
                     {
                         ui.tui_viewer = None;
@@ -196,36 +192,6 @@ impl Ui {
         self.client.tasks.notice_message(&self.client.message);
     }
 
-    /// Remote update outcomes stay visible even when this interface did not start
-    /// the operation, or its connection/log data is explicitly paused.
-    fn update_alert(&self) -> Option<String> {
-        use crate::protocol::updates::UpdatePhase;
-        if let Some(error) = &self.client.tasks.update_error {
-            return Some(tr!("Update status unavailable: {}", error));
-        }
-        let operation = self.update_status.as_ref()?.operation.as_ref()?;
-        if !matches!(
-            operation.phase,
-            UpdatePhase::Failed | UpdatePhase::NeedsRecovery | UpdatePhase::Uncertain
-        ) {
-            return None;
-        }
-        // NeedsRecovery/Uncertain need action and stay; a plain failure changed
-        // nothing, so an old or acknowledged one stays in F6 details only.
-        if operation.phase == UpdatePhase::Failed
-            && (operation.updated_at_ms < self.update_alert_since_ms
-                || self.acknowledged_update.as_ref() == Some(&operation.request.operation_id))
-        {
-            return None;
-        }
-        Some(tr!(
-            "Update {} · {} · {}",
-            operation.request.operation_id,
-            t(operation.phase.label()),
-            operation.error.as_deref().unwrap_or("")
-        ))
-    }
-
     pub(super) fn background_paste(&mut self, text: &str) -> bool {
         if self.client.tasks.details.is_some() {
             return true;
@@ -244,16 +210,6 @@ impl Ui {
             self.client.tasks.details = if self.client.tasks.details.is_some() {
                 None
             } else {
-                // F6 shows the full update status, which acknowledges a failure.
-                self.acknowledged_update = self
-                    .update_status
-                    .as_ref()
-                    .and_then(|status| status.operation.as_ref())
-                    .filter(|operation| {
-                        operation.phase == crate::protocol::updates::UpdatePhase::Failed
-                    })
-                    .map(|operation| operation.request.operation_id.clone())
-                    .or(self.acknowledged_update.take());
                 Some(0)
             };
             return Some(Input::Idle);
@@ -279,13 +235,12 @@ impl Ui {
                 }
                 KeyCode::Home => *scroll = 0,
                 KeyCode::End => *scroll = max_scroll,
-                KeyCode::F(5) => return Some(Input::Run(Action::UpdateStatus, None)),
                 _ => {}
             }
             return Some(Input::Idle);
         }
         if let Some(viewer) = &mut self.tui_viewer {
-            match viewer.key(crate::input::key(key)) {
+            match viewer.key(key) {
                 logs::Command::Close => self.tui_viewer = None,
                 logs::Command::Reconnect => {
                     return Some(Input::Run(Action::Logs("@tui".into()), None))
@@ -309,23 +264,11 @@ impl Ui {
                 ..area
             };
             f.render_widget(Clear, log_area);
-            viewer.render(f, log_area);
+            crate::logs::render(viewer, f, log_area);
             self.hits.borrow_mut().clear();
         }
         if let Some(scroll) = self.client.tasks.details {
-            let before = f.buffer_mut().clone();
-            let mut lines = if let Some(status) = &self.update_status {
-                update::View::new(status.clone()).lines()
-            } else {
-                vec![Line::from(t("Update status unavailable; F5 refresh"))]
-            };
-            if let Some(error) = &self.client.tasks.update_error {
-                lines.push(Line::styled(
-                    error.clone(),
-                    Style::default().fg(Color::Yellow),
-                ));
-            }
-            lines.push(Line::from(""));
+            let mut lines = Vec::new();
             self.task_view
                 .viewport_height
                 .set(area.height.saturating_sub(2));
@@ -367,12 +310,10 @@ impl Ui {
                 ratatui::layout::Rect::new(area.x, area.y, area.width, 1),
                 dashboard::Target::Back,
             );
-            self.animations
-                .surface(f, animation::Kind::Drawer, area, &before);
         } else if area.height > 0 {
             let status =
                 ratatui::layout::Rect::new(area.x, area.y + area.height - 1, area.width, 1);
-            if self.menu.is_none() && self.binding_picker.is_none() && self.prompt.is_none() {
+            if self.prompt.is_none() {
                 self.hit(status, dashboard::Target::TaskDetails);
             }
             f.render_widget(Paragraph::new(self.status_line(status.width)), status);
@@ -391,14 +332,12 @@ impl Ui {
             .iter()
             .rev()
             .find(|r| r.finished.is_none());
-        let (icon, text, color, stamp) = if let Some(alert) = self.update_alert() {
-            ("✗", alert.replace(['\n', '\r'], " "), Color::Red, None)
-        } else if let Some(record) = running {
+        let (icon, text, color, stamp) = if let Some(record) = running {
             // Events read "HH:MM:SS.mmm phase · detail"; the clock is shown on the right.
             let event = record.events.back().map(String::as_str).unwrap_or_default();
             let event = event.split_once(' ').map_or(event, |(_, rest)| rest);
             (
-                self.animations.spinner(),
+                self.spinner(),
                 format!(
                     "{} · {} · {:.1}s",
                     record.title,
@@ -434,12 +373,8 @@ impl Ui {
                 _ => "•",
             };
             // Results older than a few seconds recede so a new one draws the eye.
-            // A new result appears at full color at once; only the recession is a
-            // slow one-way fade, so the line never dims and returns.
             let color = if age.is_some_and(|age| age > 6000) && color != Color::Red {
-                self.animations
-                    .progress(animation::Kind::Recede)
-                    .map_or(MUTED, |p| animation::blend(color, MUTED, p))
+                MUTED
             } else {
                 color
             };
@@ -476,11 +411,6 @@ impl Ui {
             left = cut + "…";
         }
         let pad = room.saturating_sub(Line::from(left.as_str()).width());
-        let color = if self.animations.marquee().status {
-            animation::STATUS_MARK
-        } else {
-            color
-        };
         let mut spans = vec![
             Span::styled(left, Style::default().fg(color)),
             Span::raw(" ".repeat(pad)),
@@ -493,55 +423,49 @@ impl Ui {
 }
 
 #[cfg(test)]
-use astra_client::feeds::feed_signature;
-#[cfg(test)]
-struct Feed(astra_client::feeds::Feed);
+struct Feed(crate::client::feeds::Feed<RowsSnapshot>);
 #[cfg(test)]
 impl Feed {
-    fn start(socket: PathBuf, action: Action) -> Self {
-        Self(astra_client::feeds::Feed::start(
+    fn instances(socket: PathBuf) -> Self {
+        Self(crate::client::feeds::Feed::instances(
             socket,
-            action,
-            astra_client::waker::Waker::new(super::wake),
+            Default::default(),
         ))
     }
-    fn take(&mut self) -> Option<Result<Reply, String>> {
+    fn take(&mut self) -> Option<Result<RowsSnapshot, String>> {
         self.0.take()
     }
 }
-pub(super) struct Feeds(astra_client::feeds::Feeds);
+pub(super) struct Feeds(crate::client::feeds::Feeds);
 impl std::ops::Deref for Feeds {
-    type Target = astra_client::feeds::Feeds;
+    type Target = crate::client::feeds::Feeds;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 impl Feeds {
-    pub(super) fn new(socket: &std::path::Path) -> Self {
+    pub(super) fn new(
+        socket: &std::path::Path,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Self {
         Self(
-            astra_client::feeds::Feeds::new(socket, astra_client::waker::Waker::new(super::wake))
+            crate::client::feeds::Feeds::new(socket, notify)
                 .with_local_build_info(astra_platform::build_info!()),
         )
     }
     pub(super) async fn poll(&mut self, ui: &mut Ui) -> bool {
-        self.0.poll(ui).await
-    }
-}
-impl astra_client::feeds::Host for Ui {
-    fn refresh_program_info(&mut self) {
-        Ui::refresh_program_info(self);
-    }
-    fn notice_host_restart(&mut self) {
-        Ui::notice_host_restart(self);
-    }
-    fn reset_live_identity(&mut self) {
-        Ui::reset_live_identity(self);
-    }
-    fn accept_runtime_view(&mut self, name: String, view: astra_model::runtime::RuntimeView) {
-        Ui::accept_runtime_view(self, name, view);
-    }
-    fn runtime_disconnected(&mut self, error: String) {
-        self.client.runtime_disconnected(error);
+        let group = ui.overview_group_cursor();
+        let update = self.0.poll(&mut ui.client).await;
+        if update.host_restarted {
+            ui.notice_host_restart();
+        }
+        if update.live_reset {
+            ui.live_view = Default::default();
+            ui.overview_cursor = 0;
+        } else if update.runtime_updated {
+            ui.sync_overview_cursor(group);
+        }
+        update.changed
     }
 }
 

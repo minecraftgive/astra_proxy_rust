@@ -1,11 +1,10 @@
 //! One Agent-owned batch; all child processes are joined before cancellation is acknowledged.
-use super::{network_admission, AgentService};
+use super::AgentService;
 use anyhow::{ensure, Context, Result};
-use astra_management::v2::*;
+use astra_ipc::management::v2::*;
 use astra_model::{
     nettool::{Event, Probe},
     network_analysis::ProjectContext,
-    network_state::Interface,
 };
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use std::{
@@ -25,7 +24,6 @@ pub(crate) fn validate(batch: &NetworkBatchRequest) -> Result<()> {
     );
     let mut ids = HashSet::new();
     let mut paths = HashMap::new();
-    let mut nat = 0;
     for project in &batch.projects {
         let valid_id = |id: &str| {
             !id.is_empty()
@@ -60,9 +58,6 @@ pub(crate) fn validate(batch: &NetworkBatchRequest) -> Result<()> {
                 )
             );
         }
-        if matches!(project.request.probe, Probe::Nat { .. }) {
-            nat += 1;
-        }
         if batch.comparison && comparable(&project.request.probe) {
             ensure!(
                 project.request.count == 1,
@@ -80,17 +75,10 @@ pub(crate) fn validate(batch: &NetworkBatchRequest) -> Result<()> {
             "At most three diagnostic paths per batch"
         )
     );
-    ensure!(
-        nat <= 1,
-        crate::error::message(
-            ErrorCode::InvalidRequest,
-            "At most one manually selected NAT project per batch"
-        )
-    );
     Ok(())
 }
 fn comparable(probe: &Probe) -> bool {
-    matches!(probe, Probe::Dns { .. } | Probe::Tls { .. })
+    matches!(probe, Probe::Dns { .. })
 }
 
 impl AgentService {
@@ -102,41 +90,20 @@ impl AgentService {
         fingerprint: String,
     ) -> Result<Task> {
         validate(&batch)?;
-        let mut interfaces = HashMap::new();
-        for project in &batch.projects {
-            if let Probe::Nat { request } = &project.request.probe {
-                interfaces.insert(
-                    project.id.clone(),
-                    self.validate_nat_interface(request).await?,
-                );
-            }
-        }
-        let exclusive = !interfaces.is_empty();
         let native = self
             .native
             .get()
             .cloned()
             .context("Native actor not initialized")?;
-        let store = self.store.clone();
+        let registry = self.registry.clone();
         let scheduler = self.diagnostics.clone();
-        let agent_id = self.identity.id.clone();
-        self.diagnostics.submit_mode(id, fingerprint, exclusive, move |output, cancel| async move {
-            let instance = store.resolve(&instance).await?;
+        self.diagnostics.submit_mode(id, fingerprint, false, move |output, cancel| async move {
+            let instance = registry.resolve(&instance)?;
             let (stop, local_cancel)=watch::channel(*cancel.borrow());
             let mut parent_cancel=cancel;
-            let runner = Runner { native, scheduler, agent_id, instance, output, cancel:local_cancel, stop:stop.clone(), comparison: batch.comparison };
+            let runner = Runner { native, scheduler, instance, output, cancel:local_cancel, stop:stop.clone(), comparison: batch.comparison };
             let run=async {
-                if !interfaces.is_empty() {
-                    for project in batch.projects.iter().filter(|p|!matches!(p.request.probe,Probe::Nat{..})) {
-                        runner.status(project,1,"queued","等待 NAT 检测完成").await?;
-                    }
-                }
-            // NAT has both parent scheduler permits. Finish and reap it before
-            // ordinary projects start, so even this batch cannot overlap NAT.
-            for project in batch.projects.iter().filter(|p| matches!(p.request.probe, Probe::Nat { .. })) {
-                runner.project(project, 1, interfaces.get(&project.id)).await?;
-            }
-            let ordinary: Vec<_> = batch.projects.iter().filter(|p| !matches!(p.request.probe, Probe::Nat { .. })).collect();
+            let ordinary: Vec<_> = batch.projects.iter().collect();
             let comparison_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             runner.round(&ordinary, 1).await?;
             if batch.comparison {
@@ -161,9 +128,8 @@ impl AgentService {
     }
 }
 struct Runner {
-    native: crate::manager::NativeClient,
+    native: crate::manager::InstanceSupervisor,
     scheduler: Arc<crate::network::Scheduler>,
-    agent_id: String,
     instance: String,
     output: mpsc::Sender<Event>,
     cancel: watch::Receiver<bool>,
@@ -192,7 +158,7 @@ impl Runner {
     async fn round(&self, projects: &[&NetworkBatchProject], round: u8) -> Result<()> {
         let mut work = FuturesUnordered::new();
         for project in projects {
-            work.push(self.project(project, round, None));
+            work.push(self.project(project, round));
         }
         let mut cleanup_error = None;
         while let Some(result) = work.next().await {
@@ -212,12 +178,7 @@ impl Runner {
         // Do not abandon another owned child on any error.
         cleanup_error.map_or(Ok(()), Err)
     }
-    async fn project(
-        &self,
-        project: &NetworkBatchProject,
-        round: u8,
-        before: Option<&Interface>,
-    ) -> Result<()> {
+    async fn project(&self, project: &NetworkBatchProject, round: u8) -> Result<()> {
         self.status(
             project,
             round,
@@ -235,17 +196,6 @@ impl Runner {
             permit = self.scheduler.project_permit() => permit?,
         };
         let result = async {
-            if let (Some(before), Probe::Nat { request }) = (before, &project.request.probe) {
-                let snapshot = astra_platform::network_snapshot::Sampler::default()
-                    .sample(&self.agent_id)
-                    .await;
-                let after =
-                    network_admission::physical_interface(request, &snapshot, &self.agent_id)?;
-                ensure!(
-                    network_admission::same_interface(before, &after),
-                    "NAT physical interface changed while queued; choose it again"
-                );
-            }
             if *cancel.borrow() {
                 return Ok(());
             }

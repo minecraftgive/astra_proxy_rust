@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn force_start_skips_configuration_preparation_that_blocks_unverified_sessions() {
-    use astra_management::v2 as v;
+    use astra_ipc::management::v2 as v;
     let fixture = crate::import::tests::Fixture::new();
     let socket = fixture.0.join("management.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
@@ -17,29 +17,23 @@ async fn force_start_skips_configuration_preparation_that_blocks_unverified_sess
                 }
             };
             peers.spawn(async move {
-                let request: v::Request = astra_management::client::receive(&mut stream)
+                let request: v::Request = astra_ipc::management::client::receive(&mut stream)
                     .await
                     .unwrap();
                 let response = match &request.body {
-                v::RequestBody::Execute {
-                    command: v::Command::ForceStart { instance }, ..
-                } if instance == "proxy" => v::ResponseBody::Done {
-                    message: "Started after replacing previous session".into(),
-                },
-                v::RequestBody::Query(v::Query::Events { .. }) => {
-                    v::ResponseBody::Events(v::EventBatch {
-                        events: vec![],
-                        cursor: "0".into(),
-                        resync_required: false,
-                    })
-                }
-                other => panic!("Force start must reach the manager without preparing the blocked instance: {other:?}"),
+                    v::RequestBody::Execute {
+                        command: v::Command::ForceStart { instance },
+                        ..
+                    } if instance == "proxy" => v::ResponseBody::Done {
+                        message: "Started after replacing previous session".into(),
+                    },
+                    other => panic!("Force start must reach the manager without preparing the blocked instance: {other:?}"),
                 };
                 test_rpc::reply(stream, request, response).await;
             });
         }
     });
-    let ui = Ui::new(Session::default());
+    let ui = Ui::new(Kind::Core);
     let result = tokio::time::timeout(
         Duration::from_secs(5),
         perform(
@@ -63,63 +57,21 @@ async fn force_start_skips_configuration_preparation_that_blocks_unverified_sess
 }
 
 #[tokio::test]
-async fn server_logs_read_chunks_without_requesting_capture_control() {
-    use astra_management::v2 as v;
+async fn server_logs_read_local_files_without_requesting_capture_control() {
     let fixture = crate::import::tests::Fixture::new();
     let socket = fixture.0.join("management.sock");
-    let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
-    let server = tokio::spawn(async move {
-        // The session list is read first; a server's sessions are its own.
-        let (stream, request) = test_rpc::next(&listener).await;
-        assert!(
-            matches!(
-                &request.body,
-                v::RequestBody::Query(v::Query::LogSessions { instance }) if instance == "edge"
-            ),
-            "Server logs must not issue a capture-level request: {:?}",
-            request.body
-        );
-        test_rpc::reply(
-            stream,
-            request,
-            v::ResponseBody::LogSessions(vec![v::LogSession {
-                id: "20260101T000000.000Z".into(),
-                started_ms: "1767225600000".into(),
-                size: "20".into(),
-                current: true,
-            }]),
-        )
-        .await;
-        let (stream, request) = test_rpc::next(&listener).await;
-        assert!(
-            matches!(
-                &request.body,
-                v::RequestBody::Query(v::Query::LogChunk { instance, session: None, .. }) if instance == "edge"
-            ),
-            "Server logs must not issue a capture-level request: {:?}",
-            request.body
-        );
-        test_rpc::reply(
-            stream,
-            request,
-            v::ResponseBody::LogChunk(v::LogChunk::Data {
-                bytes: b"INFO server started\n".to_vec(),
-                cursor: v::LogCursor {
-                    device: "1".into(),
-                    inode: "2".into(),
-                    offset: "20".into(),
-                },
-                reset: true,
-                skip_prefix: false,
-                more: false,
-            }),
-        )
-        .await;
-    });
-    let mut ui = Ui::new(Session::default());
+    let log_dir = fixture.0.join("logs").join("server-edge");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::write(
+        log_dir.join("20260101T000000.000Z.log"),
+        "INFO server started\n",
+    )
+    .unwrap();
+    let mut ui = Ui::new(Kind::Core);
+    ui.client.state_dir = fixture.0.clone();
     // The target kind wins even when a server's log is opened from the
     // client perspective or a detached log window.
-    ui.kind = Kind::Proxy;
+    ui.kind = Kind::Core;
     ui.rows.push(Row {
         instance: Instance {
             name: "edge".into(),
@@ -142,23 +94,23 @@ async fn server_logs_read_chunks_without_requesting_capture_control() {
         let JobResult::Logs(mut viewer) = result else {
             panic!("Server log viewer did not open: {}", result.message());
         };
-        server.await.unwrap();
+        assert!(!viewer.capture_supported);
+        assert!(viewer
+            .source
+            .ends_with("logs/server-edge/20260101T000000.000Z.log"));
         loop {
             assert!(viewer.poll().is_none());
-            if let Some(cursor) = viewer.cursor {
-                assert_eq!(cursor.offset, 20);
-                assert!(viewer
-                    .source
-                    .ends_with("logs/server-edge/20260101T000000.000Z.log"));
+            if viewer
+                .records
+                .iter()
+                .any(|r| r.text.contains("INFO server started"))
+            {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(matches!(
-            viewer.key(crate::input::key(event::KeyEvent::new(
-                KeyCode::Char('L'),
-                KeyModifiers::NONE
-            ))),
+            viewer.key(event::KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE)),
             logs::Command::None
         ));
         assert!(viewer.browsing());
@@ -166,17 +118,16 @@ async fn server_logs_read_chunks_without_requesting_capture_control() {
     })
     .await
     .unwrap();
-    astra_platform::platform::remove_socket(&socket);
 }
 
 #[test]
 fn late_document_is_cached_without_replacing_a_newer_view_or_save_baseline() {
-    let mut ui = Ui::new(Session::default());
-    ui.open_draft("proxy".into(), "standalone=true\n".into());
+    let mut ui = Ui::new(Kind::Core);
+    ui.editor = Some(Editor::new("proxy".into(), "auto_start=true\n".into()).with_kind(Kind::Core));
     ui.remember_draft();
     let prepared = OperationInput::capture(&ui)
-        .prepare("proxy".into(), "standalone=true\n# external\n".into());
-    ui.editor.as_mut().unwrap().original = "standalone=true\n# newly saved\n".into();
+        .prepare("proxy".into(), "auto_start=true\n# external\n".into());
+    ui.editor.as_mut().unwrap().original = "auto_start=true\n# newly saved\n".into();
     merge_observation(&mut ui, &prepared);
     assert!(!ui.drafts.values().next().unwrap().conflict);
     let newer = ui.editor.as_ref().unwrap().original.clone();
@@ -193,7 +144,7 @@ fn late_document_is_cached_without_replacing_a_newer_view_or_save_baseline() {
         },
     );
     assert_eq!(ui.editor.as_ref().unwrap().original, newer);
-    assert!(ui.ready_editors.contains_key("proxy"));
+    assert!(ui.overlays.ready_editors.contains_key("proxy"));
     ui.apply_operation(
         JobResult::Done {
             message: "saved".into(),
@@ -202,8 +153,8 @@ fn late_document_is_cached_without_replacing_a_newer_view_or_save_baseline() {
         },
         &Action::Save {
             name: "proxy".into(),
-            original: "standalone=true\n".into(),
-            text: "standalone=false\n".into(),
+            original: "auto_start=true\n".into(),
+            text: "auto_start=false\n".into(),
         },
         ApplyContext {
             same: true,

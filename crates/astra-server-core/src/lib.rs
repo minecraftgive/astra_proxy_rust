@@ -66,9 +66,11 @@ pub async fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            "--status" => action = Some(astra_management::server::Action::Status),
-            "--stop" => action = Some(astra_management::server::Action::Stop),
-            "--reload" => action = Some(astra_management::server::Action::Reload { path: None }),
+            "--status" => action = Some(astra_ipc::management::server::Action::Status),
+            "--stop" => action = Some(astra_ipc::management::server::Action::Stop),
+            "--reload" => {
+                action = Some(astra_ipc::management::server::Action::Reload { path: None })
+            }
             "--generate-cert" => {
                 let dir = PathBuf::from(
                     args.next()
@@ -109,7 +111,7 @@ pub async fn run() -> Result<()> {
         }
     }
     if let Some(action) = action {
-        let r = astra_management::server::call(&control, action).await?;
+        let r = astra_ipc::management::server::call(&control, action).await?;
         println!(
             "pid={} uptime={}s active={} accepted={} rejected={} upload={} download={}\n{}",
             r.pid,

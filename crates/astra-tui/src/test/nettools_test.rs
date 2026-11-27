@@ -1,8 +1,8 @@
 use super::*;
 use crate::i18n::t;
 use crate::protocol::{self, Action};
-use astra_client::input::{KeyCode, KeyEvent};
 use astra_model::nettool::{Attempt, Egress, Summary};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{backend::TestBackend, Terminal};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,7 @@ fn view() -> View {
 }
 fn screen(view: &View, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-    terminal.draw(|f| view.render(f, f.area())).unwrap();
+    terminal.draw(|f| render(view, f, f.area())).unwrap();
     terminal
         .backend()
         .buffer()
@@ -38,7 +38,7 @@ fn screen(view: &View, width: u16, height: u16) -> String {
 }
 
 #[tokio::test]
-async fn chain_results_and_nat_table_render_in_one_column() {
+async fn chain_results_render_in_one_column() {
     let mut view = view();
     view.egress = 3;
     view.context.runtime = Some(json!({
@@ -60,21 +60,8 @@ async fn chain_results_and_nat_table_render_in_one_column() {
         },
     ];
     view.summary = Some(Summary::from_attempts(&view.attempts));
-    view.details = vec![json!({"event": "nat", "kind": "report", "report": {
-        "interface_name": "en0", "physical_path": {"binding_verified": true, "route_verified": true},
-        "traditional_type": "symmetric_observed", "advanced_capable": true, "unstable": false,
-        "partial": false, "mapping": "address_and_port_dependent", "filtering": "address_and_port_dependent",
-        "local_endpoint": "192.168.1.5:5000", "observations": [], "notes": []}})];
     let text = screen(&view, 120, 40);
-    for expected in [
-        "链路",
-        "HK01→hk-node",
-        "12.50ms",
-        "timedout",
-        "丢失50%",
-        "▶对称型",
-        "P2P",
-    ] {
+    for expected in ["链路", "HK01→hk-node", "12.50ms", "timedout", "丢失50%"] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
     assert!(!view.key(key(KeyCode::Esc)), "Esc while idle leaves");
@@ -141,7 +128,12 @@ async fn live_network_tools_probe_through_manager_and_profile_outbound() {
     let socket = state.join("management.sock");
     let config = home.0.join("proxy.toml");
     std::fs::create_dir_all(&home.0).unwrap();
-    std::fs::write(&config, format!("standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='edge'\nserver='{server}'\n")).unwrap();
+    std::fs::write(&config, format!("socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='edge'\nserver='{server}'\n")).unwrap();
+    std::fs::write(
+        astra_model::config::routing::routing_path_for(&config),
+        "default_action='proxy:edge'\n",
+    )
+    .unwrap();
     let bin = crate::manager::test_binaries();
     let manager = tokio::spawn(crate::manager::serve(state, bin));
     for _ in 0..100 {
@@ -150,11 +142,11 @@ async fn live_network_tools_probe_through_manager_and_profile_outbound() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    protocol::call(
+    protocol::run_cli(
         &socket,
         Action::Add(protocol::Instance {
             name: "proxy".into(),
-            kind: protocol::Kind::Proxy,
+            kind: protocol::Kind::Core,
             config,
         }),
     )
@@ -209,7 +201,7 @@ async fn live_network_tools_probe_through_manager_and_profile_outbound() {
         );
     }
     stub.abort();
-    protocol::call(&socket, Action::Shutdown).await.unwrap();
+    protocol::run_cli(&socket, Action::Shutdown).await.unwrap();
     manager.await.unwrap().unwrap();
 }
 
@@ -222,7 +214,7 @@ async fn narrow_terminal_scroll_keeps_wide_character_tail_reachable_in_all_secti
         view.scroll = scroll;
         let mut terminal = Terminal::new(TestBackend::new(20, 12)).unwrap();
         terminal
-            .draw(|frame| view.render(frame, frame.area()))
+            .draw(|frame| render(&view, frame, frame.area()))
             .unwrap();
         let screen = terminal
             .backend()
@@ -252,7 +244,7 @@ fn all_tools_and_fields_render_in_narrow_windows() {
             for (width, height) in [(44, 14), (22, 10), (5, 3)] {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal
-                    .draw(|frame| view.render(frame, frame.area()))
+                    .draw(|frame| render(&view, frame, frame.area()))
                     .unwrap();
                 if (width, height) == (44, 14) {
                     let screen = terminal
@@ -289,7 +281,7 @@ fn wrapped_results_keep_semantic_colors_when_scrolled() {
     for scroll in 0..12 {
         view.scroll = scroll;
         let mut terminal = Terminal::new(TestBackend::new(24, 14)).unwrap();
-        terminal.draw(|f| view.render(f, f.area())).unwrap();
+        terminal.draw(|f| render(&view, f, f.area())).unwrap();
         let content = &terminal.backend().buffer().content;
         for cell in content.iter().filter(|cell| cell.symbol() == "错") {
             assert_eq!(cell.fg, Color::Red);

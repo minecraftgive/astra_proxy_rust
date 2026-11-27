@@ -1,6 +1,6 @@
 //! Terminal wrapping and token presentation for shared program information.
 use super::*;
-use astra_client::highlight::TokenKind;
+use crate::client::highlight::TokenKind;
 /// Wrap at grapheme boundaries using terminal cell widths. Keeping the physical
 /// lines lets the same viewport scroll information and clickable preferences.
 pub(super) fn wrap(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
@@ -10,7 +10,7 @@ pub(super) fn wrap(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> 
         let mut spans = Vec::new();
         let mut used = 0;
         for grapheme in line.styled_graphemes(Style::default()) {
-            let cells = astra_tui_kit::text::width(grapheme.symbol);
+            let cells = crate::kit::text::width(grapheme.symbol);
             if used > 0 && used + cells > width {
                 output.push(Line::from(std::mem::take(&mut spans)));
                 used = 0;
@@ -25,10 +25,9 @@ pub(super) fn wrap(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> 
 
 impl Ui {
     pub(super) fn settings_program_info(&self, width: u16) -> Vec<Line<'static>> {
-        let rows = self.client.settings_program_info(
-            &astra_platform::build_info!(),
-            Some(self.animations.detected_colors()),
-        );
+        let rows = self
+            .client
+            .settings_program_info(&astra_platform::build_info!(), Some(self.detected_colors));
         let lines = rows
             .into_iter()
             .map(|tokens| {

@@ -95,15 +95,18 @@ impl Manager {
             endpoint,
             identity,
         };
+        let boot_id = record.identity.boot_id.clone();
         astra_platform::storage::write_json(&self.process_record(name), &record)?;
         control::request(
             &record.endpoint,
             Command::CommitService {
-                boot_id: record.identity.boot_id.clone(),
+                boot_id: boot_id.clone(),
             },
         )
         .await?;
-        self.running.get_mut(name).unwrap().child.detach();
+        let run = self.running.get_mut(name).unwrap();
+        run.child.detach();
+        run.boot_id = Some(boot_id);
         Ok(())
     }
     pub(super) fn forget_process(&self, name: &str) -> Result<()> {
@@ -144,10 +147,9 @@ impl Manager {
                 self.blocked.insert(name, reason);
             }
         }
-        self.recover_rule_generations().await?;
         Ok(())
     }
-    async fn recover_process(&mut self, instance: &Instance) -> Result<()> {
+    async fn recover_process(&mut self, instance: &SupervisedInstance) -> Result<()> {
         let path = self.process_record(&instance.name);
         let bytes = match astra_platform::storage::read_bounded(&path, 64 * 1024) {
             Ok(bytes) => bytes,
@@ -194,12 +196,21 @@ impl Manager {
         let snapshot = control::config_snapshot(&record.endpoint)
             .await
             .context("Loaded configuration snapshot unavailable; retained without adoption")?;
-        anyhow::ensure!(snapshot.pid == identity.process.pid
-            && fs::canonicalize(&snapshot.path)? == record.config
-            && identity.applied.as_ref().is_some_and(|applied|
-                control::config_digest(&snapshot.text) == applied.digest),
-            "Loaded configuration snapshot does not match core identity");
+        let routing_config = read_routing_text_if_needed(&record.config, &snapshot.text)
+            .ok()
+            .flatten();
+        let expected_digest = combined_digest_for_core(&record.config, &snapshot.text)?;
+        anyhow::ensure!(
+            snapshot.pid == identity.process.pid
+                && fs::canonicalize(&snapshot.path)? == record.config
+                && identity
+                    .applied
+                    .as_ref()
+                    .is_some_and(|applied| applied.digest == expected_digest),
+            "Loaded configuration snapshot does not match core identity"
+        );
         let config = snapshot.text;
+        let boot_id = identity.boot_id.clone();
         record.identity = identity;
         astra_platform::storage::write_json(&path, &record)?;
         self.running.insert(
@@ -210,7 +221,9 @@ impl Manager {
                     endpoint: record.endpoint,
                 }),
                 config,
+                routing_config,
                 config_path: record.config,
+                boot_id: Some(boot_id),
             },
         );
         self.exits.remove(&instance.name);

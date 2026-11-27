@@ -1,22 +1,31 @@
 //! Reusable, OS-independent proxy protocols and transports.
+#[cfg(feature = "server")]
 pub mod accept;
 pub mod adaptive;
+#[cfg(feature = "client")]
 pub mod config;
 pub mod datagram;
+#[cfg(feature = "client")]
 pub mod egress;
 pub mod http;
 pub mod hysteria2;
+#[cfg(feature = "client")]
 pub mod native;
+#[cfg(feature = "client")]
 pub mod outbound;
 pub mod shadowsocks;
+#[cfg(feature = "client")]
 pub mod sniff;
 pub mod socks5;
+#[cfg(feature = "client")]
 pub mod stable_write;
 pub mod trojan;
 pub mod tuic;
 pub mod vless;
 pub mod vmess;
 pub mod wire;
+#[cfg(feature = "client")]
 pub mod xhttp;
 
+#[cfg(feature = "client")]
 pub mod chain;

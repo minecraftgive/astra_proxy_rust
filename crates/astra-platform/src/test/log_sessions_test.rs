@@ -88,23 +88,6 @@ fn resolve_accepts_only_listed_ids_and_sources_cannot_traverse() {
     }
 }
 
-#[test]
-fn legacy_logs_move_into_the_session_list() {
-    let home = tempfile::tempdir().unwrap();
-    fs::write(home.path().join("proxy.log"), "legacy current\n").unwrap();
-    fs::write(home.path().join("proxy.log.1"), "legacy rotated\n").unwrap();
-    let fresh = new_session(home.path(), "proxy").unwrap();
-    assert!(!home.path().join("proxy.log").exists());
-    assert!(!home.path().join("proxy.log.1").exists());
-    let sessions = list(home.path(), "proxy");
-    assert_eq!(sessions.len(), 3);
-    assert_eq!(sessions[0].path, fresh);
-    assert!(sessions[1..].iter().all(|s| s.id.contains("-legacy")));
-    // The fresh session is empty, so viewers keep showing legacy output.
-    let text = fs::read_to_string(current(home.path(), "proxy").unwrap()).unwrap();
-    assert!(text.starts_with("legacy"));
-}
-
 #[cfg(unix)]
 #[test]
 fn session_directories_and_files_are_private() {

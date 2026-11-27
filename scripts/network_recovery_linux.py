@@ -56,7 +56,6 @@ def private_resolver(args):
 def exercise(args, root):
     scenario = args.scenario
     protected = not scenario.startswith('off-')
-    hosted = 'hosted' in scenario
     dns = 'dns' in scenario
     run('ip', 'link', 'set', 'lo', 'up')
     run('ip', 'link', 'add', 'egress0', 'type', 'dummy')
@@ -80,9 +79,7 @@ def exercise(args, root):
         return {k: run('resolvectl', k, 'audit0').strip() for k in keys}
     old_dns = resolver() if dns else {}
     conf = root / 'proxy.toml'
-    conf.write_text(f"""standalone=true
-standalone_outbound="direct"
-mixed_listen="127.0.0.1:37422"
+    conf.write_text(f"""mixed_listen="127.0.0.1:37422"
 shutdown_timeout_secs=1
 [proxy_groups.direct]
 members=["DIRECT"]
@@ -99,14 +96,13 @@ bypass=["203.0.113.71/32"]
 [experimental]
 network_recovery={str(protected).lower()}
 """)
+    (root / 'proxy.routing.toml').write_text('default_action="proxy:direct"\n')
     if dns:
         with conf.open('a') as f:
             f.write('[dns]\nenable=true\nhijack=true\nroute_system_dns=false\nlisten=["127.0.0.1:1053"]\n')
     control = root / 'core.sock'
     runtime = root / 'runtime'
     env = dict(os.environ, ASTRA_CONTROL_SOCKET=str(control), ASTRA_RUNTIME_DIR=str(runtime))
-    if hosted:
-        env['ASTRA_HOSTED_EXPERIMENTAL'] = '1'
     if 'partial' in scenario:
         # Suspend the caller after resolved changes its first property and
         # before it can acknowledge the write to the journal.
@@ -153,7 +149,7 @@ sys.exit(p.returncode)
         if dns and 'partial' not in scenario:
             assert resolver()['dns'].endswith('198.18.22.2'), logs.read_text()
         if 'compete' in scenario:
-            # Simulate an abandoned journal in another runtime directory. Even
+            # Simulate a stale journal in another runtime directory. Even
             # matching values/tokens do not authorize changing a live target.
             elsewhere = root / 'other'
             elsewhere.mkdir(mode=0o700)
@@ -265,7 +261,7 @@ def main():
             exercise(args, Path(tmp))
         return
     cases = ['off-stop', 'off-term', 'off-kill', 'on-stop', 'on-term', 'on-kill',
-             'on-double-kill', 'off-reload-stop', 'on-hosted-reload-stop']
+             'on-double-kill', 'off-reload-stop']
     if args.resolved:
         cases += ['on-dns-stop', 'on-dns-kill', 'on-dns-partial-kill', 'on-dns-compete-stop',
                   'on-dns-conflict', 'off-dns-conflict']

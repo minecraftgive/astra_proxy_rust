@@ -25,7 +25,7 @@ CASES = ['socks5', 'http', 'ss-aes128', 'ss-aes256', 'ss-chacha', 'ss2022-aes128
 
 def run(case,bins,echo_port,udp_port,bad=False,private=False,hosts=None):
     with tempfile.TemporaryDirectory(prefix='astra-native-server-') as temp, contextlib.ExitStack() as stack:
-        d=pathlib.Path(temp);server=bins/executable('astra-server-core');proxy=bins/executable('astra-proxy');control=d/'control.sock'
+        d=pathlib.Path(temp);server=bins/executable('astra-server-core');proxy=bins/executable('astra-core');control=d/'control.sock'
         subprocess.run([str(server),'--generate-cert',str(d/'tls'),'localhost'],check=True,stdout=subprocess.DEVNULL)
         cert=d/'tls/cert.pem';key=d/'tls/key.pem';peer_port,proxy_port=free_port(),free_port()
         proto=case.split('-')[0];proto={'ss':'shadowsocks','ss2022':'shadowsocks'}.get(proto,proto)
@@ -48,7 +48,7 @@ def run(case,bins,echo_port,udp_port,bad=False,private=False,hosts=None):
             if control.exists() and command(server,control,'--status').returncode==0:break
             if p.poll() is not None:raise RuntimeError(server_log.read_text())
             time.sleep(.05)
-        client=f'standalone=true\nstandalone_outbound="server"\nsocks5_listen="127.0.0.1:{proxy_port}"\nshutdown_timeout_secs=0\n[[outbounds]]\ntag="server"\n'
+        client=f'socks5_listen="127.0.0.1:{proxy_port}"\nshutdown_timeout_secs=0\n[[outbounds]]\ntag="server"\n'
         client_password=(base64.b64encode(bytes([99])*(16 if '128' in cipher else 32)).decode() if cipher and cipher.startswith('2022-') else 'incorrect-password') if bad else password
         client_id='52ded580-44fd-4674-8fe3-957b28d66144' if bad else USER
         if proto in ('socks5','http'):
@@ -66,6 +66,7 @@ def run(case,bins,echo_port,udp_port,bad=False,private=False,hosts=None):
                 client+='[outbounds.config.tls]\nserver_name="localhost"\n'
                 if proto!='hysteria2':client+=f'ca_file="{cert.as_posix()}"\n'
         (d/'proxy.toml').write_text(client)
+        (d/'proxy.routing.toml').write_text('default_action="proxy:server"\n')
         app,app_log=stack.enter_context(process([str(proxy),str(d/'proxy.toml')],d,'proxy'));wait_port(proxy_port,app,app_log)
         try:
             stream,status=connect(proxy_port,echo_port)

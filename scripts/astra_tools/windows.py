@@ -201,11 +201,15 @@ class Origin(http.server.BaseHTTPRequestHandler):
 
 class Core:
     def __init__(self, args, directory, config, name):
-        self.binary = str(args.bin_dir/'astra-proxy.exe')
+        self.binary = str(args.bin_dir/'astra-core.exe')
         self.control = directory/(name+f'-{os.getpid()}.ctl')
         self.journal = self.control.with_suffix('.system-proxy-state.toml')
         self.config = directory/(name+'.toml')
         self.config.write_text(config, encoding='utf-8')
+        default_action = 'proxy:local-test-upstream' if 'tag="local-test-upstream"' in config else 'direct'
+        routing = directory/(name+'.routing.toml')
+        if not routing.exists():
+            routing.write_text(f'default_action="{default_action}"\n', encoding='utf-8')
         self.log_path = directory/(name+'.log')
         self.log = self.log_path.open('w', encoding='utf-8')
         self.child = subprocess.Popen([self.binary, str(self.config)], stdout=self.log, stderr=subprocess.STDOUT,
@@ -240,8 +244,7 @@ class Core:
             self.log.close()
 
 def base(server, port):
-    return f'''standalone=true
-socks5_listen="127.0.0.1:{port}"
+    return f'''socks5_listen="127.0.0.1:{port}"
 shutdown_timeout_secs=1
 [[outbounds]]
 kind="socks5"

@@ -16,10 +16,9 @@ pub(super) struct Environment {
 }
 
 impl Environment {
-    pub(super) fn new(runtime: &Path, isolated: bool) -> Result<Self> {
+    pub(super) fn new(runtime: &Path) -> Result<Self> {
         Self::with_environment(
             runtime,
-            isolated,
             std::env::current_dir()?,
             std::env::vars_os().collect(),
         )
@@ -27,7 +26,6 @@ impl Environment {
 
     fn with_environment(
         runtime: &Path,
-        isolated: bool,
         original_cwd: PathBuf,
         mut variables: Vec<(OsString, OsString)>,
     ) -> Result<Self> {
@@ -40,42 +38,36 @@ impl Environment {
             variables,
             spawned: false,
         };
-        if isolated {
-            let root = tempfile::Builder::new()
-                .prefix("nettool-")
-                .tempdir_in(runtime)
-                .context("Create private diagnostic directory")?;
-            astra_platform::storage::private_dir(root.path())?;
-            for name in ["runtime", "tmp", "work"] {
-                astra_platform::storage::private_dir(&root.path().join(name))?;
-            }
-            // Dynamic loader variables have their own platform grammar
-            // ($ORIGIN, @loader_path, relative names). Preserve their original
-            // working directory instead of rewriting or removing them.
-            let loader_override = environment.variables.iter().any(|(key, value)| {
-                let key = variable_name(key);
-                !value.is_empty() && (key.starts_with("LD_") || key.starts_with("DYLD_"))
-            });
-            // A valid cwd can contain a path-list separator. In that case a
-            // relative PATH/certificate entry cannot be represented after
-            // rebasing. Keep cwd and every original path value together;
-            // private runtime/temporary storage still applies below.
-            if !loader_override && environment.rebase_paths().is_ok() {
-                environment.cwd = root.path().join("work");
-            }
-            environment.set(
-                "ASTRA_RUNTIME_DIR",
-                root.path().join("runtime").into_os_string(),
-            );
-            for name in ["TMPDIR", "TMP", "TEMP"] {
-                environment.set(name, root.path().join("tmp").into_os_string());
-            }
-            environment.root = Some(root);
-        } else {
-            // Legacy outbound loading resolves subscription caches using the
-            // original profile identity and relative assets from its base.
-            environment.set("ASTRA_RUNTIME_DIR", runtime.into_os_string());
+        let root = tempfile::Builder::new()
+            .prefix("nettool-")
+            .tempdir_in(runtime)
+            .context("Create private diagnostic directory")?;
+        astra_platform::storage::private_dir(root.path())?;
+        for name in ["runtime", "tmp", "work"] {
+            astra_platform::storage::private_dir(&root.path().join(name))?;
         }
+        // Dynamic loader variables have their own platform grammar
+        // ($ORIGIN, @loader_path, relative names). Preserve their original
+        // working directory instead of rewriting or removing them.
+        let loader_override = environment.variables.iter().any(|(key, value)| {
+            let key = variable_name(key);
+            !value.is_empty() && (key.starts_with("LD_") || key.starts_with("DYLD_"))
+        });
+        // A valid cwd can contain a path-list separator. In that case a
+        // relative PATH/certificate entry cannot be represented after
+        // rebasing. Keep cwd and every original path value together;
+        // private runtime/temporary storage still applies below.
+        if !loader_override && environment.rebase_paths().is_ok() {
+            environment.cwd = root.path().join("work");
+        }
+        environment.set(
+            "ASTRA_RUNTIME_DIR",
+            root.path().join("runtime").into_os_string(),
+        );
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            environment.set(name, root.path().join("tmp").into_os_string());
+        }
+        environment.root = Some(root);
         Ok(environment)
     }
 

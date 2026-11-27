@@ -43,14 +43,6 @@ repository = "https://github.com/cavivie/netstack-smoltcp"
 name = "netstack_smoltcp"
 path = "src/lib.rs"
 
-[[example]]
-name = "forward"
-path = "examples/forward.rs"
-
-[[example]]
-name = "forward-offload-linux"
-path = "examples/forward-offload-linux.rs"
-
 [[test]]
 name = "regression"
 path = "src/test/regression_test.rs"
@@ -99,13 +91,7 @@ features = ["std"]
 default-features = false
 
 [dev-dependencies.socket2]
-version = "0.5.6"
-
-[dev-dependencies.socket2-ext]
-version = "0.1"
-
-[dev-dependencies.structopt]
-version = "0.3"
+version = "0.6"
 
 [dev-dependencies.tokio]
 version = "1"
@@ -123,14 +109,3 @@ default-features = false
 
 [dev-dependencies.tracing-subscriber]
 version = "0.3.18"
-
-[dev-dependencies.tun-rs]
-version = "2"
-features = [
-    "async",
-    "async_framed",
-]
-
-[dev-dependencies.tun2]
-version = "3"
-features = ["async"]

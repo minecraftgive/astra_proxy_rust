@@ -2,7 +2,6 @@
 import contextlib
 import importlib.util
 import io
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -78,64 +77,8 @@ class ProfileResolutionTests(unittest.TestCase):
                 self.assertEqual(resolve_binary_dir(explicit, artifact_dir=index.directory), explicit.resolve())
             self.assertEqual(index.entries[0]['cargo_profile'], 'release')
             self.assertNotIn('symbols_archive', index.entries[0])
-            with self.assertRaisesRegex(ValueError, 'no symbol archives'):
-                index.symbol_archives()
-
-    def test_symbol_archive_index_checks_paths_and_content(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            index, bins = artifact_fixture(root)
-            archive = index.directory / 'release/symbols/controller.tar.gz'
-            archive.parent.mkdir(parents=True)
-            archive.write_bytes(b'symbol archive')
-            index.add(role='controller', profile='release', binary_dir=bins,
-                      staged=index.directory / 'release/controller', symbols_archive=archive)
-            index.save()
-            loaded = ArtifactIndex.load(index.directory)
-            self.assertEqual(loaded.symbol_archives(role='controller'), [('controller', archive.resolve())])
-            self.assertEqual(loaded.entries[-1]['symbols_archive_sha256'], hashlib.sha256(archive.read_bytes()).hexdigest())
-            # Debugging archives never become install/update archives.
-            self.assertEqual(len(loaded.archives()), 1)
-            archive.write_bytes(b'changed archive')
-            with self.assertRaisesRegex(ValueError, 'Symbol archive checksum changed'):
-                loaded.symbol_archives(role='controller')
-
-    def test_symbol_archive_metadata_rejects_escape_and_incomplete_pairs(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            index, _ = artifact_fixture(Path(temporary))
-            path = index.directory / 'artifacts.json'
-            original = json.loads(path.read_text())
-            bad_entries = [
-                {'symbols_archive': '../outside.tar.gz', 'symbols_archive_sha256': 'a' * 64},
-                {'symbols_archive': str(index.directory / 'inside.tar.gz'), 'symbols_archive_sha256': 'a' * 64},
-                {'symbols_archive': 'symbols.tar.gz'},
-                {'symbols_archive_sha256': 'a' * 64},
-                {'symbols_archive': '', 'symbols_archive_sha256': 'a' * 64},
-                {'symbols_archive': 'symbols.tar.gz', 'symbols_archive_sha256': 'not a hash'},
-                {'symbols_archive': 'symbols.tar.gz', 'symbols_archive_sha256': 'a' * 64,
-                 'profile': 'debug', 'cargo_profile': 'dev'},
-            ]
-            for fields in bad_entries:
-                with self.subTest(fields=fields):
-                    data = json.loads(json.dumps(original))
-                    data['entries'][0].update(fields)
-                    path.write_text(json.dumps(data))
-                    with self.assertRaisesRegex(ValueError, '[Ss]ymbol'):
-                        ArtifactIndex.load(index.directory)
-
-    def test_debug_symbol_request_is_rejected_before_staging(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            with self.assertRaisesRegex(ValueError, 'only supported for release'):
-                stage('controller', root / 'bins', root / 'staged', target='host',
-                      versions={'astra-manager': '0.1.0'}, label='0.1.0', profile='debug',
-                      symbols_archive=root / 'symbols.tar.gz')
-            self.assertFalse((root / 'staged').exists())
-            index = ArtifactIndex(root, 'host')
-            with self.assertRaisesRegex(ValueError, 'only supported for release'):
-                index.add(role='controller', profile='debug', binary_dir=root,
-                          staged=root / 'staged', symbols_archive=root / 'symbols.tar.gz')
-            self.assertFalse(index.entries)
+            self.assertNotIn('symbols_archive_sha256', index.entries[0])
+            self.assertFalse(hasattr(index, 'symbol_archives'))
 
     def test_artifacts_from_removed_profiles_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -154,12 +97,13 @@ class ProfileResolutionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / 'payload.bin').write_bytes(b'x')
-            manifest = write_release_manifest(root, '0.1.0', 'host', {'astra-manager': '0.1.0'},
-                                              role='controller', profile='debug')
+            versions = {pkg: '0.1.0' for pkg in role_packages(('server',))}
+            manifest = write_release_manifest(root, '0.1.0', 'host', versions,
+                                              role='server', profile='debug')
             self.assertEqual((manifest['profile'], manifest['cargo_profile']), ('debug', 'dev'))
             with self.assertRaises(ValueError):
-                stage('controller', root / 'bins', root / 'staged', target='host',
-                      versions={'astra-manager': '0.1.0'}, label='0.1.0', profile='invalid')
+                stage('server', root / 'bins', root / 'staged', target='host',
+                      versions=versions, label='0.1.0', profile='invalid')
             self.assertFalse((root / 'staged').exists())
 
 
@@ -181,16 +125,17 @@ class BuildCommandTests(unittest.TestCase):
                     self.assertNotIn(helper, packages)
 
     def test_tui_artifacts_exclude_stale_helper_and_keep_platform_specific_components(self):
-        helper = 'astra-tui-startup'
+        obsolete = ('astra-tui-startup', 'astra-manager')
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             bins = root / 'bins'
             bins.mkdir()
             for binary in role_binaries(('client', 'server'), target='x86_64-pc-windows-msvc'):
                 (bins / executable(binary)).write_bytes(b'executable fixture')
-            # An old build output must not leak into new packages or manifests.
-            (bins / executable(helper)).write_bytes(b'obsolete helper fixture')
-            versions = {name: '0.1.0' for name in role_packages(('client', 'server'))}
+            # Old build outputs must not leak into new packages or manifests.
+            for helper in obsolete:
+                (bins / executable(helper)).write_bytes(b'obsolete binary fixture')
+            versions = {name: '0.1.0' for name in role_packages(('client', 'server'), target='x86_64-pc-windows-msvc')}
             for target in ('x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu', 'aarch64-apple-darwin'):
                 index = ArtifactIndex(root / target, target)
                 for role in ('client', 'server'):
@@ -199,10 +144,11 @@ class BuildCommandTests(unittest.TestCase):
                                        versions=versions, label='0.1.0', profile='release')
                         manifest = verify_manifest(staged, role)
                         index.add(role=role, profile='release', binary_dir=bins, staged=staged)
-                        self.assertFalse((staged / executable(helper)).exists())
-                        self.assertNotIn(helper, manifest['components'])
-                        self.assertNotIn(executable(helper), {entry['path'] for entry in manifest['files']})
-                        self.assertNotIn(helper, index.entries[-1]['binaries'])
+                        for helper in obsolete:
+                            self.assertFalse((staged / executable(helper)).exists())
+                            self.assertNotIn(helper, manifest['components'])
+                            self.assertNotIn(executable(helper), {entry['path'] for entry in manifest['files']})
+                            self.assertNotIn(helper, index.entries[-1]['binaries'])
                         tui = 'astra-tui' if role == 'client' else 'astra-server-tui'
                         self.assertTrue((staged / executable(tui)).is_file())
                         self.assertEqual(manifest['components'][tui], versions['astra-tui'])
@@ -214,22 +160,21 @@ class BuildCommandTests(unittest.TestCase):
 
     def test_default_and_role_selection(self):
         args = build.argument_parser().parse_args([])
-        self.assertEqual((args.profile, args.role), ('debug', 'client'))
-        for roles in [('client',), ('controller',), tuple(ROLES)]:
+        self.assertEqual((args.profile, args.role), ('release', 'client'))
+        for roles in [('client',), ('server',), build.BUILD_ROLES]:
             with self.subTest(roles=roles):
                 command = build.build_command(roles, 'host', 'release', timings=True)
                 binaries = [command[i + 1] for i, item in enumerate(command) if item == '--bin']
-                self.assertEqual(set(binaries), {binary for role in roles for binary in ROLES[role].binaries if binary != 'astra-host'})
+                self.assertEqual(set(binaries), {binary for role in roles for binary in ROLES[role].binaries})
                 self.assertEqual(len(binaries), len(set(binaries)))
                 self.assertNotIn('--bins', command)
                 self.assertIn('--timings', command)
                 self.assertEqual(command[command.index('--profile') + 1], 'release')
 
-    def run_build(self, root, arguments, *, form_answers=None, cfg='target_pointer_width="64"\n'):
+    def run_build(self, root, arguments, *, form_answers=None):
         layout = BuildLayout(root / 'custom-target', 'host')
-        versions = [{'name': name, 'version': '0.1.0'} for name in role_packages(tuple(ROLES))]
+        versions = [{'name': name, 'version': '0.1.0'} for name in role_packages(build.BUILD_ROLES)]
         calls = []
-        web_built = []
 
         def run(command, **kwargs):
             if command[0] == 'cargo':
@@ -237,9 +182,6 @@ class BuildCommandTests(unittest.TestCase):
                 bins = layout.target_directory / layout.target / ('debug' if selected == 'dev' else selected)
                 bins.mkdir(parents=True, exist_ok=True)
                 names = [command[i + 1] for i, item in enumerate(command) if item == '--bin']
-                if 'astra-web' in names:
-                    self.assertTrue(web_built, 'web assets must be prepared before compilation')
-                    self.assertEqual(kwargs['env']['ASTRA_WEB_REQUIRE_ASSETS'], '1')
                 for name in names:
                     (bins / executable(name)).write_bytes(b'executable fixture')
                 if '--timings' in command:
@@ -257,54 +199,61 @@ class BuildCommandTests(unittest.TestCase):
              patch.object(build.BuildLayout, 'discover', return_value=(layout, {'packages': versions})), \
              patch.object(build.shutil, 'which', return_value='tool'), \
              patch.object(build.subprocess, 'run', side_effect=run), \
-             patch.object(build.subprocess, 'check_output', return_value=cfg), \
-             patch.object(build, 'build_web_assets', side_effect=lambda env: web_built.append(True)), \
-             patch('astra_tools.symbols._strip', return_value='test-fixture'), \
              contextlib.redirect_stdout(io.StringIO()):
             build.main()
         runs = list((root / 'dist').glob('*/artifacts.json'))
         self.assertEqual(len(runs), 1)
         return calls, ArtifactIndex.load(runs[0])
 
-    def test_default_build_only_emits_debug_with_metadata(self):
+    def test_default_build_only_emits_release_with_metadata(self):
         with tempfile.TemporaryDirectory() as temporary:
             calls, index = self.run_build(Path(temporary), [])
             self.assertEqual(len(calls), 1)
-            self.assertEqual(calls[0][calls[0].index('--profile') + 1], 'dev')
+            self.assertEqual(calls[0][calls[0].index('--profile') + 1], 'release')
             entry, = index.entries
-            self.assertEqual((entry['profile'], entry['cargo_profile']), ('debug', 'dev'))
+            self.assertEqual(entry['role'], 'client')
+            self.assertEqual((entry['profile'], entry['cargo_profile']), ('release', 'release'))
+            self.assertNotIn('symbols_archive', entry)
+            self.assertNotIn('symbols_archive_sha256', entry)
+            self.assertFalse((index.directory / 'release/symbols').exists())
             self.assertNotIn('mode', entry)
             manifest = json.loads((index.directory / entry['staged'] / 'manifest.json').read_text())
-            self.assertEqual(manifest['cargo_profile'], 'dev')
+            self.assertEqual(manifest['cargo_profile'], 'release')
             self.assertNotIn('mode', manifest)
 
-    def test_host_alias_is_copied_without_linking_twice(self):
+    def test_manager_is_built_and_staged_without_host_alias(self):
         with tempfile.TemporaryDirectory() as temporary:
             calls, index = self.run_build(Path(temporary), ['--role', 'all', '--profile', 'both'])
             for command in calls:
                 binaries = [command[i + 1] for i, value in enumerate(command) if value == '--bin']
-                self.assertIn('astra-manager', binaries)
-                self.assertNotIn('astra-host', binaries)
+                self.assertNotIn('astra-manager', binaries)
+                self.assertIn('astra-tui', binaries)
+                self.assertIn('astra-server-tui', binaries)
+                self.assertEqual(set(binaries), set(role_binaries(build.BUILD_ROLES, target='host')))
             for entry in index.entries:
                 if entry['role'] not in ('client', 'server'):
                     continue
                 bins = Path(entry['binary_dir'])
-                manager, host = bins / executable('astra-manager'), bins / executable('astra-host')
-                self.assertEqual(manager.read_bytes(), host.read_bytes())
-                self.assertFalse(os.path.samefile(manager, host), 'host must be a normal copy, not a hard link')
+                self.assertFalse((bins / executable('astra-manager')).exists())
                 staged = index.directory / entry['staged']
-                self.assertEqual((staged / host.name).read_bytes(), (staged / manager.name).read_bytes())
+                self.assertFalse((staged / executable('astra-manager')).exists())
+                tui = 'astra-tui' if entry['role'] == 'client' else 'astra-server-tui'
+                tui_bin = bins / executable(tui)
+                self.assertTrue(tui_bin.is_file())
+                self.assertEqual((staged / tui_bin.name).read_bytes(), tui_bin.read_bytes())
                 manifest = json.loads((staged / 'manifest.json').read_text())
-                self.assertIn('astra-host', manifest['components'])
-                if entry['profile'] == 'release':
-                    self.assertIn('symbols_archive', entry)
-                    self.assertEqual(len(index.symbol_archives(role=entry['role'], profile='release')), 1)
-                else:
-                    self.assertNotIn('symbols_archive', entry)
+                self.assertNotIn('astra-manager', manifest['components'])
+                self.assertIn(tui, manifest['components'])
+                expected_binaries = set(role_binaries((entry['role'],), target=manifest['target']))
+                self.assertTrue({executable(name) for name in expected_binaries} <= {p.name for p in bins.iterdir()})
+                self.assertEqual(set(manifest['components']), expected_binaries)
+                self.assertNotIn('symbols_archive', entry)
+                self.assertNotIn('symbols_archive_sha256', entry)
+                self.assertFalse((index.directory / entry['profile'] / 'symbols').exists())
 
-    def test_both_profiles_preserve_web_guard_and_copy_each_timing_report(self):
+    def test_both_profiles_copy_each_timing_report(self):
         with tempfile.TemporaryDirectory() as temporary:
-            calls, index = self.run_build(Path(temporary), ['--profile', 'both', '--role', 'web', '--timings'])
+            calls, index = self.run_build(Path(temporary), ['--profile', 'both', '--role', 'server', '--timings'])
             self.assertEqual([c[c.index('--profile') + 1] for c in calls], ['dev', 'release'])
             self.assertEqual([entry['profile'] for entry in index.entries], ['debug', 'release'])
             for selected in ('dev', 'release'):
@@ -312,24 +261,28 @@ class BuildCommandTests(unittest.TestCase):
 
     def test_debug_alias_overrides_release_selection(self):
         with tempfile.TemporaryDirectory() as temporary:
-            calls, _ = self.run_build(Path(temporary), ['--profile', 'release', '--debug'])
-            self.assertEqual(calls[0][calls[0].index('--profile') + 1], 'dev')
+            for extra in (['--debug'], ['--profile', 'release', '--debug']):
+                with self.subTest(extra=extra):
+                    calls, _ = self.run_build(Path(temporary) / ('a' if len(extra) == 1 else 'b'), extra)
+                    self.assertEqual(calls[0][calls[0].index('--profile') + 1], 'dev')
 
     def test_form_choices_drive_build_profiles_and_artifacts(self):
         with tempfile.TemporaryDirectory() as temporary:
             calls, index = self.run_build(Path(temporary), [], form_answers=[
-                '1', 'both', '2', '64bits', '3', 'controller', '5', 'yes', 'b'])
+                '1', 'both', '2', 'server', '3', 'yes', 'b'])
             self.assertEqual([c[c.index('--profile') + 1] for c in calls], ['dev', 'release'])
-            self.assertTrue(all('--timings' in c for c in calls))
             self.assertEqual([(e['role'], e['profile']) for e in index.entries],
-                             [('controller', 'debug'), ('controller', 'release')])
+                             [('server', 'debug'), ('server', 'release')])
+            self.assertTrue(all(e['archive'] is not None for e in index.entries))
 
-    def test_64bits_rejects_32bit_target_before_creating_artifacts(self):
+    def test_unavailable_roles_are_rejected_before_creating_artifacts(self):
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stderr(io.StringIO()):
             root = Path(temporary)
-            with self.assertRaises(SystemExit) as error:
-                self.run_build(root, ['--arch', '64bits'], cfg='target_pointer_width="32"\n')
-            self.assertEqual(error.exception.code, 2)
+            for role in ('controller', 'web'):
+                with self.subTest(role=role):
+                    with self.assertRaises(SystemExit) as error:
+                        self.run_build(root, ['--role', role])
+                    self.assertEqual(error.exception.code, 2)
             self.assertFalse((root / 'dist').exists())
             self.assertFalse((root / 'custom-target').exists())
 
@@ -369,27 +322,15 @@ class ConsumerCommandTests(unittest.TestCase):
                 module.main()
             self.assertEqual(error.exception.code, 2)
 
-    def test_web_contract_check_stays_in_dev_profile(self):
-        with patch.object(sys, 'argv', ['test.py', 'web']), \
-             patch.object(test_cli, 'host_target', return_value='host'), \
-             patch.object(test_cli, 'run_steps', return_value=[]) as runner, \
-             contextlib.redirect_stdout(io.StringIO()):
-            test_cli.main()
-        command = runner.call_args.args[0][0].command
-        self.assertEqual(command[command.index('--profile') + 1], 'dev')
-        self.assertEqual(command[command.index('--features') + 1], 'bindings')
-        self.assertEqual([step.command[-1] for step in runner.call_args.args[0][1:]], ['test', 'build'])
-
     def test_launcher_uses_index_path(self):
         with tempfile.TemporaryDirectory() as temporary:
             index, bins = artifact_fixture(Path(temporary))
             argv = ['astra.py', '--check', '--artifact-dir', str(index.directory)]
             with patch.object(sys, 'argv', argv), \
-                 patch.object(astra.subprocess, 'check_output', return_value='standalone') as routing, \
                  patch.object(astra.subprocess, 'run') as validate:
                 astra.main()
-            self.assertEqual(routing.call_args.args[0][0], str(bins / executable('astra-proxy')))
-            self.assertEqual(validate.call_args.args[0][0], str(bins / executable('astra-proxy')))
+            self.assertEqual(validate.call_args.args[0][0], str(bins / executable('astra-core')))
+            self.assertEqual(validate.call_args.args[0][1], '--check')
 
 
 if __name__ == '__main__':

@@ -1,0 +1,165 @@
+//! Bounded frontend-independent operation execution on a Tokio LocalSet.
+use crate::client::{
+    operations::{self, JobResult, OperationInput},
+    protocol::*,
+    state::Prompt,
+};
+use astra_ipc::progress::{self, Progress};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::{
+    sync::{watch, Notify},
+    task::JoinHandle,
+};
+
+#[derive(Clone)]
+pub struct Origin {
+    pub selected: Option<String>,
+    pub view_context: (usize, Kind, Option<String>),
+    pub overlay_epoch: u64,
+}
+impl Origin {
+    pub fn apply_context(
+        &self,
+        action: &Action,
+        current: &Self,
+        log_open: bool,
+    ) -> operations::ApplyContext {
+        let same = self.selected == current.selected && self.view_context == current.view_context
+            || match action {
+                Action::Create { name, .. } => current.selected.as_ref() == Some(name),
+                Action::Add(instance) => current.selected.as_ref() == Some(&instance.name),
+                _ => false,
+            };
+        let tui_log = matches!(action, Action::Logs(name) if name == "@tui");
+        operations::ApplyContext {
+            same,
+            log_target_current: !tui_log
+                || (self.overlay_epoch == current.overlay_epoch && log_open),
+            background: true,
+        }
+    }
+}
+
+pub struct Job {
+    pub id: u64,
+    pub action: Action,
+    pub selected: Option<String>,
+    pub progress: watch::Receiver<Option<Progress>>,
+    pub handle: JoinHandle<JobResult>,
+    pub progress_wake: JoinHandle<()>,
+    pub view_context: (usize, Kind, Option<String>),
+    pub overlay_epoch: u64,
+}
+pub struct Jobs {
+    pub socket: PathBuf,
+    pub next: u64,
+    pub jobs: Vec<Job>,
+    pub changed: bool,
+    pub log: Option<std::sync::Arc<crate::client::tui_log::Log>>,
+    notify: Arc<Notify>,
+}
+impl Drop for Jobs {
+    fn drop(&mut self) {
+        for job in &self.jobs {
+            job.handle.abort();
+            job.progress_wake.abort();
+        }
+    }
+}
+impl Jobs {
+    pub fn new(socket: &Path, notify: Arc<Notify>) -> Self {
+        Self {
+            socket: socket.into(),
+            next: 0,
+            jobs: vec![],
+            changed: false,
+            notify,
+            log: socket
+                .parent()
+                .and_then(|p| crate::client::tui_log::Log::frontend(p).ok())
+                .map(std::sync::Arc::new),
+        }
+    }
+    pub fn check(&self, action: &Action) -> anyhow::Result<()> {
+        anyhow::ensure!(self.jobs.len() < 8, "任务队列已满，请等待现有任务完成");
+        match action {
+            Action::Save { name, .. } => {
+                anyhow::ensure!(
+                    !self.jobs.iter().any(
+                        |j| matches!(&j.action, Action::Save { name: other, .. } if other == name)
+                    ),
+                    "此配置正在保存；可继续编辑，完成后再保存"
+                );
+            }
+            Action::SaveRouting { name, .. } => {
+                anyhow::ensure!(
+                    !self.jobs.iter().any(|j| matches!(
+                        &j.action,
+                        Action::SaveRouting { name: other, .. } if other == name
+                    )),
+                    "此配置正在保存；可继续编辑，完成后再保存"
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    pub fn start(
+        &mut self,
+        input: OperationInput,
+        action: Action,
+        prompt: Option<(Prompt, String)>,
+        origin: Origin,
+    ) -> anyhow::Result<u64> {
+        self.check(&action)?;
+        let input = input.with_notify(self.notify.clone());
+        self.next += 1;
+        let id = self.next;
+        let (sender, receiver) = watch::channel(None);
+        let mut signals = receiver.clone();
+        let notify = self.notify.clone();
+        let progress_wake = tokio::spawn(async move {
+            while signals.changed().await.is_ok() {
+                notify.notify_one();
+            }
+        });
+        let socket = self.socket.clone();
+        let request = action.clone();
+        let notify = self.notify.clone();
+        let handle = tokio::task::spawn_local(async move {
+            let result =
+                progress::scope(sender, operations::perform(&socket, input, request, prompt)).await;
+            notify.notify_one();
+            result
+        });
+        self.jobs.push(Job {
+            id,
+            action,
+            selected: origin.selected,
+            progress: receiver,
+            handle,
+            progress_wake,
+            view_context: origin.view_context,
+            overlay_epoch: origin.overlay_epoch,
+        });
+        Ok(id)
+    }
+    pub fn cancel(&mut self, id: u64) {
+        if let Some(index) = self.jobs.iter().position(|j| j.id == id) {
+            let job = self.jobs.remove(index);
+            job.handle.abort();
+            job.progress_wake.abort();
+            self.notify.notify_one();
+        }
+    }
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+}
+
+#[cfg(test)]
+#[path = "test/jobs_test.rs"]
+mod tests;

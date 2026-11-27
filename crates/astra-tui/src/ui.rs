@@ -1,32 +1,24 @@
-mod animation;
+mod background;
+mod chain;
 mod commands;
+mod confirm;
 mod connections;
+mod dashboard;
 mod dns;
 mod dns_query;
 mod drafts;
 mod event_loop;
 mod focus;
-mod installation;
-mod server;
-pub(crate) fn wake() {
-    animation::wake();
-}
-mod background;
-mod chain;
-mod dashboard;
-mod detached;
+mod layers;
 mod live;
 mod monitor;
 mod node_transfer;
 mod operations;
-mod package_choice;
 mod pages;
-pub(crate) use package_choice::choose_package;
+mod server;
 mod settings;
 pub(crate) fn preferred_terminal(home: &std::path::Path) -> String {
-    settings::load(&home.join(settings::FILE), &Session::default())
-        .0
-        .terminal
+    settings::load(&home.join(settings::FILE)).0.terminal
 }
 mod shell;
 mod startup;
@@ -38,18 +30,13 @@ mod terminal_export;
 #[cfg(test)]
 #[path = "test/ui_test_rpc_test.rs"]
 mod test_rpc;
-mod update;
 use crate::editor::Editor;
+use crate::kit::{TerminalOptions, TerminalSession};
 use crate::logs;
 use crate::protocol::*;
-use crate::{
-    diagnostics::Render as _, editor::Render as _, explanation::Render as _, logs::Render as _,
-};
 use crate::{i18n::t, tr};
-use anyhow::{Context, Result};
-use astra_tui_kit::{TerminalOptions, TerminalSession};
+use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use monitor::Render as _;
 #[cfg(test)]
 use ratatui::Terminal;
 use ratatui::{
@@ -59,22 +46,83 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
-#[cfg(test)]
-use serde::Deserialize;
 use shell::{LOGS, PROFILES};
 use std::{
+    cell::Cell,
     collections::HashMap,
     path::PathBuf,
     time::{Duration, Instant},
 };
-use update::ViewRender as _;
 
-use astra_client::state::*;
+use crate::client::{preferences::MotionMode, state::*};
+
+#[derive(Clone, Copy)]
+struct Palette {
+    accent: Option<Color>,
+    no_color: bool,
+    color_count: u16,
+}
+
+fn detect_colors() -> Option<u16> {
+    if cfg!(test) {
+        Some(u16::MAX)
+    } else {
+        std::env::var_os("NO_COLOR")
+            .is_none()
+            .then(crossterm::style::available_color_count)
+    }
+}
+
+fn terminal_color(color: Color, count: u16) -> Color {
+    let Color::Rgb(r, g, b) = color else {
+        return color;
+    };
+    let dist = |c: (u8, u8, u8)| {
+        (r as i32 - c.0 as i32).pow(2)
+            + (g as i32 - c.1 as i32).pow(2)
+            + (b as i32 - c.2 as i32).pow(2)
+    };
+    if count < 256 {
+        const ANSI: [(Color, (u8, u8, u8)); 8] = [
+            (Color::Black, (0, 0, 0)),
+            (Color::Red, (205, 0, 0)),
+            (Color::Green, (0, 205, 0)),
+            (Color::Yellow, (205, 205, 0)),
+            (Color::Blue, (0, 0, 238)),
+            (Color::Magenta, (205, 0, 205)),
+            (Color::Cyan, (0, 205, 205)),
+            (Color::Gray, (229, 229, 229)),
+        ];
+        return ANSI.iter().min_by_key(|(_, c)| dist(*c)).unwrap().0;
+    }
+    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    let near = |v: u8| {
+        (0..6)
+            .min_by_key(|&i| (v as i32 - LEVELS[i] as i32).abs())
+            .unwrap()
+    };
+    let (ri, gi, bi) = (near(r), near(g), near(b));
+    let gray = (((r as i32 + g as i32 + b as i32) / 3 - 8 + 5) / 10).clamp(0, 23) as u8;
+    let lv = 8 + gray * 10;
+    if dist((lv, lv, lv)) < dist((LEVELS[ri], LEVELS[gi], LEVELS[bi])) {
+        Color::Indexed(232 + gray)
+    } else {
+        Color::Indexed((16 + 36 * ri + 6 * gi + bi) as u8)
+    }
+}
 
 struct Ui {
     client: Client,
+    scroll: u16,
+    help_scroll: Option<u16>,
+    synced_help_open: bool,
+    synced_scroll_reset_epoch: u64,
     focus: focus::Focus,
-    animations: animation::Motion,
+    motion: Cell<MotionMode>,
+    frame_epoch: Instant,
+    frame_interval: Duration,
+    detected_colors: Option<u16>,
+    theme_palette: Cell<Palette>,
     live_view: live::Viewports,
     dns_viewport: std::cell::Cell<usize>,
     dns_detail_max: std::cell::Cell<u16>,
@@ -93,10 +141,7 @@ struct Ui {
     overview_member: Option<usize>,
     /// First time each transient notice was shown; errors remain until resolved.
     /// Next expiry from the last rendered notices, consumed once to wake an idle UI.
-    hits: std::cell::RefCell<astra_tui_kit::HitMap<dashboard::Target>>,
-    menu: Option<usize>,
-    /// The pending Diagnostics action was requested as network tools.
-    vim_g: bool,
+    hits: std::cell::RefCell<crate::kit::HitMap<dashboard::Target>>,
     operation_steps: Vec<String>,
     operation_result: Option<String>,
     task_view: background::TaskView,
@@ -104,13 +149,11 @@ struct Ui {
     /// Open the editor's search as soon as a requested editor arrives.
     settings_cursor: usize,
     settings_view: settings::View,
-    /// Ctrl+Home held on the accent setting: (first press, latest press, done).
     /// Mouse capture change for the event loop, which owns the terminal.
     mouse_request: Option<bool>,
-    /// A "Not applied" update leaves the running version unchanged, so only a
-    /// failure recorded after this UI started alerts, until F6 acknowledges it.
-    update_alert_since_ms: u64,
-    acknowledged_update: Option<String>,
+    quit_after_save: bool,
+    quit_confirmed: bool,
+    vim_g: bool,
 }
 impl std::ops::Deref for Ui {
     type Target = Client;
@@ -125,56 +168,67 @@ impl std::ops::DerefMut for Ui {
 }
 
 impl Ui {
-    fn key_binding_picker(&mut self, key: event::KeyEvent) -> Input {
-        use astra_client::intents::BindingAction;
-        let action = match key.code {
-            KeyCode::Esc => BindingAction::Cancel,
-            KeyCode::Up | KeyCode::Char('k') => BindingAction::Previous,
-            KeyCode::Down | KeyCode::Char('j') => BindingAction::Next,
-            KeyCode::Char(' ') => BindingAction::Toggle,
-            KeyCode::Enter => BindingAction::Confirm,
-            _ => return Input::Idle,
-        };
-        self.client.binding_action(action)
+    fn sync_overlays(&mut self) {
+        if self.client.overlays.scroll_reset_epoch != self.synced_scroll_reset_epoch {
+            self.scroll = 0;
+            self.synced_scroll_reset_epoch = self.client.overlays.scroll_reset_epoch;
+        }
+        if self.client.overlays.help_open != self.synced_help_open {
+            self.synced_help_open = self.client.overlays.help_open;
+            self.help_scroll = self.synced_help_open.then_some(0);
+        } else if self.help_scroll.is_some() != self.synced_help_open {
+            self.synced_help_open = self.help_scroll.is_some();
+            self.client.overlays.help_open = self.synced_help_open;
+        }
     }
 
-    fn submit_prompt_with_recovery(&mut self, input: String) -> Input {
-        match self.client.submit_prompt(input) {
-            Ok(input) => input,
+    fn set_help_scroll(&mut self, value: Option<u16>) {
+        self.help_scroll = value;
+        self.synced_help_open = value.is_some();
+        self.client.overlays.help_open = self.synced_help_open;
+    }
+
+    fn submit_prompt(&mut self, input: String) -> Input {
+        let out = match self.client.submit_prompt(input) {
+            Ok(input) => {
+                self.prompt_error = None;
+                input
+            }
             Err(error) => {
-                self.prompt = None;
-                self.fail(
-                    format!("{:#}", error.error),
-                    Resume::Prompt(error.prompt, error.input),
-                );
+                self.prompt_error = Some(format!("{:#}", error.error));
                 Input::Idle
             }
-        }
+        };
+        self.sync_overlays();
+        out
     }
 
-    fn recover_key(&mut self, key: KeyCode) -> Input {
-        use astra_client::prompts::RecoveryAction;
-        match key {
-            KeyCode::Esc | KeyCode::Char('b') => self.client.recover(RecoveryAction::Back),
-            KeyCode::Char('c') => self.client.recover(RecoveryAction::Continue),
-            KeyCode::Up => {
-                self.scroll = self.scroll.saturating_sub(1);
-                Input::Idle
-            }
-            KeyCode::Down => {
-                self.scroll = self.scroll.saturating_add(1);
-                Input::Idle
-            }
-            _ => Input::Idle,
-        }
-    }
-
-    fn new(session: Session) -> Self {
-        let animations = animation::Motion::new(session.motion);
+    fn new(default_kind: Kind) -> Self {
+        let remote =
+            std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some();
+        let detected_colors = detect_colors();
+        let theme_palette = Palette {
+            accent: None,
+            no_color: detected_colors.is_none(),
+            color_count: detected_colors.unwrap_or(u16::MAX),
+        };
+        let client = Client::new(default_kind);
+        let motion = Cell::new(client.preferences.motion);
+        let help_scroll = client.overlays.help_open.then_some(0);
+        let synced_help_open = client.overlays.help_open;
+        let synced_scroll_reset_epoch = client.overlays.scroll_reset_epoch;
         Self {
-            client: Client::from_session(session).with_waker(astra_client::waker::Waker::new(wake)),
+            client,
+            scroll: 0,
+            help_scroll,
+            synced_help_open,
+            synced_scroll_reset_epoch,
             focus: Default::default(),
-            animations,
+            motion,
+            frame_epoch: Instant::now(),
+            frame_interval: Duration::from_millis(if remote { 67 } else { 34 }),
+            detected_colors,
+            theme_palette: Cell::new(theme_palette),
             live_view: Default::default(),
             dns_viewport: Default::default(),
             dns_detail_max: Default::default(),
@@ -188,8 +242,6 @@ impl Ui {
             overview_unfolded: None,
             overview_member: None,
             hits: Default::default(),
-            menu: None,
-            vim_g: false,
             operation_steps: Vec::new(),
             operation_result: None,
             task_view: Default::default(),
@@ -197,13 +249,67 @@ impl Ui {
             settings_cursor: 0,
             settings_view: Default::default(),
             mouse_request: None,
-            update_alert_since_ms: astra_ipc::progress::now_ms(),
-            acknowledged_update: None,
+            quit_after_save: false,
+            quit_confirmed: false,
+            vim_g: false,
+        }
+    }
+    pub(super) fn motion_mode(&self) -> MotionMode {
+        self.motion.get()
+    }
+    pub(super) fn spinner(&self) -> &'static str {
+        const FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+        if self.motion.get() != MotionMode::Normal {
+            return "⟳";
+        }
+        let step = (self.frame_epoch.elapsed().as_millis() / 80) as usize;
+        FRAMES[step % FRAMES.len()]
+    }
+    pub(super) fn set_palette(&self, accent: Color, depth: settings::ColorDepth) {
+        let (no_color, color_count) = match depth {
+            settings::ColorDepth::Auto => (
+                self.detected_colors.is_none(),
+                self.detected_colors.unwrap_or(u16::MAX),
+            ),
+            settings::ColorDepth::TrueColor => (false, u16::MAX),
+            settings::ColorDepth::Ansi256 => (false, 256),
+            settings::ColorDepth::Ansi16 => (false, 16),
+            settings::ColorDepth::Monochrome => (true, 0),
+        };
+        self.theme_palette.set(Palette {
+            accent: (accent != crate::theme::BLUE).then_some(accent),
+            no_color,
+            color_count,
+        });
+    }
+    fn apply_palette(&self, f: &mut Frame<'_>) {
+        let palette = self.theme_palette.get();
+        let downsample = palette.no_color || palette.color_count < u16::MAX;
+        if palette.accent.is_none() && !downsample {
+            return;
+        }
+        let map = |c: Color| -> Color {
+            let c = match palette.accent {
+                Some(accent) if c == crate::theme::BLUE => accent,
+                _ => c,
+            };
+            if palette.no_color {
+                Color::Reset
+            } else if palette.color_count < u16::MAX {
+                terminal_color(c, palette.color_count)
+            } else {
+                c
+            }
+        };
+        for cell in &mut f.buffer_mut().content {
+            cell.fg = map(cell.fg);
+            cell.bg = map(cell.bg);
         }
     }
     /// Switches the Profiles list between proxy instances and rule cores.
     fn paste(&mut self, text: &str) {
-        if self.monitor.is_some() {
+        self.sync_overlays();
+        if self.overlays.monitor.is_some() {
             return;
         }
         if self.background_paste(text) {
@@ -216,11 +322,8 @@ impl Ui {
             palette.insert(text);
             return;
         }
-        if self.recovery.is_some()
-            || self.menu.is_some()
-            || self.binding_picker.is_some()
-            || self.diagnostics.is_some()
-            || self.explanation.is_some()
+        if self.overlays.diagnostics.is_some()
+            || self.overlays.explanation.is_some()
             || self.prompt.as_ref().is_some_and(Prompt::confirmation)
         {
             return;
@@ -240,15 +343,15 @@ impl Ui {
                 .extend(text.chars().filter(|c| !c.is_control()));
             self.dns_state.selected = None;
         } else {
+            self.prompt_error = None;
             self.client.paste_content(text);
         }
+        self.sync_overlays();
     }
-    fn key(&mut self, mut key: event::KeyEvent) -> Input {
+    fn key(&mut self, key: event::KeyEvent) -> Input {
+        self.sync_overlays();
         if key.kind == KeyEventKind::Release {
             return Input::Idle;
-        }
-        if self.installation.visible() {
-            return self.installation_key(key);
         }
         if key.kind == KeyEventKind::Repeat {
             let navigation = matches!(
@@ -261,7 +364,13 @@ impl Ui {
                     | KeyCode::End
                     | KeyCode::PageUp
                     | KeyCode::PageDown
-            );
+            ) || (key.modifiers.is_empty()
+                && matches!(key.code, KeyCode::Char('h' | 'j' | 'k' | 'l'))
+                && self.prompt.as_ref().is_none_or(|p| !p.confirmation()))
+                || (key.modifiers == KeyModifiers::CONTROL
+                    && matches!(key.code, KeyCode::Char('d' | 'u'))
+                    && !self.repeat_text_input_active()
+                    && self.prompt.is_none());
             let text = self.repeat_text_input_active()
                 && matches!(
                     key.code,
@@ -272,378 +381,143 @@ impl Ui {
                 return Input::Idle;
             }
         }
-        if let Some(input) = self.marquee_hold_key(key) {
-            return input;
-        }
-        if self.keymap_notice_pending
-            && matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::F(1))
-        {
-            self.keymap_notice_pending = false;
-            self.help_override = None;
-            self.help_scroll = if key.code == KeyCode::F(1) {
-                Some(0)
-            } else {
-                None
-            };
-            return Input::Idle;
-        }
-        // NetTool owns its page shortcuts before global navigation. Overlays
-        // above it retain their own input and application commands.
-        if !self.keymap_notice_pending
-            && self.palette.is_none()
-            && self.help_scroll.is_none()
-            && self.monitor.is_none()
-            && !self.client.tasks.showing_details()
-            && self.tui_viewer.is_none()
-            && self.explanation.is_none()
-            && self.recovery.is_none()
-            && self.prompt.is_none()
-            && self.menu.is_none()
-            && self.binding_picker.is_none()
-        {
-            if let Some(tools) = self
-                .diagnostics
-                .as_mut()
-                .and_then(|view| view.tools.as_mut())
-            {
-                if matches!(key.code, KeyCode::F(1..=12)) {
-                    return Input::Idle;
-                }
-                if key.modifiers == KeyModifiers::CONTROL
-                    && matches!(
-                        key.code,
-                        KeyCode::Char('d' | 'p' | 'r' | 'o' | 'y' | 'e' | 'l')
-                            | KeyCode::Up
-                            | KeyCode::Down
-                            | KeyCode::Left
-                            | KeyCode::Right
-                    )
-                {
-                    tools.key(crate::input::key(key));
-                    return Input::Idle;
-                }
-            }
-        }
-        // Window shortcuts are global, including when task/log overlays own input.
-        if let Some(input) = self.window_key(key) {
-            return input;
-        }
-        // Alt-page chords above are the only Alt bindings. Do not reinterpret
-        // other modifier combinations as unmodified page actions or text.
         if key.modifiers.intersects(
             KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
         ) {
             return Input::Idle;
         }
-        if let Some(input) = self.command_key(key) {
-            return input;
-        }
-        let max_scroll = self.monitor_max_scroll.get();
-        if let Some(view) = &mut self.monitor {
-            if key.code == KeyCode::Esc {
-                self.monitor = None;
-            } else {
-                view.max_scroll = max_scroll;
-                view.key(crate::input::key(key));
-            }
-            return Input::Idle;
-        }
-        if self.client.tasks.showing_details() || self.tui_viewer.is_some() {
-            if let Some(input) = self.background_key(key) {
-                return input;
-            }
-        }
-        // Editable palette text must never pass through underlying editor aliases.
-        if self.palette.is_some() {
-            return self.palette_key(key);
-        }
-        if self.page == shell::SETTINGS && self.terminals.picker.is_some() && self.live_input() {
-            if let Some(input) = self.settings_key(key) {
-                return input;
-            }
-        }
-        if self.page == shell::DNS
-            && self.live_input()
-            && (self.dns_state.filtering || self.dns_state.query_open)
-        {
-            return self.dns_key(key).unwrap_or(Input::Idle);
-        }
-        if let Some(input) = self.focus_key(key) {
-            return input;
-        }
-        if !self.text_input_active()
-            && !self.vim_keys
-            && matches!(key.code, KeyCode::Char('h' | 'j' | 'k' | 'l' | 'g' | 'G'))
-        {
-            return Input::Idle;
-        }
-        if self.editor.as_ref().is_some_and(Editor::browsing)
-            || (self.page == PROFILES && self.prompt.is_none() && self.menu.is_none())
-        {
-            if key.code == KeyCode::Insert {
-                key.code = KeyCode::Char('n');
-            }
-            if key.code == KeyCode::Delete {
-                key.code = KeyCode::Char('d');
-            }
-        }
-        if let Some(input) = self.background_key(key) {
-            return input;
-        }
-        if self.page == shell::DNS && self.live_input() {
-            if let Some(input) = self.dns_key(key) {
-                return input;
-            }
-        }
-        // Dialogs and local input modes consume Escape before page history.
-        if key.code == KeyCode::Esc
-            && self.can_switch_page()
-            && !self.connection_filtering
-            && self.runtime_picker.is_none()
-            && self.terminals.picker.is_none()
-            && !self.live_detail_open()
-            && self.editor.is_none()
-            && !(self.page == shell::CONNECTIONS && !self.connection_filter.is_empty())
-        {
-            return self.navigate_back();
-        }
-        if let Some(input) = self.viewer_page_key(key) {
-            return input;
-        }
-        if self.page == shell::SETTINGS && self.live_input() {
-            if let Some(input) = self.settings_key(key) {
-                return input;
-            }
-        }
-        if self.live_input() {
-            if let Some(input) = self.live_key(key) {
-                return input;
-            }
-        }
-        if self.overview_input() {
-            if let Some(input) = self.page_key(key) {
-                return input;
-            }
-        }
-        self.key_context(key)
+        let out = self.key_with_layers(key);
+        self.sync_overlays();
+        out
     }
 
-    fn key_context(&mut self, key: event::KeyEvent) -> Input {
-        if self.help_scroll.is_some()
-            && key.modifiers == KeyModifiers::CONTROL
-            && key.code == KeyCode::Char('c')
-        {
-            return Input::Quit;
-        }
-        if let Some(scroll) = &mut self.help_scroll {
-            match key.code {
-                KeyCode::Esc | KeyCode::Char('?') => self.help_scroll = None,
-                KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
-                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
-                KeyCode::PageDown => *scroll = scroll.saturating_add(10),
-                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
-                KeyCode::Home | KeyCode::Char('g') => *scroll = 0,
-                _ => {}
-            }
-            return Input::Idle;
-        }
-        if key.code == KeyCode::Char('?')
-            && self.prompt.is_none()
-            && self.recovery.is_none()
-            && self.editor.as_ref().is_none_or(Editor::browsing)
-            && self.viewer.as_ref().is_none_or(logs::Viewer::browsing)
-        {
-            self.help_scroll = Some(0);
-            return Input::Idle;
-        }
-        if self.recovery.is_some() && !key.modifiers.contains(KeyModifiers::CONTROL) {
-            return self.recover_key(key.code);
-        }
-        if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') {
-            // Detach with the draft intact; the next launch restores this exact step.
-            return Input::Quit;
-        }
-        if self.recovery.is_some() {
-            return Input::Idle;
-        }
-        if let Some(view) = &mut self.explanation {
-            match key.code {
-                KeyCode::Esc => self.explanation = None,
-                KeyCode::Down | KeyCode::Char('j') => view.scroll = view.scroll.saturating_add(1),
-                KeyCode::Up | KeyCode::Char('k') => view.scroll = view.scroll.saturating_sub(1),
-                KeyCode::PageDown => view.scroll = view.scroll.saturating_add(10),
-                KeyCode::PageUp => view.scroll = view.scroll.saturating_sub(10),
-                _ => {}
-            }
-            return Input::Idle;
-        }
-        if let Some(view) = &mut self.diagnostics {
-            if key.code == KeyCode::Esc && !view.handles_escape() {
-                self.diagnostics = None;
-            } else {
-                view.key(crate::input::key(key));
-                if view.closed() {
-                    self.diagnostics = None;
-                }
-            }
-            return Input::Idle;
-        }
-        if self.binding_picker.is_some() {
-            return self.key_binding_picker(key);
-        }
-        if self.menu.is_some() {
-            return self.key_operations_menu(key);
-        }
-        if let Some(input) = self.key_node_transfer(key) {
-            return input;
-        }
-        if self.prompt.as_ref().is_some_and(Prompt::confirmation) {
-            return self.key_confirm_prompt(key);
-        }
-        if self.prompt.is_some() {
-            return self.key_text_prompt(key);
-        } else if key.code == KeyCode::Char('t')
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && self.kind == Kind::Rule
-            && self.editor.as_ref().is_some_and(Editor::browsing)
-        {
-            let name = self.editor.as_ref().unwrap().name.clone();
-            self.prompt(Prompt::Explain(name));
-        } else if self.editor.is_some() {
-            return self.key_editor_focus(key);
-        } else if self.viewer.is_some() {
-            return self.key_log_focus(key);
-        } else if self.page == PROFILES {
-            return self.key_profiles_focus(key);
-        }
-        Input::Idle
-    }
-
-    fn key_operations_menu(&mut self, key: event::KeyEvent) -> Input {
-        if let Some(selected) = self.menu {
-            let operations = self.operations();
-            match key.code {
-                KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => self.menu = None,
-                KeyCode::Up | KeyCode::Char('k') => self.menu = Some(selected.saturating_sub(1)),
-                KeyCode::Down | KeyCode::Char('j') => {
-                    self.menu = Some((selected + 1).min(operations.len().saturating_sub(1)))
-                }
-                KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
-                    self.menu = None;
-                    if let Some(operation) = operations.get(selected) {
-                        return self.operation(*operation);
-                    }
-                }
-                _ => {}
-            }
-            return Input::Idle;
-        }
-        Input::Idle
-    }
-
-    fn key_confirm_prompt(&mut self, key: event::KeyEvent) -> Input {
-        if self.prompt.as_ref().is_some_and(Prompt::confirmation) {
-            match key.code {
-                KeyCode::Esc => self.prompt = None,
-                KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
-                    self.confirmation_accept = !self.confirmation_accept
-                }
-                KeyCode::Enter if !self.confirmation_accept => self.prompt = None,
-                KeyCode::Enter => {
-                    return self.submit_prompt_with_recovery("yes".into());
-                }
-                KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
-                KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
-                _ => {}
-            }
-            return Input::Idle;
-        }
-        Input::Idle
-    }
-
-    fn key_text_prompt(&mut self, key: event::KeyEvent) -> Input {
+    pub(super) fn key_text_prompt(&mut self, key: event::KeyEvent) -> Input {
         match key.code {
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.input.clear();
                 self.input_cursor = 0;
-                self.prefilled_input = false;
+                self.prompt_error = None;
+                self.overlays.prefilled_input = false;
             }
-            KeyCode::Esc => self.client.cancel_prompt(),
+            KeyCode::Esc => {
+                self.prompt_error = None;
+                self.client.cancel_prompt();
+            }
             KeyCode::Left => {
-                self.prefilled_input = false;
+                self.overlays.prefilled_input = false;
                 self.input_cursor = self.input_cursor.saturating_sub(1);
             }
             KeyCode::Right => {
-                self.prefilled_input = false;
+                self.overlays.prefilled_input = false;
                 self.input_cursor = (self.input_cursor + 1).min(self.input.chars().count());
             }
             KeyCode::Home => {
-                self.prefilled_input = false;
+                self.overlays.prefilled_input = false;
                 self.input_cursor = 0;
             }
             KeyCode::End => {
-                self.prefilled_input = false;
+                self.overlays.prefilled_input = false;
                 self.input_cursor = self.input.chars().count();
             }
-            KeyCode::Backspace | KeyCode::Delete if self.prefilled_input => {
+            KeyCode::Backspace | KeyCode::Delete if self.overlays.prefilled_input => {
                 self.input.clear();
                 self.input_cursor = 0;
-                self.prefilled_input = false;
+                self.prompt_error = None;
+                self.overlays.prefilled_input = false;
             }
             KeyCode::Backspace if self.input_cursor > 0 => {
                 self.input_cursor -= 1;
                 let byte = self.prompt_byte();
                 self.input.remove(byte);
+                self.prompt_error = None;
             }
             KeyCode::Delete if self.input_cursor < self.input.chars().count() => {
                 let byte = self.prompt_byte();
                 self.input.remove(byte);
+                self.prompt_error = None;
             }
             KeyCode::Char(c)
                 if !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                if self.prefilled_input {
+                if self.overlays.prefilled_input {
                     self.input.clear();
                     self.input_cursor = 0;
-                    self.prefilled_input = false;
+                    self.overlays.prefilled_input = false;
                 }
                 let byte = self.prompt_byte();
                 self.input.insert(byte, c);
                 self.input_cursor += 1;
+                self.prompt_error = None;
             }
             KeyCode::Enter => {
-                return self.submit_prompt_with_recovery(self.input.clone());
+                return self.submit_prompt(self.input.clone());
             }
             _ => {}
         }
         Input::Idle
     }
 
-    fn key_editor_focus(&mut self, key: event::KeyEvent) -> Input {
-        use astra_client::intents::EditorAction;
-        let editor = self.editor.as_ref().unwrap();
+    pub(super) fn key_editor_focus(&mut self, key: event::KeyEvent) -> Input {
+        use crate::client::intents::EditorAction;
+        let routing = self.editor.is_none() && self.editing_routing();
+        let Some(editor) = self.active_editor() else {
+            return Input::Idle;
+        };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let action = if editor.requests_subscription_update(crate::input::key(key)) {
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if ctrl
+            && key.code == KeyCode::Char('t')
+            && self.kind == Kind::Core
+            && editor.browsing()
+        {
+            if let Some(editor) = &self.editor {
+                let name = editor.name.clone();
+                self.prompt(Prompt::Explain(name));
+                return Input::Idle;
+            }
+            return self.explain_active_route();
+        }
+        if editor.browsing()
+            && no_ctrl_alt
+            && key.code == KeyCode::Char('c')
+            && !editor.form.vim_z
+        {
+            return self.editor_toggle_connect();
+        }
+        if routing && editor.browsing() && no_ctrl_alt {
+            match key.code {
+                KeyCode::Char('t') => return self.explain_active_route(),
+                KeyCode::Char('U') => {
+                    return self.active_operation(Operation::UpdateSubscriptions);
+                }
+                _ => {}
+            }
+        }
+        let action = if !routing && editor.requests_subscription_update(key) {
             Some(EditorAction::UpdateSubscriptions)
         } else if ctrl && key.code == KeyCode::Char('o') {
             Some(EditorAction::Import)
         } else if ctrl && matches!(key.code, KeyCode::Char('i' | 'I')) && editor.browsing() {
             Some(EditorAction::ImportItems {
-                rules: key.code == KeyCode::Char('I')
+                rules: routing
+                    || key.code == KeyCode::Char('I')
                     || key.modifiers.contains(KeyModifiers::SHIFT),
             })
         } else if ctrl && matches!(key.code, KeyCode::Char('e' | 'E')) && editor.browsing() {
             Some(EditorAction::ExportItems {
-                share: key.code == KeyCode::Char('E')
-                    || key.modifiers.contains(KeyModifiers::SHIFT),
+                share: !routing
+                    && (key.code == KeyCode::Char('E')
+                        || key.modifiers.contains(KeyModifiers::SHIFT)),
             })
         } else if ctrl && key.code == KeyCode::Char('s') {
             Some(EditorAction::Save)
         } else if ctrl && key.code == KeyCode::Char('f') && editor.browsing() {
             Some(EditorAction::Search)
-        } else if key.code == KeyCode::Esc && editor.can_close() {
+        } else if !routing && key.code == KeyCode::Esc && editor.browsing() {
             Some(EditorAction::Suspend)
         } else {
             None
@@ -651,107 +525,76 @@ impl Ui {
         if let Some(action) = action {
             return self.client.editor_action(action);
         }
-        if let Err(error) = self.editor.as_mut().unwrap().key(crate::input::key(key)) {
-            self.fail(format!("{error:#}"), Resume::Editor);
+        if let Some(editor) = self.active_editor_mut() {
+            if let Err(error) = editor.key(key) {
+                self.notify_error(format!("{error:#}"));
+            }
         }
         Input::Idle
     }
 
-    fn key_log_focus(&mut self, key: event::KeyEvent) -> Input {
-        let command = self.viewer.as_mut().unwrap().key(crate::input::key(key));
-        self.client.log_command(command)
-    }
-
-    fn key_profiles_focus(&mut self, key: event::KeyEvent) -> Input {
-        let index = self.index();
-        let name = self.selected().map(|r| r.instance.name.clone());
-        if key.code == KeyCode::Char('g') && key.modifiers.is_empty() {
-            if self.vim_g {
-                self.selections[index] = 0;
-                self.vim_g = false;
-            } else {
-                self.vim_g = true;
-            }
-            return Input::Idle;
+    pub(super) fn key_profiles_focus(&mut self, key: event::KeyEvent) -> Input {
+        let count = self.rows().len();
+        if count > 0 {
+            self.selected_profile = self.selected_profile.min(count - 1);
+        } else {
+            self.selected_profile = 0;
         }
-        self.vim_g = false;
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char('q') => return Input::Quit,
-            KeyCode::Tab => {
-                let kind = next_kind(self.kind);
-                self.client.switch_core(kind);
+            KeyCode::Up => self.selected_profile = self.selected_profile.saturating_sub(1),
+            KeyCode::Char('k') if no_ctrl_alt => {
+                self.selected_profile = self.selected_profile.saturating_sub(1)
             }
-            KeyCode::Left | KeyCode::Char('h') => self.switch_core(Kind::Proxy),
-            KeyCode::Right | KeyCode::Char('l') => self.switch_core(Kind::Rule),
-            KeyCode::Char('3') => self.switch_core(Kind::Server),
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.selections[index] = self.selections[index].saturating_sub(1)
+            KeyCode::Down => {
+                self.selected_profile = (self.selected_profile + 1).min(count.saturating_sub(1))
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.selections[index] =
-                    (self.selections[index] + 1).min(self.rows().len().saturating_sub(1))
+            KeyCode::Char('j') if no_ctrl_alt => {
+                self.selected_profile = (self.selected_profile + 1).min(count.saturating_sub(1))
             }
-            KeyCode::Home => self.selections[index] = 0,
-            KeyCode::End | KeyCode::Char('G') => {
-                self.selections[index] = self.rows().len().saturating_sub(1)
+            KeyCode::Home => self.selected_profile = 0,
+            KeyCode::End => self.selected_profile = count.saturating_sub(1),
+            KeyCode::Char('G') if no_ctrl_alt => {
+                self.selected_profile = count.saturating_sub(1)
             }
             KeyCode::PageDown => {
-                self.selections[index] = (self.selections[index]
-                    + self.profile_viewport.get().max(1))
-                .min(self.rows().len().saturating_sub(1))
+                self.selected_profile = (self.selected_profile + self.profile_viewport.get().max(1))
+                    .min(count.saturating_sub(1))
+            }
+            KeyCode::Char('d') if ctrl => {
+                self.selected_profile = (self.selected_profile + self.profile_viewport.get().max(1))
+                    .min(count.saturating_sub(1))
             }
             KeyCode::PageUp => {
-                self.selections[index] =
-                    self.selections[index].saturating_sub(self.profile_viewport.get().max(1))
+                self.selected_profile = self
+                    .selected_profile
+                    .saturating_sub(self.profile_viewport.get().max(1))
             }
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.selections[index] = (self.selections[index]
-                    + self.profile_viewport.get().max(1))
-                .min(self.rows().len().saturating_sub(1))
+            KeyCode::Char('u') if ctrl => {
+                self.selected_profile = self
+                    .selected_profile
+                    .saturating_sub(self.profile_viewport.get().max(1))
             }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.selections[index] =
-                    self.selections[index].saturating_sub(self.profile_viewport.get().max(1))
+            KeyCode::Char('n') if no_ctrl_alt => {
+                let kind = self.default_kind;
+                self.prompt(Prompt::AddName(kind));
             }
-            KeyCode::Char('n') => {
-                return self
-                    .client
-                    .profile_action(astra_client::intents::ProfileAction::Create)
-            }
-            KeyCode::Enter if name.is_some() => self.menu = Some(0),
-            KeyCode::Char(c)
-                if name.is_some()
-                    && !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                // Activation is explicit; Space is reserved for local selection/pause.
+            KeyCode::Enter if self.selected().is_some() => return self.activate_selected(),
+            KeyCode::Char(c) if self.selected().is_some() && no_ctrl_alt => {
                 let operation = match c {
+                    'e' => Operation::Edit,
+                    'o' => Operation::Config,
                     'c' => {
                         return self
                             .client
-                            .profile_action(astra_client::intents::ProfileAction::Toggle)
+                            .profile_action(crate::client::intents::ProfileAction::Toggle);
                     }
-                    's' => Operation::Start,
-                    'x' => Operation::Stop,
                     'r' => Operation::Reload,
-                    'e' => Operation::Edit,
-                    'L' => Operation::Logs,
-                    't' => {
-                        return self
-                            .client
-                            .profile_action(astra_client::intents::ProfileAction::Inspect)
-                    }
-                    'b' => Operation::Bind,
+                    'R' => Operation::Restart,
                     'd' => Operation::Remove,
-                    'y' => Operation::Copy,
-                    'E' => Operation::ExportConfig,
-                    'P' => Operation::ExportTerminal,
-                    'v' => {
-                        return self
-                            .client
-                            .profile_action(astra_client::intents::ProfileAction::Validate)
-                    }
                     _ => return Input::Idle,
                 };
                 return self.operation(operation);
@@ -791,10 +634,10 @@ impl Ui {
             },
         )
     }
-    fn draw(&self, terminal: &mut astra_tui_kit::Screen) -> Result<()> {
-        astra_tui_kit::frame::draw(terminal, |frame| {
+    fn draw(&self, terminal: &mut crate::kit::Screen) -> Result<()> {
+        crate::kit::frame::draw(terminal, |frame| {
             self.render(frame);
-            self.animations.finish_frame(frame);
+            self.apply_palette(frame);
         })?;
         Ok(())
     }
@@ -837,39 +680,32 @@ impl Ui {
                 );
             }
             lines.extend(details.listeners.iter().cloned());
-            if !details.bindings.is_empty() {
-                lines.push(format!(
-                    "{}: {}",
-                    t("Startup bindings"),
-                    details.bindings.join(", ")
-                ));
-            }
             lines.push(format!(
                 "{}: {}",
                 t("Log level"),
                 details.log_level.as_str().to_uppercase()
             ));
-            lines.push(if row.instance.kind == Kind::Rule {
-                tr!("{} rules", details.rules)
-            } else {
-                tr!(
-                    "{} outbounds: {}",
-                    details.outbound_count,
-                    details.outbounds.join(", ")
-                )
-            });
+            lines.push(tr!(
+                "{} outbounds: {}",
+                details.outbound_count,
+                details.outbounds.join(", ")
+            ));
+            if row.instance.kind == Kind::Core && !details.modes.iter().any(|m| m == "Standalone") {
+                lines.push(tr!("{} rules", details.rules));
+            }
         }
         text.extend(lines.into_iter().map(Line::from));
         text
     }
     fn render(&self, f: &mut Frame<'_>) {
         self.hits.borrow_mut().clear();
-        if let Some(view) = &self.monitor {
-            self.monitor_max_scroll.set(view.render(f, f.area()));
+        if let Some(view) = &self.overlays.monitor {
+            self.monitor_max_scroll
+                .set(monitor::render(view, f, f.area()));
             return;
         }
-        if let Some(view) = &self.diagnostics {
-            view.render(f, f.area());
+        if let Some(view) = &self.overlays.diagnostics {
+            crate::diagnostics::render(view, f, f.area());
             self.render_palette(f);
             if let Some(scroll) = self.help_scroll {
                 let text = self.command_help();
@@ -880,19 +716,21 @@ impl Ui {
                     &text,
                     scroll,
                     Block::default().borders(Borders::ALL).title(t("Help")),
-                    self.help_override.is_none(),
+                    true,
                 );
             }
             self.render_background(f);
             return;
         }
         let content_area = self.render_frame(f);
-        let list_page = self.page == PROFILES
-            && self.editor.is_none()
-            && self.viewer.is_none()
-            && self.recovery.is_none();
-        let detail_height = if self.prompt.is_some() {
-            3
+        let list_page =
+            self.page == PROFILES && self.editor.is_none() && self.viewer.is_none();
+        let detail_height = if let Some(prompt) = &self.prompt {
+            if !prompt.confirmation() && !prompt.picker() && self.prompt_error.is_some() {
+                4
+            } else {
+                3
+            }
         } else if list_page {
             (Paragraph::new(self.selection_status())
                 .wrap(Wrap { trim: false })
@@ -907,39 +745,26 @@ impl Ui {
             .split(content_area);
         self.render_content(f, chunks[0]);
         self.render_detail(f, chunks[1], list_page);
-        self.render_import_confirmation(f);
-        self.render_force_start_confirmation(f);
+        self.render_confirm_popup(f);
         self.render_node_transfer(f);
-        self.render_update_confirmation(f);
-        if let Some(view) = &self.diagnostics {
-            view.render(f, f.area());
+        if let Some(view) = &self.overlays.diagnostics {
+            crate::diagnostics::render(view, f, f.area());
         }
-        if let Some(view) = &self.explanation {
-            view.render(f, f.area());
+        if let Some(view) = &self.overlays.explanation {
+            crate::explanation::render(view, f, f.area());
         }
-        self.render_selection_menu(f);
         self.render_palette(f);
         self.render_page_help(f);
         self.render_background(f);
-        self.render_installation(f);
     }
 
     fn render_content(&self, f: &mut Frame<'_>, area: ratatui::layout::Rect) {
-        if let Some(recovery) = &self.recovery {
-            f.render_widget(
-                Paragraph::new(&*recovery.message)
-                    .scroll((self.scroll, 0))
-                    .wrap(Wrap { trim: false })
-                    .style(Style::default().fg(Color::Yellow))
-                    .block(Block::default().title(t("Paused")).borders(Borders::ALL)),
-                area,
-            );
-        } else if let Some(editor) = &self.editor {
-            editor.render(f, area);
+        if let Some(editor) = &self.editor {
+            crate::editor::render(editor, f, area);
         } else if self.page == LOGS {
             self.render_logs_page(f, area);
         } else if let Some(viewer) = &self.viewer {
-            viewer.render(f, area);
+            logs::render(viewer, f, area);
         } else if self.page == shell::SETTINGS {
             self.render_settings(f, area);
         } else if self.kind == Kind::Server && self.page != PROFILES {
@@ -962,29 +787,28 @@ impl Ui {
                 prompt.title().into()
             } else if prompt.confirmation() {
                 format!(
-                    "{}\n{}   {} · Tab / ←→ select · Enter apply · Esc cancel",
+                    "{}\n{}",
                     prompt.title(),
-                    if self.confirmation_accept {
-                        "  Cancel  "
-                    } else {
-                        "[ Cancel ]"
-                    },
-                    if self.confirmation_accept {
-                        "[ Confirm ]"
-                    } else {
-                        "  Confirm  "
-                    }
+                    Self::confirm_footer(prompt)
                 )
                 .into()
             } else {
                 let byte = self.prompt_byte();
-                format!(
-                    "{}\n> {}▏{}",
-                    prompt.title(),
-                    &self.input[..byte],
-                    &self.input[byte..]
-                )
-                .into()
+                let mut lines = vec![
+                    Line::raw(prompt.title().to_owned()),
+                    Line::raw(format!(
+                        "> {}▏{}",
+                        &self.input[..byte],
+                        &self.input[byte..]
+                    )),
+                ];
+                if let Some(error) = &self.prompt_error {
+                    lines.push(Line::styled(
+                        error.clone(),
+                        Style::default().fg(Color::Red),
+                    ));
+                }
+                Text::from(lines)
             }
         } else if list_page {
             self.selection_status()
@@ -1003,153 +827,6 @@ impl Ui {
         );
     }
 
-    fn render_import_confirmation(&self, f: &mut Frame<'_>) {
-        if let Some(Prompt::ImportConfirm { notices, .. }) = &self.prompt {
-            let popup = crate::help::popup(f.area(), notices);
-            f.render_widget(Clear, popup);
-            f.render_widget(
-                Paragraph::new(notices.as_str())
-                    .wrap(Wrap { trim: false })
-                    .scroll((self.scroll, 0))
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .title(t("Replace editor draft?"))
-                            .title_bottom(if self.confirmation_accept {
-                                t("Cancel   [Confirm] · Tab select · Enter apply · Esc cancel")
-                            } else {
-                                t("[Cancel]   Confirm · Tab select · Enter apply · Esc cancel")
-                            }),
-                    ),
-                popup,
-            );
-        }
-    }
-
-    fn render_force_start_confirmation(&self, f: &mut Frame<'_>) {
-        if let Some(Prompt::ForceStart(name)) = &self.prompt {
-            let text = Prompt::ForceStart(name.clone()).body().unwrap();
-            let popup = crate::help::popup(f.area(), &text);
-            f.render_widget(Clear, popup);
-            f.render_widget(
-                Paragraph::new(text)
-                    .wrap(Wrap { trim: false })
-                    .scroll((self.scroll, 0))
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .title(t("Force start and replace previous sessions?"))
-                            .title_bottom(if self.confirmation_accept {
-                                t("Cancel   [Confirm] · Tab select · Enter apply · Esc cancel")
-                            } else {
-                                t("[Cancel]   Confirm · Tab select · Enter apply · Esc cancel")
-                            }),
-                    ),
-                popup,
-            );
-        }
-    }
-
-    fn render_update_confirmation(&self, f: &mut Frame<'_>) {
-        if let Some(Prompt::UpdateConfirm(request)) = &self.prompt {
-            let text = Prompt::UpdateConfirm(request.clone()).body().unwrap();
-            let popup = crate::help::popup(f.area(), &text);
-            f.render_widget(Clear, popup);
-            f.render_widget(
-                Paragraph::new(text).wrap(Wrap { trim: false }).block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(t("Confirm update"))
-                        .title_bottom(if self.confirmation_accept {
-                            t("Cancel   [Confirm] · Tab select · Enter apply · Esc cancel")
-                        } else {
-                            t("[Cancel]   Confirm · Tab select · Enter apply · Esc cancel")
-                        }),
-                ),
-                popup,
-            );
-        }
-    }
-
-    fn render_selection_menu(&self, f: &mut Frame<'_>) {
-        if self.menu.is_some() || self.binding_picker.is_some() {
-            let height = if let Some(picker) = &self.binding_picker {
-                picker.choices.len() + 2
-            } else {
-                self.operations().len() + 2
-            };
-            let area = f.area();
-            let width = area.width.saturating_sub(4).min(64);
-            let height = (height as u16).min(18).min(area.height.saturating_sub(2));
-            let popup = ratatui::layout::Rect::new(
-                area.x + area.width.saturating_sub(width) / 2,
-                area.y + area.height.saturating_sub(height) / 2,
-                width,
-                height,
-            );
-            f.render_widget(Clear, popup);
-            self.hits.borrow_mut().clear();
-            let (items, selected, title, help): (Vec<ListItem>, usize, String, &str) =
-                if let Some(picker) = &self.binding_picker {
-                    (
-                        picker
-                            .choices
-                            .iter()
-                            .map(|(name, kind)| {
-                                ListItem::new(format!(
-                                    "[{}] {}  ·  {}",
-                                    if picker.targets.contains(name) {
-                                        "✓"
-                                    } else {
-                                        " "
-                                    },
-                                    name,
-                                    t(if *kind == Kind::Proxy {
-                                        "Proxy"
-                                    } else {
-                                        "Rules"
-                                    })
-                                ))
-                            })
-                            .collect(),
-                        picker.selected,
-                        tr!("Startup bindings · {}", picker.name),
-                        t("Space select · Enter save · Esc cancel"),
-                    )
-                } else {
-                    (
-                        self.operations()
-                            .iter()
-                            .map(|operation| ListItem::new(operation.label()))
-                            .collect(),
-                        self.menu.unwrap_or(0),
-                        tr!(
-                            "Actions · {}",
-                            self.selected()
-                                .map(|row| row.instance.name.as_str())
-                                .unwrap_or_default()
-                        ),
-                        t("↑↓ select · Enter apply · Esc back"),
-                    )
-                };
-            let mut state = ListState::default().with_selected(Some(selected));
-            f.render_stateful_widget(
-                List::new(items)
-                    .block(
-                        Block::default()
-                            .title(title)
-                            .title_bottom(help)
-                            .borders(Borders::ALL),
-                    )
-                    .highlight_style(crate::theme::selected())
-                    .highlight_symbol("› "),
-                popup,
-                &mut state,
-            );
-            self.menu_hits(popup, state.offset());
-        }
-    }
-
     fn render_page_help(&self, f: &mut Frame<'_>) {
         if let Some(scroll) = self.help_scroll {
             let text = self.command_help();
@@ -1165,13 +842,13 @@ impl Ui {
                         "↑↓ scroll · ? / Esc close",
                     ))))
                     .borders(Borders::ALL),
-                self.help_override.is_none(),
+                true,
             );
         }
     }
 }
 
-pub use astra_client::operations::action_description;
+pub use crate::client::operations::action_description;
 
 fn uptime(seconds: u64) -> String {
     format!(
@@ -1186,38 +863,11 @@ pub async fn run(
     socket: PathBuf,
     context: crate::windows::Context,
     launch: crate::windows::Launch,
-    resume_ui: bool,
-    restart_ready: Option<PathBuf>,
 ) -> Result<()> {
     tokio::task::LocalSet::new()
-        .run_until(event_loop::run_local(
-            socket,
-            context,
-            launch,
-            resume_ui,
-            restart_ready,
-        ))
+        .run_until(event_loop::run_local(socket, context, launch))
         .await
 }
-/// Ctrl-C is normally a raw-mode key event, but sudo needs a real terminal.
-/// Ignore the signal in this process while sudo runs so it reaches sudo only.
-#[cfg(unix)]
-struct IgnoreInterrupt(libc::sighandler_t);
-#[cfg(unix)]
-impl IgnoreInterrupt {
-    fn install() -> Self {
-        Self(unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) })
-    }
-}
-#[cfg(unix)]
-impl Drop for IgnoreInterrupt {
-    fn drop(&mut self) {
-        unsafe {
-            libc::signal(libc::SIGINT, self.0);
-        }
-    }
-}
-
 /// Ask the manager for a hand-off, run sudo on the real terminal, and wait for
 /// the elevated core as a background job so the UI stays responsive.
 #[cfg(unix)]
@@ -1227,25 +877,10 @@ async fn elevate(
     socket: &std::path::Path,
     name: String,
     expected_pid: Option<u32>,
-    terminal: &mut astra_tui_kit::Screen,
+    terminal: &mut crate::kit::Screen,
     screen: &mut TerminalSession,
 ) {
-    let reply = match call(
-        socket,
-        Action::PrepareElevation {
-            name: name.clone(),
-            expected_pid,
-        },
-    )
-    .await
-    {
-        Ok(reply) => reply,
-        Err(error) => {
-            ui.message = format!("{error:#}");
-            return;
-        }
-    };
-    let offer: astra_platform::unix_handoff::Offer = match serde_json::from_str(&reply.text) {
+    let offer = match prepare_elevation(socket, name.clone(), expected_pid).await {
         Ok(offer) => offer,
         Err(error) => {
             ui.message = format!("{error:#}");
@@ -1272,7 +907,7 @@ async fn elevate(
             let _ = writeln!(std::io::stderr().lock(), "WARN: {warning}");
         }
         #[cfg(unix)]
-        let _interrupt = IgnoreInterrupt::install();
+        let _interrupt = astra_platform::client_os::process::IgnoreInterrupt::install();
         std::process::Command::new(&sudo)
             .arg(&program.path)
             .args(["--unix-elevated"])
@@ -1305,25 +940,11 @@ async fn elevate(
             );
         }
         Ok(_) => {
-            let _ = call(
-                socket,
-                Action::CancelElevation {
-                    name: name.clone(),
-                    ticket: offer.ticket,
-                },
-            )
-            .await;
+            let _ = cancel_elevation(socket, name.clone(), offer.ticket).await;
             ui.message = t("Administrator permission was not granted").into();
         }
         Err(error) => {
-            let _ = call(
-                socket,
-                Action::CancelElevation {
-                    name,
-                    ticket: offer.ticket,
-                },
-            )
-            .await;
+            let _ = cancel_elevation(socket, name, offer.ticket).await;
             ui.message = format!("{error:#}");
         }
     }
@@ -1336,7 +957,7 @@ async fn elevate(
     _socket: &std::path::Path,
     _name: String,
     _expected_pid: Option<u32>,
-    _terminal: &mut astra_tui_kit::Screen,
+    _terminal: &mut crate::kit::Screen,
     _screen: &mut TerminalSession,
 ) {
     ui.message = t("TUN elevation is only available on Linux").into();

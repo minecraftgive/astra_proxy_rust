@@ -1,5 +1,5 @@
-//! Application state mapping; visual styles live in astra-tui-kit.
-pub use astra_tui_kit::theme::{
+//! Application state mapping; visual styles live in `crate::kit::theme`.
+pub use crate::kit::theme::{
     key_hints, key_hints_fit, mark_matches, matched, selected, selected_inactive,
     selected_keep_colors, BLUE, MUTED,
 };

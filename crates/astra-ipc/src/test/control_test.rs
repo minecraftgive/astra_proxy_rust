@@ -1,11 +1,15 @@
 use super::*;
 
 #[tokio::test]
-async fn telemetry_negotiates_capability_and_rejects_changed_boot() {
+async fn telemetry_requires_handler_and_rejects_changed_boot() {
     let path = std::env::temp_dir().join(format!("art-{}.sock", std::process::id()));
     let control = Control::bind(Some(path.clone())).unwrap();
     let task = tokio::spawn(async move { control.shutdown().await.unwrap() });
-    assert!(runtime_telemetry(&path).await.unwrap().is_none());
+    assert!(runtime_telemetry(&path)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("not supported"));
     request(&path, Command::Stop).await.unwrap();
     task.await.unwrap();
     let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -44,19 +48,58 @@ fn publisher_panic_cannot_poison_applied_snapshots() {
     let state = std::sync::Arc::new(arc_swap::ArcSwapOption::empty());
     let publisher = state.clone();
     assert!(std::thread::spawn(move || {
-        publish_applied(&publisher, std::path::Path::new("first.toml"), "first");
+        publish_applied(
+            &publisher,
+            std::path::Path::new("first.toml"),
+            "first",
+            None,
+        );
         panic!("injected publisher failure");
     })
     .join()
     .is_err());
     let retained = state.load_full().unwrap();
     assert_eq!(retained.path, PathBuf::from("first.toml"));
-    assert_eq!(retained.digest, config_digest("first"));
-    publish_applied(&state, std::path::Path::new("next.toml"), "next");
+    assert_eq!(retained.digest, combined_config_digest("first", None));
+    publish_applied(
+        &state,
+        std::path::Path::new("next.toml"),
+        "next",
+        Some("default_action = 'direct'"),
+    );
     let next = state.load_full().unwrap();
     assert_eq!(next.path, PathBuf::from("next.toml"));
-    assert_eq!(next.digest, config_digest("next"));
-    assert_eq!(retained.digest, config_digest("first"));
+    assert_eq!(
+        next.digest,
+        combined_config_digest("next", Some("default_action = 'direct'"))
+    );
+    assert_eq!(retained.digest, combined_config_digest("first", None));
+}
+#[test]
+fn combined_config_digest_tracks_core_and_routing_separately() {
+    assert_eq!(
+        combined_config_digest("core", None),
+        combined_config_digest("core", Some(""))
+    );
+    assert_ne!(
+        combined_config_digest("core", Some("a")),
+        combined_config_digest("core", Some("b"))
+    );
+    assert_ne!(
+        combined_config_digest("a", Some("b")),
+        combined_config_digest("ab", None)
+    );
+    applied_with_routing(
+        std::path::Path::new("profile.toml"),
+        "core",
+        Some("default_action = 'direct'"),
+    );
+    let snapshot = applied_snapshot().unwrap();
+    assert_eq!(snapshot.path, PathBuf::from("profile.toml"));
+    assert_eq!(
+        snapshot.digest,
+        combined_config_digest("core", Some("default_action = 'direct'"))
+    );
 }
 #[test]
 fn poisoned_peer_cache_is_reset_before_reuse() {
@@ -79,7 +122,7 @@ async fn monitor_reads_internal_counters_without_changing_status() {
     let task = tokio::spawn(async move {
         control.shutdown().await.unwrap();
     });
-    astra_observe::counter!("test.monitor_requests", "测试请求").add(1);
+    astra_model::observe::counter!("test.monitor_requests", "测试请求").add(1);
     let snapshot = monitor(&path).await.unwrap();
     assert_eq!(snapshot.epoch, astra_platform::lifecycle::boot_id());
     assert!(snapshot

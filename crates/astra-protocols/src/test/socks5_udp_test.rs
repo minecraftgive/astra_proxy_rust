@@ -8,7 +8,7 @@ fn udp_headers_reject_truncation_fragments_and_preserve_empty_payloads() {
             port: 53,
         };
         let mut packet = vec![0, 0, 0];
-        crate::outbound::append_socks_address(&mut packet, &expected).unwrap();
+        packet.extend(crate::wire::encode(&expected, 0).unwrap());
         for size in 0..packet.len() {
             assert!(decode(&packet[..size]).is_err());
         }

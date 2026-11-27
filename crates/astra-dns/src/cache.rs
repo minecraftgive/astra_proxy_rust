@@ -30,9 +30,9 @@ impl Cache {
         self.order.remove(&entry.order);
         let bytes = key.len() + entry.wire.len();
         self.bytes -= bytes;
-        astra_observe::gauge!("dns.cache.bytes", "DNS 缓存报文字节", "bytes")
+        astra_model::observe::gauge!("dns.cache.bytes", "DNS 缓存报文字节", "bytes")
             .subtract(bytes as u64);
-        astra_observe::gauge!("dns.cache.entries", "DNS 缓存条目", "count").subtract(1);
+        astra_model::observe::gauge!("dns.cache.entries", "DNS 缓存条目", "count").subtract(1);
         true
     }
     pub fn clear(&mut self) {
@@ -42,7 +42,7 @@ impl Cache {
         let entry = self.entries.get(key)?;
         if now >= entry.expires {
             self.remove(key);
-            astra_observe::counter!("dns.cache.expired", "DNS 缓存过期移除").add(1);
+            astra_model::observe::counter!("dns.cache.expired", "DNS 缓存过期移除").add(1);
             return None;
         }
         Some((
@@ -57,7 +57,7 @@ impl Cache {
             }
             let key = key.clone();
             self.remove(&key);
-            astra_observe::counter!("dns.cache.expired", "DNS 缓存过期移除").add(1);
+            astra_model::observe::counter!("dns.cache.expired", "DNS 缓存过期移除").add(1);
         }
     }
     pub fn insert(&mut self, key: Vec<u8>, wire: Vec<u8>, ttl: u32, capacity: usize, now: Instant) {
@@ -73,7 +73,7 @@ impl Cache {
             };
             let key = key.clone();
             self.remove(&key);
-            astra_observe::counter!("dns.cache.evictions", "DNS 缓存容量淘汰").add(1);
+            astra_model::observe::counter!("dns.cache.evictions", "DNS 缓存容量淘汰").add(1);
         }
         let key: Arc<[u8]> = key.into();
         let expires = now + Duration::from_secs(ttl.into());
@@ -94,8 +94,9 @@ impl Cache {
             self.underused = Underused::default();
         }
         self.bytes += bytes;
-        astra_observe::gauge!("dns.cache.bytes", "DNS 缓存报文字节", "bytes").add(bytes as u64);
-        astra_observe::gauge!("dns.cache.entries", "DNS 缓存条目", "count").add(1);
+        astra_model::observe::gauge!("dns.cache.bytes", "DNS 缓存报文字节", "bytes")
+            .add(bytes as u64);
+        astra_model::observe::gauge!("dns.cache.entries", "DNS 缓存条目", "count").add(1);
     }
 }
 impl Maintain for Cache {
@@ -111,9 +112,9 @@ impl Maintain for Cache {
 }
 impl Drop for Cache {
     fn drop(&mut self) {
-        astra_observe::gauge!("dns.cache.bytes", "DNS 缓存报文字节", "bytes")
+        astra_model::observe::gauge!("dns.cache.bytes", "DNS 缓存报文字节", "bytes")
             .subtract(self.bytes as u64);
-        astra_observe::gauge!("dns.cache.entries", "DNS 缓存条目", "count")
+        astra_model::observe::gauge!("dns.cache.entries", "DNS 缓存条目", "count")
             .subtract(self.entries.len() as u64);
     }
 }

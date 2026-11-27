@@ -1,3 +1,4 @@
+#[cfg(feature = "client")]
 mod adapter {
     use crate::native::*;
     use anyhow::{bail, Result};
@@ -43,10 +44,17 @@ mod adapter {
         ))
     }
 }
+#[cfg(feature = "client")]
 pub(crate) use adapter::build;
 
-use crate::{accept::secret, wire};
-use anyhow::{ensure, Result};
+#[cfg(feature = "server")]
+use crate::accept::secret;
+#[cfg(feature = "server")]
+use crate::wire;
+#[cfg(feature = "server")]
+use anyhow::ensure;
+use anyhow::Result;
+#[cfg(feature = "server")]
 pub async fn authenticate(
     conn: &quinn::Connection,
     users: &[crate::accept::User],
@@ -102,6 +110,7 @@ pub async fn authenticate(
     Ok(stream)
 }
 
+#[cfg(feature = "server")]
 pub async fn accept_tcp<R: tokio::io::AsyncRead + Unpin>(
     recv: &mut R,
 ) -> Result<astra_model::Target> {

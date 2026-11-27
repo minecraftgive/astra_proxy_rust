@@ -1,7 +1,7 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
-fn fixture(root: &std::path::Path) -> (Arc<Hub>, Arc<crate::network::Scheduler>, PathBuf) {
+async fn fixture(root: &std::path::Path) -> (Arc<Hub>, Arc<crate::network::Scheduler>, PathBuf) {
     private_dir(&root.join("state")).unwrap();
     let mut manager = Manager::load_with_runtime(
         root.join("state"),
@@ -9,13 +9,14 @@ fn fixture(root: &std::path::Path) -> (Arc<Hub>, Arc<crate::network::Scheduler>,
         root.join("bin"),
         Some(root.join("runtime")),
     )
+    .await
     .unwrap();
     fs::create_dir_all(&manager.bin).unwrap();
     let config = root.join("profile.toml");
-    fs::write(&config, "standalone=true").unwrap();
-    manager.registry.instances.push(Instance {
+    fs::write(&config, "socks5_listen='127.0.0.1:1080'\n").unwrap();
+    manager.registry.instances.push(SupervisedInstance {
         name: "proxy".into(),
-        kind: Kind::Proxy,
+        kind: CoreKind::Core,
         config,
     });
     let marker = root.join("probe-pids");
@@ -34,12 +35,12 @@ cat >/dev/null
 printf '%s\n' '{{"event":"done"}}'
 "##
     );
-    let binary = manager.bin.join(Kind::Proxy.binary());
+    let binary = manager.bin.join(CoreKind::Core.binary());
     fs::write(&binary, script).unwrap();
     fs::set_permissions(binary, fs::Permissions::from_mode(0o700)).unwrap();
     let hub = Hub::new(&manager).unwrap();
-    let db = crate::database::Database::open(root.join("jobs.sqlite"), 10000).unwrap();
-    let scheduler = crate::network::Scheduler::new(db, root.to_path_buf());
+    let registry = crate::registry::Registry::open(&root, 2048).unwrap();
+    let scheduler = crate::network::Scheduler::new(registry);
     hub.network_scheduler.set(scheduler.clone()).ok().unwrap();
     (hub, scheduler, marker)
 }
@@ -47,7 +48,7 @@ printf '%s\n' '{{"event":"done"}}'
 #[tokio::test]
 async fn manager_socket_and_header_probes_share_agent_nat_exclusion_and_reap_before_release() {
     let root = tempfile::tempdir().unwrap();
-    let (hub, scheduler, marker) = fixture(root.path());
+    let (hub, scheduler, marker) = fixture(root.path()).await;
     let (started, mut ready) = watch::channel(false);
     scheduler
         .submit_mode(
@@ -65,15 +66,16 @@ async fn manager_socket_and_header_probes_share_agent_nat_exclusion_and_reap_bef
     ready.wait_for(|v| *v).await.unwrap();
     let (sender, _requests) = mpsc::channel(1);
     let (stopped, _stop) = mpsc::channel(1);
-    let native = NativeClient {
+    let native = InstanceSupervisor {
         hub: hub.clone(),
         sender: sender.clone(),
         stopped: stopped.clone(),
         diagnostics: Arc::new(Semaphore::new(2)),
         probes: Default::default(),
     };
+    let header_supervisor = native.clone();
     let header = tokio::spawn(async move {
-        native
+        header_supervisor
             .exit_probe(
                 "proxy",
                 astra_model::diagnostics::ProbeRequest {
@@ -84,56 +86,14 @@ async fn manager_socket_and_header_probes_share_agent_nat_exclusion_and_reap_bef
             )
             .await
     });
-    let (mut client, server) = astra_platform::platform::stream_pair().await.unwrap();
-    let serving = tokio::spawn(serve(
-        server,
-        hub,
-        sender,
-        stopped,
-        Arc::new(Semaphore::new(2)),
-        Arc::new(Semaphore::new(2)),
-    ));
-    let request = astra_model::nettool::Request {
-        config: String::new(),
-        egress: astra_model::nettool::Egress::System,
-        probe: astra_model::nettool::Probe::Tcp {
-            host: "127.0.0.1".into(),
-            port: 9,
-        },
-        count: 1,
-        interval_ms: 0,
-        timeout_ms: 100,
-    };
-    astra_ipc::send_management(
-        &mut client,
-        &Request {
-            version: astra_ipc::API_VERSION,
-            action: Action::NetTool {
-                name: "proxy".into(),
-                request,
-            },
-        },
-    )
-    .await
-    .unwrap();
-    assert!(timeout(
-        Duration::from_millis(30),
-        astra_ipc::receive_management::<Reply>(&mut client)
-    )
-    .await
-    .is_err());
-    assert!(!marker.exists(), "Legacy/header probe bypassed NAT");
+    let (output, mut events) = mpsc::channel(16);
+    let diag_task = tokio::spawn(async move { native.diagnostics("proxy", vec![], output).await });
+    assert!(timeout(Duration::from_millis(30), events.recv())
+        .await
+        .is_err());
+    assert!(!marker.exists(), "Diagnostic/header probe bypassed NAT");
     scheduler.cancel("nat").await.unwrap();
-    let reply: Reply = timeout(
-        Duration::from_secs(3),
-        astra_ipc::receive_management(&mut client),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(reply.error.is_none(), "{reply:?}");
-    drop(client);
-    timeout(Duration::from_secs(3), serving)
+    let _report = timeout(Duration::from_secs(3), diag_task)
         .await
         .unwrap()
         .unwrap()
@@ -156,13 +116,13 @@ async fn manager_socket_and_header_probes_share_agent_nat_exclusion_and_reap_bef
 #[tokio::test]
 async fn dropped_reader_keeps_legacy_permit_until_owned_child_is_reaped() {
     let root = tempfile::tempdir().unwrap();
-    let (hub, scheduler, marker) = fixture(root.path());
-    let binary = hub.bin.join(Kind::Proxy.binary());
+    let (hub, scheduler, marker) = fixture(root.path()).await;
+    let binary = hub.bin.join(CoreKind::Core.binary());
     let marker_text = marker.to_string_lossy().replace('\'', "'\\''");
     fs::write(binary,format!("#!/bin/sh\ncat >/dev/null\necho $$ > '{marker_text}'\nprintf '%s\\n' 'bad JSON'\nexec sleep 30\n")).unwrap();
     let (tx, _rx) = mpsc::channel(1);
     let (stop, _stopped) = mpsc::channel(1);
-    let native = NativeClient {
+    let native = InstanceSupervisor {
         hub,
         sender: tx,
         stopped: stop,
@@ -170,20 +130,9 @@ async fn dropped_reader_keeps_legacy_permit_until_owned_child_is_reaped() {
         probes: Default::default(),
     };
     let (output, _events) = mpsc::channel(1);
-    let request = astra_model::nettool::Request {
-        config: String::new(),
-        egress: astra_model::nettool::Egress::System,
-        probe: astra_model::nettool::Probe::Tcp {
-            host: "127.0.0.1".into(),
-            port: 9,
-        },
-        count: 1,
-        interval_ms: 0,
-        timeout_ms: 100,
-    };
     assert!(timeout(
         Duration::from_secs(3),
-        native.nettool("proxy", request, output)
+        native.diagnostics("proxy", vec![], output)
     )
     .await
     .unwrap()

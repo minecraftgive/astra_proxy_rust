@@ -1,6 +1,6 @@
 //! Core traits and types for the meow-rs proxy kernel.
 //!
-//! This is the workspace contract crate: [`ProxyAdapter`], [`Rule`],
+//! This is the workspace contract crate: [`ProxyAdapter`],
 //! [`Metadata`], connection types, and shared error values used by every
 //! other meow crate.
 
@@ -28,10 +28,7 @@ pub mod home_dir;
 pub mod metadata;
 pub mod network;
 pub mod outbound_iface;
-pub mod process_lookup;
 pub mod replay_window;
-pub mod rule;
-pub mod sniffer;
 pub mod socket_protect;
 pub mod tunnel_mode;
 
@@ -53,12 +50,7 @@ pub use network::Network;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use outbound_iface::apply_outbound_interface;
 pub use outbound_iface::{install_outbound_interface, outbound_interface, OutboundIfaceGuard};
-pub use process_lookup::{
-    disable_socket_table_cache, find_process, find_process_async, ProcessInfo,
-};
 pub use replay_window::ReplayWindow;
-pub use rule::{Rule, RuleMatchHelper, RuleType, TargetCheck, TargetProbe};
-pub use sniffer::SnifferConfig;
 #[cfg(windows)]
 pub use socket_protect::{apply_windows_tcp_setup, WINDOWS_TCP_SETUP};
 pub use socket_protect::{

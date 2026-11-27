@@ -25,7 +25,7 @@ fn writable_installation_warns_and_resolves_the_program() {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     let directory = tempfile::tempdir().unwrap();
-    let program = directory.path().join("astra-proxy");
+    let program = directory.path().join("astra-core");
     std::fs::write(&program, b"program").unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o777)).unwrap();
     let alias = directory.path().join("proxy-link");
@@ -53,7 +53,7 @@ fn writable_ancestor_is_advisory_for_root_owned_programs() {
     }
     let directory = tempfile::tempdir().unwrap();
     std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-    let program = directory.path().join("astra-proxy");
+    let program = directory.path().join("astra-core");
     std::fs::write(&program, b"program").unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -110,27 +110,24 @@ fn tickets_compare_without_length_leaks() {
 }
 
 #[test]
-fn handoff_preserves_explicit_resident_mode() {
-    for hosted in [false, true] {
-        let handoff = Handoff {
-            service_owner: crate::lifecycle::capture(std::process::id()).unwrap(),
-            version: PROTOCOL_VERSION,
-            config: "/private/config.toml".into(),
-            control: "/private/control.sock".into(),
-            log: "/private/core.log".into(),
-            log_level: "info".into(),
-            runtime_dir: "/private/runtime".into(),
-            cwd: "/private".into(),
-            digest: 7,
-            uid: 1000,
-            gid: 1000,
-            hosted,
-        };
-        let bytes = frame(&handoff).unwrap();
-        let decoded: Handoff = decode(&bytes[4..]).unwrap();
-        assert_eq!(decoded.version, PROTOCOL_VERSION);
-        assert_eq!(decoded.hosted, hosted);
-    }
+fn handoff_round_trips_preserving_version_and_digest() {
+    let handoff = Handoff {
+        service_owner: crate::lifecycle::capture(std::process::id()).unwrap(),
+        version: PROTOCOL_VERSION,
+        config: "/private/config.toml".into(),
+        control: "/private/control.sock".into(),
+        log: "/private/core.log".into(),
+        log_level: "info".into(),
+        runtime_dir: "/private/runtime".into(),
+        cwd: "/private".into(),
+        digest: 7,
+        uid: 1000,
+        gid: 1000,
+    };
+    let bytes = frame(&handoff).unwrap();
+    let decoded: Handoff = decode(&bytes[4..]).unwrap();
+    assert_eq!(decoded.version, PROTOCOL_VERSION);
+    assert_eq!(decoded.digest, 7);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -160,7 +157,7 @@ async fn async_frames_round_trip() {
         version: PROTOCOL_VERSION,
         socket: "/tmp/example.sock".into(),
         ticket: "t".into(),
-        binary: "/bin/astra-proxy".into(),
+        binary: "/bin/astra-core".into(),
         sudo: "/usr/bin/sudo".into(),
     };
     send_async(&mut a, &offer).await.unwrap();

@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 pub(super) struct Instances {
     awaiting_snapshot: bool,
     pending: VecDeque<String>,
-    refresh: Option<tokio::task::JoinHandle<Result<Reply>>>,
+    refresh: Option<tokio::task::JoinHandle<Result<RowsSnapshot>>>,
 }
 
 impl Drop for Instances {
@@ -16,21 +16,13 @@ impl Drop for Instances {
     }
 }
 
-use astra_client::startup_instances::*;
-pub(crate) use astra_client::startup_instances::{log_startup, run_silent};
+use crate::client::startup_instances::*;
+pub(crate) use crate::client::startup_instances::{log_startup, run_silent};
 
 impl Instances {
-    pub(super) fn resumed() -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            awaiting_snapshot: false,
-            pending: VecDeque::new(),
-            refresh: None,
-        }
-    }
-
-    pub(super) fn new(launch: &crate::windows::Launch) -> Self {
-        Self {
-            awaiting_snapshot: launch.window_id.is_none(),
+            awaiting_snapshot: true,
             pending: VecDeque::new(),
             refresh: None,
         }
@@ -44,11 +36,10 @@ impl Instances {
             self.awaiting_snapshot = false;
             self.pending = candidates(&ui.rows, &ui.details);
         }
-        // Serial dispatch avoids overflowing the bounded job queue. A config
-        // created by PrepareConfig or a failed start must remain reviewable.
+        // Serial dispatch avoids overflowing the bounded job queue. A failed
+        // start remains reviewable in the task status line.
         let ready = !self.pending.is_empty()
             && !ui.client.tasks.running()
-            && ui.recovery.is_none()
             && ui.prompt.is_none()
             && ui.editor.is_none();
         if !ready {
@@ -65,13 +56,12 @@ impl Instances {
         rows: &[Row],
         details: &HashMap<String, InstanceDetails>,
     ) -> Option<Action> {
-        prioritize(&mut self.pending, rows, details);
         while let Some(name) = self.pending.pop_front() {
             if let Some(row) = rows
                 .iter()
                 .find(|row| row.instance.name == name && selected(row, details))
             {
-                discard_covered_proxies(&mut self.pending, row, details);
+                let _ = row;
                 return Some(Action::Start(name));
             }
         }
@@ -92,9 +82,10 @@ impl Instances {
             // Fetch a fresh list before every dispatch without blocking input;
             // keep this private snapshot out of the subscription-owned UI rows.
             let socket = socket.to_owned();
+            let notify = ui.notify.clone();
             self.refresh = Some(tokio::spawn(async move {
-                let result = call(&socket, Action::List).await;
-                super::wake();
+                let result = instances(&socket).await;
+                notify.notify_one();
                 result
             }));
             return None;
@@ -103,19 +94,15 @@ impl Instances {
             return None;
         }
         let result = self.refresh.take().unwrap().await;
-        match result
-            .map_err(anyhow::Error::from)
-            .and_then(|result| result)
-            .and_then(|reply| {
-                let details = serde_json::from_str(&reply.text)
-                    .context("Refresh startup instance details")?;
-                Ok((reply, details))
-            }) {
-            Ok((reply, details)) => self.next_action(&reply.rows, &details),
+        match result.map_err(anyhow::Error::from).and_then(|r| r) {
+            Ok(snapshot) => {
+                let details = snapshot.details.unwrap_or_default();
+                self.next_action(&snapshot.rows, &details)
+            }
             Err(error) => {
                 // Do not act on stale state when the manager is unavailable.
                 self.pending.clear();
-                ui.fail(format!("{error:#}"), Resume::Request(Action::List));
+                ui.notify_error(format!("{error:#}"));
                 None
             }
         }

@@ -1,9 +1,6 @@
 //! Observations from the target Agent's OS, distinct from core runtime and probes.
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "bindings")]
-use ts_rs::TS;
 
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub schema_version: u16,
@@ -16,7 +13,6 @@ pub struct Snapshot {
     pub issues: Vec<Issue>,
     pub truncated: bool,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterfaceKind {
@@ -25,7 +21,6 @@ pub enum InterfaceKind {
     Loopback,
     Unknown,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Interface {
     /// Stable only for the current Agent/OS interface lifetime; never a client-local ID.
@@ -37,13 +32,11 @@ pub struct Interface {
     pub addresses: Vec<Address>,
     pub source: String,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Address {
     pub address: String,
     pub prefix_len: Option<u8>,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Resolver {
     pub id: String,
@@ -55,7 +48,6 @@ pub struct Resolver {
     pub priority: Option<u32>,
     pub flags: Vec<String>,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Route {
     pub destination: String,
@@ -64,7 +56,6 @@ pub struct Route {
     pub flags: Vec<String>,
     pub source: String,
 }
-#[cfg_attr(feature = "bindings", derive(TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Issue {
     pub component: String,

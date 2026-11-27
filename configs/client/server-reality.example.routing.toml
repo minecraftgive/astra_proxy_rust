@@ -1,0 +1,3 @@
+default_action = "proxy:remote-server"
+direct_local = true
+rules = []

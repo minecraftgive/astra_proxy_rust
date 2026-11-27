@@ -122,3 +122,22 @@ pub fn udp_reply(query: &[u8], reply: &[u8]) -> Result<Vec<u8>> {
     message.metadata.truncation = true;
     Ok(message.to_vec()?)
 }
+
+pub async fn framed<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut stream: S,
+    query: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    ensure!(
+        (12..=65535).contains(&query.len()),
+        "invalid DNS message size"
+    );
+    stream.write_u16(query.len() as u16).await?;
+    stream.write_all(query).await?;
+    stream.flush().await?;
+    let size = stream.read_u16().await? as usize;
+    ensure!(size >= 12, "invalid DNS frame");
+    let mut bytes = vec![0; size];
+    stream.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}

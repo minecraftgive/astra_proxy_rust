@@ -1,7 +1,16 @@
+#[cfg(feature = "client")]
 use crate::outbound::{append_socks_address, Stream};
-use anyhow::{bail, Result};
+#[cfg(feature = "client")]
+use anyhow::Context;
+#[cfg(any(feature = "client", feature = "server"))]
+use anyhow::{bail, ensure, Result};
+#[cfg(feature = "client")]
 use astra_model::Target;
+#[cfg(feature = "client")]
+use std::net::{Ipv4Addr, Ipv6Addr};
+#[cfg(any(feature = "client", feature = "server"))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(feature = "client")]
 pub async fn socks5(
     server: &str,
     username: Option<&str>,
@@ -13,6 +22,7 @@ pub async fn socks5(
     socks5_on(tcp, username, password, target).await
 }
 /// Handshake on an already connected stream; no resolver or socket is opened here.
+#[cfg(feature = "client")]
 pub async fn socks5_on(
     mut tcp: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     username: Option<&str>,
@@ -82,11 +92,12 @@ pub async fn socks5_on(
     Ok(Box::new(tcp))
 }
 
+#[cfg(feature = "server")]
 use crate::{
     accept::{secret, Request as Route},
     wire,
 };
-use anyhow::ensure;
+#[cfg(feature = "server")]
 pub async fn accept<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     s: &mut S,
     users: &[crate::accept::User],
@@ -132,13 +143,13 @@ pub async fn accept<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     Ok(Route::Tcp(wire::address(s, 0, false).await?))
 }
 
-use anyhow::Context;
-use std::net::{Ipv4Addr, Ipv6Addr};
+#[cfg(feature = "client")]
 pub async fn read_socks_request<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     client: &mut S,
 ) -> Result<(u8, Target)> {
     read_socks_request_with_auth(client, &[]).await
 }
+#[cfg(feature = "client")]
 pub async fn read_socks_request_with_auth<
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 >(
@@ -171,11 +182,13 @@ pub async fn read_socks_request_with_auth<
         let count = client.read_u8().await? as usize;
         let mut password = vec![0; count];
         client.read_exact(&mut password).await?;
+        use subtle::ConstantTimeEq;
         let valid = users
             .iter()
             .filter_map(|user| user.split_once(':'))
             .any(|(user, pass)| {
-                secret(user.as_bytes(), &username) & secret(pass.as_bytes(), &password)
+                bool::from(user.as_bytes().ct_eq(&username))
+                    & bool::from(pass.as_bytes().ct_eq(&password))
             });
         client.write_all(&[1, if valid { 0 } else { 1 }]).await?;
         ensure!(valid, "SOCKS5 authentication failed");
@@ -218,6 +231,7 @@ pub async fn read_socks_request_with_auth<
     Ok((request[1], Target { host, port }))
 }
 
+#[cfg(feature = "client")]
 pub async fn reply_socks5<S: tokio::io::AsyncWrite + Unpin>(
     client: &mut S,
     reply: u8,

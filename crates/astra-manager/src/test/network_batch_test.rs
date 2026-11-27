@@ -71,41 +71,10 @@ fn paths_cannot_hide_different_exits_or_resolvers_but_allow_two_families() {
         ErrorCode::InvalidRequest
     ));
 }
-#[test]
-fn nat_in_batch_still_requires_manual_interface_and_matching_exit() {
-    let mut p = project("nat", "physical");
-    p.request.probe = Probe::Nat {
-        request: astra_model::network_nat::Request {
-            agent_id: "agent".into(),
-            interface_id: String::new(),
-            family: Default::default(),
-            servers: vec!["127.0.0.1:3478".into()],
-            advanced: false,
-        },
-    };
-    let mut request = NetworkBatchRequest {
-        projects: vec![p],
-        comparison: false,
-    };
-    assert!(matches!(
-        crate::error::code(&validate(&request).unwrap_err()),
-        ErrorCode::InvalidRequest
-    ));
-    if let Probe::Nat { request } = &mut request.projects[0].request.probe {
-        request.interface_id = "en0".into();
-    }
-    assert!(matches!(
-        crate::error::code(&validate(&request).unwrap_err()),
-        ErrorCode::InvalidRequest
-    ));
-    request.projects[0].request.egress = Egress::Interface("en0".into());
-    assert!(validate(&request).is_ok());
-}
-
 #[cfg(unix)]
 mod live {
     use super::*;
-    use astra_management::config::ManagerConfig;
+    use astra_ipc::management::config::ManagerConfig;
     use std::{os::unix::fs::PermissionsExt, path::Path};
     async fn agent(root: &Path) -> (Arc<AgentService>, tokio::task::JoinHandle<Result<()>>) {
         let config = ManagerConfig {
@@ -116,27 +85,12 @@ mod live {
             ..Default::default()
         };
         std::fs::create_dir_all(&config.bin_dir).unwrap();
-        let mut info = astra_platform::program_info::ProgramInfo::collect(
-            astra_platform::build_info!(),
-            vec![],
-        );
-        info.build.name = "astra-proxy".into();
-        info.features
-            .push(astra_platform::program_info::FeatureSupport::new(
-                astra_model::control::NETWORK_DIAGNOSTICS_STREAM_CAPABILITY,
-                "fixture",
-                true,
-                "fixture",
-            ));
-        let info = serde_json::to_string(&info).unwrap().replace('\'', "'\\''");
-        let binary = config.bin_dir.join("astra-proxy");
         let pids = root.join("pids");
         let pids = pids.to_string_lossy().replace('\'', "'\\''");
         let script = format!(
             r##"#!/bin/sh
 set -eu
 if [ "$1" = --check-stdin ]; then cat >/dev/null; exit 0; fi
-if [ "$1" = --program-info ]; then printf '%s\n' '{info}'; exit 0; fi
 [ "$1" = --network-diagnostics-stream ] || exit 2
 payload=$(cat)
 printf '%s\n' '{{"event":"attempt","seq":1,"rtt_ms":1.0,"detail":"retained local fixture","error":null}}'
@@ -148,18 +102,21 @@ esac
 printf '%s\n' '{{"event":"done"}}'
 "##
         );
-        std::fs::write(&binary, script).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["astra-core", "astra-diagnostic-fixture"] {
+            let binary = config.bin_dir.join(name);
+            std::fs::write(&binary, &script).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let agent = AgentService::new(config).unwrap();
         let task = agent.start_native().await.unwrap();
         let source = root.join("proxy.toml");
-        std::fs::write(&source, "standalone=true\n").unwrap();
+        std::fs::write(&source, "auto_start=false\n").unwrap();
         let response = agent
             .handle(execute(
                 "add",
                 Command::Add {
                     name: "proxy".into(),
-                    kind: InstanceKind::Proxy,
+                    kind: CoreKind::Core,
                     config: source,
                 },
             ))
@@ -167,8 +124,8 @@ printf '%s\n' '{{"event":"done"}}'
         assert!(response.result.is_ok(), "{response:?}");
         (agent, task)
     }
-    fn execute(id: &str, command: Command) -> astra_management::v2::Request {
-        astra_management::v2::Request::new(
+    fn execute(id: &str, command: Command) -> astra_ipc::management::v2::Request {
+        astra_ipc::management::v2::Request::new(
             id,
             RequestBody::Execute {
                 operation_id: id.into(),
@@ -179,7 +136,7 @@ printf '%s\n' '{{"event":"done"}}'
     async fn finish(agent: &AgentService, id: &str) -> NetworkReport {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let report = agent.store.network_report(id, None).await.unwrap();
+                let report = agent.registry.network_report(id, None).unwrap();
                 if report.state.terminal() {
                     return report;
                 }

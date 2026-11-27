@@ -13,7 +13,8 @@ import time
 from astra_tools.fixtures.meter import Meter
 from astra_tools.fixtures.protocols import fixture, write_json
 from astra_tools.net import Echo, EchoServer, UdpEcho, UdpEchoServer, free_port, socks
-from astra_tools.processes import process, wait_port, wait_socket
+from astra_tools.platform import executable
+from astra_tools.processes import process, wait_port
 from astra_tools.workspace import ROOT, reference_engine
 
 
@@ -23,7 +24,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp, contextlib.ExitStack() as stack:
         root = Path(tmp)
-        source = ROOT / "crates/astra-process-routing"
+        source = ROOT / "crates/astra-platform"
         probe = root / "probe"
         subprocess.run(["xcrun", "swiftc", "-target", f"{platform.machine()}-apple-macos15",
                         "-parse-as-library", str(source / "native/macos/Policy.swift"), str(source / "native/macos/Channel.swift"),
@@ -41,10 +42,8 @@ def main():
             threading.Thread(target=server.serve_forever, daemon=True).start()
             stack.callback(server.shutdown)
         socks_port = free_port()
-        config = root / "proxy.toml"
-        config.write_text(f'''standalone = true
-standalone_outbound = "offline"
-socks5_listen = "127.0.0.1:{socks_port}"
+        config = root / "core.toml"
+        config.write_text(f'''socks5_listen = "127.0.0.1:{socks_port}"
 [[outbounds]]
 kind = "socks5"
 tag = "offline"
@@ -56,8 +55,10 @@ server = "127.0.0.1:{meter.server_address[1]}"
 [proxy_groups.selected]
 members = ["observed"]
 ''')
+        (root / "core.routing.toml").write_text('default_action = "proxy:offline"\n', encoding='utf-8')
         endpoint = root / "capture"
-        core = subprocess.Popen([args.bin_dir.resolve() / "astra-proxy", config],
+        core_bin = args.bin_dir.resolve() / executable("astra-core")
+        core = subprocess.Popen([core_bin, config],
                 env={**os.environ, "ASTRA_CONTROL_SOCKET": str(root / "ctl"), "ASTRA_PROCESS_INGRESS": str(endpoint),
                      "ASTRA_RUNTIME_DIR": str(root / "runtime")})
         def stop():
@@ -78,16 +79,10 @@ members = ["observed"]
                                           kind, value], timeout=12)
                 assert result.returncode == (0 if success else 2), (network, kind, result.returncode)
                 assert meter.connections - before == int(kind == "proxy" and success)
-        # Switch the same core from standalone to a live Rule Core that blocks
-        # the destination. Explicit application bindings still own their flow.
-        rules = root / "rules.toml"
-        rule_socket = root / "rules.sock"
-        rules.write_text(f'socket="{rule_socket}"\ndirect_local=false\ndefault_action="block"\n')
-        child, logfile = stack.enter_context(process([args.bin_dir.resolve() / "astra-rule", rules], root, "rules"))
-        wait_socket(rule_socket, child, logfile)
-        config.write_text(config.read_text().replace('standalone = true\nstandalone_outbound = "offline"',
-                                                     f'rule_socket = "{rule_socket}"'))
-        subprocess.run([args.bin_dir.resolve() / "astra-proxy", "--reload", root / "ctl"],
+        # Update companion core.routing.toml to block the destination. Explicit
+        # application bindings still own their flow.
+        (root / "core.routing.toml").write_text('direct_local = false\ndefault_action = "block"\n', encoding='utf-8')
+        subprocess.run([core_bin, "--reload", root / "ctl"],
                        check=True, capture_output=True, timeout=10)
         denied, status = socks(socks_port, tcp.server_address[1])
         with denied:

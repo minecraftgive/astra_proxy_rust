@@ -13,7 +13,7 @@ async fn network_state_is_sampled_at_target_agent_without_mutation_lock_or_nativ
         .handle(Request::new("hello", RequestBody::Query(Query::Hello)))
         .await;
     assert!(
-        matches!(hello.result, Ok(ResponseBody::Hello(Hello { capabilities, .. })) if capabilities.contains(&"network_state_v1".into()))
+        matches!(hello.result, Ok(ResponseBody::Hello(Hello { version, role, build_id, .. })) if version == astra_ipc::management::v2::VERSION && role == "agent" && build_id == env!("CARGO_PKG_VERSION"))
     );
     let _mutation = agent.mutation.lock().await;
     let result = tokio::time::timeout(
@@ -31,13 +31,4 @@ async fn network_state_is_sampled_at_target_agent_without_mutation_lock_or_nativ
     assert_eq!(snapshot.agent_id, agent.identity.id);
     assert_eq!(snapshot.schema_version, 1);
     assert!(!snapshot.interfaces.is_empty(), "{:?}", snapshot.issues);
-    let mut request = Request::new("wrong-agent", RequestBody::Query(Query::NetworkState));
-    request.agent_id = Some("another-agent".into());
-    assert!(matches!(
-        agent.handle(request).await.result,
-        Err(ApiError {
-            code: ErrorCode::NotFound,
-            ..
-        })
-    ));
 }

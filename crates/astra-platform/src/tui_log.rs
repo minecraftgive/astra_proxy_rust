@@ -18,26 +18,16 @@ struct Target {
     checked: Instant,
 }
 const FOLLOW_INTERVAL: Duration = Duration::from_secs(2);
-static GUI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Select the process-local frontend activity log before starting background work.
-pub fn use_gui_log() {
-    GUI.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-/// Log source name of a frontend viewer pseudo-instance (`@tui`, `@gui`).
+/// Log source name of a frontend viewer pseudo-instance (`@tui`).
 pub fn source_name(source: &str) -> Option<&'static str> {
     match source {
         "@tui" => Some("tui"),
-        "@gui" => Some("gui"),
         _ => None,
     }
 }
 /// This process's frontend log source.
 pub fn frontend_source() -> &'static str {
-    if GUI.load(std::sync::atomic::Ordering::Relaxed) {
-        "gui"
-    } else {
-        "tui"
-    }
+    "tui"
 }
 /// Begin a new frontend session; call once when a primary frontend starts,
 /// not for detached windows or a resumed restart.

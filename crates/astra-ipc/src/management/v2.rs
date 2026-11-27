@@ -1,0 +1,473 @@
+//! Typed management v6. All counters and revisions crossing JSON are decimal strings.
+pub use astra_model::{logging::LogLevel, CoreKind, SubscriptionNodes};
+pub use astra_platform::program_info::ProgramInfo;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+mod network;
+pub use network::*;
+mod core_network;
+pub use core_network::*;
+
+pub const VERSION: u16 = 6;
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Request {
+    pub version: u16,
+    pub id: String,
+    pub body: RequestBody,
+}
+impl Request {
+    pub fn new(id: impl Into<String>, body: RequestBody) -> Self {
+        Self {
+            version: VERSION,
+            id: id.into(),
+            body,
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum RequestBody {
+    Local(LocalCommand),
+    Query(Query),
+    Execute {
+        operation_id: String,
+        command: Command,
+    },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum Query {
+    NetworkCore {
+        instance: String,
+    },
+    Hello,
+    ProgramInfo,
+    /// Read-only OS snapshot from the target Agent, never the frontend host.
+    NetworkState,
+    Instances,
+    Document {
+        instance: String,
+    },
+    RoutingDocument {
+        instance: String,
+    },
+    NodeTags {
+        instance: String,
+    },
+    SubscriptionNodes {
+        instance: String,
+    },
+    DiagnosticTargets {
+        instance: String,
+    },
+    /// One header probe of `outbound`: TCP handshake time, plus the exit IP when `ip`.
+    ExitProbe {
+        instance: String,
+        outbound: String,
+        ip: bool,
+        /// Keep the probe core loaded this long for the next round; none exits after answering.
+        keep_alive_secs: Option<u32>,
+    },
+    LogLevel {
+        instance: String,
+    },
+    StoragePaths,
+    Task {
+        operation_id: String,
+    },
+    NetworkReport {
+        operation_id: String,
+        cursor: Option<String>,
+    },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum Command {
+    CancelTask {
+        operation_id: String,
+    },
+    Create {
+        name: String,
+        kind: CoreKind,
+    },
+    Add {
+        name: String,
+        kind: CoreKind,
+        config: PathBuf,
+    },
+    Remove {
+        instance: String,
+    },
+    Start {
+        instance: String,
+    },
+    /// Start without interactive elevation; fails if any dependency needs it.
+    StartSilent {
+        instance: String,
+    },
+    /// Discard old session metadata after explicit user confirmation.
+    ForceStart {
+        instance: String,
+    },
+    Stop {
+        instance: String,
+    },
+    Restart {
+        instance: String,
+    },
+    Reload {
+        instance: String,
+    },
+    Validate {
+        instance: String,
+    },
+    UpdateSubscriptions {
+        instance: String,
+    },
+    Diagnostics {
+        instance: String,
+        targets: Option<Vec<String>>,
+    },
+    SetLogLevel {
+        instance: String,
+        level: LogLevel,
+    },
+    CloneConfig {
+        instance: String,
+        destination: PathBuf,
+    },
+    SetConfig {
+        instance: String,
+        path: PathBuf,
+    },
+    SaveRouting {
+        instance: String,
+        original: String,
+        text: String,
+    },
+    SaveConfig {
+        instance: String,
+        original: String,
+        text: String,
+    },
+    /// Accepted asynchronously; query NetworkReport for progress and the outcome.
+    NetworkDiagnostics {
+        instance: String,
+        request: NetworkDiagnosticsRequest,
+    },
+    NetworkDiagnosticsBatch {
+        instance: String,
+        request: NetworkBatchRequest,
+    },
+    Shutdown,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkDiagnosticsRequest {
+    pub egress: astra_model::nettool::Egress,
+    pub probe: astra_model::nettool::Probe,
+    pub count: u32,
+    pub interval_ms: String,
+    pub timeout_ms: String,
+    #[serde(default)]
+    pub resolver: Option<String>,
+    #[serde(default)]
+    pub family: Option<astra_model::nettool::AddressFamily>,
+}
+impl NetworkDiagnosticsRequest {
+    pub fn into_core(self) -> anyhow::Result<astra_model::nettool::DetailedRequest> {
+        Ok(astra_model::nettool::DetailedRequest {
+            request: astra_model::nettool::Request {
+                config: String::new(),
+                egress: self.egress,
+                probe: self.probe,
+                count: self.count,
+                interval_ms: self.interval_ms.parse()?,
+                timeout_ms: self.timeout_ms.parse()?,
+            },
+            pinned: None,
+            resolver: self.resolver,
+            family: self.family,
+            path_context: None,
+            interface_resolvers: Vec::new(),
+        })
+    }
+}
+impl From<astra_model::nettool::Request> for NetworkDiagnosticsRequest {
+    fn from(value: astra_model::nettool::Request) -> Self {
+        Self {
+            egress: value.egress,
+            probe: value.probe,
+            count: value.count,
+            interval_ms: value.interval_ms.to_string(),
+            timeout_ms: value.timeout_ms.to_string(),
+            resolver: None,
+            family: None,
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Response {
+    pub version: u16,
+    pub id: String,
+    pub result: Result<ResponseBody, ApiError>,
+}
+impl Response {
+    pub fn success(id: String, value: ResponseBody) -> Self {
+        Self {
+            version: VERSION,
+            id,
+            result: Ok(value),
+        }
+    }
+    pub fn error(id: String, code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            version: VERSION,
+            id,
+            result: Err(ApiError {
+                code,
+                message: message.into(),
+                details: None,
+            }),
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    VersionMismatch,
+    InvalidRequest,
+    NotFound,
+    Conflict,
+    OutcomeUnknown,
+    Unsupported,
+    RequiresLocalAction,
+    Internal,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiError {
+    pub code: ErrorCode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<SaveOutcome>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum ResponseBody {
+    NetworkCore(NetworkCoreReply),
+    Local(serde_json::Value),
+    Cancellation(Cancellation),
+    Hello(Hello),
+    ProgramInfo(ProgramInfo),
+    Instances(Vec<Instance>),
+    Document(Document),
+    SaveOutcome(SaveOutcome),
+    StartOutcome(StartOutcome),
+    NodeTags(Vec<String>),
+    SubscriptionNodes(std::collections::BTreeMap<String, SubscriptionNodes>),
+    DiagnosticTargets(serde_json::Value),
+    Diagnostics(serde_json::Value),
+    ExitProbe(serde_json::Value),
+    NetworkReport(NetworkReport),
+    NetworkState(astra_model::network_state::Snapshot),
+    LogLevel(LogLevel),
+    StoragePaths(StoragePaths),
+    Task(Task),
+    Done {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", content = "data", rename_all = "snake_case")]
+pub enum StartOutcome {
+    Started { message: String },
+    ConfigRegenerated(Document),
+    StaleSession { message: String },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Hello {
+    pub version: u16,
+    pub role: String,
+    pub epoch: String,
+    pub build_id: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum LocalCommand {
+    PrepareElevation {
+        instance: String,
+        expected_pid: Option<u32>,
+    },
+    WaitElevation {
+        instance: String,
+        ticket: String,
+    },
+    CancelElevation {
+        instance: String,
+        ticket: String,
+    },
+    EnableTun {
+        instance: String,
+        expected_pid: Option<u32>,
+    },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", content = "message", rename_all = "snake_case")]
+pub enum Cancellation {
+    AlreadyFinished(String),
+    UnsafeToCancel(String),
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Instance {
+    pub id: String,
+    pub name: String,
+    pub kind: CoreKind,
+    pub config: PathBuf,
+    pub pid: Option<u32>,
+    pub state: String,
+    pub uptime_secs: String,
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub changed: bool,
+    #[serde(default)]
+    pub details: Option<InstanceDetails>,
+}
+/// Optional JSON data in List replies keeps the existing bincode row layout
+/// compatible with older frontends and managers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InstanceDetails {
+    /// Explicit opt-in from this instance's top-level TOML configuration.
+    pub auto_start: bool,
+    pub network_recovery: Option<astra_model::recovery::Notice>,
+    pub server_status: Option<ServerSnapshot>,
+    pub modes: Vec<String>,
+    pub listeners: Vec<String>,
+    pub outbounds: Vec<String>,
+    pub outbound_count: usize,
+    pub rules: usize,
+    pub log_level: LogLevel,
+    pub config_unavailable: bool,
+    pub diagnostics_supported: bool,
+    pub node_tags_supported: bool,
+    pub explanation_supported: bool,
+    pub subscription_nodes_supported: bool,
+    pub runtime_supported: bool,
+    /// Enabling TUN needs the sudo hand-off on this platform and account.
+    pub elevation_supported: bool,
+    pub control_socket: Option<PathBuf>,
+    pub boot_id: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoragePaths {
+    pub config: PathBuf,
+    pub state: PathBuf,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerSnapshot {
+    pub pid: u32,
+    pub uptime_secs: String,
+    pub active: String,
+    pub accepted: String,
+    pub rejected: String,
+    pub upload: String,
+    pub download: String,
+    pub listeners: Vec<String>,
+}
+/// Process metrics cover only the managed PID, not child workers or the host OS.
+/// Network counters cover instance relay traffic, not physical network adapters.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MonitorSnapshot {
+    #[serde(default)]
+    pub internal: Option<astra_model::monitor::InternalSnapshot>,
+    pub sampled_at_ms: String,
+    pub instance: String,
+    pub pid: Option<u32>,
+    pub uptime_secs: String,
+    /// 100% means one logical CPU. None until a second process sample exists.
+    pub cpu_percent: Option<f64>,
+    pub memory_bytes: Option<String>,
+    pub virtual_memory_bytes: Option<String>,
+    pub upload_bytes: Option<String>,
+    pub download_bytes: Option<String>,
+    pub active_connections: Option<u32>,
+    pub total_connections: Option<String>,
+    pub error: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Document {
+    pub instance: String,
+    pub path: PathBuf,
+    pub text: String,
+    pub revision: String,
+    pub kind: CoreKind,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveState {
+    Applied,
+    NextStart,
+    Rejected,
+    Restored,
+    RecoveryFailed,
+    OutcomeUnknown,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveOutcome {
+    pub state: SaveState,
+    pub disk_saved: Option<bool>,
+    pub runtime_applied: Option<bool>,
+    pub recovery: Option<String>,
+    pub operation_id: String,
+    pub message: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Running,
+    Complete,
+    Failed,
+    OutcomeUnknown,
+    NeedsRecovery,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Task {
+    pub id: String,
+    pub state: TaskState,
+    pub message: String,
+    pub started_ms: String,
+    pub finished_ms: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Event {
+    pub sequence: String,
+    pub operation_id: Option<String>,
+    pub kind: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<EventPayload>,
+    pub timestamp_ms: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum EventPayload {
+    Diagnostics(serde_json::Value),
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventBatch {
+    pub events: Vec<Event>,
+    pub cursor: String,
+    pub resync_required: bool,
+}
+
+#[cfg(test)]
+#[path = "test/network_request_test.rs"]
+mod network_request_tests;
+
+#[cfg(test)]
+#[path = "test/save_config_test.rs"]
+mod save_config_tests;

@@ -1,7 +1,7 @@
 use super::*;
-use astra_client::input::{KeyCode, KeyEvent};
 use astra_model::diagnostics::Probe;
 use astra_model::diagnostics::{Event, Report};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{backend::TestBackend, Terminal};
 use std::path::Path;
 use tokio::sync::mpsc;
@@ -52,7 +52,7 @@ async fn updates_latency_and_results_without_waiting_for_done_and_cancel_retains
     assert_eq!(view.report.as_ref().unwrap().probes.len(), 1);
     let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
     terminal
-        .draw(|frame| view.render(frame, frame.area()))
+        .draw(|frame| render(&view, frame, frame.area()))
         .unwrap();
     let screen: String = terminal
         .backend()
@@ -100,7 +100,7 @@ async fn selection_and_full_page_keep_long_names_on_one_row() {
     });
     for (width, height) in [(120, 30), (80, 18), (20, 8), (5, 3)] {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|f| view.render(f, f.area())).unwrap();
+        terminal.draw(|f| render(&view, f, f.area())).unwrap();
         let lines: Vec<String> = terminal
             .backend()
             .buffer()

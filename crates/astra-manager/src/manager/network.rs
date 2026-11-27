@@ -6,7 +6,6 @@ use anyhow::{Context, Result};
 use astra_model::nettool::{
     DetailedRequest, DiagnosticContext, Egress, Event, Probe, ProbeBinaryIdentity, Request,
 };
-use astra_platform::program_info::ProgramInfo;
 use std::{process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -17,7 +16,6 @@ use tokio::{
 const LINE_BYTES: u64 = 60 * 1024;
 const MAX_EVENTS: usize = 16_000;
 const ERROR_BYTES: usize = 4096;
-const INFO_BYTES: u64 = 16 * 1024;
 
 async fn cancelled(cancel: &mut watch::Receiver<bool>) {
     loop {
@@ -41,7 +39,7 @@ impl DiagnosticPlan {
         if cancellation_requested(&cancel) {
             return Ok(());
         }
-        let mut environment = Environment::new(&self.runtime_dir, true)?;
+        let mut environment = Environment::new(&self.runtime_dir)?;
         let result = self
             .network_diagnostic_in(request.into(), output, cancel, &mut environment)
             .await;
@@ -65,68 +63,12 @@ impl DiagnosticPlan {
         if cancellation_requested(&cancel) {
             return Ok(());
         }
-        // The installed executable may differ from a still-running core. Only
-        // that executable's own explicit declaration selects its stream format.
-        let mut command = environment.command(&self.executable)?;
-        command
-            .arg("--program-info")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut metadata = environment
-            .spawn(&mut command)
-            .context("Start diagnostic executable capability query")?;
-        let Some(info) = program_info(&mut metadata, &mut cancel).await? else {
-            return Ok(());
-        };
-        let mode = stream_mode(&info, &request)?;
-        if requires_tools(&request) {
-            require_capability(
-                &info,
-                astra_model::control::NETWORK_DIAGNOSTICS_TOOLS_CAPABILITY,
-            )?;
-        }
-        if matches!(request.probe, Probe::Nat { .. }) {
-            require_capability(
-                &info,
-                astra_model::control::NETWORK_DIAGNOSTICS_NAT_CAPABILITY,
-            )?;
-        }
-        if matches!(request.probe, Probe::Trace { .. } | Probe::Icmp { .. }) {
-            require_capability(
-                &info,
-                astra_model::control::NETWORK_DIAGNOSTICS_PATH_CAPABILITY,
-            )?;
-        }
-        if matches!(request.egress, Egress::Outbound(_)) {
-            require_capability(
-                &info,
-                astra_model::control::NETWORK_DIAGNOSTICS_PINNED_CAPABILITY,
-            )?;
-        }
-        if requires_resolution(&request) {
-            anyhow::ensure!(
-                mode == StreamMode::Detailed,
-                crate::error::message(
-                    astra_management::v2::ErrorCode::Unsupported,
-                    "Unsupported: constrained resolution cannot use a legacy diagnostic stream"
-                )
-            );
-            require_capability(
-                &info,
-                astra_model::control::NETWORK_DIAGNOSTICS_RESOLUTION_CAPABILITY,
-            )?;
-        }
         let mut context = tokio::select! {
             biased;
             _ = cancelled(&mut cancel) => return Ok(()),
-            context = self.diagnostic_context(&request, info, mode) => context,
+            context = self.diagnostic_context(&request) => context,
         };
-        if matches!(
-            request.probe,
-            Probe::Trace { .. } | Probe::Icmp { .. } | Probe::Nat { .. }
-        ) {
+        if matches!(request.probe, Probe::Trace { .. } | Probe::Icmp { .. }) {
             request.path_context = Some(self.path_context(&context).await);
         }
         if matches!(request.egress, Egress::Outbound(_)) {
@@ -152,11 +94,7 @@ impl DiagnosticPlan {
                 result = tokio::time::timeout(Duration::from_secs(8), self.verify_pinned(&request, &context)) => result.context("Pinned diagnostic revalidation timed out")??,
             }
         }
-        let payload = if mode == StreamMode::Legacy {
-            serde_json::to_vec(&request.request)?
-        } else {
-            serde_json::to_vec(&request)?
-        };
+        let payload = serde_json::to_vec(&request)?;
         anyhow::ensure!(
             payload.len() <= 512 * 1024,
             "Pinned diagnostic request exceeds limit"
@@ -178,9 +116,6 @@ impl DiagnosticPlan {
                 leaf_tag: Some(pin.leaf_tag.clone()),
             }
         });
-        if matches!(request.probe, Probe::Nat { .. }) {
-            context.interface_source = Some("nat_manual_interface".into());
-        }
         tokio::select! {
             biased;
             _ = cancelled(&mut cancel) => return Ok(()),
@@ -196,9 +131,9 @@ impl DiagnosticPlan {
                 result = output.send(Event::Policy(policy)) => result.context("Diagnostic result receiver closed")?,
             }
         }
-        let mut command = environment.command(&self.executable)?;
+        let mut command = environment.command(&self.diagnostic_executable)?;
         command
-            .arg(mode.flag())
+            .arg("--network-diagnostics-stream")
             .arg(self.config_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -206,16 +141,11 @@ impl DiagnosticPlan {
             .kill_on_drop(true);
         let mut child = environment
             .spawn(&mut command)
-            .context("Start diagnostic core")?;
+            .context("Start diagnostic manager")?;
         run_child(&mut child, payload, output, running_config, cancel).await
     }
 
-    async fn diagnostic_context(
-        &mut self,
-        request: &Request,
-        info: ProgramInfo,
-        mode: StreamMode,
-    ) -> DiagnosticContext {
+    async fn diagnostic_context(&mut self, request: &Request) -> DiagnosticContext {
         let mut context = DiagnosticContext {
             sampled_at_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -235,27 +165,27 @@ impl DiagnosticPlan {
             },
             interface_source: matches!(request.egress, Egress::Interface(_))
                 .then(|| "explicit_interface".into()),
-            probe_binary: ProbeBinaryIdentity {
-                name: info.build.name,
-                version: info.build.version,
-                compiled_at: info.build.compiled_at,
-                target: info.build.target,
-                profile: info.build.profile,
-                rustc: info.build.rustc,
-                git_revision: info.build.git_revision,
-                capability_process_id: info.system.process_id,
-                executable: info.system.executable,
-                capabilities: info
-                    .features
-                    .into_iter()
-                    .filter(|f| f.supported)
-                    .map(|f| f.id)
-                    .collect(),
+            probe_binary: {
+                let info = astra_platform::build_info!();
+                ProbeBinaryIdentity {
+                    name: "astra-manager".into(),
+                    version: info.version,
+                    compiled_at: info.compiled_at,
+                    target: info.target,
+                    profile: info.profile,
+                    rustc: info.rustc,
+                    git_revision: info.git_revision,
+                    capability_process_id: std::process::id(),
+                    executable: Some(self.diagnostic_executable.display().to_string()),
+                    capabilities: Vec::new(),
+                }
             },
-            legacy_details: mode == StreamMode::Legacy,
         };
         let Some((socket, pid)) = self.control.clone() else {
-            context.config_digest = Some(astra_ipc::control::config_digest(&self.text).to_string());
+            context.config_digest = Some(
+                crate::manager::best_effort_digest_for_core(&self.config_path, &self.text)
+                    .to_string(),
+            );
             return context;
         };
         // Pair the snapshot with identities on both sides. A reload/restart or
@@ -273,7 +203,7 @@ impl DiagnosticPlan {
                 Some(after.process.pid) == pid,
                 "Core process changed during context sampling"
             );
-            let digest = astra_ipc::control::config_digest(&self.text);
+            let digest = crate::manager::best_effort_digest_for_core(&self.config_path, &self.text);
             let matched = before.boot_id == after.boot_id
                 && before.process == after.process
                 && before.applied == after.applied
@@ -300,183 +230,6 @@ impl DiagnosticPlan {
         }
         context
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StreamMode {
-    Detailed,
-    Legacy,
-}
-impl StreamMode {
-    fn flag(self) -> &'static str {
-        match self {
-            Self::Detailed => "--network-diagnostics-stream",
-            Self::Legacy => "--nettool-stream",
-        }
-    }
-}
-
-fn stream_mode(info: &ProgramInfo, request: &Request) -> Result<StreamMode> {
-    anyhow::ensure!(
-        info.build.name == "astra-proxy",
-        "Invalid diagnostic executable identity: expected astra-proxy"
-    );
-    let declarations: Vec<_> = info
-        .features
-        .iter()
-        .filter(|f| f.id == astra_model::control::NETWORK_DIAGNOSTICS_STREAM_CAPABILITY)
-        .collect();
-    anyhow::ensure!(
-        declarations.len() <= 1,
-        "Invalid diagnostic capability metadata: duplicate declaration"
-    );
-    if declarations.first().is_some_and(|f| f.supported) {
-        return Ok(StreamMode::Detailed);
-    }
-    let legacy_probe = match &request.probe {
-        Probe::Tcp { .. } => true,
-        Probe::Dns { server, .. } => {
-            !server.contains('#')
-                && server.split_once("://").is_none_or(|(scheme, _)| {
-                    matches!(scheme.to_ascii_lowercase().as_str(), "udp" | "tcp")
-                })
-        }
-        _ => false,
-    };
-    anyhow::ensure!(request.egress == Egress::System && legacy_probe,
-        crate::error::message(astra_management::v2::ErrorCode::Unsupported, "Unsupported: this executable does not declare network_diagnostics_stream_v1; only system TCP and UDP/TCP DNS can use its legacy stream, without detailed results"));
-    Ok(StreamMode::Legacy)
-}
-
-fn require_capability(info: &ProgramInfo, capability: &str) -> Result<()> {
-    let declarations: Vec<_> = info
-        .features
-        .iter()
-        .filter(|feature| feature.id == capability)
-        .collect();
-    anyhow::ensure!(
-        declarations.len() <= 1,
-        "Invalid duplicate {capability} capability"
-    );
-    anyhow::ensure!(
-        declarations
-            .first()
-            .is_some_and(|feature| feature.supported),
-        crate::error::message(
-            astra_management::v2::ErrorCode::Unsupported,
-            format!("Unsupported: diagnostic executable does not declare {capability}")
-        )
-    );
-    Ok(())
-}
-
-fn requires_resolution(request: &DetailedRequest) -> bool {
-    // Older detailed cores echo encrypted DNS service URLs in their events.
-    // Require the new capability even with literal/bootstrap addresses so URL
-    // path/query credentials cannot enter the durable report through that code.
-    if let Probe::Dns { server, .. } = &request.probe {
-        if ["https://", "tls://", "dot://"]
-            .iter()
-            .any(|scheme| server.starts_with(scheme))
-        {
-            return true;
-        }
-    }
-    if request.resolver.is_some() || matches!(request.egress, Egress::Outbound(_)) {
-        return true;
-    }
-    if !matches!(request.egress, Egress::Interface(_)) {
-        return false;
-    }
-    let literal = |host: &str| {
-        host.trim_matches(['[', ']'])
-            .parse::<std::net::IpAddr>()
-            .is_ok()
-            || host.parse::<std::net::SocketAddr>().is_ok()
-    };
-    match &request.probe {
-        Probe::Tcp { host, .. } => !literal(host),
-        Probe::Dns { server, .. } => {
-            if server.contains("#bootstrap=") {
-                return false;
-            }
-            let endpoint = server
-                .split_once("://")
-                .map_or(server.as_str(), |(_, rest)| rest)
-                .split('/')
-                .next()
-                .unwrap_or_default();
-            !literal(endpoint)
-        }
-        _ => true,
-    }
-}
-
-fn requires_tools(request: &DetailedRequest) -> bool {
-    let encrypted = |value: &str| {
-        ["https://", "tls://", "dot://"]
-            .iter()
-            .any(|prefix| value.trim().starts_with(prefix))
-    };
-    request.family.is_some()
-        || !matches!(request.probe, Probe::Tcp { .. } | Probe::Dns { .. })
-        || matches!(&request.probe, Probe::Dns { server, .. } if encrypted(server))
-        || request
-            .resolver
-            .as_ref()
-            .is_some_and(|resolver| encrypted(resolver))
-}
-
-async fn program_info(
-    child: &mut Child,
-    cancel: &mut watch::Receiver<bool>,
-) -> Result<Option<ProgramInfo>> {
-    let result = tokio::select! {
-        biased;
-        _ = cancelled(cancel) => None,
-        result = tokio::time::timeout(Duration::from_secs(5), read_program_info(child)) => Some(result.context("Unable to confirm diagnostic executable capabilities: program-info timed out").and_then(|result| result)),
-    };
-    match result {
-        Some(Ok(info)) => Ok(Some(info)),
-        result => {
-            terminate(child).await?;
-            result.transpose()
-        }
-    }
-}
-
-async fn read_program_info(child: &mut Child) -> Result<ProgramInfo> {
-    let stdout = child.stdout.take().context("Missing program-info output")?;
-    let stderr = child.stderr.take().context("Missing program-info errors")?;
-    let read = async {
-        let mut bytes = vec![];
-        stdout
-            .take(INFO_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .context("Read program-info output")?;
-        anyhow::ensure!(
-            bytes.len() as u64 <= INFO_BYTES,
-            "Invalid program-info output: exceeds 16 KiB"
-        );
-        Ok::<_, anyhow::Error>(bytes)
-    };
-    let (bytes, errors, status) = tokio::try_join!(read, drain_errors(stderr), async {
-        child.wait().await.context("Wait for program-info process")
-    })?;
-    anyhow::ensure!(
-        !bytes.is_empty() || status.success(),
-        "Unable to confirm diagnostic executable capabilities: --program-info failed: {}",
-        String::from_utf8_lossy(&errors).trim()
-    );
-    let info: ProgramInfo =
-        serde_json::from_slice(&bytes).context("Invalid program-info protocol output")?;
-    anyhow::ensure!(
-        status.success(),
-        "Diagnostic executable capability query failed: {}",
-        String::from_utf8_lossy(&errors).trim()
-    );
-    Ok(info)
 }
 
 async fn drain_errors(mut stderr: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>> {

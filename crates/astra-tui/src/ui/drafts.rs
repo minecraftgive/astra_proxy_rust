@@ -1,26 +1,24 @@
-//! Per-configuration drafts. Navigation never writes the source configuration.
+//! Draft retention lives inside the active client session; files hold no session state.
 use super::*;
 
 impl Ui {
-    #[cfg(test)]
-    pub(super) fn open_draft(&mut self, name: String, disk: String) {
-        self.suspend_editor();
-        let prepared = operations::OperationInput::capture(self).prepare(name.clone(), disk);
-        self.apply_operation(
-            operations::JobResult::Document {
-                prepared,
-                binding: None,
-            },
-            &Action::Read(name),
-            operations::ApplyContext {
-                same: true,
-                log_target_current: true,
-                background: false,
-            },
-        );
+    pub(super) fn open_draft(&mut self, name: &str) -> bool {
+        if let Some(editor) = self.editor.as_ref().filter(|e| e.name == name) {
+            let _ = editor;
+            return true;
+        }
+        self.client.suspend_editor();
+        let Some(draft) = self
+            .drafts
+            .values()
+            .find(|d| d.editor.name == name)
+            .cloned()
+        else {
+            return false;
+        };
+        self.kind = draft.kind;
+        self.editor = Some(draft.editor);
+        self.apply_pending_search();
+        true
     }
 }
-
-#[cfg(test)]
-#[path = "../test/ui_drafts_test.rs"]
-mod tests;

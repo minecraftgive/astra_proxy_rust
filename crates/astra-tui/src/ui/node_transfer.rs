@@ -1,8 +1,8 @@
 //! Terminal key mapping and presentation for shared node transfer.
 use super::*;
 #[cfg(test)]
-use astra_client::node_transfer::export_path;
-use astra_client::node_transfer::TransferAction;
+use crate::client::node_transfer::export_path;
+use crate::client::node_transfer::TransferAction;
 impl Ui {
     pub(super) fn key_node_transfer(&mut self, key: event::KeyEvent) -> Option<Input> {
         self.key_node_transfer_with(key, crate::clipboard::copy)
@@ -12,24 +12,19 @@ impl Ui {
         key: event::KeyEvent,
         copy: impl FnOnce(&str) -> Result<()>,
     ) -> Option<Input> {
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
         let action = match key.code {
-            KeyCode::Tab | KeyCode::Left | KeyCode::Right => TransferAction::SwitchDestination,
-            KeyCode::Up => TransferAction::Previous,
-            KeyCode::Char('k')
-                if matches!(self.prompt, Some(Prompt::ImportNodeSelection { .. })) =>
-            {
-                TransferAction::Previous
+            KeyCode::Tab | KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {
+                TransferAction::SwitchDestination
             }
-            KeyCode::Down => TransferAction::Next,
-            KeyCode::Char('j')
-                if matches!(self.prompt, Some(Prompt::ImportNodeSelection { .. })) =>
-            {
-                TransferAction::Next
-            }
+            KeyCode::Up | KeyCode::Char('k') => TransferAction::Previous,
+            KeyCode::Down | KeyCode::Char('j') => TransferAction::Next,
             KeyCode::Home => TransferAction::First,
-            KeyCode::End => TransferAction::Last,
+            KeyCode::End | KeyCode::Char('G') => TransferAction::Last,
             KeyCode::PageUp => TransferAction::PagePrevious,
+            KeyCode::Char('u') if ctrl => TransferAction::PagePrevious,
             KeyCode::PageDown => TransferAction::PageNext,
+            KeyCode::Char('d') if ctrl => TransferAction::PageNext,
             KeyCode::Char(' ') | KeyCode::Char('v') => TransferAction::Toggle,
             KeyCode::Char('a') | KeyCode::Char('V') => TransferAction::ToggleAll,
             KeyCode::Enter => TransferAction::Confirm,
@@ -45,7 +40,7 @@ impl Ui {
         self.client.node_transfer_with(action, copy)
     }
     pub(super) fn render_node_transfer(&self, frame: &mut Frame<'_>) {
-        use astra_client::node_transfer::{picker, Picker, PickerKind};
+        use crate::client::node_transfer::{picker, Picker, PickerKind};
         let Some(Picker {
             items,
             cursor,

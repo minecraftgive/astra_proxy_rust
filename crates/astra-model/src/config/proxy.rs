@@ -133,11 +133,6 @@ pub struct ProxyConfig {
     pub process_bindings: BTreeMap<String, ProcessEgress>,
     #[serde(default)]
     pub auto_start: bool,
-    #[serde(default)]
-    pub rule_socket: String,
-    #[serde(default)]
-    pub standalone: bool,
-    pub standalone_outbound: Option<String>,
     #[serde(default = "default_shutdown_timeout")]
     pub shutdown_timeout_secs: u64,
     pub socks5_listen: Option<String>,
@@ -145,8 +140,6 @@ pub struct ProxyConfig {
     pub mixed_listen: Option<String>,
     #[serde(default)]
     pub authentication: Vec<String>,
-    #[serde(rename = "allow_lan")]
-    pub _legacy_allow_lan: Option<bool>,
     #[serde(default)]
     pub lan_allowed_ips: Vec<ipnet::IpNet>,
     #[serde(default)]
@@ -155,7 +148,6 @@ pub struct ProxyConfig {
     pub skip_auth_prefixes: Vec<ipnet::IpNet>,
     #[serde(default)]
     pub watch_config: bool,
-    pub subscription: Option<super::subscription::Subscription>,
     #[serde(default)]
     pub subscriptions: BTreeMap<String, super::subscription::Subscription>,
     pub system_proxy: Option<SystemProxy>,
@@ -163,10 +155,6 @@ pub struct ProxyConfig {
     pub dns: Option<super::dns::Config>,
     pub tproxy: Option<Transparent>,
     pub redirect: Option<Transparent>,
-    #[serde(default = "default_workers")]
-    pub ipc_connections: usize,
-    #[serde(default = "default_timeout")]
-    pub decision_timeout_ms: u64,
     #[serde(default = "default_connect_timeout")]
     pub connect_timeout_secs: u64,
     /// TCP/proxy handshake budget for node diagnostics and exit probes.
@@ -202,12 +190,6 @@ fn default_shutdown_timeout() -> u64 {
     // Client sessions are mostly long-lived keep-alive tunnels that would hold
     // the full window; a short grace period keeps quitting responsive.
     2
-}
-fn default_workers() -> usize {
-    8
-}
-fn default_timeout() -> u64 {
-    500
 }
 fn default_connect_timeout() -> u64 {
     8
@@ -252,51 +234,17 @@ impl ProxyConfig {
             && !dns_rules
             && (dns_listener || !self.process_bindings.is_empty())
     }
-    /// Standalone never falls back to direct or chooses arbitrarily among nodes.
-    pub fn standalone_tag(&self) -> Result<Option<String>> {
-        if !self.standalone {
-            if self.standalone_outbound.is_some() {
-                bail!("standalone_outbound requires standalone = true");
-            }
-            return Ok(None);
-        }
-        if let Some(tag) = &self.standalone_outbound {
-            if !self.outbounds.iter().any(|outbound| outbound.tag() == tag)
-                && !self.proxy_groups.contains_key(tag)
-            {
-                bail!("standalone_outbound references undefined outbound: {tag}");
-            }
-            return Ok(Some(tag.clone()));
-        }
-        // Generated subscription groups all feed the default group. Their arrival
-        // must not turn a previously valid standalone subscription into ambiguity.
-        if !self.subscription_sources().is_empty() && self.proxy_groups.contains_key("PROXY") {
-            return Ok(Some("PROXY".into()));
-        }
-        if self.outbounds.len() != 1 && !(self.outbounds.is_empty() && self.proxy_groups.len() == 1)
-        {
-            bail!(
-                "standalone requires exactly one outbound or an explicit standalone_outbound tag"
-            );
-        }
-        Ok(Some(if let Some(node) = self.outbounds.first() {
-            node.tag().to_owned()
-        } else {
-            self.proxy_groups.keys().next().unwrap().clone()
-        }))
+    pub fn subscription_sources(&self) -> BTreeMap<String, super::subscription::Subscription> {
+        self.subscriptions.clone()
     }
 
-    pub fn subscription_sources(&self) -> BTreeMap<String, super::subscription::Subscription> {
-        let mut sources = self.subscriptions.clone();
-        if let Some(legacy) = &self.subscription {
-            sources.insert("__legacy__".into(), legacy.clone());
-        }
-        sources
+    pub fn needs_routing(&self) -> bool {
+        !self.self_routed_inbounds()
     }
 }
 
 impl ProxyConfig {
-    /// Pure structure/reference validation. Does not read files, bind sockets or inspect the host.
+    /// Pure structure/reference validation without routing. Does not read files, bind sockets or inspect the host.
     pub fn validate_structure(
         &self,
     ) -> Result<std::collections::HashMap<String, super::protocol::OutboundConfig>> {
@@ -309,20 +257,13 @@ impl ProxyConfig {
             self.subscriptions.len() <= 32,
             "at most 32 subscriptions allowed"
         );
-        for (name, subscription) in self.subscription_sources() {
+        for (name, subscription) in &self.subscriptions {
             anyhow::ensure!(
-                !name.is_empty()
-                    && !name.chars().any(char::is_control)
-                    && name.len() <= 64
-                    && (name != "__legacy__" || self.subscription.is_some()),
+                !name.is_empty() && !name.chars().any(char::is_control) && name.len() <= 64,
                 "invalid subscription name"
             );
             subscription.validate()?;
         }
-        anyhow::ensure!(
-            !self.subscriptions.contains_key("__legacy__"),
-            "reserved subscription name"
-        );
         anyhow::ensure!(
             self.authentication.len() <= 64,
             "at most 64 inbound users are allowed"
@@ -349,10 +290,6 @@ impl ProxyConfig {
             );
         }
         self.validate_modes_structure()?;
-        self.standalone_tag()?;
-        if !self.standalone && !self.self_routed_inbounds() && self.rule_socket.is_empty() {
-            bail!("rule_socket is required unless standalone = true");
-        }
         if self.http_listen.is_none()
             && self.mixed_listen.is_none()
             && self.socks5_listen.is_none()
@@ -367,14 +304,10 @@ impl ProxyConfig {
         {
             bail!("at least one inbound listener must be configured");
         }
-        if self.ipc_connections == 0
-            || self.ipc_connections > 128
-            || self.max_connections == 0
-            || self.max_connections > u32::MAX as usize
-        {
+        if self.max_connections == 0 || self.max_connections > u32::MAX as usize {
             bail!("invalid connection limits");
         }
-        if self.decision_timeout_ms == 0 || self.connect_timeout_secs == 0 {
+        if self.connect_timeout_secs == 0 {
             bail!("timeouts must be positive");
         }
         anyhow::ensure!(
@@ -411,10 +344,6 @@ impl ProxyConfig {
                             bail!("invalid credential length for outbound {}", ob.tag());
                         }
                     }
-                }
-                OutboundConfig::VlessTls { uuid, .. } => {
-                    uuid::Uuid::parse_str(uuid)
-                        .with_context(|| format!("invalid UUID for {}", ob.tag()))?;
                 }
                 _ => {}
             }
@@ -463,6 +392,21 @@ impl ProxyConfig {
                 ),
                 _ => {}
             }
+        }
+        Ok(map)
+    }
+
+    /// Validate proxy structure paired with an external routing configuration when needed.
+    pub fn validate_with_routing(
+        &self,
+        routing: Option<&super::routing::RoutingConfig>,
+    ) -> Result<std::collections::HashMap<String, super::protocol::OutboundConfig>> {
+        let map = self.validate_structure()?;
+        if self.needs_routing() {
+            let routing =
+                routing.context("routing configuration (<name>.routing.toml) is required")?;
+            routing.validate_structure()?;
+            routing.validate_actions(&self.outbounds, &self.proxy_groups)?;
         }
         Ok(map)
     }
@@ -515,5 +459,90 @@ impl ProxyConfig {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_proxy_json() -> serde_json::Value {
+        serde_json::json!({
+            "socks5_listen": "127.0.0.1:1080",
+            "outbounds": [{
+                "tag": "edge",
+                "kind": "socks5",
+                "server": "127.0.0.1:7890"
+            }],
+            "proxy_groups": {
+                "PROXY": {
+                    "mode": "select",
+                    "include_all": true
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn inline_routing_is_rejected_by_proxy_config() {
+        let mut with_routing = minimal_proxy_json();
+        with_routing["routing"] = serde_json::json!({
+            "default_action": "direct",
+            "rules": []
+        });
+        assert!(serde_json::from_value::<ProxyConfig>(with_routing).is_err());
+    }
+
+    #[test]
+    fn missing_routing_is_rejected_unless_self_routed() {
+        let base = minimal_proxy_json();
+        let cfg: ProxyConfig = serde_json::from_value(base).unwrap();
+        cfg.validate_structure().unwrap();
+        let err = cfg.validate_with_routing(None).unwrap_err().to_string();
+        assert!(
+            err.contains("routing configuration (<name>.routing.toml) is required"),
+            "{err}"
+        );
+
+        let self_routed: ProxyConfig = serde_json::from_value(serde_json::json!({
+            "dns": {
+                "enable": true,
+                "listen": ["127.0.0.1:1053"]
+            }
+        }))
+        .unwrap();
+        self_routed.validate_with_routing(None).unwrap();
+    }
+
+    #[test]
+    fn routing_actions_validate_outbound_and_group_targets() {
+        let cfg: ProxyConfig = serde_json::from_value(minimal_proxy_json()).unwrap();
+        let ok: super::super::routing::RoutingConfig = serde_json::from_value(serde_json::json!({
+            "default_action": "proxy:PROXY",
+            "rules": [
+                { "kind": "domain_exact", "value": "example.com", "action": "proxy:edge" },
+                { "kind": "domain_suffix", "value": "local.test", "action": "direct" },
+                { "kind": "port", "value": "25", "action": "block" }
+            ]
+        }))
+        .unwrap();
+        cfg.validate_with_routing(Some(&ok)).unwrap();
+
+        let mut unknown_default = ok.clone();
+        unknown_default.default_action = "proxy:missing".into();
+        assert!(cfg.validate_with_routing(Some(&unknown_default)).is_err());
+
+        let mut unknown_rule = ok.clone();
+        unknown_rule.rules[0].action = "proxy:missing".into();
+        assert!(cfg.validate_with_routing(Some(&unknown_rule)).is_err());
+
+        for builtin in ["proxy:DIRECT", "proxy:REJECT", "DIRECT", "REJECT"] {
+            let mut bad_builtin = ok.clone();
+            bad_builtin.rules[0].action = builtin.into();
+            assert!(
+                cfg.validate_with_routing(Some(&bad_builtin)).is_err(),
+                "{builtin}"
+            );
+        }
     }
 }

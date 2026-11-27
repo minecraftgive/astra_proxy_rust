@@ -43,26 +43,17 @@ fn history_is_bounded_pause_resets_baseline_and_restart_clears_history() {
         view.accept(snapshot(i * 1000, i * 100));
     }
     assert_eq!(view.samples.len(), LIMIT);
-    view.key(crate::input::key(event::KeyEvent::new(
-        KeyCode::Char(' '),
-        KeyModifiers::NONE,
-    )));
+    view.key(event::KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
     assert!(view.paused);
     assert!(view.baseline.is_none());
-    view.key(crate::input::key(event::KeyEvent::new(
-        KeyCode::Char(' '),
-        KeyModifiers::NONE,
-    )));
+    view.key(event::KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
     view.accept(snapshot(150_000, 15_000));
     assert_eq!(view.samples.back().unwrap().rates, [None; 2]);
     let mut restarted = snapshot(151_000, 0);
     restarted.pid = Some(43);
     view.accept(restarted);
     assert_eq!(view.samples.len(), 1);
-    view.key(crate::input::key(event::KeyEvent::new(
-        KeyCode::Char('c'),
-        KeyModifiers::NONE,
-    )));
+    view.key(event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
     assert!(view.samples.is_empty());
     assert!(view.baseline.is_none());
 }
@@ -115,10 +106,7 @@ async fn in_flight_requests_do_not_overlap_and_pause_or_drop_cancels_them() {
     view.pending = Some(pending);
     assert!(!view.poll(std::path::Path::new("unused")).await);
     assert_eq!(view.pending.as_ref().unwrap().id(), id);
-    view.key(crate::input::key(event::KeyEvent::new(
-        KeyCode::Char(' '),
-        KeyModifiers::NONE,
-    )));
+    view.key(event::KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
     tokio::task::yield_now().await;
     assert!(abort.is_finished());
     assert!(!view.poll(std::path::Path::new("unused")).await);
@@ -159,7 +147,7 @@ fn monitor_renders_in_all_languages_and_small_terminals() {
                     Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
                 terminal
                     .draw(|f| {
-                        view.render(f, f.area());
+                        render(&view, f, f.area());
                     })
                     .unwrap();
                 if width == 120 {
@@ -180,12 +168,12 @@ fn monitor_renders_in_all_languages_and_small_terminals() {
 
 #[test]
 fn shortcut_captures_input_and_preserves_the_underlying_draft() {
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.page = PROFILES;
     ui.rows.push(Row {
         instance: Instance {
             name: "proxy".into(),
-            kind: Kind::Proxy,
+            kind: Kind::Core,
             config: "proxy.toml".into(),
         },
         pid: Some(42),
@@ -193,28 +181,25 @@ fn shortcut_captures_input_and_preserves_the_underlying_draft() {
         uptime: 10,
         changed: false,
     });
-    ui.editor = Some(Editor::new("proxy".into(), "standalone=true\n".into()));
-    ui.prompt(Prompt::AddName);
+    ui.editor = Some(Editor::new("proxy".into(), "auto_start=true\n".into()));
+    ui.prompt(Prompt::AddName(Kind::Core));
     ui.paste_prompt("pending name");
-    let editor = serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap();
+    let editor_text = ui.editor.as_ref().unwrap().text();
     ui.key(event::KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE));
-    assert_eq!(ui.monitor.as_ref().unwrap().name, "proxy");
+    assert_eq!(ui.overlays.monitor.as_ref().unwrap().name, "proxy");
     ui.paste("must not reach the draft");
     ui.key(event::KeyEvent::new(
         KeyCode::Char('s'),
         KeyModifiers::CONTROL,
     ));
     ui.key(event::KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
-    assert!(ui.monitor.as_ref().unwrap().paused);
+    assert!(ui.overlays.monitor.as_ref().unwrap().paused);
     ui.key(event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(ui.monitor.is_none());
+    assert!(ui.overlays.monitor.is_none());
     assert_eq!(ui.input, "pending name");
-    assert_eq!(
-        serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap(),
-        editor
-    );
+    assert_eq!(ui.editor.as_ref().unwrap().text(), editor_text);
     ui.key(event::KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE));
     ui.key(event::KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
-    assert!(ui.monitor.is_none());
+    assert!(ui.overlays.monitor.is_none());
     assert!(ui.palette.is_some());
 }

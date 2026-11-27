@@ -3,10 +3,8 @@ use std::{fmt, net::IpAddr, path::Path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FakeIpLookupErrorKind {
-    Unsupported,
     Communication,
     Protocol,
-    Unconfirmed,
     /// A correctly decoded, supported query failed inside the core.
     Core,
     InvalidRequest,
@@ -39,8 +37,7 @@ fn io_error(value: io::Error) -> FakeIpLookupError {
     )
 }
 
-/// Read capabilities afresh from the target core's identity on every call.
-/// The request is bound to that boot; no capability cache can outlive a restart.
+/// Read identity afresh from the target core on every call so the query stays bound to that boot.
 pub async fn fake_ip_lookup(
     path: &Path,
     addresses: Vec<IpAddr>,
@@ -52,21 +49,6 @@ pub async fn fake_ip_lookup(
         ));
     }
     let identity = identity(path).await.map_err(io_error)?;
-    match &identity.capabilities {
-        None => {
-            return Err(error(
-                FakeIpLookupErrorKind::Unconfirmed,
-                "Core capabilities cannot be confirmed; no Fake-IP query was sent",
-            ))
-        }
-        Some(capabilities) if !capabilities.iter().any(|c| c == FAKE_IP_LOOKUP_CAPABILITY) => {
-            return Err(error(
-                FakeIpLookupErrorKind::Unsupported,
-                "Core explicitly does not support Fake-IP lookup",
-            ))
-        }
-        _ => {}
-    }
     let response = rpc(
         path,
         Command::FakeIpLookup {
@@ -94,12 +76,6 @@ fn validate(
         return Err(error(FakeIpLookupErrorKind::Protocol, "Fake-IP response version or core identity changed; read identity again before retrying"));
     }
     match &response.outcome {
-        FakeIpLookupOutcome::Unsupported => {
-            return Err(error(
-                FakeIpLookupErrorKind::Unsupported,
-                "Core explicitly rejected Fake-IP capability",
-            ))
-        }
         FakeIpLookupOutcome::InvalidRequest(message) => {
             return Err(error(
                 FakeIpLookupErrorKind::InvalidRequest,
@@ -109,7 +85,7 @@ fn validate(
         FakeIpLookupOutcome::CoreChanged => {
             return Err(error(
                 FakeIpLookupErrorKind::Protocol,
-                "Core changed between capability discovery and query",
+                "Core changed between identity discovery and query",
             ))
         }
         FakeIpLookupOutcome::Failed(message) => {

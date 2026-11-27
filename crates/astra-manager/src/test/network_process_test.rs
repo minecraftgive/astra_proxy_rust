@@ -1,20 +1,6 @@
 use super::*;
 
-fn info(detailed: bool) -> ProgramInfo {
-    let mut info = ProgramInfo::collect(astra_platform::build_info!(), vec![]);
-    info.build.name = "astra-proxy".into();
-    if detailed {
-        info.features
-            .push(astra_platform::program_info::FeatureSupport::new(
-                astra_model::control::NETWORK_DIAGNOSTICS_STREAM_CAPABILITY,
-                "diagnostics",
-                true,
-                "test",
-            ));
-    }
-    info
-}
-
+#[cfg(unix)]
 fn request() -> Request {
     Request {
         config: "must be cleared".into(),
@@ -29,93 +15,6 @@ fn request() -> Request {
     }
 }
 
-#[test]
-fn compatibility_uses_explicit_binary_capability_and_never_relaxes_paths() {
-    let mut request = request();
-    assert_eq!(
-        stream_mode(&info(true), &request).unwrap(),
-        StreamMode::Detailed
-    );
-    assert_eq!(
-        stream_mode(&info(false), &request).unwrap(),
-        StreamMode::Legacy
-    );
-    request.egress = Egress::Interface("test0".into());
-    assert!(stream_mode(&info(false), &request)
-        .unwrap_err()
-        .to_string()
-        .starts_with("Unsupported:"));
-    request.egress = Egress::System;
-    for server in ["127.0.0.1", "udp://127.0.0.1:53", "tcp://localhost:53"] {
-        request.probe = Probe::Dns {
-            name: "test.invalid".into(),
-            record: "A".into(),
-            server: server.into(),
-        };
-        assert_eq!(
-            stream_mode(&info(false), &request).unwrap(),
-            StreamMode::Legacy
-        );
-    }
-    for server in [
-        "tls://localhost",
-        "https://localhost/dns-query",
-        "udp://localhost#bootstrap=127.0.0.1",
-    ] {
-        request.probe = Probe::Dns {
-            name: "test.invalid".into(),
-            record: "A".into(),
-            server: server.into(),
-        };
-        assert!(stream_mode(&info(false), &request).is_err());
-    }
-    let mut malformed = info(true);
-    malformed.features.push(malformed.features[0].clone());
-    assert!(stream_mode(&malformed, &request)
-        .unwrap_err()
-        .to_string()
-        .contains("duplicate"));
-    malformed = info(true);
-    malformed.build.name = "astra-server-core".into();
-    assert!(stream_mode(&malformed, &request)
-        .unwrap_err()
-        .to_string()
-        .contains("identity"));
-}
-
-#[test]
-fn explicit_and_constrained_resolution_require_their_own_capability() {
-    let mut request: DetailedRequest = request().into();
-    assert!(!requires_resolution(&request));
-    request.resolver = Some("udp://127.0.0.1:53".into());
-    assert!(requires_resolution(&request));
-    assert!(require_capability(
-        &info(true),
-        astra_model::control::NETWORK_DIAGNOSTICS_RESOLUTION_CAPABILITY
-    )
-    .is_err());
-    request.resolver = None;
-    request.egress = Egress::Interface("adapter0".into());
-    assert!(!requires_resolution(&request));
-    request.probe = Probe::Tcp {
-        host: "target.invalid".into(),
-        port: 443,
-    };
-    assert!(requires_resolution(&request));
-    request.probe = Probe::Dns {
-        name: "target.invalid".into(),
-        record: "A".into(),
-        server: "https://dns.invalid/dns-query#bootstrap=127.0.0.1".into(),
-    };
-    assert!(requires_resolution(&request));
-    request.probe = Probe::Dns {
-        name: "target.invalid".into(),
-        record: "A".into(),
-        server: "https://dns.invalid/dns-query".into(),
-    };
-    assert!(requires_resolution(&request));
-}
-
 #[tokio::test]
 async fn cancellation_before_start_does_not_spawn_a_core() {
     let root = tempfile::tempdir().unwrap();
@@ -123,6 +22,7 @@ async fn cancellation_before_start_does_not_spawn_a_core() {
         runtime_dir: root.path().into(),
         log_path: root.path().join("core.log"),
         executable: root.path().join("nonexistent-core"),
+        diagnostic_executable: root.path().join("nonexistent-manager"),
         config_path: root.path().join("config.toml"),
         text: String::new(),
         running: false,
@@ -174,106 +74,53 @@ mod unix {
     }
 
     #[tokio::test]
-    async fn capability_preflight_cancellation_reaps_the_process() {
-        let mut child = fixture("exec sleep 30");
-        let pid = child.id().unwrap();
-        let (cancel, mut cancellation) = watch::channel(false);
-        let operation = program_info(&mut child, &mut cancellation);
-        let controller = async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            cancel.send_replace(true);
-        };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(operation, controller)
-        })
-        .await
-        .unwrap();
-        assert!(result.unwrap().is_none());
-        assert_reaped(&mut child, pid);
-    }
-
-    #[tokio::test]
-    async fn capability_output_failures_are_not_unsupported_or_legacy() {
-        for (script, expected) in [
-            ("printf 'bad JSON'; exit 0", "Invalid program-info protocol"),
-            ("printf '%016385d' 0; exec sleep 30", "exceeds 16 KiB"),
-            ("printf 'unknown argument' >&2; exit 2", "Unable to confirm"),
-        ] {
-            let mut child = fixture(script);
-            let pid = child.id().unwrap();
-            let (_cancel, mut cancellation) = watch::channel(false);
-            let error = tokio::time::timeout(
-                Duration::from_secs(3),
-                program_info(&mut child, &mut cancellation),
-            )
-            .await
-            .unwrap()
-            .unwrap_err();
-            assert!(format!("{error:#}").contains(expected), "{error:#}");
-            assert!(!error.to_string().starts_with("Unsupported:"));
-            assert_reaped(&mut child, pid);
-        }
-    }
-
-    #[tokio::test]
     async fn actual_binary_selects_stream_and_context_keeps_configuration_unused() {
         use std::os::unix::fs::PermissionsExt;
-        for detailed in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            let binary = root.path().join("probe-core");
-            let metadata = serde_json::to_string(&info(detailed))
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("probe-manager");
+        let script = "#!/bin/sh\nset -eu\n[ \"$1\" = --network-diagnostics-stream ]\n[ -d \"$ASTRA_RUNTIME_DIR\" ]\n[ -d \"$TMPDIR\" ]\npayload=$(cat)\ncase \"$payload\" in *'\"config\":\"\"'*) ;; *) exit 9;; esac\nprintf '%s\\n' '{\"event\":\"done\"}'\n";
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let plan = DiagnosticPlan {
+            runtime_dir: root.path().into(),
+            log_path: root.path().join("core.log"),
+            executable: root.path().join("unused"),
+            diagnostic_executable: binary,
+            config_path: root.path().join("config.toml"),
+            text: "sensitive config".into(),
+            running: false,
+            control: None,
+        };
+        let (output, mut events) = mpsc::channel(4);
+        let (_cancel, cancellation) = watch::channel(false);
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            plan.network_diagnostic(request(), output, cancellation),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let Event::Context(context) = events.recv().await.unwrap() else {
+            panic!("missing context")
+        };
+        assert_eq!(context.probe_binary.name, "astra-manager");
+        assert_eq!(
+            context.config_digest,
+            Some(astra_ipc::control::config_digest("sensitive config").to_string())
+        );
+        assert_eq!(context.config_observation, "saved_not_applied");
+        assert_eq!(context.egress_source, "requested");
+        assert!(!context.config_used);
+        assert!(context.selection_chain.is_empty());
+        assert!(context.running_core.is_none());
+        assert!(matches!(events.recv().await, Some(Event::Done)));
+        assert!(std::fs::read_dir(root.path()).unwrap().all(|entry| {
+            !entry
                 .unwrap()
-                .replace('\'', "'\\''");
-            let flag = if detailed {
-                "--network-diagnostics-stream"
-            } else {
-                "--nettool-stream"
-            };
-            let script = format!("#!/bin/sh\nset -eu\nif [ \"$1\" = --program-info ]; then pwd > \"$ASTRA_RUNTIME_DIR/capability-cwd\"; printf '%s\\n' '{metadata}'; exit 0; fi\n[ \"$1\" = {flag} ]\n[ \"$(cat \"$ASTRA_RUNTIME_DIR/capability-cwd\")\" = \"$(pwd)\" ]\n[ -d \"$TMPDIR\" ]\npayload=$(cat)\ncase \"$payload\" in *'\"config\":\"\"'*) ;; *) exit 9;; esac\nprintf '%s\\n' '{{\"event\":\"done\"}}'\n");
-            std::fs::write(&binary, script).unwrap();
-            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let plan = DiagnosticPlan {
-                runtime_dir: root.path().into(),
-                log_path: root.path().join("core.log"),
-                executable: binary,
-                config_path: root.path().join("config.toml"),
-                text: "sensitive config".into(),
-                running: false,
-                control: None,
-            };
-            let (output, mut events) = mpsc::channel(4);
-            let (_cancel, cancellation) = watch::channel(false);
-            tokio::time::timeout(
-                Duration::from_secs(3),
-                plan.network_diagnostic(request(), output, cancellation),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            let Event::Context(context) = events.recv().await.unwrap() else {
-                panic!("missing context")
-            };
-            assert_eq!(context.probe_binary.name, "astra-proxy");
-            assert_eq!(
-                context.config_digest,
-                Some(astra_ipc::control::config_digest("sensitive config").to_string())
-            );
-            assert_eq!(context.config_observation, "saved_not_applied");
-            assert_eq!(context.egress_source, "requested");
-            assert!(!context.config_used);
-            assert!(context.selection_chain.is_empty());
-            assert_eq!(context.legacy_details, !detailed);
-            assert!(context.running_core.is_none());
-            assert!(matches!(events.recv().await, Some(Event::Done)));
-            assert!(!root.path().join("capability-cwd").exists());
-            assert!(std::fs::read_dir(root.path()).unwrap().all(|entry| {
-                !entry
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("nettool-")
-            }));
-        }
+                .file_name()
+                .to_string_lossy()
+                .starts_with("nettool-")
+        }));
     }
 
     #[tokio::test]
@@ -350,17 +197,16 @@ mod unix {
                 runtime_dir: root.path().into(),
                 log_path: root.path().join("core.log"),
                 executable: root.path().join("unused"),
+                diagnostic_executable: root.path().join("unused-manager"),
                 config_path: path,
                 text: "old cached text".into(),
                 running: true,
                 control: Some((socket, Some(std::process::id()))),
             };
-            let context = tokio::time::timeout(
-                Duration::from_secs(3),
-                plan.diagnostic_context(&request(), info(true), StreamMode::Detailed),
-            )
-            .await
-            .unwrap();
+            let context =
+                tokio::time::timeout(Duration::from_secs(3), plan.diagnostic_context(&request()))
+                    .await
+                    .unwrap();
             server.await.unwrap();
             assert!(context.running_core.is_some());
             if changed {
@@ -383,14 +229,13 @@ mod unix {
             runtime_dir: root.path().into(),
             log_path: root.path().join("core.log"),
             executable: root.path().join("unused"),
+            diagnostic_executable: root.path().join("unused-manager"),
             config_path: root.path().join("config.toml"),
             text: String::new(),
             running: false,
             control: None,
         };
-        let context = plan
-            .diagnostic_context(&request(), info(true), StreamMode::Detailed)
-            .await;
+        let context = plan.diagnostic_context(&request()).await;
         let injected = serde_json::to_string(&Event::Context(Box::new(context)))
             .unwrap()
             .replace('\'', "'\\''");

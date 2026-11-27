@@ -19,6 +19,7 @@ fn plan(dir: &std::path::Path, text: &str) -> DiagnosticPlan {
         runtime_dir: dir.to_owned(),
         log_path: dir.join("core.log"),
         executable: fake_core(dir),
+        diagnostic_executable: dir.join("unused-manager"),
         config_path: dir.join("proxy.toml"),
         text: format!("# {text}\n"),
         running: true,

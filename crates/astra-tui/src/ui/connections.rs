@@ -1,1 +1,1 @@
-pub use astra_client::connections::*;
+pub use crate::client::connections::*;

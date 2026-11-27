@@ -2,7 +2,6 @@ use super::*;
 use astra_model::runtime::{Group, Member};
 
 const CONFIG: &str = r#"
-standalone=true
 [[outbounds]]
 kind="socks5"
 tag="node-a"
@@ -204,7 +203,7 @@ fn runtime_tun_state_controls_fallback_and_auto_interface_is_not_invented() {
 #[test]
 fn unversioned_subscription_nodes_and_parse_errors_do_not_expose_credentials() {
     let source = CONFIG.to_owned()
-        + "\n[subscription]\nurl='https://subscription.invalid/feed'\nmanaged_nodes=['node-a']\n";
+        + "\n[subscriptions.feed]\nurl='https://subscription.invalid/feed'\nmanaged_nodes=['node-a']\n";
     assert!(rebuild(&source, "node-a", Some(&runtime()))
         .unwrap_err()
         .to_string()

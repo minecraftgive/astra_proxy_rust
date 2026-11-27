@@ -11,12 +11,12 @@ impl Config {
         Self(path)
     }
     fn ui(&self) -> Ui {
-        let mut ui = Ui::new(Session::default());
+        let mut ui = Ui::new(Kind::Core);
         ui.page = PROFILES;
         ui.rows.push(Row {
             instance: Instance {
                 name: "proxy".into(),
-                kind: Kind::Proxy,
+                kind: Kind::Core,
                 config: self.0.clone(),
             },
             pid: None,
@@ -36,7 +36,7 @@ impl Drop for Config {
 #[test]
 fn terminal_export_shortcut_and_palette_use_direct_copy_action() {
     crate::i18n::with_language(crate::i18n::Language::English, || {
-        let config = Config::new("shortcut", "standalone = true\n");
+        let config = Config::new("shortcut", "auto_start = true\n");
         let mut ui = config.ui();
         ui.page = shell::OVERVIEW;
         ui.key(event::KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
@@ -56,10 +56,7 @@ fn terminal_export_shortcut_and_palette_use_direct_copy_action() {
         assert!(ui.prompt.is_none());
         ui.page = PROFILES;
         ui.message.clear();
-        ui.key(event::KeyEvent::new(
-            KeyCode::Char('P'),
-            KeyModifiers::SHIFT,
-        ));
+        ui.key(event::KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
         assert!(ui.message.contains("Configuration has no proxy listener"));
         assert!(ui.prompt.is_none());
     });

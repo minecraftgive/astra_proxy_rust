@@ -497,12 +497,6 @@ pub(super) fn secure_file(path: &Path) -> io::Result<()> {
 pub(crate) fn secure_admin_file(path: &Path) -> io::Result<()> {
     secure_admin_object(path, false, true)
 }
-pub(crate) fn secure_admin_private_file(path: &Path) -> io::Result<()> {
-    secure_admin_object(path, false, false)
-}
-pub(crate) fn secure_admin_directory(path: &Path, readable: bool) -> io::Result<()> {
-    secure_admin_object(path, true, readable)
-}
 fn secure_admin_object(path: &Path, directory: bool, readable: bool) -> io::Result<()> {
     if !crate::elevation::is_elevated()? {
         return Err(denied(

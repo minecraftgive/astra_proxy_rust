@@ -110,7 +110,7 @@ where
     Fut: Future<Output = Result<(), String>> + Send,
     G: FnMut() -> SF,
     SF: Future<Output = Result<ConfigSnapshot, String>> + Send,
-    H: FnMut(crate::RouteRequest) -> EF,
+    H: FnMut(astra_model::RouteRequest) -> EF,
     EF: Future<Output = Result<RouteExplanation, String>> + Send,
     U: FnMut() -> UF,
     UF: Future<Output = Result<(), String>> + Send,
@@ -161,7 +161,7 @@ where
                 let baseline = status();
                 let future: Pin<Box<dyn Future<Output=Response> + Send + '_>> = match work.command {
                     Command::CommitService { boot_id } => { let mut reply = status(); reply.error = if boot_id != astra_platform::lifecycle::boot_id() {Some("Core boot changed; readiness commit rejected".into())} else {control.candidate.commit().err().map(|e|e.to_string())}; Box::pin(async move {Response::Status(reply)}) }
-                    Command::Identity => { let mut identity = astra_platform::lifecycle::identity(applied_snapshot())?; identity.capabilities = Some(control.capabilities.clone()); Box::pin(async move { Response::Identity(identity) }) }
+                    Command::Identity => { let identity = astra_platform::lifecycle::identity(applied_snapshot())?; Box::pin(async move { Response::Identity(identity) }) }
                     Command::RuntimeTelemetry { expected_boot_id } => {
                         let sample = control.telemetry.clone();
                         Box::pin(async move {
@@ -187,15 +187,15 @@ where
                                     Ok(_) => FakeIpLookupOutcome::Failed("Invalid mapping provider result".into()),
                                     Err(error) => FakeIpLookupOutcome::Failed(error.chars().take(512).collect()),
                                 }
-                            } else { FakeIpLookupOutcome::Unsupported };
+                            } else { FakeIpLookupOutcome::Failed("Fake-IP lookup is not supported by this core".into()) };
                             Response::FakeIpLookup(FakeIpLookupResponse { version: 1, boot_id, outcome })
                         })
                     }
                     Command::Monitor => {
-                        astra_observe::gauge!("runtime.control_jobs", "控制接口正在处理的任务", "count").set(jobs.len() as u64);
-                        astra_observe::gauge!("runtime.control_connections", "控制接口连接数", "count").set(connections.len() as u64);
-                        astra_observe::gauge!("runtime.control_queue", "控制接口等待队列", "count").set(commands.len() as u64);
-                        let value = astra_observe::snapshot(astra_platform::lifecycle::boot_id());
+                        astra_model::observe::gauge!("runtime.control_jobs", "控制接口正在处理的任务", "count").set(jobs.len() as u64);
+                        astra_model::observe::gauge!("runtime.control_connections", "控制接口连接数", "count").set(connections.len() as u64);
+                        astra_model::observe::gauge!("runtime.control_queue", "控制接口等待队列", "count").set(commands.len() as u64);
+                        let value = astra_model::observe::snapshot(astra_platform::lifecycle::boot_id());
                         Box::pin(async move { Response::Monitor(Ok(value)) })
                     }
                     Command::GetConfig => { let future = snapshot(); Box::pin(async move { Response::Config(future.await) }) }
@@ -354,11 +354,7 @@ async fn write_response(
         return send(stream, &Event::Reply(response)).await;
     }
     match response {
-        Response::Identity(value) => {
-            timeout(Duration::from_secs(3), identity_wire::send(stream, &value))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "slow identity subscriber"))?
-        }
+        Response::Identity(value) => send(stream, &value).await,
         Response::FakeIpLookup(value) => send(stream, &value).await,
         Response::Status(value) => send(stream, &value).await,
         Response::Config(value) => send(stream, &value).await,

@@ -821,6 +821,19 @@ mod windows {
     }
 }
 
+pub fn file_identity_sync(file: &std::fs::File) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(windows)]
+    {
+        windows::file_identity(file)
+    }
+}
+
 pub async fn file_identity(file: &tokio::fs::File) -> io::Result<(u64, u64)> {
     #[cfg(unix)]
     {

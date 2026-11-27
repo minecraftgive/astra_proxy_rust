@@ -48,7 +48,7 @@ def direct_peers():
 def exercise(args, report):
     if os.name != "nt" or not ctypes.windll.shell32.IsUserAnAdmin():
         raise PermissionError("requires elevated native Windows and an installed signed AstraRoute driver")
-    binary = args.bin_dir / "astra-proxy.exe"
+    binary = args.bin_dir / "astra-core.exe"
     report["proxy_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
     with tempfile.TemporaryDirectory() as tmp, upstream(True) as first, upstream(True) as second:
         directory = Path(tmp)
@@ -56,7 +56,7 @@ def exercise(args, report):
         control = directory / "control" / "client.exe"
         for path in (selected, control):
             path.parent.mkdir()
-        subprocess.run(["rustc", "--edition=2021", str(ROOT / "crates/astra-process-routing/src/test/native_echo_client.rs"),
+        subprocess.run(["rustc", "--edition=2021", str(ROOT / "crates/astra-platform/src/test/native_echo_client.rs"),
                         "-o", str(selected)], check=True)
         shutil.copyfile(selected, control)
         with contextlib.ExitStack() as stack:
@@ -73,9 +73,7 @@ def exercise(args, report):
                     peers.append(f"[{host}]:{port}" if family == socket.AF_INET6 else f"{host}:{port}")
                 families.append(peers)
             listener_port = free_port()
-            config = f"""standalone=true
-standalone_outbound="a"
-socks5_listen="127.0.0.1:{listener_port}"
+            config = f"""socks5_listen="127.0.0.1:{listener_port}"
 shutdown_timeout_secs=1
 [[outbounds]]
 kind="socks5"
@@ -95,6 +93,8 @@ tag="route"
             from astra_tools.fixtures.windows_quic import copied_interpreter, exchange
             quic_client = copied_interpreter(directory / "quic")
             config += f'\n[process_bindings.{json.dumps(str(quic_client))}]\nkind="proxy"\ntag="b"\n'
+            (args.output_dir / "wfp.routing.toml").write_text('default_action="proxy:a"\n', encoding="utf-8")
+            (args.output_dir / "contender.routing.toml").write_text('default_action="proxy:a"\n', encoding="utf-8")
             core = Core(args, args.output_dir, config, "wfp")
             try:
                 core.ready()

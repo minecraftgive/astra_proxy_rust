@@ -12,10 +12,7 @@ pub(super) enum Target {
     TaskDetails,
     Page(usize),
     Row(usize),
-    Menu(usize),
-    Binding(usize),
     Back,
-    Core,
     Runtime(astra_model::runtime::Command),
     Group(usize),
     Member(usize),
@@ -32,21 +29,20 @@ pub(super) enum Target {
     NetTools,
     /// A settings row and, when every choice is shown, the clicked choice.
     Setting(usize, Option<usize>),
-    Installation(super::installation::Click),
 }
 
 fn fit_cells(text: &str, width: usize) -> String {
-    astra_tui_kit::text::truncate_cells(text, width, "…")
+    crate::kit::text::truncate_cells(text, width, "…")
 }
 
 fn pad_cells(text: &str, width: usize) -> String {
-    astra_tui_kit::text::pad_cells(text, width)
+    crate::kit::text::pad_cells(text, width)
 }
 
 /// Current instance state as the uppercase colour code used by the layouts.
 fn indicator_state(row: &Row) -> (&'static str, Color) {
-    use astra_client::overview::InstanceState;
-    match astra_client::overview::indicator_state(row) {
+    use crate::client::overview::InstanceState;
+    match crate::client::overview::indicator_state(row) {
         InstanceState::Starting => ("●Y", Color::Yellow),
         InstanceState::Error => ("●R", Color::Red),
         InstanceState::Running => ("●G", Color::Green),
@@ -55,7 +51,7 @@ fn indicator_state(row: &Row) -> (&'static str, Color) {
 }
 
 pub(super) fn card(title: &str) -> Block<'_> {
-    astra_tui_kit::Panel::new(format!(" {} ", t(title))).block()
+    crate::kit::Panel::new(format!(" {} ", t(title))).block()
 }
 
 impl Ui {
@@ -65,14 +61,8 @@ impl Ui {
         self.sync_overview_cursor(None);
         input
     }
-    pub(super) fn navigate_back(&mut self) -> Input {
-        self.focus = Default::default();
-        let input = self.client.navigate_back();
-        self.sync_overview_cursor(None);
-        input
-    }
     fn notices(&self) -> Vec<(Color, String)> {
-        use astra_client::overview::Severity;
+        use crate::client::overview::Severity;
         self.client
             .notices()
             .into_iter()
@@ -151,16 +141,16 @@ impl Ui {
                 Style::default().fg(MUTED),
             ),
             Span::styled(
-                format!("{arrow} {}/s", value(self.rates[index])),
-                style(self.rates[index], color),
+                format!("{arrow} {}/s", value(self.runtime.rates[index])),
+                style(self.runtime.rates[index], color),
             ),
             Span::styled(
                 if short { " · D " } else { " · Direct " },
                 Style::default().fg(MUTED),
             ),
             Span::styled(
-                format!("{arrow} {}/s", value(self.direct_rates[index])),
-                style(self.direct_rates[index], color),
+                format!("{arrow} {}/s", value(self.runtime.direct_rates[index])),
+                style(self.runtime.direct_rates[index], color),
             ),
             Span::raw(" "),
         ]
@@ -201,7 +191,7 @@ impl Ui {
     pub(super) fn render_overview(&self, f: &mut Frame<'_>, area: Rect) {
         self.record_live_viewport(live::Viewport::Overview, 0);
         self.record_live_viewport(live::Viewport::Groups, 0);
-        let Some(row) = self.active_proxy() else {
+        let Some(row) = self.active_core() else {
             f.render_widget(
                 Paragraph::new(t(
                     "No profile yet. Press 7 for Profiles, then n to create a proxy instance; : lists every command.",
@@ -216,7 +206,7 @@ impl Ui {
         let notice_lines: usize = notices
             .iter()
             .map(|(_, text)| {
-                (astra_tui_kit::text::width(text) + 3)
+                (crate::kit::text::width(text) + 3)
                     .div_ceil(area.width.saturating_sub(2).max(1) as usize)
                     .max(1)
             })
@@ -259,7 +249,7 @@ impl Ui {
         if area.height < 3 {
             return;
         }
-        if self.traffic_expanded && area.width >= 80 && area.height >= 10 {
+        if self.live_state.traffic_expanded && area.width >= 80 && area.height >= 10 {
             let requested = ((area.height as u32 * 40 / 100) as u16).clamp(6, 14);
             let traffic_height = requested.min(area.height.saturating_sub(4));
             let rows = Layout::vertical([Constraint::Length(traffic_height), Constraint::Min(0)])
@@ -361,7 +351,8 @@ impl Ui {
         };
         let available = remaining.saturating_sub(group_rows);
         let supported = self
-            .runtime_telemetry
+            .runtime
+            .telemetry
             .as_ref()
             .is_some_and(|meta| meta.chains.is_some());
         let path_height = if supported && available >= 3 {
@@ -409,14 +400,16 @@ impl Ui {
         let totals = self.session_traffic();
         let value = |bytes| live::rate_value(bytes, true).trim().to_owned();
         let muted = Style::default().fg(MUTED);
-        let stale = !self.runtime_error.is_empty()
+        let stale = !self.runtime.error.is_empty()
             || self
-                .runtime_received
+                .runtime
+                .received
                 .is_none_or(|at| at.elapsed() > Duration::from_secs(3))
-            || self.runtime_telemetry.as_ref().is_some_and(|meta| {
+            || self.runtime.telemetry.as_ref().is_some_and(|meta| {
                 meta.coverage != astra_model::runtime::Coverage::Complete
                     || meta.sample_age_ms.saturating_add(
-                        self.runtime_received
+                        self.runtime
+                            .received
                             .map_or(0, |at| at.elapsed().as_millis() as u64),
                     ) > 3000
             });
@@ -433,7 +426,10 @@ impl Ui {
                     value(totals.map(|(_, direct)| direct)),
                     Style::default().fg(Color::Magenta),
                 ),
-                Span::styled(format!(" │ {} ", self.traffic_period.label()), muted),
+                Span::styled(
+                    format!(" │ {} ", self.live_state.traffic_period.label()),
+                    muted,
+                ),
                 Span::styled(
                     value(node),
                     Style::default().fg(if stale { MUTED } else { BLUE }),
@@ -475,18 +471,19 @@ impl Ui {
 
     fn instance_indicator(&self) -> Line<'static> {
         let mut spans = vec![Span::raw(" ")];
-        if let Some(proxy) = self.active_proxy() {
-            let (flag, color) = indicator_state(proxy);
+        if let Some(core) = self.active_core() {
+            let (flag, color) = indicator_state(core);
             spans.push(Span::styled(flag.to_owned(), Style::default().fg(color)));
-            spans.push(Span::raw(format!(" {} · P", proxy.instance.name)));
-        }
-        spans.push(Span::raw("   "));
-        if let Some(rule) = self.active_rule() {
-            let (flag, color) = indicator_state(rule);
-            spans.push(Span::styled(flag.to_owned(), Style::default().fg(color)));
-            spans.push(Span::raw(format!(" {} · R", rule.instance.name)));
-        } else {
-            spans.push(Span::styled("○ — · R", Style::default().fg(MUTED)));
+            spans.push(Span::raw(format!(" {}", core.instance.name)));
+            if let Some(d) = self.details.get(&core.instance.name) {
+                if !d.modes.is_empty() {
+                    let modes: Vec<_> = d.modes.iter().map(|m| t(m)).collect();
+                    spans.push(Span::styled(
+                        format!(" · {}", modes.join(" + ")),
+                        Style::default().fg(MUTED),
+                    ));
+                }
+            }
         }
         Line::from(spans)
     }
@@ -505,7 +502,7 @@ impl Ui {
         }
         let Some(snapshot) = self.live() else {
             let outbounds = self
-                .active_proxy()
+                .active_core()
                 .and_then(|r| self.details.get(&r.instance.name))
                 .map(|d| d.outbounds.join("  ·  "))
                 .unwrap_or_default();
@@ -692,7 +689,7 @@ impl Ui {
             } else {
                 tr!(
                     "Enter expand/open · ←→ fold · Space pause · {}",
-                    if self.traffic_expanded {
+                    if self.live_state.traffic_expanded {
                         t("z collapse")
                     } else {
                         t("z chart")
@@ -847,9 +844,13 @@ impl Ui {
         if !self.runtime_rates_available() {
             return;
         }
-        let len = self.history[0].len().min(self.history[1].len());
+        let len = self.runtime.history[0]
+            .len()
+            .min(self.runtime.history[1].len());
         let data: Vec<u64> = (0..len)
-            .map(|index| self.history[0][index].saturating_add(self.history[1][index]))
+            .map(|index| {
+                self.runtime.history[0][index].saturating_add(self.runtime.history[1][index])
+            })
             .collect();
         if data.len() < 2 || data.iter().all(|value| *value == 0) {
             return;
@@ -920,7 +921,7 @@ impl Ui {
                 continue;
             }
             let label = if self.runtime_rates_available() {
-                format!(" {arrow} {:>10}/s ", live::bytes(self.rates[index]))
+                format!(" {arrow} {:>10}/s ", live::bytes(self.runtime.rates[index]))
             } else {
                 format!(" {arrow} —/s ")
             };
@@ -937,7 +938,7 @@ impl Ui {
             );
             // Newest samples sit at the right edge, like the GUI chart.
             let room = lane.width.saturating_sub(label_width + 1) as usize;
-            let data: Vec<_> = self.history[index].iter().copied().collect();
+            let data: Vec<_> = self.runtime.history[index].iter().copied().collect();
             let data = &data[data.len().saturating_sub(room)..];
             let width = data.len() as u16;
             let chart = Rect::new(
@@ -955,26 +956,8 @@ impl Ui {
         }
     }
 
-    pub(super) fn menu_hits(&self, area: Rect, offset: usize) {
-        let count = self
-            .binding_picker
-            .as_ref()
-            .map_or_else(|| self.operations().len(), |p| p.choices.len());
-        let rows = astra_tui_kit::RenderedRows::fixed(card("").inner(area), offset, count, 1);
-        self.hits.borrow_mut().bind_rows(&rows, |index| {
-            if self.binding_picker.is_some() {
-                Target::Binding(index)
-            } else {
-                Target::Menu(index)
-            }
-        });
-    }
-
     pub(super) fn mouse(&mut self, mouse: MouseEvent) -> Input {
-        if self.client.installation.visible() {
-            return self.installation_mouse(mouse);
-        }
-        if self.monitor.is_some() {
+        if self.overlays.monitor.is_some() {
             return Input::Idle;
         }
         if matches!(
@@ -1003,9 +986,8 @@ impl Ui {
         }
         if self.help_scroll.is_some()
             || self.prompt.is_some()
-            || self.recovery.is_some()
-            || self.diagnostics.is_some()
-            || self.explanation.is_some()
+            || self.overlays.diagnostics.is_some()
+            || self.overlays.explanation.is_some()
         {
             return Input::Idle;
         }
@@ -1035,7 +1017,7 @@ impl Ui {
                 if self.page != PROXIES {
                     self.navigate(PROXIES);
                 }
-                self.group_selection = index;
+                self.live_state.group_selection = index;
                 self.open_runtime_group();
                 Input::Idle
             }
@@ -1057,7 +1039,7 @@ impl Ui {
                 }
                 if field == 1 && self.dns_state.query_field == 1 {
                     self.dns_state.record =
-                        (self.dns_state.record + 1) % astra_client::nettools::RECORDS.len();
+                        (self.dns_state.record + 1) % crate::client::nettools::RECORDS.len();
                 }
                 self.dns_state.query_field = field;
                 Input::Idle
@@ -1093,35 +1075,11 @@ impl Ui {
             }
             Some(Target::Page(page)) if self.can_switch_page() => self.navigate(page),
             Some(Target::Setting(row, choice)) => self.click_setting(row, choice),
-            Some(Target::Installation(_)) => Input::Idle,
             Some(Target::Row(index)) => {
-                let slot = self.index();
-                self.selections[slot] = index;
-                self.menu = Some(0);
+                self.selected_profile = index;
                 Input::Idle
-            }
-            Some(Target::Menu(index)) => {
-                self.menu = None;
-                if let Some(op) = self.operations().get(index).copied() {
-                    self.operation(op)
-                } else {
-                    Input::Idle
-                }
-            }
-            Some(Target::Binding(index)) => {
-                if let Some(picker) = &mut self.binding_picker {
-                    picker.selected = index;
-                }
-                self.key(event::KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))
             }
             Some(Target::Back) => self.key(event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-            Some(Target::Core) => {
-                let kind = next_kind(self.kind);
-                self.switch_core(kind);
-                self.focus.region = focus::Region::Controls;
-                self.focus.cursor = kind_index(kind);
-                Input::Idle
-            }
             _ => Input::Idle,
         }
     }

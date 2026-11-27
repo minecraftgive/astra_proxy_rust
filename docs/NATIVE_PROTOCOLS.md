@@ -1,16 +1,16 @@
 # Native protocol configuration — 0.1.0
 
-Astra runs two Rust executables. Protocol codecs are linked Rust libraries (`meow-proxy`, `meow-transport`, `shadowsocks`); there is no external proxy-core process or FFI proxy core. TLS uses rustls/AWS-LC and BoringSSL crypto libraries. Building the latter requires CMake, Clang/C++ and libclang. This is not a claim that every cryptographic dependency is written in Rust.
+Astra runs `astra-core` as a single client proxy/routing executable (with `astra-server-core` as the companion server). Protocol codecs are linked Rust libraries (`meow-proxy`, `meow-transport`, `shadowsocks`); there is no external proxy-core process or FFI proxy core. TLS uses rustls/AWS-LC and BoringSSL crypto libraries. Building the latter requires CMake, Clang/C++ and libclang. This is not a claim that every cryptographic dependency is written in Rust.
 
 `configs/native.toml` shows a complete VLESS + XHTTP `stream-one` example. Replace the server, UUID, SNI and path with your node's values. Rules select the configured tag with `action = "proxy:edge"`.
 
 ```
 cargo build --release
-python3 scripts/astra.py --check --proxy configs/native.toml --rules configs/proxy-all-rule.toml
-python3 scripts/astra.py --proxy configs/native.toml --rules configs/proxy-all-rule.toml
+python3 scripts/astra.py --check --config configs/native.toml
+python3 scripts/astra.py --config configs/native.toml
 ```
 
-The launcher manages only `astra-rule` and `astra-proxy`. Either binary also runs independently. Native TLS CA paths are relative to the proxy configuration file. System trust is the default; custom `ca_file` adds trust, not a verification bypass.
+The launcher runs single-process `astra-core`. Native TLS CA paths are relative to the configuration file. System trust is the default; custom `ca_file` adds trust, not a verification bypass.
 
 Each native outbound has `kind = "native"`, a `tag`, and `[outbounds.config]`:
 
@@ -37,7 +37,7 @@ cargo build
 python3 scripts/protocol_matrix.py --case vless-xhttp:stream-one
 ```
 
-The full default TCP matrix now passes all 24 configurations in the macOS arm64 release build with 64 KiB and close after echo. UDP and strict half-close diagnostics include the confirmed peer/mode limitations listed in COMPATIBILITY.md. See V1_ACCEPTANCE.md for the release gate. A successful individual test proves only that named configuration, not every server option or public deployment.
+The full default TCP matrix passed all 24 configurations in the archived V1 macOS arm64 release gate with 64 KiB and close after echo. UDP and strict half-close diagnostics include the confirmed peer/mode limitations listed in COMPATIBILITY.md. See [history/V1_ACCEPTANCE.md](history/V1_ACCEPTANCE.md) for the historical V1 release gate. A successful individual test proves only that named configuration, not every server option or public deployment.
 
 The basic matrix closes the upload only after receiving the echo. `--trailer` is a stricter diagnostic: the destination replies after upload EOF. This diagnostic fails with the Xray VLESS/TLS and XHTTP fixtures; do not assume full end-to-end TCP half-close support. A minimal VLESS client bypassing Astra reproduced the missing tail response on Xray; sing-box preserved it. Native VLESS and VMess through sing-box passed 8 MiB with the post-EOF trailer. The isolated Rust stream-up transport does pass a response-after-upload-EOF test.
 
@@ -57,7 +57,7 @@ Each flow has a four-datagram outgoing queue. Capacity exhaustion drops UDP pack
 
 Verified UDP outbounds: direct, SOCKS5 (including username/password), native VMess/TLS, Trojan/TLS, TUIC v5, Shadowsocks/SS2022, Hysteria2, VLESS over TLS/REALITY/WS/gRPC/HTTPUpgrade/XHTTP stream-one, stream-up and packet-up. Proxy matrix tests cover 1, 64, 1200 and 4096 bytes with IPv4, IPv6 and domain destinations. Direct also passes empty and 8192-byte datagrams. Run `scripts/udp_regression.py` for source isolation, malformed packets, flow limits and cleanup; use `scripts/protocol_matrix.py --udp --case ...` for reference-server interoperability.
 
-UDP size/empty-packet behavior depends on the reference server; verified boundaries are explicit below. REALITY UDP now passes 1..4096-byte probes: the original five-second probe timeout was shorter than the configured ten-second handshake deadline; a fifteen-second probe passed repeated runs. VMess/TLS passes 1..4096 bytes against Xray and empty through 8192-byte datagrams against sing-box; the Xray 8192-byte probe still times out. Legacy `trojan_tls`/`vless_tls` entries remain TCP-only; use `kind = "native"` for their UDP-capable variants. `--udp-edge` additionally tests empty and 8192-byte packets; several reference paths still fail. Hysteria2's native codec now allows 65507-byte payloads and passed up to 32768 bytes against a local QUIC peer. With sing-box, 8192 bytes reach the target intact but its reply returns only 4096 bytes; this end-to-end limitation remains. Empty packets pass. These reference-path failures remain documented limitations and are not counted as successful validation.
+UDP size/empty-packet behavior depends on the reference server; verified boundaries are explicit below. REALITY UDP now passes 1..4096-byte probes: the original five-second probe timeout was shorter than the configured ten-second handshake deadline; a fifteen-second probe passed repeated runs. VMess/TLS passes 1..4096 bytes against Xray and empty through 8192-byte datagrams against sing-box; the Xray 8192-byte probe still times out. `--udp-edge` additionally tests empty and 8192-byte packets; several reference paths still fail. Hysteria2's native codec now allows 65507-byte payloads and passed up to 32768 bytes against a local QUIC peer. With sing-box, 8192 bytes reach the target intact but its reply returns only 4096 bytes; this end-to-end limitation remains. Empty packets pass. These reference-path failures remain documented limitations and are not counted as successful validation.
 
 The linked `meow-proxy` 0.23.1 source is pinned under `vendor/meow-proxy` with its MIT notice and `ASTRA_PATCHES.md`: SS/Hysteria2/SOCKS5 accept matching bound-domain replies without resolving them locally. Other domain replies remain rejected.
 
@@ -79,11 +79,11 @@ Omit both credentials for an unauthenticated server. `kind = "http"` uses the sa
 `configs/tuic.toml` is a complete template. Replace its node values, then run:
 
 ```sh
-python3 scripts/astra.py --check --proxy configs/tuic.toml --rules configs/proxy-all-rule.toml
-python3 scripts/astra.py --proxy configs/tuic.toml --rules configs/proxy-all-rule.toml
+python3 scripts/astra.py --check --config configs/tuic.toml
+python3 scripts/astra.py --config configs/tuic.toml
 ```
 
-The supplied rule file sends traffic through `edge`; the original `configs/rule.toml` defaults to direct routing. TUIC uses the native Rust Quinn/rustls QUIC implementation, verifies server certificates, and authenticates using the TUIC v5 TLS exporter token. ALPN is currently `h3`. System trust is the default and `ca_file` adds a private CA. REALITY/fingerprint/HTTP transport/mux settings are rejected for TUIC. TCP and UDP share a QUIC connection, with periodic heartbeats only while relay sessions are active and reconnect on a later request after connection loss. `tuic_idle_timeout_secs` defaults to 15 (range 3..3600); heartbeats run every one-third of that period. This also bounds detection of a vanished server that sends no QUIC close notification. TUIC has no authentication or target-connect acknowledgment; a failure may surface on the first payload I/O after SOCKS CONNECT succeeds.
+With routing rules stored cleanly in the companion `<stem>.routing.toml` file (for example `tuic.routing.toml`), `astra-core` can route traffic through `edge` or default to direct routing without mixing rules into `core.toml`. TUIC uses the native Rust Quinn/rustls QUIC implementation, verifies server certificates, and authenticates using the TUIC v5 TLS exporter token. ALPN is currently `h3`. System trust is the default and `ca_file` adds a private CA. REALITY/fingerprint/HTTP transport/mux settings are rejected for TUIC. TCP and UDP share a QUIC connection, with periodic heartbeats only while relay sessions are active and reconnect on a later request after connection loss. `tuic_idle_timeout_secs` defaults to 15 (range 3..3600); heartbeats run every one-third of that period. This also bounds detection of a vanished server that sends no QUIC close notification. TUIC has no authentication or target-connect acknowledgment; a failure may surface on the first payload I/O after SOCKS CONNECT succeeds.
 
 Both UDP modes (`native` datagrams and `quic` streams) passed IPv4, IPv6, domain, empty and 8192-byte payloads against sing-box. Native UDP fragments/reassembles oversized QUIC datagrams; reassembly retains at most eight incomplete packets and 65507 payload bytes per association for five seconds. The connection-wide UDP delivery queue has a 2 MiB byte budget; unidirectional receive tasks are capped at 128 with five-second deadlines. TCP passed 8 MiB and a response arriving after upload EOF. `scripts/tuic_regression.py` validates twenty batches of 32 concurrent TCP streams plus UDP sharing one connection, server restart, invalid password, wrong SNI and an untrusted certificate.
 

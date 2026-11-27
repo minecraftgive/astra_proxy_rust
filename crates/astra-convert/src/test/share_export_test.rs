@@ -6,7 +6,7 @@ use toml::Value;
 
 fn node(link: &str) -> Value {
     let converted = convert_links(link, &Options::default()).unwrap();
-    let doc: Value = toml::from_str(&converted.proxy).unwrap();
+    let doc: Value = toml::from_str(&converted.core).unwrap();
     doc["outbounds"][0].clone()
 }
 

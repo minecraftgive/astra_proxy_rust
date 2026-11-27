@@ -30,7 +30,7 @@ pub enum Command {
         expected_boot_id: String,
         addresses: Vec<std::net::IpAddr>,
     },
-    /// Capability-negotiated JSON extension; legacy Snapshot stays unchanged.
+    /// JSON telemetry extension.
     RuntimeTelemetry {
         expected_boot_id: String,
     },
@@ -48,25 +48,21 @@ pub enum Response {
     RuntimeTelemetry(Result<String, String>),
 }
 
-pub const RUNTIME_TELEMETRY_CAPABILITY: &str = "runtime_telemetry_control_v1";
-
 /// A process number alone is never a durable process identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessIdentity {
     pub pid: u32,
     pub started: String,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub version: u16,
     pub boot_id: String,
     pub process: ProcessIdentity,
     pub applied: Option<Applied>,
-    pub capabilities: Option<Vec<String>>,
 }
 
 mod fake_ip;
-mod identity;
 pub use fake_ip::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -3,8 +3,8 @@ use std::sync::atomic::AtomicUsize;
 
 fn scheduler() -> (tempfile::TempDir, Arc<Scheduler>) {
     let root = tempfile::tempdir().unwrap();
-    let db = crate::database::Database::open(root.path().join("jobs.sqlite"), 10000).unwrap();
-    let scheduler = Scheduler::new(db, root.path().to_path_buf());
+    let registry = crate::registry::Registry::open(root.path(), 2048).unwrap();
+    let scheduler = Scheduler::new(registry);
     (root, scheduler)
 }
 
@@ -137,7 +137,7 @@ async fn two_running_four_queued_busy_dedup_and_cancel_without_starting() {
     let full = full.unwrap_err();
     assert!(full.to_string().contains("busy"));
     assert!(matches!(crate::error::code(&full), ErrorCode::Conflict));
-    assert!(scheduler.store.task("overflow").await.is_err());
+    assert!(scheduler.registry.task("overflow").is_err());
     let repeated = scheduler
         .submit("0".into(), "input-0".into(), |_, _| async {
             panic!("must not replay")
@@ -204,9 +204,8 @@ async fn cancelling_waits_for_worker_cleanup_and_retains_evidence() {
         .await
         .is_err());
     assert!(!scheduler
-        .store
+        .registry
         .network_report("cancel", None)
-        .await
         .unwrap()
         .state
         .terminal());
@@ -220,9 +219,8 @@ async fn cancelling_waits_for_worker_cleanup_and_retains_evidence() {
 async fn deadline_includes_queue_time_and_never_starts_expired_work() {
     let (_root, scheduler) = scheduler();
     scheduler
-        .store
+        .registry
         .begin_network("deadline", "same")
-        .await
         .unwrap();
     let (stop, cancel) = watch::channel(false);
     scheduler
@@ -242,11 +240,7 @@ async fn deadline_includes_queue_time_and_never_starts_expired_work() {
         )
         .await
         .unwrap();
-    let report = scheduler
-        .store
-        .network_report("deadline", None)
-        .await
-        .unwrap();
+    let report = scheduler.registry.network_report("deadline", None).unwrap();
     assert_eq!(report.state, NetworkState::Partial);
     assert!(report.items.is_empty());
 }
@@ -299,9 +293,8 @@ async fn unconfirmed_cleanup_blocks_later_maintenance_even_after_worker_exit() {
     assert!(scheduler.jobs.lock().await.is_empty());
     assert_eq!(
         scheduler
-            .store
+            .registry
             .network_report("unsafe", None)
-            .await
             .unwrap()
             .state,
         NetworkState::Failed
@@ -354,7 +347,7 @@ async fn overlapping_maintenance_waits_for_cleanup_and_prior_guard() {
 
 #[test]
 fn unsupported_paths_do_not_claim_resolver_or_tun_safety() {
-    let mut request: NetworkDiagnosticsRequest = NetToolRequest {
+    let mut request = NetworkDiagnosticsRequest {
         egress: astra_model::nettool::Egress::System,
         probe: astra_model::nettool::Probe::Tcp {
             host: "127.0.0.1".into(),
@@ -363,8 +356,9 @@ fn unsupported_paths_do_not_claim_resolver_or_tun_safety() {
         count: 1,
         timeout_ms: "100".into(),
         interval_ms: "0".into(),
-    }
-    .into();
+        resolver: None,
+        family: None,
+    };
     validate(&request).unwrap();
     request.egress = astra_model::nettool::Egress::Interface("eth0".into());
     validate(&request).unwrap();
@@ -385,7 +379,7 @@ fn unsupported_paths_do_not_claim_resolver_or_tun_safety() {
 
 #[test]
 fn diagnostic_endpoint_validation_rejects_url_credentials_without_echoing_them() {
-    let mut request: NetworkDiagnosticsRequest = NetToolRequest {
+    let mut request = NetworkDiagnosticsRequest {
         egress: astra_model::nettool::Egress::System,
         probe: astra_model::nettool::Probe::Dns {
             name: "example.test".into(),
@@ -395,8 +389,9 @@ fn diagnostic_endpoint_validation_rejects_url_credentials_without_echoing_them()
         count: 1,
         interval_ms: "0".into(),
         timeout_ms: "100".into(),
-    }
-    .into();
+        resolver: None,
+        family: None,
+    };
     // DoH query parameters remain usable, but are hidden by the new core's
     // report labels. The runner requires its new capability for DoH.
     validate(&request).unwrap();
@@ -486,9 +481,8 @@ async fn expired_queued_reservation_never_starts_and_releases_fifo_position() {
         .await
         .unwrap();
     scheduler
-        .store
+        .registry
         .begin_network("queued-deadline", "same")
-        .await
         .unwrap();
     let reservation = Admission::reserve(scheduler.running.clone(), 2)
         .await
@@ -512,9 +506,8 @@ async fn expired_queued_reservation_never_starts_and_releases_fifo_position() {
         .unwrap();
     assert_eq!(
         scheduler
-            .store
+            .registry
             .network_report("queued-deadline", None)
-            .await
             .unwrap()
             .state,
         NetworkState::Partial
@@ -575,7 +568,7 @@ async fn closed_scheduler_or_queue_is_internal_not_capacity_conflict() {
         .await
         .unwrap_err();
     assert!(matches!(crate::error::code(&error), ErrorCode::Internal));
-    assert!(scheduler.store.task("closed-queue").await.is_err());
+    assert!(scheduler.registry.task("closed-queue").is_err());
     drop(occupied);
     scheduler.running.close();
     let error = scheduler
@@ -585,23 +578,7 @@ async fn closed_scheduler_or_queue_is_internal_not_capacity_conflict() {
         .await
         .unwrap_err();
     assert!(matches!(crate::error::code(&error), ErrorCode::Internal));
-    assert!(scheduler.store.task("closed-running").await.is_err());
-}
-
-#[tokio::test]
-async fn corrupt_maintenance_record_is_internal_not_busy() {
-    let (root, scheduler) = scheduler();
-    let directory = astra_management::maintenance::directory(root.path());
-    std::fs::create_dir_all(&directory).unwrap();
-    std::fs::write(directory.join("current.json"), "not valid JSON").unwrap();
-    let error = scheduler
-        .submit("corrupt-record".into(), "input".into(), |_, _| async {
-            panic!("corrupt maintenance state must not start work")
-        })
-        .await
-        .unwrap_err();
-    assert!(matches!(crate::error::code(&error), ErrorCode::Internal));
-    assert!(scheduler.store.task("corrupt-record").await.is_err());
+    assert!(scheduler.registry.task("closed-running").is_err());
 }
 
 #[tokio::test]
@@ -627,14 +604,11 @@ async fn missing_worker_completion_does_not_acknowledge_cancellation() {
 
 #[tokio::test]
 async fn cancellation_terminal_write_failure_is_unknown_and_never_replayed() {
-    let (root, scheduler) = scheduler();
-    let db = rusqlite::Connection::open(root.path().join("jobs.sqlite")).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER fail_cancel BEFORE UPDATE ON network_reports
-        WHEN NEW.id='cancel-write' AND json_extract(NEW.body,'$.state')='cancelled'
-        BEGIN SELECT RAISE(ABORT,'fixture write failed'); END;",
-    )
-    .unwrap();
+    let (_root, scheduler) = scheduler();
+    scheduler.registry.fail_network_state_for_test(
+        Some(("cancel-write", NetworkState::Cancelled)),
+        "fixture write failed",
+    );
     let (started, mut ready) = watch::channel(false);
     scheduler
         .submit(
@@ -655,7 +629,7 @@ async fn cancellation_terminal_write_failure_is_unknown_and_never_replayed() {
         ErrorCode::OutcomeUnknown
     ));
     assert!(matches!(
-        scheduler.store.task("cancel-write").await.unwrap().state,
+        scheduler.registry.task("cancel-write").unwrap().state,
         TaskState::Running
     ));
     let error = scheduler
@@ -679,7 +653,7 @@ async fn cancellation_terminal_write_failure_is_unknown_and_never_replayed() {
 
 #[test]
 fn validation_distinguishes_bad_parameters_from_unsupported_transport() {
-    let mut request: NetworkDiagnosticsRequest = NetToolRequest {
+    let mut request = NetworkDiagnosticsRequest {
         egress: astra_model::nettool::Egress::System,
         probe: astra_model::nettool::Probe::Dns {
             name: "example.test".into(),
@@ -689,8 +663,9 @@ fn validation_distinguishes_bad_parameters_from_unsupported_transport() {
         count: 1,
         interval_ms: "0".into(),
         timeout_ms: "invalid".into(),
-    }
-    .into();
+        resolver: None,
+        family: None,
+    };
     assert!(matches!(
         crate::error::code(&validate(&request).unwrap_err()),
         ErrorCode::InvalidRequest
@@ -707,14 +682,11 @@ fn validation_distinguishes_bad_parameters_from_unsupported_transport() {
 
 #[tokio::test]
 async fn cleanup_latch_survives_a_simultaneous_report_write_failure() {
-    let (root, scheduler) = scheduler();
-    let db = rusqlite::Connection::open(root.path().join("jobs.sqlite")).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER fail_cleanup_report BEFORE UPDATE ON network_reports
-        WHEN NEW.id='cleanup-write' AND json_extract(NEW.body,'$.state')='failed'
-        BEGIN SELECT RAISE(ABORT,'fixture cleanup report write failed'); END;",
-    )
-    .unwrap();
+    let (_root, scheduler) = scheduler();
+    scheduler.registry.fail_network_state_for_test(
+        Some(("cleanup-write", NetworkState::Failed)),
+        "fixture cleanup report write failed",
+    );
     let (started, mut ready) = watch::channel(false);
     scheduler
         .submit(

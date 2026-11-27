@@ -1,7 +1,7 @@
 //! Shared operation execution and application; TUI runtime presentation stays local.
 use super::*;
-pub use astra_client::operations::*;
-impl astra_client::operations::OperationHost for Ui {
+pub use crate::client::operations::*;
+impl crate::client::operations::OperationHost for Ui {
     fn client_mut(&mut self) -> &mut Client {
         &mut self.client
     }
@@ -16,7 +16,7 @@ impl Ui {
         action: &Action,
         context: ApplyContext,
     ) -> bool {
-        astra_client::operations::apply_operation(self, result, action, context)
+        crate::client::operations::apply_operation(self, result, action, context)
     }
 }
 #[cfg(test)]

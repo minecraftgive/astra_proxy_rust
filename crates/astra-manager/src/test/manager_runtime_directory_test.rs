@@ -1,9 +1,9 @@
 use super::*;
-#[test]
-fn configured_runtime_directories_isolate_state_and_child_environment() {
+#[tokio::test]
+async fn configured_runtime_directories_isolate_state_and_child_environment() {
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path().join("profile.toml");
-    fs::write(&profile, "standalone=true").unwrap();
+    fs::write(&profile, "auto_start=false\n").unwrap();
     let mut managers = Vec::new();
     for name in ["one", "two"] {
         let home = directory.path().join(format!("state-{name}"));
@@ -15,6 +15,7 @@ fn configured_runtime_directories_isolate_state_and_child_environment() {
                 directory.path().into(),
                 Some(directory.path().join(format!("runtime-{name}"))),
             )
+            .await
             .unwrap(),
         );
     }
@@ -39,7 +40,7 @@ fn configured_runtime_directories_isolate_state_and_child_environment() {
         Some(false)
     );
     for manager in managers {
-        let process = core_process(manager.bin.join("astra-proxy"), &manager.runtime_dir);
+        let process = core_process(manager.bin.join("astra-core"), &manager.runtime_dir);
         assert!(process
             .as_std()
             .get_envs()

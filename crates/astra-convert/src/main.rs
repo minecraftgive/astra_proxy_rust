@@ -8,7 +8,12 @@ use std::{
 
 const HELP: &str = "astra-convert — 转换 Clash/Mihomo YAML 或订阅为 Astra TOML
 
-用法: astra-convert INPUT.yaml|URL|vless://... [选项]
+用法:
+  astra-convert INPUT.yaml|URL|vless://... [选项]
+  astra-convert merge-legacy PROXY.toml RULE.toml -o OUT.toml [--check]
+  astra-convert migrate-legacy PROXY.toml RULE.toml -o OUT.toml [--check]
+
+转换选项:
   --subscribe URL       本地 YAML 绑定订阅 URL（URL 输入自动绑定）
   --include-config      额外导入代理组、规则、DNS 和监听配置（默认仅节点）
   --interval SECONDS    节点更新间隔，默认 3600，最小 60
@@ -16,7 +21,6 @@ const HELP: &str = "astra-convert — 转换 Clash/Mihomo YAML 或订阅为 Astr
   INPUT 为 - 时从标准输入读取
   -o, --output-dir DIR    输出目录（默认输入 YAML 所在目录；stdin 使用当前目录）
   --select GROUP=MEMBER  固定代理组成员，可重复
-  --rule-socket PATH     两份配置共用的 UDS 路径
   --geoip-db PATH       GeoIP MMDB 或 geoip.dat 数据库路径
   --geosite-db PATH     GeoSite .dat 数据库路径
   --base-dir DIR        stdin 的本地规则集基准目录
@@ -24,7 +28,8 @@ const HELP: &str = "astra-convert — 转换 Clash/Mihomo YAML 或订阅为 Astr
   --check               仅转换检查，不写文件
   -h, --help            显示帮助
 
-所有输入默认仅导入节点并输出 proxy.toml；--include-config 另输出 rule.toml。已有文件不会覆盖。
+默认仅导入节点并写入 core.toml；--include-config 额外写入同目录 core.routing.toml。已有文件不会覆盖。
+merge-legacy（别名 migrate-legacy）将旧版 proxy.toml 与 rule.toml 迁移为 <OUT>.toml 与 <OUT>.routing.toml。
 未支持字段/协议/规则会跳过，转换摘要写入标准错误。";
 
 fn main() {
@@ -41,7 +46,14 @@ fn main() {
     }
 }
 fn run() -> Result<()> {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if matches!(
+        args.peek().map(String::as_str),
+        Some("merge-legacy" | "migrate-legacy")
+    ) {
+        args.next();
+        return run_merge_legacy(args);
+    }
     let mut input = None;
     let mut output: Option<PathBuf> = None;
     let mut options = Options::default();
@@ -80,7 +92,6 @@ fn run() -> Result<()> {
                 options.base_dir = fs::canonicalize(args.next().context("缺少规则集目录")?)?
             }
             "-o" | "--output-dir" => output = Some(args.next().context("缺少输出目录")?.into()),
-            "--rule-socket" => options.rule_socket = Some(args.next().context("缺少 socket 路径")?),
             "--select" => {
                 let value = args.next().context("缺少 GROUP=MEMBER")?;
                 let (group, member) = value
@@ -176,14 +187,14 @@ fn run() -> Result<()> {
     .with_context(|| format!("输入 {source_label}"))?;
     if let Some(url) = subscribe {
         ensure!(result.nodes > 0, "订阅无可用节点");
-        let mut proxy: toml::Table = toml::from_str(&result.proxy)?;
+        let mut core: toml::Table = toml::from_str(&result.core)?;
         let settings = subscription::Subscription {
             url,
             interval,
             user_agent,
             import_groups: include_config,
             proxy: "PROXY".into(),
-            managed_nodes: proxy["outbounds"]
+            managed_nodes: core["outbounds"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -192,7 +203,7 @@ fn run() -> Result<()> {
             managed_groups: if nodes_only {
                 vec![]
             } else {
-                proxy["proxy_groups"]
+                core["proxy_groups"]
                     .as_table()
                     .unwrap()
                     .keys()
@@ -200,9 +211,9 @@ fn run() -> Result<()> {
                     .collect()
             },
         };
-        proxy.insert("subscription".into(), toml::Value::try_from(settings)?);
-        subscription::prepare_groups(&mut proxy)?;
-        result.proxy = toml::to_string_pretty(&proxy)?;
+        core.insert("subscription".into(), toml::Value::try_from(settings)?);
+        subscription::prepare_groups(&mut core)?;
+        result.core = toml::to_string_pretty(&core)?;
     }
     eprintln!("── {source_label} ──");
     for warning in &result.warnings {
@@ -217,23 +228,20 @@ fn run() -> Result<()> {
     }
     if !check {
         fs::create_dir_all(&output).context("无法创建输出目录")?;
+        let core_path = output.join("core.toml");
         if nodes_only {
-            let mut file = create(&output.join("proxy.toml"))?;
-            file.write_all(result.proxy.as_bytes())?;
-            file.sync_all()?;
-        } else {
-            write_pair(&output, &result.proxy, &result.rules)?;
-        }
-        if nodes_only {
+            write_single(&core_path, &result.core)?;
             eprintln!(
                 "已写入 {}（仅导入节点；未导入源配置的组、规则、DNS 和监听设置）",
-                output.join("proxy.toml").display()
+                core_path.display()
             );
         } else {
+            let routing_path = astra_model::config::routing::routing_path_for(&core_path);
+            write_pair(&core_path, &result.core, &routing_path, &result.routing)?;
             eprintln!(
-                "已写入 {} 和 {}",
-                output.join("proxy.toml").display(),
-                output.join("rule.toml").display()
+                "已写入 {} 与 {}",
+                core_path.display(),
+                routing_path.display()
             );
         }
     }
@@ -247,6 +255,95 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+fn run_merge_legacy(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let mut proxy_path: Option<PathBuf> = None;
+    let mut rule_path: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut check = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            "--check" => check = true,
+            "-o" | "--output" => output = Some(args.next().context("缺少输出文件路径")?.into()),
+            _ if arg.starts_with('-') => bail!("未知参数 {arg}"),
+            _ => {
+                if proxy_path.is_none() {
+                    proxy_path = Some(arg.into());
+                } else if rule_path.is_none() {
+                    rule_path = Some(arg.into());
+                } else {
+                    bail!("merge-legacy 仅接受 <proxy.toml> 和 <rule.toml> 两个输入文件");
+                }
+            }
+        }
+    }
+    let proxy_path = proxy_path.context("请指定 <proxy.toml> 输入文件")?;
+    let rule_path = rule_path.context("请指定 <rule.toml> 输入文件")?;
+    ensure!(
+        check || output.is_some(),
+        "请使用 -o <OUT.toml> 指定输出路径（或使用 --check 仅检查）"
+    );
+    let proxy_toml = fs::read_to_string(&proxy_path)
+        .with_context(|| format!("无法读取 {}", proxy_path.display()))?;
+    let rule_toml = fs::read_to_string(&rule_path)
+        .with_context(|| format!("无法读取 {}", rule_path.display()))?;
+    let (core_out, routing_out) = astra_convert::merge_legacy(&proxy_toml, &rule_toml)?;
+    if let Some(out) = output.filter(|_| !check) {
+        if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).context("无法创建输出目录")?;
+        }
+        let routing_path = astra_model::config::routing::routing_path_for(&out);
+        write_pair(&out, &core_out, &routing_path, &routing_out)?;
+        eprintln!("已迁移写入 {} 与 {}", out.display(), routing_path.display());
+    } else {
+        eprintln!("merge-legacy 检查通过");
+    }
+    Ok(())
+}
+
+fn write_single(path: &Path, text: &str) -> Result<()> {
+    let mut file = create(path)?;
+    let written = (|| -> Result<()> {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if written.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    written
+}
+
+fn write_pair(first: &Path, first_text: &str, second: &Path, second_text: &str) -> Result<()> {
+    let mut first_file = create(first)?;
+    let mut second_file = match create(second) {
+        Ok(file) => file,
+        Err(err) => {
+            drop(first_file);
+            let _ = fs::remove_file(first);
+            return Err(err);
+        }
+    };
+    let written = (|| -> Result<()> {
+        first_file.write_all(first_text.as_bytes())?;
+        first_file.sync_all()?;
+        second_file.write_all(second_text.as_bytes())?;
+        second_file.sync_all()?;
+        Ok(())
+    })();
+    drop(first_file);
+    drop(second_file);
+    if written.is_err() {
+        let _ = fs::remove_file(first);
+        let _ = fs::remove_file(second);
+    }
+    written
+}
+
 fn create(path: &Path) -> Result<std::fs::File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -258,31 +355,4 @@ fn create(path: &Path) -> Result<std::fs::File> {
     options
         .open(path)
         .with_context(|| format!("无法创建 {}（已有文件不会覆盖）", path.display()))
-}
-fn write_pair(dir: &Path, proxy: &str, rules: &str) -> Result<()> {
-    let proxy_path = dir.join("proxy.toml");
-    let rule_path = dir.join("rule.toml");
-    let mut p = create(&proxy_path)?;
-    let mut r = match create(&rule_path) {
-        Ok(r) => r,
-        Err(err) => {
-            drop(p);
-            let _ = fs::remove_file(&proxy_path);
-            return Err(err);
-        }
-    };
-    let written = (|| -> Result<()> {
-        p.write_all(proxy.as_bytes())?;
-        r.write_all(rules.as_bytes())?;
-        p.sync_all()?;
-        r.sync_all()?;
-        Ok(())
-    })();
-    drop(p);
-    drop(r);
-    if written.is_err() {
-        let _ = fs::remove_file(proxy_path);
-        let _ = fs::remove_file(rule_path);
-    }
-    written
 }

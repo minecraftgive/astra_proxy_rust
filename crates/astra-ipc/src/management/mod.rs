@@ -1,0 +1,10 @@
+//! Management contracts and clients. No daemon or UI implementation belongs here.
+pub mod client;
+pub mod config;
+pub mod v2;
+pub use client::ManagerClient;
+pub use v2::{InstanceDetails, StoragePaths};
+
+pub mod server;
+
+pub mod subscription_view;

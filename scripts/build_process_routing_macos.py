@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "crates/astra-process-routing/native/macos"
+SOURCE = ROOT / "crates/astra-platform/native/macos"
 
 
 def write_plist(path, data):

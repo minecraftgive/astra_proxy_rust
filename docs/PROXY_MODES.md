@@ -1,6 +1,6 @@
 # 系统接管模式与配置热重载
 
-运行本次构建的 `target/<本机 Rust target>/release/astra-proxy`、`astra-rule` 和 `astra-tui`。管理与路由 IPC 已更新为 v3，旧程序与新程序不能混用。后台 TUI 管理服务也需在更新后重新启动；停止已有实例会断开其连接，请在合适的时间操作。
+运行本次构建的 `target/<本机 Rust target>/release/astra-core` 和 `astra-tui`。管理协议 v2 版本为 6（需匹配的 `build_id`），控制 IPC 版本为 5，旧程序与新程序不能混用。后台 TUI `--manager` 服务也需在更新后重新启动；停止已有实例会断开其连接，请在合适的时间操作。
 
 ## 选择接管方式
 
@@ -12,11 +12,11 @@
 | `[tproxy]` | Linux | 策略路由与 TPROXY 送入的 TCP/UDP | CAP_NET_ADMIN 或 CAP_NET_RAW、内核 TPROXY、nftables/iptables |
 | `[redirect]` | Linux | NAT REDIRECT 送入的 TCP | 外部 NAT 规则；UDP 使用 TPROXY |
 
-这些模式可并用。系统代理和 TUN 的启停已移出配置，保存在独立运行目录 `overrides/`；首次启动默认关闭，通过 TUI 的 S/T 或 `--runtime SOCKET system-proxy on|off`、`--runtime SOCKET tun on|off` 切换。对应配置表只定义固定网络参数，缺失时使用运行时默认参数；重置会关闭两种模式。TPROXY/REDIRECT 的监听定义仍属于固定入站配置。TPROXY/REDIRECT 在 macOS/Windows 的配置检查阶段就会被拒绝。普通监听、原生出站和 standalone 保持原有语义。Windows TUN、系统代理与普通 HTTP 转发已通过本机集成检查，范围及复现见 [Windows 模式验证](WINDOWS_MODES_VERIFICATION.md)。
+这些模式可并用。系统代理和 TUN 的启停已移出配置，保存在独立运行目录 `overrides/`；首次启动默认关闭，通过 TUI 的 S/T 或 `--runtime SOCKET system-proxy on|off`、`--runtime SOCKET tun on|off` 切换。对应配置表只定义固定网络参数，缺失时使用运行时默认参数；重置会关闭两种模式。TPROXY/REDIRECT 的监听定义仍属于固定入站配置。TPROXY/REDIRECT 在 macOS/Windows 的配置检查阶段就会被拒绝。普通监听与原生出站保持原有语义。Windows TUN、系统代理与普通 HTTP 转发已通过本机集成检查，范围及历史记录见 [Windows 模式验证](history/WINDOWS_MODES_VERIFICATION.md)（现统一通过 `scripts/windows_regression.py --modes` / `--global-tun` / `--tun-reuse` 复现）。
 
-完整字段见 `example_proxy.toml`，精简模板见 `configs/modes.toml`。
+完整字段见 `example_core.toml`，精简模板见 `configs/modes.toml`。
 
-Proxy、Rule 实例配置的顶层 `auto_start = true` 控制打开主 TUI 或静默启动时是否主动启动该实例，缺省为 `false`；可在实例配置编辑器中修改并按 Ctrl-S 保存。绑定依赖仍按正常启动计划处理，依赖的 `auto_start = false` 不会阻止它随其他实例启动。此字段不改变系统代理、TUN 等运行开关或平台权限要求；配置与各平台登录启动的设置方法见 [TUI 启动设置](TUI.md)。
+Core 实例配置的顶层 `auto_start = true` 控制打开主 TUI 或静默启动时是否主动启动该实例，缺省为 `false`；可在实例配置编辑器中修改并按 Ctrl-S 保存。此字段不改变系统代理、TUN 等运行开关或平台权限要求；配置与各平台登录启动的设置方法见 [TUI 启动设置](TUI.md)。
 
 ## 系统代理
 
@@ -49,12 +49,12 @@ Windows 每个账户只允许一个 Astra 实例管理系统代理。跨进程�
 异常退出恢复为实验性功能，默认关闭且不写恢复文件，见 [异常退出与恢复](ERROR_RECOVERY.md)。开启 `[experimental] network_recovery = true` 后，写设置前创建 0600 恢复文件：有 `ASTRA_CONTROL_SOCKET` 时在该 socket 同目录、同文件名但扩展名为 `.system-proxy-state.toml`；否则写入 `~/.astra/runtime/system-proxy/<源路径摘要>.cache`（`ASTRA_RUNTIME_DIR` 可自定义根目录）。旧配置旁若存在未恢复记录，会提示先用恢复命令处理，避免遗漏旧的系统设置快照。存在未恢复文件时拒绝覆盖。SIGKILL 或掉电后，在确认旧 core 已停止后恢复：
 
 ```sh
-./target/<本机 Rust target>/release/astra-proxy --restore-system-proxy /absolute/path/to/modes.system-proxy-state.toml
+./target/<本机 Rust target>/release/astra-core --restore-system-proxy /absolute/path/to/modes.system-proxy-state.toml
 ```
 
 恢复失败会保留文件供重试。正常退出后文件删除。新版本优先使用完整网络记录的 `--recover-network` 入口，见 [异常退出与恢复](ERROR_RECOVERY.md)；上面的命令保留用于旧版系统代理记录。不要删除尚未恢复的文件。
 
-Windows 使用相同入口，例如 `./target/debug/astra-proxy.exe --restore-system-proxy C:/Astra/state/proxy.system-proxy-state.toml`。此命令会实际改动系统设置，应在确认旧实例停止且需要恢复时执行。
+Windows 使用相同入口，例如 `./target/debug/astra-core.exe --restore-system-proxy C:/Astra/state/core.system-proxy-state.toml`。此命令会实际改动系统设置，应在确认旧实例停止且需要恢复时执行。
 
 ## 原生 TUN
 
@@ -84,13 +84,13 @@ gateway = "192.168.1.1"
 bypass = ["203.0.113.10/32", "8.8.8.8/32"] # 节点 IP + 原 DNS
 ```
 
-Linux/macOS 的进程需以具备建卡/改路由权限的身份运行。Windows 启动含 `[tun]` 的配置时会检查当前令牌，仅在尚未提权时通过系统 UAC 请求管理员权限；Astra 不读取或保存管理员密码。TUI 和 manager 保持原权限，仅该代理核心作为独立管理员进程运行，规则核心和其他普通代理不随之提权。已具备管理员权限时直接启动，不重复弹窗；`--check` 和查询、停止等控制命令不触发 UAC。取消授权会报告启动失败。
+Linux/macOS 的进程需以具备建卡/改路由权限的身份运行。Windows 启动含 `[tun]` 的配置时会检查当前令牌，仅在尚未提权时通过系统 UAC 请求管理员权限；Astra 不读取或保存管理员密码。TUI 和 manager 保持原权限，仅该 `astra-core` 实例作为独立管理员进程运行，其他普通实例不随之提权。已具备管理员权限时直接启动，不重复弹窗；`--check` 和查询、停止等控制命令不触发 UAC。取消授权会报告启动失败。
 
-TUI manager 持有系统返回的进程句柄，继续校验核心 PID、读取原实例日志、通过 IPC 热重载和优雅停止；IPC 失败或停止超时才通过持有的句柄强制终止。默认每次重启均重新判断权限。在 TUI 中为运行中的普通权限代理开启 TUN 时，原核心在等待授权期间继续服务；取消或授权失败时原核心与运行开关均保持不变。批准后原核心才排空退出，新的管理员核心等它退出（最多 60 秒）后再加载配置并接管端点，切换窗口只包含排空时间。UAC 必须使用原 Windows 账户，避免切换账户后操作错误的用户代理设置或失去私有 IPC 访问权限。
+TUI manager 持有系统返回的进程句柄，继续校验核心 PID、读取原实例日志、通过 IPC 热重载和优雅停止；IPC 失败或停止超时才通过持有的句柄强制终止。默认每次重启均重新判断权限。在 TUI 中为运行中的普通权限核心开启 TUN 时，原核心在等待授权期间继续服务；取消或授权失败时原核心与运行开关均保持不变。批准后原核心才排空退出，新的管理员核心等它退出（最多 60 秒）后再加载配置并接管端点，切换窗口只包含排空时间。UAC 必须使用原 Windows 账户，避免切换账户后操作错误的用户代理设置或失去私有 IPC 访问权限。
 
-可在本地 TUI **7 设置 → 启动 → Windows 权限服务** 通过一次 UAC 注册固定核心的权限服务，供该账户之后的 TUN 启动、重启和静默自启动使用。服务不会将整个管理器提升为 LocalSystem，使用受保护的核心及 Wintun 副本，并让网络工作进程降至普通权限。服务返回的核心句柄仅用于查询、等待和终止，不能写入进程内存或复制令牌。安装账户需为具有关联 UAC 令牌的管理员；升级受保护副本或卸载需要再次授权，见 [安装说明](INSTALL.md)。未注册服务时保留原来的逐次 UAC 流程，已注册但失败时不会擅自退回弹窗。
+可在本地 TUI **8 设置 → 启动 → Windows 权限服务** 通过一次 UAC 注册固定核心的权限服务，供该账户之后的 TUN 启动、重启和静默自启动使用。服务不会将整个管理器提升为 LocalSystem，使用受保护的核心及 Wintun 副本，并让网络工作进程降至普通权限。服务返回的核心句柄仅用于查询、等待和终止，不能写入进程内存或复制令牌。安装账户需为具有关联 UAC 令牌的管理员；替换受保护副本或卸载需要再次授权，见 [安装说明](INSTALL.md)。未注册服务时保留原来的逐次 UAC 流程，已注册但失败时不会擅自退回弹窗。
 
-直接运行 `astra-proxy.exe 配置文件` 也支持按需提权，原进程等待管理员核心退出，日志写入独立运行目录的 `elevated-logs/<源路径摘要>.cache`；Ctrl+C 会通过管理端点请求停止。没有指定 `ASTRA_CONTROL_SOCKET` 时使用独立运行目录的 `elevated-control/<源路径摘要>.cache` 作为 Windows 命名管道标识。普通权限实例通过热重载首次开启 TUN 时会拒绝候选配置并保留当前运行状态，需要重启该实例以请求 UAC。关闭 TUN 会清理设备和路由；该核心的管理员令牌持续到进程退出，若要恢复普通权限，应关闭 TUN 后重启实例。
+直接运行 `astra-core.exe 配置文件` 也支持按需提权，原进程等待管理员核心退出，日志写入独立运行目录的 `elevated-logs/<源路径摘要>.cache`；Ctrl-C 会通过管理端点请求停止。没有指定 `ASTRA_CONTROL_SOCKET` 时使用独立运行目录的 `elevated-control/<源路径摘要>.cache` 作为 Windows 命名管道标识。普通权限实例通过热重载首次开启 TUN 时会拒绝候选配置并保留当前运行状态，需要重启该实例以请求 UAC。关闭 TUN 会清理设备和路由；该核心的管理员令牌持续到进程退出，若要恢复普通权限，应关闭 TUN 后重启实例。
 
 Windows 使用 [Wintun 官方签名 DLL](https://www.wintun.net/)。运行前按 [安装说明](INSTALL.md) 准备匹配架构的 DLL 和许可文件；准备脚本只下载和复制文件，不加载驱动。DLL 默认从可执行文件目录按完整路径加载，也可由 `ASTRA_WINTUN_DLL` 指定可信路径。同名设备存在时尝试打开已有 Wintun 并建立会话，成功后按配置设置地址、MTU 和 metric；设备被占用、不是 Wintun 或无法访问时返回底层错误。退出时关闭本次会话和句柄，不卸载共享驱动；打开外部创建的设备不会取得其删除所有权。
 
@@ -146,40 +146,38 @@ REDIRECT 示例：在自己管理的 NAT PREROUTING 链中将指定 LAN 的 TCP 
 
 ## 热重载与配置切换
 
-代理和规则核心均支持三种入口：
+`astra-core` 支持三种入口：
 
-1. TUI：保存运行中实例的配置或用 `c` 切换文件时自动热应用；`R` 手动重载，`r` 仍是完整重启。
+1. TUI：保存运行中实例的配置或用 `o` 切换配置文件时自动热应用；`r` 手动热重载，`R` 完整重启。
 2. 信号：`kill -HUP PID` 重读当前文件，失败记日志并继续使用旧配置。
 3. 文件监测：顶层 `watch_config = true`，每秒检查内容变化。失败文件内容不会重复刷日志；修正内容后再次尝试。支持原子替换文件。
 
 需要可确认结果的脚本控制时，启动时指定管理 socket（0600、父目录应仅当前用户可访问）：
 
 ```sh
-ASTRA_CONTROL_SOCKET=/tmp/astra-proxy-control.sock ./target/<本机 Rust target>/release/astra-proxy /path/to/proxy-standalone.toml
+ASTRA_CONTROL_SOCKET=/tmp/astra-core-control.sock ./target/<本机 Rust target>/release/astra-core /path/to/core.toml
 # 另一个终端：
-./target/<本机 Rust target>/release/astra-proxy --reload /tmp/astra-proxy-control.sock
-./target/<本机 Rust target>/release/astra-proxy --switch /tmp/astra-proxy-control.sock /absolute/path/to/other-proxy.toml
-# 规则核心同样支持 --reload / --switch，目标为其独立管理 socket。
+./target/<本机 Rust target>/release/astra-core --reload /tmp/astra-core-control.sock
+./target/<本机 Rust target>/release/astra-core --switch /tmp/astra-core-control.sock /absolute/path/to/other-core.toml
 ```
 
 先解析、校验并编译候选，再准备新增监听/设备/路由；成功后一次切换后续会话使用的配置。返回失败时保留运行中的配置；端口占用、无权限、协议参数错误不会通过先停止旧 core 来处理。`--switch` 成功后会记住新路径，后续 SIGHUP/监测针对新文件。管理状态会报告实际加载的配置路径和内容摘要，自动重载后 TUI 的 pending 状态也会更新。
 
-已经接收的 TCP 会话和 SOCKS5 UDP association 保留其配置；后续新连接/新关联使用新配置。TUN/TPROXY 已有 UDP flow 保留原出口，新 flow 使用新配置。规则核心在每个新路由请求时读取当前规则；持久 IPC 连接无需重连。规则更改通过独立订阅通道推送版本，代理缓存按版本隔离；规则服务断连时停止使用旧版本缓存，已有数据连接继续。推送传播有短暂异步延迟，不是跨进程的同步事务。
+已经接收的 TCP 会话和 SOCKS5 UDP association 保留其配置；后续新连接/新关联使用新配置。TUN/TPROXY 已有 UDP flow 保留原出口，新 flow 使用新配置。规则由 `astra-core` 在同进程内读取伴随 `<stem>.routing.toml` 并编译，决策缓存按规则版本隔离；候选配置校验与资源准备全部成功后原子切换，既有连接保留原路由，新连接立即应用新规则。
 
 TCP/UDP 限额跨配置版本共享；降低额度不切断已有会话，降到新额度以下才接受新会话。关闭某种接管模式或重建 TUN 设备可能结束该模式关联的流；系统代理只影响之后应用新建的连接。多个实例共用配置时，只有显式重载或启用文件监测的实例才会同步应用。
 
 ## 验证与边界
 
-2026-10-19 已完成 Windows 实际设备与 WinINet 集成检查：系统 HTTP/HTTPS、独占接管、热开关、正常/崩溃恢复；Wintun 双栈 TCP 1..1MiB、UDP 0..1200 字节、重载及设备/测试路由清理。首轮发现并修复 TUN UDP 回包方向错误。仅使用专用测试地址路由，未验证全局路由接管或公网部署，详细记录见 [Windows 模式验证](WINDOWS_MODES_VERIFICATION.md)。
+2026-10-19 已完成 Windows 实际设备与 WinINet 集成检查：系统 HTTP/HTTPS、独占接管、热开关、正常/崩溃恢复；Wintun 双栈 TCP 1..1MiB、UDP 0..1200 字节、重载及设备/测试路由清理。首轮发现并修复 TUN UDP 回包方向错误。仅使用专用测试地址路由，历史记录归档在 [Windows 模式验证](history/WINDOWS_MODES_VERIFICATION.md)。
 
-本次在 macOS 验证了配置切换、SIGHUP、文件监测、监听端口更新、解析/绑定失败回滚、旧 TCP 保留、规则持久连接更新和缓存版本通知。用户态 TUN 测试注入原始 TCP/UDP 包并通过选定 SOCKS5 出站回显，覆盖 TCP 握手以及 UDP 空包、普通包、1200 字节包；IPv4/IPv6 UDP 包编码均有检查。系统代理的设置计划与恢复顺序有隔离测试。
+此后在 macOS 验证了配置切换、SIGHUP、文件监测、监听端口更新、解析/绑定失败回滚、旧 TCP 保留、规则更新和缓存状态通知。用户态 TUN 测试注入原始 TCP/UDP 包并通过选定 SOCKS5 出站回显，覆盖 TCP 握手以及 UDP 空包、普通包、1200 字节包；IPv4/IPv6 UDP 包编码均有检查。系统代理的设置计划与恢复顺序有隔离测试。
 
 Linux 专用透明 socket、原目的地址解析和出口绑定代码通过 x86_64-unknown-linux-gnu 交叉编译检查。Linux 运行、系统桌面设置和防火墙端到端仍需在 Linux 目标机器验收；Windows 的本机测试不能替代 Linux 验收。
 
 ```sh
 python3 scripts/reload_regression.py --bin-dir target/<本机 Rust target>/release
-python3 scripts/standalone_regression.py --bin-dir target/<本机 Rust target>/release
-cargo test -p astra-proxy tun::tests
+cargo test -p astra-core platform::tun::tests
 ```
 
 实现参考：[tun-rs](https://github.com/tun-rs/tun-rs)、[netstack-smoltcp](https://github.com/cavivie/netstack-smoltcp)、[Linux 内核 TPROXY 文档](https://www.kernel.org/doc/html/latest/networking/tproxy.html)。

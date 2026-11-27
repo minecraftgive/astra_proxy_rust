@@ -1,14 +1,17 @@
 //! Bounded copy buffers. Capacity grows only after completed full transfers;
 //! idle storage is released only when no application bytes remain buffered.
+use std::future::Future as _;
 use std::{
-    future::{poll_fn, Future},
+    future::poll_fn,
     io,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
 };
+#[cfg(feature = "client")]
+use tokio::io::AsyncWrite;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, ReadBuf},
     time::{Instant, Sleep},
 };
 
@@ -27,7 +30,8 @@ pub struct Buffer {
 impl Buffer {
     pub fn new(max: usize) -> Self {
         assert!(max >= MIN_SIZE);
-        astra_observe::gauge!("buffer.copy.bytes", "转发缓冲已分配", "bytes").add(MIN_SIZE as u64);
+        astra_model::observe::gauge!("buffer.copy.bytes", "转发缓冲已分配", "bytes")
+            .add(MIN_SIZE as u64);
         Self {
             bytes: vec![0; MIN_SIZE].into_boxed_slice(),
             max,
@@ -46,8 +50,9 @@ impl Buffer {
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
+    #[cfg(feature = "client")]
     fn release(&mut self) {
-        astra_observe::gauge!("buffer.copy.bytes", "转发缓冲已分配", "bytes")
+        astra_model::observe::gauge!("buffer.copy.bytes", "转发缓冲已分配", "bytes")
             .subtract(self.bytes.len() as u64);
         self.bytes = Box::new([]);
         self.timer = None;
@@ -55,13 +60,13 @@ impl Buffer {
     fn resize(&mut self, size: usize) {
         let old = self.bytes.len();
         self.bytes = vec![0; size].into_boxed_slice();
-        let gauge = astra_observe::gauge!("buffer.copy.bytes", "转发缓冲已分配", "bytes");
+        let gauge = astra_model::observe::gauge!("buffer.copy.bytes", "转发缓冲已分配", "bytes");
         if size > old {
             gauge.add((size - old) as u64);
-            astra_observe::counter!("buffer.copy.grows", "转发缓冲扩容次数").add(1);
+            astra_model::observe::counter!("buffer.copy.grows", "转发缓冲扩容次数").add(1);
         } else {
             gauge.subtract((old - size) as u64);
-            astra_observe::counter!("buffer.copy.shrinks", "转发缓冲收缩次数").add(1);
+            astra_model::observe::counter!("buffer.copy.shrinks", "转发缓冲收缩次数").add(1);
         }
     }
     /// Call only after every byte in this batch has been accepted by the writer.
@@ -123,11 +128,12 @@ impl Buffer {
 }
 impl Drop for Buffer {
     fn drop(&mut self) {
-        astra_observe::gauge!("buffer.copy.bytes", "转发缓冲已分配", "bytes")
+        astra_model::observe::gauge!("buffer.copy.bytes", "转发缓冲已分配", "bytes")
             .subtract(self.bytes.len() as u64);
     }
 }
 
+#[cfg(feature = "client")]
 struct Direction {
     buffer: Buffer,
     pos: usize,
@@ -138,6 +144,7 @@ struct Direction {
     shutting_down: bool,
     done: bool,
 }
+#[cfg(feature = "client")]
 impl Direction {
     fn new(max: usize) -> Self {
         Self {
@@ -229,6 +236,7 @@ impl Direction {
 }
 
 /// Independent EOF in each direction; cancellation drops both owned buffers.
+#[cfg(feature = "client")]
 pub async fn copy_bidirectional<
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,

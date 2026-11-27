@@ -18,7 +18,7 @@ CASES=['reality','vision','vision-reality','reality-grpc','reality-xhttp',
 def run(case,bins,bad=False,fault=None):
     with tempfile.TemporaryDirectory(prefix='astra-server-extension-') as temp,contextlib.ExitStack() as stack:
         d=pathlib.Path(temp);sd=d/'server';cd=d/'client';sd.mkdir();cd.mkdir()
-        binary=bins/executable('astra-server-core');proxy=bins/executable('astra-proxy')
+        binary=bins/executable('astra-server-core');proxy=bins/executable('astra-core')
         subprocess.run([str(binary),'--generate-cert',str(sd/'tls'),'localhost'],check=True,stdout=subprocess.DEVNULL)
         cert=sd/'tls/cert.pem';key=sd/'tls/key.pem';control=sd/'control.sock'
         tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);tls.load_cert_chain(cert,key)
@@ -61,7 +61,8 @@ def run(case,bins,bad=False,fault=None):
             client+='[outbounds.config.tls]\nserver_name="localhost"\n'
             if proto!='hysteria2':client+=f'ca_file="{cert.as_posix()}"\n'
         if proto!='shadowsocks':server+=f'[[listeners.users]]\nname="server-user"\nuuid="{USER}"\npassword="{PASSWORD}"\n'
-        sp=sd/'server.toml';cp=cd/'client.toml';sp.write_text(server);cp.write_text(f'standalone=true\nstandalone_outbound="remote-server"\nsocks5_listen="127.0.0.1:{local}"\nshutdown_timeout_secs=0\n[[outbounds]]\nkind="native"\ntag="remote-server"\n[outbounds.config]\n'+client)
+        sp=sd/'server.toml';cp=cd/'client.toml';sp.write_text(server);cp.write_text(f'socks5_listen="127.0.0.1:{local}"\nshutdown_timeout_secs=0\n[[outbounds]]\nkind="native"\ntag="remote-server"\n[outbounds.config]\n'+client)
+        (cd/'client.routing.toml').write_text('default_action="proxy:remote-server"\n')
         peer_process,peer_log=stack.enter_context(process([str(binary),'--config',str(sp),'--control',str(control)],sd,'core'))
         for _ in range(100):
             if control.exists() and command(binary,control,'--status').returncode==0:break
@@ -77,7 +78,7 @@ def run(case,bins,bad=False,fault=None):
             other=json.loads(subprocess.check_output([str(binary),'--generate-decryption-keys','x25519'],text=True))
             client=client.replace(encryption,'mlkem768x25519plus.native.1rtt.'+other['client_public_keys'][0])
         elif fault=='salamander-password':client=client.replace(f'obfs_password="{PASSWORD}"','obfs_password="incorrect-obfs-password"')
-        if fault:cp.write_text(f'standalone=true\nstandalone_outbound="remote-server"\nsocks5_listen="127.0.0.1:{local}"\nshutdown_timeout_secs=0\n[[outbounds]]\nkind="native"\ntag="remote-server"\n[outbounds.config]\n'+client)
+        if fault:cp.write_text(f'socks5_listen="127.0.0.1:{local}"\nshutdown_timeout_secs=0\n[[outbounds]]\nkind="native"\ntag="remote-server"\n[outbounds.config]\n'+client)
         assert subprocess.run([str(binary),'--config',str(cp),'--check'],capture_output=True,timeout=5).returncode!=0,'server accepted a client configuration'
         assert subprocess.run([str(proxy),'--check',str(sp)],capture_output=True,timeout=5).returncode!=0,'client accepted a server configuration'
         app,app_log=stack.enter_context(process([str(proxy),str(cp)],cd,'proxy'));wait_port(local,app,app_log)
