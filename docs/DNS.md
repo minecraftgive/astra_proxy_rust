@@ -107,7 +107,7 @@ Magic DNS 默认关闭。启用时默认管理 `astra.home.arpa`，设备名使�
 - 节点与嵌套引导使用直连上游，关闭 DNS 监听后仍按配置解析。
 
 注意：系统 hosts 文件与 mDNS 不经过加密解析；需要时把相应域名加入 `plaintext_bypass_domains`。
-网络诊断工具（`astra-manager --network-diagnostics-stream` / `astra-nettool`）和服务端（`astra-server-core`）的出站解析不受此设置影响。
+网络诊断工具（`astra-tui --network-diagnostics-stream` / `astra-nettool`）和服务端（`astra-server-core`）的出站解析不受此设置影响。
 
 上游支持 `tls://`（DoT）和 `https://`（DoH）；放行明文后还支持普通 IP / IP:端口、`udp://`、`tcp://`。
 DoH 使用 DNS wire-format POST，支持 HTTP/2 ALPN 与 HTTP/1.1；TLS 校验证书和服务器名称，

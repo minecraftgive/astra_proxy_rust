@@ -135,7 +135,7 @@ mod recovery;
 mod server;
 use anyhow::{bail, Context, Result};
 use astra_ipc::control;
-use astra_ipc::management::v2::{InstanceDetails, LogLevel, MonitorSnapshot, SaveOutcome};
+use astra_ipc::management::v2::{Document, InstanceDetails, LogLevel, SaveOutcome, StartOutcome};
 use astra_model::{control::Command, CoreKind};
 use astra_platform::platform::set_private;
 use astra_platform::platform::DirBuilderExt;
@@ -190,7 +190,6 @@ pub(crate) enum SupervisorCommand {
     Restart(String),
     Reload(String),
     Validate(String),
-    PrepareConfig(String),
     SetConfig {
         name: String,
         path: PathBuf,
@@ -204,10 +203,6 @@ pub(crate) enum SupervisorCommand {
         level: LogLevel,
     },
     UpdateSubscriptions(String),
-    ExplainRoute {
-        name: String,
-        request: astra_model::RouteRequest,
-    },
     Runtime {
         name: String,
         command: astra_model::runtime::Command,
@@ -231,6 +226,7 @@ pub(crate) enum SupervisorCommand {
         original: String,
         text: String,
     },
+    Reap,
     Shutdown,
 }
 
@@ -247,19 +243,18 @@ impl SupervisorCommand {
             Self::Restart(name) => format!("Restart {name}"),
             Self::Reload(name) => format!("Reload {name}"),
             Self::Validate(name) => format!("Validate {name}"),
-            Self::PrepareConfig(name) => format!("Prepare {name}"),
             Self::SetConfig { name, .. } => format!("Set config for {name}"),
             Self::CloneConfig { name, .. } => format!("Clone config for {name}"),
             Self::SetLogLevel { name, level } => {
                 format!("Set log level for {name} to {}", level.as_str())
             }
             Self::UpdateSubscriptions(name) => format!("Update subscriptions for {name}"),
-            Self::ExplainRoute { name, .. } => format!("Explain route for {name}"),
             Self::Runtime { name, .. } => format!("Update runtime for {name}"),
             Self::PrepareElevation { name, .. } => format!("Prepare elevation for {name}"),
             Self::CancelElevation { name, .. } => format!("Cancel elevation for {name}"),
             Self::Save { name, .. } => format!("Save configuration for {name}"),
             Self::SaveRouting { name, .. } => format!("Save routing configuration for {name}"),
+            Self::Reap => "Reap exited cores".into(),
             Self::Shutdown => "Shutdown manager".into(),
         }
     }
@@ -268,10 +263,23 @@ impl SupervisorCommand {
 #[derive(Debug, Clone)]
 pub(crate) enum SupervisorResult {
     Done(String),
+    Start(StartOutcome),
     Runtime(astra_model::runtime::Snapshot),
-    RouteExplanation(astra_model::control::RouteExplanation),
     Save(SaveOutcome),
     ElevationOffer(serde_json::Value),
+}
+
+#[derive(Debug)]
+struct StaleSessionError(anyhow::Error);
+impl std::fmt::Display for StaleSessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+impl std::error::Error for StaleSessionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
 }
 
 #[cfg(windows)]
@@ -303,6 +311,7 @@ pub(super) struct Running {
     config: String,
     routing_config: Option<String>,
     config_path: PathBuf,
+    boot_id: Option<String>,
 }
 struct OwnedChild {
     child: Child,
@@ -462,8 +471,12 @@ async fn prepare_control_endpoint(socket: &Path) -> Result<()> {
                 if let Ok(status) = control::request(socket, Command::Status).await {
                     bail!("Control endpoint {} belongs to running core PID {}; it is not owned by this manager", socket.display(), status.pid);
                 }
-                return Err(error).with_context(|| format!(
-                    "Control endpoint could not be safely recovered: {}; it may be active or inaccessible; the marker was retained. Use Force start to replace the previous session", socket.display()));
+                return Err(anyhow::Error::new(StaleSessionError(
+                    anyhow::Error::new(error).context(format!(
+                        "Control endpoint could not be safely recovered: {}; it may be active or inaccessible; the marker was retained. Use Force start to replace the previous session",
+                        socket.display()
+                    )),
+                )));
             }
         }
     }
@@ -488,11 +501,9 @@ struct DiagnosticPlan {
 pub(super) fn default_diagnostic_executable(bin: &std::path::Path) -> Result<PathBuf> {
     #[cfg(test)]
     {
-        let candidate = bin.join(if cfg!(windows) {
-            "astra-manager.exe"
-        } else {
-            "astra-manager"
-        });
+        let candidate = bin.join(astra_platform::platform::executable(
+            "astra-diagnostic-fixture",
+        ));
         if candidate.exists() {
             return Ok(candidate);
         }
@@ -1026,13 +1037,14 @@ impl Manager {
             .map(|path| log_tail(&path, limit))
             .unwrap_or_default()
     }
-    fn reap(&mut self) -> Result<()> {
+    fn reap(&mut self) -> Result<bool> {
         let mut exited = vec![];
         for (name, run) in &mut self.running {
             if let Some(status) = run.child.try_wait()? {
                 exited.push((name.clone(), status));
             }
         }
+        let reaped = !exited.is_empty();
         for (name, status) in exited {
             self.running.remove(&name);
             self.forget_process(&name)?;
@@ -1040,7 +1052,7 @@ impl Manager {
             // This socket belongs to the child we just reaped, never to an arbitrary PID.
             let _ = astra_platform::platform::recover_stale_endpoint(&self.socket(&name));
         }
-        Ok(())
+        Ok(reaped)
     }
     async fn validate(&self, kind: CoreKind, path: &Path) -> Result<()> {
         self.validate_text(kind, path, &read_config(path)?).await
@@ -1319,6 +1331,7 @@ impl Manager {
                 config,
                 routing_config,
                 config_path: instance.config.clone(),
+                boot_id: None,
             },
         );
         self.exits.remove(name);
@@ -1347,6 +1360,7 @@ impl Manager {
                         "Core readiness could not be committed; candidate cleanup: {cleanup:?}"
                     ));
                 }
+                self.notify();
                 return Ok(());
             }
             sleep(Duration::from_millis(50)).await;
@@ -1837,6 +1851,7 @@ impl Manager {
     pub(super) async fn execute(&mut self, command: SupervisorCommand) -> Result<SupervisorResult> {
         self.reap()?;
         match command {
+            SupervisorCommand::Reap => Ok(SupervisorResult::Done(String::new())),
             SupervisorCommand::Runtime {
                 name,
                 command,
@@ -1856,11 +1871,6 @@ impl Manager {
             SupervisorCommand::Create { name, kind } => {
                 Ok(SupervisorResult::Done(self.create(name, kind).await?))
             }
-            SupervisorCommand::ExplainRoute { name, request } => {
-                Ok(SupervisorResult::RouteExplanation(
-                    self.execute_explain_route(name, request).await?,
-                ))
-            }
             SupervisorCommand::SetLogLevel { name, level } => Ok(SupervisorResult::Done(
                 self.execute_set_log_level(name, level).await?,
             )),
@@ -1868,7 +1878,7 @@ impl Manager {
                 Ok(SupervisorResult::Done(self.execute_remove(name).await?))
             }
             SupervisorCommand::Start(name) => {
-                Ok(SupervisorResult::Done(self.execute_start(name).await?))
+                Ok(SupervisorResult::Start(self.execute_start(name).await?))
             }
             SupervisorCommand::StartSilent(name) => {
                 self.start_with_policy(&name, false, false).await?;
@@ -1891,9 +1901,6 @@ impl Manager {
             }
             SupervisorCommand::SetConfig { name, path } => Ok(SupervisorResult::Done(
                 self.execute_set_config(name, path).await?,
-            )),
-            SupervisorCommand::PrepareConfig(name) => Ok(SupervisorResult::Done(
-                self.execute_prepare_config(name).await?,
             )),
             SupervisorCommand::Save {
                 name,
@@ -2032,27 +2039,6 @@ impl Manager {
         Ok(rows)
     }
 
-    async fn execute_explain_route(
-        &mut self,
-        name: String,
-        request: astra_model::RouteRequest,
-    ) -> Result<astra_model::control::RouteExplanation> {
-        anyhow::ensure!(
-            self.instance(&name)?.kind == CoreKind::Core,
-            "Select a core instance"
-        );
-        let running = self
-            .running
-            .get(&name)
-            .context("Start the core instance before querying a route")?;
-        let explanation = control::explain_route(&self.socket(&name), request).await?;
-        anyhow::ensure!(
-            Some(explanation.pid) == running.child.id(),
-            "Core PID mismatch"
-        );
-        Ok(explanation)
-    }
-
     async fn execute_set_log_level(
         &mut self,
         name: String,
@@ -2097,9 +2083,44 @@ impl Manager {
         Ok("Instance removed; configuration retained".into())
     }
 
-    async fn execute_start(&mut self, name: String) -> Result<String> {
-        self.start(&name).await?;
-        Ok("Started".into())
+    async fn execute_start(&mut self, name: String) -> Result<StartOutcome> {
+        let instance = self.registered_instance(&name)?;
+        if self.running.contains_key(&name) {
+            self.start(&name).await?;
+            return Ok(StartOutcome::Started {
+                message: "Started".into(),
+            });
+        }
+        if let Some(reason) = self.blocked.get(&name) {
+            return Ok(StartOutcome::StaleSession {
+                message: format!(
+                    "Instance {name} awaits identity verification: {reason}; its process and record were retained. Use Force start to replace the previous session"
+                ),
+            });
+        }
+        if ensure_config(instance.kind, &instance.config)? {
+            let path = fs::canonicalize(&instance.config)?;
+            let text = read_config(&path)?;
+            let revision = crate::registry::revision(&text);
+            return Ok(StartOutcome::ConfigRegenerated(Document {
+                instance: self.state.identity(&name)?,
+                path,
+                text,
+                revision,
+                kind: instance.kind,
+            }));
+        }
+        match self.start(&name).await {
+            Ok(()) => Ok(StartOutcome::Started {
+                message: "Started".into(),
+            }),
+            Err(error) if error.chain().any(|cause| cause.is::<StaleSessionError>()) => {
+                Ok(StartOutcome::StaleSession {
+                    message: format!("{error:#}"),
+                })
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn execute_force_start(&mut self, name: String) -> Result<String> {
@@ -2173,16 +2194,6 @@ impl Manager {
         Ok("Configuration selected and hot applied when running".into())
     }
 
-    async fn execute_prepare_config(&mut self, name: String) -> Result<String> {
-        let i = self.instance(&name)?;
-        let created = ensure_config(i.kind, &i.config)?;
-        Ok(if created {
-            read_config(&i.config)?
-        } else {
-            String::new()
-        })
-    }
-
     async fn execute_clone_config(&mut self, name: String, destination: PathBuf) -> Result<String> {
         let i = self.instance(&name)?;
         // A clone in another directory could silently change relative asset paths.
@@ -2230,6 +2241,7 @@ impl Manager {
         Ok("Configuration valid".into())
     }
 
+    #[cfg(test)]
     fn read_logs(&self, name: &str) -> Result<String> {
         self.instance(name)?;
         let path = astra_platform::log_sessions::current(&self.home, name)
@@ -2286,6 +2298,11 @@ impl Manager {
             elevation_supported,
             explanation_supported: true,
             log_level: self.level(&instance.name),
+            control_socket: Some(self.socket(&instance.name)),
+            boot_id: self
+                .running
+                .get(&instance.name)
+                .and_then(|run| run.boot_id.clone()),
             ..InstanceDetails::default()
         };
         let Ok(config_text) = read_config(&instance.config) else {
@@ -2366,20 +2383,19 @@ impl Manager {
     }
 }
 
-pub(crate) use server::{ActivityTracker, InstanceSupervisor};
+pub(crate) use server::InstanceSupervisor;
 pub(crate) async fn start_native(
     home: PathBuf,
     config_home: PathBuf,
     bin: PathBuf,
     runtime_dir: Option<PathBuf>,
     state: crate::registry::Registry,
-    activity: std::sync::Arc<ActivityTracker>,
 ) -> Result<(InstanceSupervisor, tokio::task::JoinHandle<Result<()>>)> {
     let mut manager = Manager::load_with_registry(home, config_home, bin, runtime_dir, state)?;
     manager.recover_processes().await?;
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
-        let result = server::run(manager, Some(sender), activity).await;
+        let result = server::run(manager, Some(sender)).await;
         tokio::time::sleep(Duration::from_millis(250)).await;
         result
     });

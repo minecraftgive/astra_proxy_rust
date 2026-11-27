@@ -66,7 +66,7 @@ async fn lookup(
     client: &crate::client::network_diagnostics::Client,
     instance: String,
     addresses: Vec<String>,
-) -> anyhow::Result<v::FakeIpLookupReply> {
+) -> anyhow::Result<crate::client::core_link::FakeIpLookupReply> {
     let v::ResponseBody::Hello(hello) = client
         .request(v::RequestBody::Query(v::Query::Hello))
         .await?
@@ -96,37 +96,13 @@ async fn lookup(
     let identity = core
         .identity
         .ok_or_else(|| anyhow::anyhow!("协议错误：核心身份缺失"))?;
-    let expected = addresses.clone();
-    let v::ResponseBody::FakeIpLookup(reply) = client
-        .request(v::RequestBody::Query(v::Query::FakeIpLookup {
-            instance: instance.clone(),
-            addresses: addresses
-                .into_iter()
-                .map(|s| s.parse())
-                .collect::<Result<_, _>>()?,
-        }))
-        .await?
-    else {
-        anyhow::bail!("协议错误：Fake-IP 响应类型不匹配");
-    };
-    anyhow::ensure!(
-        reply.instance == instance && reply.schema_version == 1,
-        "协议错误：Fake-IP 响应来源不匹配"
-    );
-    if reply.status == v::CoreQueryStatus::Ok {
-        anyhow::ensure!(
-            reply.mappings.len() == expected.len()
-                && reply
-                    .mappings
-                    .iter()
-                    .zip(&expected)
-                    .all(|(mapping, address)| mapping.address == *address),
-            "协议错误：Fake-IP 响应地址与请求不一致"
-        );
-        anyhow::ensure!(
-            reply.boot_id.as_deref() == Some(identity.boot_id.as_str()),
-            "核心在查询期间已重启，请重新查询映射"
-        );
-    }
-    Ok(reply)
+    let (_pid, control_socket, _boot) =
+        crate::client::core_link::instance_control(client, &instance).await?;
+    crate::client::core_link::fake_ip_lookup(
+        &control_socket,
+        &instance,
+        Some(&identity.boot_id),
+        addresses,
+    )
+    .await
 }

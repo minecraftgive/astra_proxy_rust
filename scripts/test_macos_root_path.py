@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--binary', required=True, help='Path to astra-manager')
+parser.add_argument('--binary', required=True, help='Path to astra-tui')
 parser.add_argument('--interface', required=True)
 parser.add_argument('--target', required=True)
 args = parser.parse_args()

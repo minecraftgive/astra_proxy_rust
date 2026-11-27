@@ -31,7 +31,7 @@ pub(super) enum Update {
     Report(v::NetworkReport),
     Notice(String),
     Error(String),
-    FakeIp(v::FakeIpLookupReply),
+    FakeIp(crate::client::core_link::FakeIpLookupReply),
     Finished,
 }
 fn operation_id() -> String {
@@ -245,16 +245,20 @@ impl View {
                             anyhow::bail!("Protocol error: expected target Agent network state")
                         }
                     }
-                    match client
-                        .request(v::RequestBody::Query(v::Query::Runtime {
-                            instance: instance.clone(),
-                        }))
-                        .await
+                    match async {
+                        let (pid, control_socket, boot_id) =
+                            crate::client::core_link::instance_control(&client, &instance).await?;
+                        let view = crate::client::core_link::runtime_view(
+                            &control_socket,
+                            pid,
+                            boot_id.as_deref(),
+                        )
+                        .await?;
+                        Ok::<_, anyhow::Error>(serde_json::to_value(view)?)
+                    }
+                    .await
                     {
-                        Ok(v::ResponseBody::Runtime(v::RuntimeSnapshot::Client(runtime))) => {
-                            context.runtime = Some(runtime)
-                        }
-                        Ok(_) => context.notice = Some("实例未提供代理运行快照".into()),
+                        Ok(runtime) => context.runtime = Some(runtime),
                         Err(error) => context.notice = Some(format!("运行快照不可读：{error:#}")),
                     }
                     match client

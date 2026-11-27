@@ -148,6 +148,8 @@ fn details_eq(a: &v2::InstanceDetails, b: &v2::InstanceDetails) -> bool {
         && a.subscription_nodes_supported == b.subscription_nodes_supported
         && a.runtime_supported == b.runtime_supported
         && a.elevation_supported == b.elevation_supported
+        && a.control_socket == b.control_socket
+        && a.boot_id == b.boot_id
 }
 
 fn rows_snapshot_eq(a: &RowsSnapshot, b: &RowsSnapshot) -> bool {
@@ -278,17 +280,33 @@ impl Feed<RowsSnapshot> {
 }
 
 impl Feed<astra_model::runtime::RuntimeView> {
-    pub fn runtime(socket: PathBuf, name: String, interval_ms: u64, notify: Arc<Notify>) -> Self {
+    pub fn runtime(
+        log_socket: PathBuf,
+        control_socket: Option<PathBuf>,
+        expected_pid: u32,
+        expected_boot_id: Option<String>,
+        interval_ms: u64,
+        notify: Arc<Notify>,
+    ) -> Self {
         Self::spawn(
-            socket,
+            log_socket,
             "core runtime",
             Duration::from_millis(interval_ms.max(50)),
             notify,
             runtime_view_eq,
-            move |socket| {
-                let instance = name.clone();
+            move |_| {
+                let control_socket = control_socket.clone();
+                let expected_boot_id = expected_boot_id.clone();
                 Box::pin(async move {
-                    decode_runtime_view(query(socket, v2::Query::Runtime { instance }).await?)
+                    let socket = control_socket
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("Core control socket unavailable"))?;
+                    crate::client::core_link::runtime_view(
+                        socket,
+                        Some(expected_pid),
+                        expected_boot_id.as_deref(),
+                    )
+                    .await
                 })
             },
         )
@@ -306,11 +324,13 @@ pub struct PollUpdate {
     pub runtime_updated: bool,
 }
 
+type RuntimeKey = (String, u32, Option<PathBuf>, Option<String>);
+
 pub struct Feeds {
     pub ready: bool,
     socket: PathBuf,
     list: Feed<RowsSnapshot>,
-    runtime: Option<((String, u32), Feed<astra_model::runtime::RuntimeView>)>,
+    runtime: Option<(RuntimeKey, Feed<astra_model::runtime::RuntimeView>)>,
     metadata: Option<(String, JoinHandle<operations::Metadata>)>,
     metadata_time: Instant,
     program_info: Option<JoinHandle<Result<v2::ProgramInfo, String>>>,
@@ -386,32 +406,43 @@ impl Feeds {
         }
         update.changed |= self.poll_program_info(ui).await;
         // Runtime data always follows the active profile, whatever Profiles shows.
-        let key = ui
-            .active_core()
-            .and_then(|r| r.pid.map(|pid| (r.instance.name.clone(), pid)));
+        let key = ui.active_core().and_then(|r| {
+            r.pid.map(|pid| {
+                let details = ui.details.get(&r.instance.name);
+                (
+                    r.instance.name.clone(),
+                    pid,
+                    details.and_then(|d| d.control_socket.clone()),
+                    details.and_then(|d| d.boot_id.clone()),
+                )
+            })
+        });
         if key.as_ref() != self.runtime.as_ref().map(|(key, _)| key) {
             if self.runtime.as_ref().zip(key.as_ref()).is_some_and(
-                |(((old_name, old_pid), _), (new_name, new_pid))| {
-                    old_name == new_name && old_pid != new_pid
+                |(((old_name, old_pid, _, old_boot), _), (new_name, new_pid, _, new_boot))| {
+                    old_name == new_name && (old_pid != new_pid || old_boot != new_boot)
                 },
             ) {
                 update.host_restarted = true;
             }
-            self.runtime = key.map(|(name, pid)| {
+            self.runtime = key.map(|key| {
+                let (_, pid, ref control_socket, ref boot_id) = key;
                 let feed = Feed::runtime(
                     self.socket.clone(),
-                    name.clone(),
+                    control_socket.clone(),
+                    pid,
+                    boot_id.clone(),
                     crate::client::bootstrap::UI_REFRESH_INTERVAL.as_millis() as u64,
                     self.notify.clone(),
                 );
-                ((name, pid), feed)
+                (key, feed)
             });
             // This is a profile/host PID transition, not a reconnect of the same Feed.
             // Clear identity before the old Snapshot is lost, including legacy peers.
             ui.reset_runtime_identity();
             update.live_reset = true;
         }
-        if let Some(((name, pid), feed)) = &mut self.runtime {
+        if let Some(((name, pid, _, _), feed)) = &mut self.runtime {
             if let Some(result) = feed.take() {
                 update.changed = true;
                 match result {
@@ -493,7 +524,7 @@ impl Feeds {
             }
             changed = true;
         }
-        if ui.page != 6 {
+        if ui.page != crate::client::navigation::SETTINGS {
             return changed;
         }
         if self.local_info.is_none()

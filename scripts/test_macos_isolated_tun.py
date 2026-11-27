@@ -109,7 +109,7 @@ def diagnostic(binary, env, snapshot, egress, probe, *, expected_system_trace_re
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', required=True)
-    parser.add_argument('--manager-binary', help='Path to astra-manager (defaults to sibling of --binary)')
+    parser.add_argument('--manager-binary', help='Path to astra-tui (defaults to sibling of --binary)')
     parser.add_argument('--interface', required=True, help='Explicit physical egress, e.g. en0')
     parser.add_argument('--protected-control', required=True, help='Existing m1 socket: read-only snapshots only')
     parser.add_argument('--protected-pid', type=int, required=True)
@@ -117,7 +117,7 @@ def main():
     parser.add_argument('--execute', action='store_true', help='Run only after a separate manual root authorization')
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
-    manager_binary = str(Path(args.manager_binary).resolve()) if args.manager_binary else str(Path(binary).with_name('astra-manager'))
+    manager_binary = str(Path(args.manager_binary).resolve()) if args.manager_binary else str(Path(binary).with_name('astra-tui'))
     explicit_routes = [HOST_ROUTE] if args.local_echo_control else []
     plan = {'scenario': 'macos_isolated_tun', 'binary': binary, 'manager_binary': manager_binary, 'physical_interface': args.interface,
             'tun_address': LOCAL + '/30', 'explicit_routes': explicit_routes,

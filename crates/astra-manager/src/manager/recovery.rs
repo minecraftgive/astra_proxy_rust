@@ -95,15 +95,18 @@ impl Manager {
             endpoint,
             identity,
         };
+        let boot_id = record.identity.boot_id.clone();
         astra_platform::storage::write_json(&self.process_record(name), &record)?;
         control::request(
             &record.endpoint,
             Command::CommitService {
-                boot_id: record.identity.boot_id.clone(),
+                boot_id: boot_id.clone(),
             },
         )
         .await?;
-        self.running.get_mut(name).unwrap().child.detach();
+        let run = self.running.get_mut(name).unwrap();
+        run.child.detach();
+        run.boot_id = Some(boot_id);
         Ok(())
     }
     pub(super) fn forget_process(&self, name: &str) -> Result<()> {
@@ -207,6 +210,7 @@ impl Manager {
             "Loaded configuration snapshot does not match core identity"
         );
         let config = snapshot.text;
+        let boot_id = identity.boot_id.clone();
         record.identity = identity;
         astra_platform::storage::write_json(&path, &record)?;
         self.running.insert(
@@ -219,6 +223,7 @@ impl Manager {
                 config,
                 routing_config,
                 config_path: record.config,
+                boot_id: Some(boot_id),
             },
         );
         self.exits.remove(&instance.name);

@@ -304,21 +304,16 @@ async fn terminal_storage_failure_is_queryable_and_blocks_new_admission() {
         assert!(message.contains("fixture terminal storage failure"));
     }
 
-    let response = agent
-        .handle(Request::new(
-            "query-tasks",
-            RequestBody::Query(Query::Tasks { limit: Some(10) }),
-        ))
-        .await;
-    let Ok(ResponseBody::Tasks(tasks)) = response.result else {
-        panic!("Expected compatible task list");
-    };
-    let task = tasks
-        .iter()
-        .find(|task| task.id == "storage-failure")
-        .unwrap();
-    assert!(matches!(task.state, TaskState::OutcomeUnknown));
-    assert!(task.message.contains("fixture terminal storage failure"));
+    let failure = agent
+        .diagnostics
+        .outcome_failure("storage-failure")
+        .expect("Expected durable outcome failure");
+    assert!(failure.contains("fixture terminal storage failure"));
+    let task = agent
+        .registry
+        .task("storage-failure")
+        .expect("Expected durable task lookup");
+    assert_eq!(task.id, "storage-failure");
 
     let rejected = agent.handle(execute("new-job", diagnostic())).await;
     assert!(matches!(

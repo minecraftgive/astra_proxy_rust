@@ -1,7 +1,6 @@
 use crate::client::i18n::t;
 use anyhow::{ensure, Context, Result};
 use astra_platform::platform::OpenOptionsExt;
-use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{Read, Write},
@@ -9,13 +8,11 @@ use std::{
     process::Command,
 };
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone)]
 pub struct Draft {
     pub name: String,
     pub path: PathBuf,
     pub base: String,
-    #[serde(default)]
     pub scope: crate::client::editor::EditorScope,
 }
 impl Draft {

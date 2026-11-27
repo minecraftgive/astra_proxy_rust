@@ -271,7 +271,7 @@ printf '%s\n' '{"event":"attempt","seq":2,"rtt_ms":1.0,"detail":"after reconnect
 printf '%s\n' '{"event":"summary","sent":2,"received":2,"min_ms":1.0,"avg_ms":1.0,"max_ms":1.0}'
 printf '%s\n' '{"event":"done"}'
 "#;
-    for name in ["astra-core", "astra-manager"] {
+    for name in ["astra-core", "astra-diagnostic-fixture"] {
         let binary = config.bin_dir.join(name);
         std::fs::write(&binary, script).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();

@@ -428,6 +428,7 @@ impl Editor {
             key,
             input: TextInput::new(String::new()),
             reveal: false,
+            error: None,
         };
         Ok(())
     }

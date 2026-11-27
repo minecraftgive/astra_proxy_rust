@@ -1,33 +1,26 @@
 # TUI interaction and status
 
-The eight main pages share a region focus model. `Tab` / `Shift-Tab` change regions;
-arrows select within the region and `Enter` activates the focused item. The active
-configuration is independent of the row being browsed in Profiles.
+The eight main pages share a region focus model (`Main`, `Secondary`, `Controls`, `Tasks`). `Tab` / `Shift-Tab` change focus regions within the page; arrows select within the region and `Enter` activates the focused item. **7 Profiles** presents a unified list of Core (`[C]`) and Server (`[S]`) profiles; browsing rows in Profiles does not change the active configuration until `Enter` activates a profile.
 
 | Key | Action |
 | --- | --- |
-| Ctrl-K / F2 | Command palette |
-| F1 | Keyboard help |
-| Ctrl-P | Choose the current configuration |
-| 1–8 | Change pages outside text input |
-| Ctrl-F, F3 / Shift-F3 | Search, next / previous match |
+| Ctrl-K / F2 / : | Command palette (`:` outside text inputs) |
+| F1 / ? | Keyboard help |
+| 1–8 | Change pages directly outside text input |
+| ↑↓ / hjkl, gg / G, Ctrl-D / Ctrl-U | Navigate lists, fold/expand (`h`/`l`), jump to top/bottom, and scroll; editor also supports `zc`/`zo`/`zM`/`zR` folds |
+| /, F3 / Shift-F3 | Find / search, next / previous match |
+| c | Connect or disconnect (start / stop) the active or selected profile from any page, including editor browse mode |
+| r / R | Hot reload / restart |
+| 6 | Switch to Logs (also available via `1–8`; `L` is not used on Overview/Profiles) |
 | Ctrl-S, Ctrl-Z / Ctrl-Y | Save and apply, undo / redo |
 | Space | Pause the connection/log display, or toggle a focused control |
 | F6, F7 | Tasks status, TUI log |
-| Esc | Leave one layer, retaining configuration drafts |
-| Ctrl-C, q in browse mode | Save the session and close this interface |
+| Esc | Single `Esc` exits editor browse mode (retaining in-session draft) or closes an overlay/palette |
+| Ctrl-C, q in browse mode | Close this interface (prompts `y` save / `n` discard / `Esc` cancel if unsaved drafts exist; cores keep running) |
 
-Inside the Ctrl-P configuration chooser, Tab cycles through search, configuration
-type, and results. Arrows on the type control choose Core or Server; Enter moves
-to the results, where Enter selects a configuration. Page Up / Down
-in either palette moves by the visible result count.
+In **7 Profiles**, `[C]` and `[S]` badges distinguish Core and Server instances in one unified list: `Enter` activates the selected profile, `e` edits its configuration, `o` changes/binds its config path, `c` starts/stops it, `r` reloads, `R` restarts, `n` creates a new profile, and `d` deletes its registration (preserving the config file). There is no separate `Ctrl-P`/`p` configuration chooser, no Core/Server tab switcher, and no action menu popup on `Enter`. Low-frequency operations (such as copying configs, force-starting, or changing capture log level) live in the `Ctrl-K` / `F2` command palette.
 
-Restart, stop all, external editing, import/export, and explicit draft discard are
-named commands. Destructive confirmations start on Cancel. Legacy `Q`, `R` and
-`0` no longer execute destructive actions. A migrated session retains its draft
-and shows a dismissible keyboard notice. Source files use optimistic concurrency
-checks via single-RPC `SaveConfig` (and `SaveRouting` for companion `.routing.toml`
-files): an external edit is never silently overwritten.
+Confirmation dialogs use single-key `y` (confirm) and `n` / `Esc` (cancel), with `Enter` safely defaulting to Cancel. Legacy `Ctrl-PgUp`/`Ctrl-PgDn` and `Tabs` page-cycling, `Ctrl-F`, and `Q`/`0` hints have been removed; common and iconic Vim bindings (`hjkl`, `gg`/`G`, `Ctrl-D`/`Ctrl-U`, `:`, `zc`/`zo`/`zM`/`zR`) remain always active outside text inputs without requiring a settings toggle. Cross-launch `ui-session.json` persistence and the full-screen `Paused` error recovery screen have also been removed: unsaved drafts live in memory for the current TUI session (with quit confirmation on unsaved drafts), field validation errors render inline inside the editor input, and save errors render in an editor error banner. Source files use optimistic concurrency checks via single-RPC `SaveConfig` (and `SaveRouting` for companion `.routing.toml` files): an external edit is never silently overwritten (conflicts prompt `o` overwrite / `l` reload).
 
 In the **7 Profiles** (`core.toml`) node editor, `v` selects the current node and `V` selects all or clears
 the selection. `Ctrl-E` exports selected nodes as TOML; `Ctrl-Shift-E` exports
@@ -45,14 +38,9 @@ imports, and Esc cancels. Only selected nodes are appended to the draft; save
 with `Ctrl-S`. Imports remain undoable, and export selection clears after edits
 so it cannot silently point at changed nodes.
 
-For a stopped Core or Server profile whose previous session cannot be recovered,
-choose **Force start** from its operations and confirm the replacement. This
-discards old session markers and identity records for the profile. Normal Start
-retains its safety checks. Force start never kills a PID from an unverified
-record, and an active or inaccessible OS endpoint may still prevent replacement.
+Starting a profile uses `Command::Start` returning **`StartOutcome`** (merging `PrepareConfig`, `Start`, and `StaleSession`). If a stopped Core or Server profile has an unrecoverable previous session (`StartOutcome::StaleSession`), the TUI immediately prompts `Force start? (y/n)` (`Enter` safely cancels). Confirming discards old session markers and identity records for the profile and starts a replacement; normal Start retains its safety checks, never kills a PID from an unverified record, and an active or inaccessible OS endpoint may still prevent replacement.
 
-Pause freezes a view, not the collectors. Logs continue to receive and apply
-rotation; runtime health outcomes continue to arrive. Resume shows the
+Pause freezes a view, not the collectors. Logs tail local session files under `<state_dir>/logs/<instance>/` directly; runtime health outcomes and core state are queried directly via `astra-core` control IPC (`astra-ipc::control`). Resume shows the
 latest state without replaying intermediate frames. A missing connection remains
 an unavailable selection instead of selecting its neighbor. The bounded runtime
 list is a sample, not a complete list of active connections.
@@ -60,15 +48,15 @@ list is a sample, not a complete list of active connections.
 ## Runtime freshness and version matching
 
 F6 shows active and recent bounded background task records in the current
-`astra-manager` session. Each mutating request has an operation ID; repeating
+`astra-tui --manager` (or `astra-server-tui --manager`) daemon session (there is no separate `astra-manager` executable). Each mutating request has an operation ID; repeating
 that ID observes the same bounded in-memory outcome instead of starting a
 duplicate execution. After an unknown or partial result, refresh status before
-retrying. Status streaming is read-only and remains available while mutations
+retrying. Runtime queries go directly to `astra-core` control IPC (`astra-ipc::control`), remaining responsive while mutations
 proceed.
 
 Runtime data carries the core's boot identity, sample sequence, and source time.
 Repeated cached samples do not add zero-speed points. Partial or stale samples
-are explicitly marked; management connections require matching `v2::VERSION == 5`
+are explicitly marked; management connections require matching `v2::VERSION == 6`
 and `build_id`.
 
 ## Settings information

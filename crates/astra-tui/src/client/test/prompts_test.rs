@@ -2,20 +2,22 @@ use super::*;
 #[test]
 fn invalid_prompt_stays_open_with_exact_input_for_inline_correction() {
     let mut client = Client::new(Kind::Core);
-    client.prompt(Prompt::AddName);
+    client.prompt(Prompt::AddName(Kind::Core));
     let error = client
         .submit_prompt("name with spaces".into())
         .err()
         .expect("invalid name");
-    assert!(matches!(error.prompt, Prompt::AddName));
+    assert!(matches!(error.prompt, Prompt::AddName(Kind::Core)));
     assert_eq!(error.input, "name with spaces");
-    assert!(matches!(client.prompt, Some(Prompt::AddName)));
+    assert!(matches!(client.prompt, Some(Prompt::AddName(Kind::Core))));
+    assert!(client.prompt_error.is_some());
     assert_eq!(client.input, "name with spaces");
     let input = client.submit_prompt("core".into()).ok().unwrap();
     assert!(
-        matches!(input,Input::Run(Action::Create {name,kind:Kind::Core},Some(origin)) if name=="core" && matches!(origin.0,Prompt::AddName) && origin.1=="core")
+        matches!(input,Input::Run(Action::Create {name,kind:Kind::Core},Some(origin)) if name=="core" && matches!(origin.0,Prompt::AddName(Kind::Core)) && origin.1=="core")
     );
     assert!(client.prompt.is_none());
+    assert!(client.prompt_error.is_none());
 }
 #[test]
 fn close_all_submission_keeps_the_confirmed_instance_and_pid() {
@@ -31,39 +33,51 @@ fn close_all_submission_keeps_the_confirmed_instance_and_pid() {
     );
 }
 #[test]
-fn recovery_preserves_current_draft_instead_of_replaying_a_stale_save() {
+fn notify_error_preserves_current_draft_and_sets_editor_banner() {
     let mut client = Client::new(Kind::Core);
     client.editor = Some(crate::client::editor::Editor::new(
         "proxy".into(),
         "auto_start=true\n".into(),
     ));
-    client.fail(
-        "permission denied",
-        Resume::Request(Action::Save {
-            name: "proxy".into(),
-            original: "old".into(),
-            text: "stale".into(),
-        }),
+    client.notify_error("permission denied");
+    assert!(client.overlays.operation_failed);
+    assert_eq!(client.editor_error.as_deref(), Some("permission denied"));
+    assert_eq!(
+        client.editor.as_ref().unwrap().banner_error.as_deref(),
+        Some("permission denied")
     );
-    assert!(matches!(
-        client.recover(RecoveryAction::Continue),
-        Input::Idle
-    ));
     assert_eq!(client.editor.as_ref().unwrap().text(), "auto_start=true\n");
-    assert!(client.recovery.is_none());
 }
+
 #[test]
-fn recovery_back_preserves_draft_and_stops_session_retries() {
+fn overwrite_conflict_and_quit_unsaved_prompts_handle_confirmation_and_reload() {
     let mut client = Client::new(Kind::Core);
-    client.editor = Some(crate::client::editor::Editor::new(
-        "proxy".into(),
-        "auto_start=true\n".into(),
-    ));
-    client.fail("disk full", Resume::Session);
-    assert!(matches!(client.recover(RecoveryAction::Back), Input::Idle));
-    assert!(client.overlays.persistence_paused);
-    assert!(client.editor.is_some());
-    assert!(client.recovery.is_none());
+    let mut editor = crate::client::editor::Editor::new("proxy".into(), "old=1\n".into())
+        .with_kind(Kind::Core);
+    editor.import("new=2\n".into()).unwrap();
+    client.editor = Some(editor);
+    let (key, path) = client.draft_key("proxy");
+    client.drafts.insert(
+        key,
+        crate::client::drafts::Draft {
+            kind: Kind::Core,
+            path,
+            editor: client.editor.clone().unwrap(),
+            conflict: true,
+            observed_disk: Some("disk=3\n".into()),
+        },
+    );
+    assert!(Prompt::OverwriteConflict { routing: false }.confirmation());
+    assert!(Prompt::QuitUnsaved.confirmation());
+    client.prompt(Prompt::OverwriteConflict { routing: false });
+    let input = client.submit_prompt("yes".into()).unwrap();
+    assert!(
+        matches!(input, Input::Run(Action::Save { ref name, ref original, ref text }, _) if name == "proxy" && original == "disk=3\n" && text == "new=2\n")
+    );
+    client.prompt(Prompt::OverwriteConflict { routing: false });
+    let reload = client.submit_prompt("reload".into()).unwrap();
+    assert!(matches!(reload, Input::Run(Action::Read(ref name), _) if name == "proxy"));
+    assert!(client.editor.is_none());
 }
 
 #[test]
@@ -86,7 +100,6 @@ fn picker_submit_validates_before_dismissing_and_retains_the_draft_on_error() {
         client.prompt,
         Some(Prompt::ImportNodeSelection { .. })
     ));
-    assert!(client.recovery.is_none());
     assert_eq!(client.editor.as_ref().unwrap().text(), original);
     client.node_transfer(crate::client::node_transfer::TransferAction::ToggleIndex(0));
     assert!(matches!(
@@ -150,7 +163,7 @@ fn routing_import_works_on_rule_editor_and_rules_are_rejected_in_config_modal() 
 }
 
 #[test]
-fn save_routing_recovery_preserves_rule_draft() {
+fn save_routing_error_preserves_rule_draft_and_editor_error() {
     let mut client = Client::new(Kind::Core);
     client.page = crate::client::navigation::RULES;
     client.rule_editor = Some(crate::client::editor::Editor::new_routing(
@@ -163,18 +176,12 @@ fn save_routing_recovery_preserves_rule_draft() {
         .unwrap()
         .import("default_action='block'\n".into())
         .unwrap();
-    client.fail(
-        "permission denied",
-        Resume::Request(Action::SaveRouting {
-            name: "proxy".into(),
-            original: "old".into(),
-            text: "stale".into(),
-        }),
+    client.notify_error("permission denied");
+    assert_eq!(client.editor_error.as_deref(), Some("permission denied"));
+    assert_eq!(
+        client.rule_editor.as_ref().unwrap().banner_error.as_deref(),
+        Some("permission denied")
     );
-    assert!(matches!(
-        client.recover(RecoveryAction::Continue),
-        Input::Idle
-    ));
     assert_eq!(
         client.rule_editor.as_ref().unwrap().text(),
         "default_action='block'\n"

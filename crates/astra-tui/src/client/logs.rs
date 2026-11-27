@@ -1,10 +1,125 @@
-use crate::client::protocol::*;
+use crate::client::protocol::{Action, LogLevel};
 use crate::client::{i18n::t, tr};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde::{Deserialize, Serialize};
-use std::{cell::Cell, collections::VecDeque, path::Path};
+use std::{
+    cell::Cell,
+    collections::VecDeque,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
 use tokio::{sync::mpsc, task::JoinHandle};
+
+const INITIAL_WINDOW: u64 = 1024 * 1024;
+const CHUNK: usize = 128 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogSession {
+    pub id: String,
+    pub started_ms: String,
+    pub size: String,
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogCursor {
+    pub device: String,
+    pub inode: String,
+    pub offset: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogChunk {
+    Waiting,
+    Data {
+        bytes: Vec<u8>,
+        cursor: LogCursor,
+        reset: bool,
+        skip_prefix: bool,
+        more: bool,
+    },
+    Error(String),
+}
+
+pub fn list_sessions(home: &Path, source: &str) -> Vec<LogSession> {
+    let current = astra_platform::log_sessions::current(home, source);
+    astra_platform::log_sessions::list(home, source)
+        .into_iter()
+        .map(|session| LogSession {
+            id: session.id,
+            started_ms: session.started_ms.to_string(),
+            size: session.size.to_string(),
+            current: current.as_ref() == Some(&session.path),
+        })
+        .collect()
+}
+
+fn read_source_chunk(
+    home: &Path,
+    source: &str,
+    session: Option<&str>,
+    cursor: Option<&LogCursor>,
+) -> Result<LogChunk> {
+    let path = match session {
+        Some(id) => astra_platform::log_sessions::resolve(home, source, id)
+            .ok_or_else(|| anyhow::anyhow!("Log session unavailable"))?,
+        None => match astra_platform::log_sessions::current(home, source) {
+            Some(path) => path,
+            None => return Ok(LogChunk::Waiting),
+        },
+    };
+    let parsed_cursor = cursor
+        .map(|c| {
+            let device = c.device.parse::<u64>()?;
+            let inode = c.inode.parse::<u64>()?;
+            let offset = c.offset.parse::<u64>()?;
+            Ok::<_, anyhow::Error>((device, inode, offset))
+        })
+        .transpose()?;
+    let mut file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LogChunk::Waiting);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "Log path is not a regular file");
+    let (device, inode) = astra_platform::platform::file_identity_sync(&file)?;
+    let len = metadata.len();
+    let same_file = parsed_cursor.is_some_and(|(d, i, _)| d == device && i == inode);
+    let reset = !same_file || parsed_cursor.is_some_and(|(_, _, o)| o > len);
+    let offset = match parsed_cursor {
+        Some((_, _, o)) if same_file && o <= len => o,
+        Some(_) => 0,
+        None => len.saturating_sub(INITIAL_WINDOW),
+    };
+    let mut skip_prefix = false;
+    if parsed_cursor.is_none() && offset > 0 {
+        file.seek(SeekFrom::Start(offset - 1))?;
+        let mut prev = [0u8; 1];
+        file.read_exact(&mut prev)?;
+        skip_prefix = prev[0] != b'\n';
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::with_capacity(CHUNK);
+    let n = (&mut file).take(CHUNK as u64).read_to_end(&mut bytes)?;
+    let next_offset = offset + n as u64;
+    let next = LogCursor {
+        device: device.to_string(),
+        inode: inode.to_string(),
+        offset: next_offset.to_string(),
+    };
+    let more = next_offset < len;
+    Ok(LogChunk::Data {
+        bytes,
+        cursor: next,
+        reset,
+        skip_prefix,
+        more,
+    })
+}
 
 /// Common log controls, shared by native and terminal help.
 pub const KEY_HELP: &str = "m memory limit · / search · f filter · v level · Space pause\nn/N next/previous · w wrap · L capture · r reconnect · End follow · Esc back";
@@ -22,7 +137,6 @@ pub enum Mode {
     Session(usize),
 }
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(default)]
     pub level_order_version: u8,
@@ -35,8 +149,6 @@ pub struct Settings {
     pub memory_lines: usize,
     #[serde(default)]
     pub wrap: bool,
-    #[serde(default)]
-    pub vim_navigation: bool,
     /// A selected earlier session; never persisted, so every launch starts on
     /// the current session.
     #[serde(skip)]
@@ -56,7 +168,6 @@ impl Default for Settings {
             mode: Mode::Browse,
             memory_lines: default_memory_lines(),
             wrap: false,
-            vim_navigation: false,
             session: None,
         }
     }
@@ -136,12 +247,12 @@ pub struct Viewer {
     pub viewport_width: Cell<u16>,
     pub source: std::path::PathBuf,
     /// Sessions of this source, newest first, as listed when connecting.
-    pub sessions: Vec<astra_ipc::management::v2::LogSession>,
+    pub sessions: Vec<LogSession>,
     /// Local directory holding this source's session files (display only).
     pub source_dir: std::path::PathBuf,
-    pub vim_g: bool,
     pub frozen: Option<(VecDeque<Record>, String)>,
     pub revision: u64,
+    vim_g: bool,
     generation: u64,
     content_revision: u64,
     frozen_revision: u64,
@@ -183,70 +294,131 @@ impl Viewer {
             source: Default::default(),
             sessions: vec![],
             source_dir: Default::default(),
-            vim_g: false,
             frozen: None,
             revision: 0,
+            vim_g: false,
             generation: NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             content_revision: 0,
             frozen_revision: 0,
         }
     }
-    pub async fn connect(&mut self, socket: &Path) -> Result<()> {
-        if self.source_dir.as_os_str().is_empty() {
-            self.source_dir = socket
+    pub async fn connect(&mut self, home_or_socket: &Path) -> Result<()> {
+        let (home, source) = if !self.source_dir.as_os_str().is_empty() {
+            let source = self
+                .source_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    crate::client::tui_log::source_name(&self.name)
+                        .unwrap_or(&self.name)
+                        .to_owned()
+                });
+            let home = self
+                .source_dir
                 .parent()
-                .unwrap_or(Path::new("."))
-                .join("logs")
-                .join(crate::client::tui_log::source_name(&self.name).unwrap_or(&self.name));
+                .and_then(|logs| logs.parent())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| {
+                    if home_or_socket.join("logs").is_dir() || home_or_socket.is_dir() {
+                        home_or_socket.to_path_buf()
+                    } else {
+                        home_or_socket
+                            .parent()
+                            .unwrap_or(Path::new("."))
+                            .to_path_buf()
+                    }
+                });
+            (home, source)
+        } else {
+            let source = crate::client::tui_log::source_name(&self.name)
+                .unwrap_or(&self.name)
+                .to_owned();
+            let home = if home_or_socket.join("logs").is_dir() || home_or_socket.is_dir() {
+                home_or_socket.to_path_buf()
+            } else {
+                home_or_socket
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .to_path_buf()
+            };
+            self.source_dir = astra_platform::log_sessions::session_dir(&home, &source);
+            (home, source)
+        };
+        if self.sessions.is_empty() {
+            self.sessions = list_sessions(&home, &source);
         }
         self.update_source();
         let (sender, receiver) = mpsc::channel(16);
         let notify = self.notify.clone();
-        let socket = socket.to_owned();
-        let name = self.name.clone();
         let session = self.settings.session.clone();
         let mut cursor = self.cursor.clone();
         let task = tokio::spawn(async move {
+            let mut sent_waiting = false;
             loop {
-                let chunk = match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    crate::client::protocol::query(
-                        &socket,
-                        v2::Query::LogChunk {
-                            instance: name.clone(),
-                            cursor: cursor.clone(),
-                            session: session.clone(),
-                        },
-                    ),
-                )
+                let home_arg = home.clone();
+                let source_arg = source.clone();
+                let session_arg = session.clone();
+                let cursor_arg = cursor.clone();
+                let chunk = match tokio::task::spawn_blocking(move || {
+                    read_source_chunk(
+                        &home_arg,
+                        &source_arg,
+                        session_arg.as_deref(),
+                        cursor_arg.as_ref(),
+                    )
+                })
                 .await
                 {
-                    Ok(Ok(v2::ResponseBody::LogChunk(chunk))) => chunk,
-                    Ok(Ok(other)) => {
-                        LogChunk::Error(format!("Expected log chunk, received {other:?}"))
-                    }
+                    Ok(Ok(chunk)) => chunk,
                     Ok(Err(error)) => {
                         LogChunk::Error(tr!("Log disconnected: {}", format!("{error:#}")))
                     }
-                    Err(_) => LogChunk::Error(tr!("Log disconnected: {}", "timed out")),
-                };
-                let backlog = match &chunk {
-                    LogChunk::Data {
-                        cursor: next, more, ..
-                    } => {
-                        cursor = Some(next.clone());
-                        *more
+                    Err(error) => {
+                        LogChunk::Error(tr!("Log disconnected: {}", error.to_string()))
                     }
-                    _ => false,
                 };
-                let failed = matches!(chunk, LogChunk::Error(_));
-                let sent = sender.send(chunk).await;
-                notify.notify_one();
-                if sent.is_err() || failed {
-                    break;
-                }
-                if !backlog {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                match &chunk {
+                    LogChunk::Waiting => {
+                        if sent_waiting {
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                            continue;
+                        }
+                        sent_waiting = true;
+                        let sent = sender.send(chunk).await;
+                        notify.notify_one();
+                        if sent.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                    LogChunk::Data {
+                        bytes,
+                        cursor: next,
+                        reset,
+                        more,
+                        ..
+                    } => {
+                        sent_waiting = false;
+                        let unchanged = cursor.is_some() && bytes.is_empty() && !*reset;
+                        let backlog = *more;
+                        cursor = Some(next.clone());
+                        if !unchanged {
+                            let sent = sender.send(chunk).await;
+                            notify.notify_one();
+                            if sent.is_err() {
+                                break;
+                            }
+                        }
+                        if !backlog {
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        }
+                    }
+                    LogChunk::Error(_) => {
+                        let _ = sender.send(chunk).await;
+                        notify.notify_one();
+                        break;
+                    }
                 }
             }
         });
@@ -281,7 +453,7 @@ impl Viewer {
     /// Install the session list fetched for this source.
     pub fn set_sessions(
         &mut self,
-        sessions: Vec<astra_ipc::management::v2::LogSession>,
+        sessions: Vec<LogSession>,
         source_dir: std::path::PathBuf,
     ) {
         self.sessions = sessions;
@@ -333,9 +505,6 @@ impl Viewer {
     pub fn revision(&self) -> u64 {
         self.revision
     }
-    pub fn set_vim_navigation(&mut self, enabled: bool) {
-        self.settings.vim_navigation = enabled;
-    }
     pub fn set_capture_supported(&mut self, supported: bool) {
         self.capture_supported = supported;
         if !supported && matches!(self.settings.mode, Mode::CaptureLevel(_)) {
@@ -369,6 +538,7 @@ impl Viewer {
     }
     pub fn cancel_input(&mut self) {
         self.settings.mode = Mode::Browse;
+        self.vim_g = false;
     }
     pub fn capture_changed(&mut self, level: LogLevel) {
         self.capture_level = level;
@@ -576,8 +746,8 @@ impl Viewer {
         self.jump(backwards);
     }
 
-    pub fn key(&mut self, mut key: KeyEvent) -> Command {
-        // Only plain/Shift text and the explicit Ctrl chords belong to logs.
+    pub fn key(&mut self, key: KeyEvent) -> Command {
+        // Only plain/Shift text, Ctrl-U inside inputs, and Ctrl-D/Ctrl-U paging belong to logs.
         // Modified application shortcuts must not become plain log actions.
         if key.kind == KeyEventKind::Release
             || !matches!(
@@ -585,31 +755,18 @@ impl Viewer {
                 KeyModifiers::NONE | KeyModifiers::SHIFT | KeyModifiers::CONTROL
             )
             || (key.modifiers == KeyModifiers::CONTROL
-                && !matches!(key.code, KeyCode::Char('f' | 'u' | 'd')))
+                && !matches!(key.code, KeyCode::Char('d' | 'u')))
         {
             return Command::None;
         }
-        if key.modifiers == KeyModifiers::CONTROL {
-            let allowed = if self.browsing() {
-                key.code == KeyCode::Char('f')
-                    || (self.settings.vim_navigation
-                        && matches!(key.code, KeyCode::Char('u' | 'd')))
-            } else {
-                self.accepts_text_input() && key.code == KeyCode::Char('u')
-            };
-            if !allowed {
-                return Command::None;
-            }
+        if key.modifiers == KeyModifiers::CONTROL
+            && !self.accepts_text_input()
+            && !matches!(key.code, KeyCode::Char('d' | 'u'))
+        {
+            return Command::None;
         }
         if !self.capture_supported && matches!(self.settings.mode, Mode::CaptureLevel(_)) {
             self.cancel_input();
-            return Command::None;
-        }
-        if self.browsing()
-            && key.code == KeyCode::Char('f')
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-        {
-            self.settings.mode = Mode::Search(self.settings.search.clone());
             return Command::None;
         }
         if self.browsing() && key.code == KeyCode::F(3) {
@@ -709,34 +866,28 @@ impl Viewer {
             }
             Mode::Browse => {}
         }
-        if self.settings.vim_navigation
-            && key.code == KeyCode::Char('g')
-            && key.modifiers.is_empty()
-        {
-            if !self.vim_g {
+        let mut code = key.code;
+        if code == KeyCode::Char('g') && key.modifiers.is_empty() {
+            if std::mem::take(&mut self.vim_g) {
+                code = KeyCode::Home;
+            } else {
                 self.vim_g = true;
                 return Command::None;
             }
-            key.code = KeyCode::Home;
+        } else {
+            self.vim_g = false;
         }
-        self.vim_g = false;
-        if self.settings.vim_navigation {
-            key.code = match key.code {
-                KeyCode::Char('j') => KeyCode::Down,
-                KeyCode::Char('k') => KeyCode::Up,
-                KeyCode::Char('h') => KeyCode::Left,
-                KeyCode::Char('l') => KeyCode::Right,
-                KeyCode::Char('G') => KeyCode::End,
-                KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    KeyCode::PageDown
-                }
-                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    KeyCode::PageUp
-                }
-                code => code,
-            };
-        }
-        match key.code {
+        code = match code {
+            KeyCode::Char('j') if key.modifiers.is_empty() => KeyCode::Down,
+            KeyCode::Char('k') if key.modifiers.is_empty() => KeyCode::Up,
+            KeyCode::Char('h') if key.modifiers.is_empty() => KeyCode::Left,
+            KeyCode::Char('l') if key.modifiers.is_empty() => KeyCode::Right,
+            KeyCode::Char('G') => KeyCode::End,
+            KeyCode::Char('d') if key.modifiers == KeyModifiers::CONTROL => KeyCode::PageDown,
+            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => KeyCode::PageUp,
+            other => other,
+        };
+        match code {
             KeyCode::Esc => return Command::Close,
             KeyCode::Char('r') => return Command::Reconnect,
             KeyCode::Char('w') => {
@@ -771,7 +922,7 @@ impl Viewer {
                         .saturating_sub(self.viewport_height.get());
                 }
                 self.settings.follow = false;
-                self.top = self.top.saturating_sub(if key.code == KeyCode::Up {
+                self.top = self.top.saturating_sub(if code == KeyCode::Up {
                     1
                 } else {
                     self.viewport_height.get()
@@ -785,7 +936,7 @@ impl Viewer {
                 }
                 self.settings.follow = false;
                 self.top = (self.top
-                    + if key.code == KeyCode::Down {
+                    + if code == KeyCode::Down {
                         1
                     } else {
                         self.viewport_height.get()

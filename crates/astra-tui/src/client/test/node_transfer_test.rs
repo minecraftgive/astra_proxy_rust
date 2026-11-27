@@ -48,7 +48,7 @@ fn semantic_import_rejects_stale_targets_and_keeps_atomic_undo() {
     client.node_transfer(TransferAction::Toggle);
     client.node_transfer(TransferAction::Confirm);
     assert!(client.prompt.is_none());
-    assert!(client.recovery.is_none());
+    assert!(!client.overlays.operation_failed);
     let edited: toml::Value = toml::from_str(&client.editor.as_ref().unwrap().text()).unwrap();
     assert_eq!(edited["outbounds"].as_array().unwrap().len(), 1);
     assert_eq!(edited["outbounds"][0]["tag"].as_str(), Some("first"));
@@ -56,7 +56,7 @@ fn semantic_import_rejects_stale_targets_and_keeps_atomic_undo() {
     assert_eq!(client.editor.as_ref().unwrap().text(), before);
 }
 #[test]
-fn semantic_clipboard_failure_retains_destination_for_recovery() {
+fn semantic_clipboard_failure_retains_destination_with_error() {
     let mut client = client();
     client.prompt(Prompt::ExportNodeDestination {
         text: NODES.into(),
@@ -65,19 +65,19 @@ fn semantic_clipboard_failure_retains_destination_for_recovery() {
     });
     client.node_transfer(TransferAction::SwitchDestination);
     client.node_transfer_with(TransferAction::Confirm, |_| anyhow::bail!("clipboard busy"));
-    let recovery = client.recovery.as_ref().unwrap();
-    assert!(recovery.message.contains("clipboard busy"));
+    assert!(client.overlays.operation_failed);
+    assert!(client.message.contains("clipboard busy"));
+    assert!(client
+        .prompt_error
+        .as_deref()
+        .is_some_and(|e| e.contains("clipboard busy")));
     assert!(matches!(
-        &recovery.resume,
-        Resume::Prompt(
-            Prompt::ExportNodeDestination {
-                clipboard: true,
-                ..
-            },
-            _
-        )
+        &client.prompt,
+        Some(Prompt::ExportNodeDestination {
+            clipboard: true,
+            ..
+        })
     ));
-    assert!(client.prompt.is_none());
 }
 
 #[test]
@@ -89,7 +89,6 @@ fn click_selection_and_inline_submission_preserve_invalid_prompt() {
     client.node_transfer(TransferAction::ToggleIndex(0));
     client.node_transfer(TransferAction::ToggleIndex(1));
     assert!(client.submit_transfer().is_err());
-    assert!(client.recovery.is_none());
     assert!(
         matches!(&client.prompt, Some(Prompt::ImportNodeSelection { selected, .. }) if selected.is_empty())
     );

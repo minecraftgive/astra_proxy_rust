@@ -30,10 +30,16 @@ fn arguments_keep_custom_storage_language_instance_and_literal_paths() {
     assert!(View::parse("bad").is_err());
     assert_eq!(View::parse("tools").unwrap(), View::Rules);
     assert_eq!(View::parse("dashboard").unwrap(), View::Dashboard);
+    assert_eq!(View::Dns.page(), Some(crate::client::navigation::DNS));
+    assert_eq!(
+        View::Settings.page(),
+        Some(crate::client::navigation::SETTINGS)
+    );
     for view in [
         View::Dashboard,
         View::Proxies,
         View::Connections,
+        View::Dns,
         View::Rules,
         View::Logs,
         View::Profiles,

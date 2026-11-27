@@ -1,10 +1,9 @@
 use super::*;
 use crate::client::protocol::{Instance, Row};
-// Frontends own query/cursor state; the shared model receives only query and mode.
+// Frontends own query/cursor state; the shared model receives only query.
 #[derive(Default)]
 struct Palette {
     query: String,
-    profiles: bool,
 }
 struct Ui {
     client: Client,
@@ -22,27 +21,18 @@ impl std::ops::DerefMut for Ui {
     }
 }
 impl Ui {
-    fn new(session: Session) -> Self {
+    fn new() -> Self {
         Self {
-            client: Client::from_session(session),
+            client: Client::new(Kind::Core),
             palette: None,
         }
     }
-    fn mode(&self) -> PaletteMode {
-        if self.palette.as_ref().is_some_and(|p| p.profiles) {
-            PaletteMode::Profiles(Kind::Core)
-        } else {
-            PaletteMode::Commands
-        }
-    }
     fn palette_entries(&self) -> Vec<Entry> {
-        self.client.palette_entries_in(language(), self.mode())
+        self.client.palette_entries_in(language())
     }
     fn palette_matches(&self) -> Vec<Entry> {
-        self.client.palette_matches(
-            self.mode(),
-            self.palette.as_ref().map_or("", |p| p.query.as_str()),
-        )
+        self.client
+            .palette_matches(self.palette.as_ref().map_or("", |p| p.query.as_str()))
     }
     fn palette_run(&mut self, index: usize) -> Input {
         let entry = self.palette_matches().remove(index);
@@ -50,7 +40,7 @@ impl Ui {
     }
 }
 fn profile_ui() -> Ui {
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new();
     for (name, kind) in [
         ("proxy-a", Kind::Core),
         ("proxy-b", Kind::Core),
@@ -80,7 +70,7 @@ fn palette_searches_current_language_and_english() {
         Language::Traditional,
     ] {
         crate::client::i18n::with_language(language, || {
-            let mut ui = Ui::new(Session::default());
+            let mut ui = Ui::new();
             ui.palette = Some(Palette::default());
             assert_eq!(ui.palette_matches().len(), ui.palette_entries().len());
             for source in ["Overview", "Full restart", "Command palette"] {
@@ -123,27 +113,21 @@ fn palette_searches_dynamic_labels_in_both_languages() {
         crate::client::i18n::with_language(language, || {
             let mut ui = profile_ui();
             ui.rows[0].pid = Some(42);
-            for profiles in [false, true] {
-                ui.palette = Some(Palette {
-                    profiles,
-                    ..Default::default()
-                });
-                for (name, status) in [("proxy-a", "Running"), ("proxy-b", "Stopped")] {
-                    for query in [
-                        format!("{} {name} · {}", t("Profile"), t(status)),
-                        format!("PROFILE {name} · {}", status.to_uppercase()),
-                    ] {
-                        ui.palette.as_mut().unwrap().query = query;
-                        let entries = ui.palette_matches();
-                        assert_eq!(entries.len(), 1);
-                        assert_eq!(entries[0].label, format!("{name} · {}", t(status)));
-                        assert!(
-                            matches!(&entries[0].run, Intent::Activate { name: target, .. } if target == name)
-                        );
-                    }
+            ui.palette = Some(Palette::default());
+            for (name, status) in [("proxy-a", "Running"), ("proxy-b", "Stopped")] {
+                for query in [
+                    format!("{} {name} · {}", t("Profile"), t(status)),
+                    format!("PROFILE {name} · {}", status.to_uppercase()),
+                ] {
+                    ui.palette.as_mut().unwrap().query = query;
+                    let entries = ui.palette_matches();
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].label, format!("{name} · {}", t(status)));
+                    assert!(
+                        matches!(&entries[0].run, Intent::Activate { name: target, .. } if target == name)
+                    );
                 }
             }
-            ui.palette = Some(Palette::default());
             for query in [
                 format!("{} · proxy-b", t("Force start")),
                 "FORCE START · proxy-b".into(),
@@ -182,11 +166,13 @@ fn force_start_palette_targets_the_selected_core_or_active_profile() {
     }
     ui.page = PROFILES;
     ui.kind = Kind::Server;
+    ui.selected_profile = 2;
     assert!(!ui
         .palette_entries()
         .iter()
         .any(|entry| matches!(entry.run, Intent::ForceStart)));
     ui.kind = Kind::Core;
+    ui.selected_profile = 0;
     ui.rows.iter_mut().for_each(|row| row.pid = Some(42));
     assert!(!ui
         .palette_entries()

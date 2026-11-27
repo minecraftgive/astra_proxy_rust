@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 impl Client {
     pub fn submit(&mut self, prompt: Prompt, input: String) -> Result<Option<Action>> {
+        let cwd = self.working_dir.clone();
         Ok(match prompt {
-            Prompt::AddName => {
+            Prompt::AddName(kind) => {
                 anyhow::ensure!(
                     !input.is_empty()
                         && input.len() <= 24
@@ -14,34 +15,20 @@ impl Client {
                             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
                     t("Name: 1–24 letters, digits, - or _")
                 );
-                Some(Action::Create {
-                    name: input,
-                    kind: self.kind,
-                })
+                Some(Action::Create { name: input, kind })
             }
-            Prompt::AddPath(name) => Some(Action::Add(Instance {
-                name,
-                kind: self.kind,
-                config: absolute(&input, &self.working_dir)?,
-            })),
-            Prompt::Config(name) => Some(Action::SetConfig(
-                name,
-                absolute(&input, &self.working_dir)?,
-            )),
-            Prompt::Clone(name) => Some(Action::CloneConfig(
-                name,
-                absolute(&input, &self.working_dir)?,
-            )),
+            Prompt::Config(name) => Some(Action::SetConfig(name, absolute(&input, &cwd)?)),
+            Prompt::Clone(name) => Some(Action::CloneConfig(name, absolute(&input, &cwd)?)),
             Prompt::ExportConfig { text }
             | Prompt::ExportRule { text }
             | Prompt::ExportTerminal { text, .. } => {
-                let path = absolute(&input, &self.working_dir)?;
+                let path = absolute(&input, &cwd)?;
                 crate::client::export::write_new(&path, &text)?;
                 self.message = tr!("Exported to {}", path.display());
                 None
             }
             Prompt::ExportNode { text, share } => {
-                let path = node_transfer::export_path(&input, &self.working_dir, share)?;
+                let path = node_transfer::export_path(&input, &cwd, share)?;
                 crate::client::export::write_new(&path, &text)?;
                 self.message = tr!("Exported to {}", path.display());
                 None
@@ -49,9 +36,27 @@ impl Client {
             Prompt::ExportNodeDestination { .. } | Prompt::ImportNodeSelection { .. } => None,
             Prompt::Remove(name) if input == "yes" => Some(Action::Remove(name)),
             Prompt::ForceStart(name) if input == "yes" => Some(Action::ForceStart(name)),
-
             Prompt::Shutdown if input == "yes" => Some(Action::Shutdown),
             Prompt::Discard if input == "yes" => self.discard_current_draft(),
+            Prompt::OverwriteConflict { routing } if input == "yes" => {
+                match self.prepare_overwrite_save(routing) {
+                    Ok(action) => Some(action),
+                    Err(error) => {
+                        self.notify_error(format!("{error:#}"));
+                        None
+                    }
+                }
+            }
+            Prompt::OverwriteConflict { routing } if input == "reload" => {
+                let target = if routing {
+                    self.active_core()
+                        .map(|r| Action::ReadRouting(r.instance.name.clone()))
+                } else {
+                    self.editor.as_ref().map(|e| Action::Read(e.name.clone()))
+                };
+                self.discard_current_draft().or(target)
+            }
+            Prompt::QuitUnsaved => None,
             Prompt::Find(page) => {
                 if !input.is_empty() {
                     self.overlays.last_find = input.clone();
@@ -86,18 +91,15 @@ impl Client {
                     "{}",
                     t("Routing rules moved to the Rules page (5)")
                 );
-                let resolved = crate::client::import::path(&input, &self.working_dir)
+                let resolved = crate::client::import::path(&input, &cwd)
                     .ok()
                     .filter(|p| p.is_file());
                 let source = resolved
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|| input.clone());
-                let imported = crate::client::import::rules_into_routing(
-                    &source,
-                    &self.working_dir,
-                    &editor.text(),
-                )?;
+                let imported =
+                    crate::client::import::rules_into_routing(&source, &cwd, &editor.text())?;
                 self.active_editor_mut()
                     .context("Missing editor")?
                     .import(imported.text)?;
@@ -121,7 +123,7 @@ impl Client {
                 let current = editor.text();
                 let original = editor.original.clone();
                 let (label, imported) = if routing {
-                    let resolved = crate::client::import::path(&input, &self.working_dir)
+                    let resolved = crate::client::import::path(&input, &cwd)
                         .ok()
                         .filter(|p| p.is_file());
                     let source = resolved
@@ -133,7 +135,7 @@ impl Client {
                         .and_then(|v| v.get("default_action")?.as_str().map(str::to_owned));
                     let imported = crate::client::import::routing_file_at(
                         &source,
-                        &self.working_dir,
+                        &cwd,
                         current_default.as_deref(),
                     )?;
                     let label = resolved
@@ -141,7 +143,7 @@ impl Client {
                         .unwrap_or_else(|| t("Routing input").into());
                     (label, imported)
                 } else {
-                    let path = crate::client::import::path(&input, &self.working_dir)?;
+                    let path = crate::client::import::path(&input, &cwd)?;
                     let imported = crate::client::import::load(&path, self.kind, &current)?;
                     (path.display().to_string(), imported)
                 };
@@ -187,17 +189,20 @@ fn absolute(text: &str, directory: &std::path::Path) -> Result<PathBuf> {
     })
 }
 
-#[derive(Clone, Copy)]
-pub enum RecoveryAction {
-    Back,
-    Continue,
-}
-/// Validation failure retains exactly the submitted prompt and text for either
-/// inline correction or the terminal recovery page.
+/// Validation failure retains the submitted prompt and text for inline correction.
 pub struct PromptError {
     pub prompt: Prompt,
     pub input: String,
     pub error: anyhow::Error,
+}
+impl std::fmt::Debug for PromptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PromptError")
+            .field("prompt", &self.prompt.title())
+            .field("input", &self.input)
+            .field("error", &self.error)
+            .finish()
+    }
 }
 impl Client {
     pub fn submit_prompt(&mut self, input: String) -> std::result::Result<Input, Box<PromptError>> {
@@ -208,6 +213,7 @@ impl Client {
             .cloned()
         {
             return self.submit_transfer().map_err(|error| {
+                self.prompt_error = Some(format!("{error:#}"));
                 Box::new(PromptError {
                     prompt,
                     input,
@@ -220,9 +226,16 @@ impl Client {
         };
         let input = input.trim().to_owned();
         match self.submit(prompt.clone(), input.clone()) {
-            Ok(Some(action)) => Ok(Input::Run(action, Some(Box::new((prompt, input))))),
-            Ok(None) => Ok(Input::Idle),
+            Ok(Some(action)) => {
+                self.prompt_error = None;
+                Ok(Input::Run(action, Some(Box::new((prompt, input)))))
+            }
+            Ok(None) => {
+                self.prompt_error = None;
+                Ok(Input::Idle)
+            }
             Err(error) => {
+                self.prompt_error = Some(format!("{error:#}"));
                 self.prompt = Some(prompt.clone());
                 self.input = input.clone();
                 self.input_cursor = self.input.chars().count();
@@ -235,86 +248,8 @@ impl Client {
         }
     }
     pub fn cancel_prompt(&mut self) {
-        if let Some(Prompt::AddPath(name)) = self.prompt.take() {
-            self.prompt = Some(Prompt::AddName);
-            self.input = name;
-            self.input_cursor = self.input.chars().count();
-        }
-    }
-    pub fn recover(&mut self, action: RecoveryAction) -> Input {
-        match action {
-            RecoveryAction::Back => {
-                let Some(recovery) = self.recovery.take() else {
-                    return Input::Idle;
-                };
-                if matches!(recovery.resume, Resume::Session) {
-                    self.overlays.persistence_paused = true;
-                }
-                if matches!(recovery.resume, Resume::Request(Action::List)) {
-                    self.overlays.refresh_paused = true;
-                }
-                if matches!(recovery.resume, Resume::Editor) {
-                    if let Some(editor) = self.active_editor_mut() {
-                        editor.cancel_input();
-                    }
-                }
-                if matches!(recovery.resume, Resume::Request(Action::Logs(_))) {
-                    if let Some(viewer) = &mut self.viewer {
-                        viewer.stop();
-                    }
-                }
-                if matches!(recovery.resume, Resume::Request(Action::SetLogLevel { .. })) {
-                    if let Some(viewer) = &mut self.viewer {
-                        viewer.cancel_input();
-                    }
-                }
-                self.prompt = None;
-                self.message = if self.overlays.persistence_paused {
-                    "Operation ended; draft retained in memory; session saving disabled until next launch"
-                } else { "Operation ended; editor draft retained" }.into();
-            }
-            RecoveryAction::Continue => {
-                let Some(recovery) = self.recovery.take() else {
-                    return Input::Idle;
-                };
-                self.overlays.scroll_reset_epoch = self.overlays.scroll_reset_epoch.wrapping_add(1);
-                match recovery.resume {
-                    Resume::Prompt(prompt, input) => {
-                        self.prompt = Some(prompt);
-                        self.input = input;
-                        self.input_cursor = self.input.chars().count();
-                        self.overlays.confirmation_accept = false;
-                    }
-                    Resume::Request(Action::Save { .. }) if self.editor.is_some() => {
-                        self.message =
-                            "Draft retained; correct the file or permissions, then Ctrl-S to retry"
-                                .into();
-                    }
-                    Resume::Request(Action::Save { name, .. }) => {
-                        return Input::Run(Action::Read(name), None);
-                    }
-                    Resume::Request(Action::SaveRouting { .. })
-                        if self.rule_editor.is_some()
-                            && self.page == crate::client::navigation::RULES =>
-                    {
-                        self.message =
-                            "Draft retained; correct the file or permissions, then Ctrl-S to retry"
-                                .into();
-                    }
-                    Resume::Request(Action::SaveRouting { name, .. }) => {
-                        return Input::Run(Action::ReadRouting(name), None);
-                    }
-                    Resume::Request(action) => return Input::Run(action, None),
-                    Resume::Editor => {
-                        self.message = "Edit the value · Enter confirm".into();
-                    }
-                    Resume::Session => {
-                        self.message = "Retrying…".into();
-                    }
-                }
-            }
-        }
-        Input::Idle
+        self.prompt = None;
+        self.prompt_error = None;
     }
 }
 
@@ -329,6 +264,12 @@ impl Prompt {
             Self::ForceStart(name) => Some(format!("{}\n\n{}\n\n{}", name,
                 t("Replace previous session records for this instance. An unreachable previous process may still be running."),
                 t("Active or inaccessible control endpoints still prevent replacement."))),
+            Self::OverwriteConflict { .. } => Some(
+                t("File changed on disk. y/o overwrite with draft · l reload from disk · n/Esc cancel").into(),
+            ),
+            Self::QuitUnsaved => Some(
+                t("Unsaved configuration drafts remain. y save & quit · n discard & quit · Esc cancel").into(),
+            ),
             _ => None,
         }
     }

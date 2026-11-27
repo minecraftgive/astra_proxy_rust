@@ -165,9 +165,6 @@ async fn query_dispatches_once_to_agent_and_retains_dns_answer() {
                     epoch: "boot".into(),
                     build_id: env!("CARGO_PKG_VERSION").into(),
                 }),
-                v::RequestBody::Query(v::Query::Runtime { .. }) => {
-                    v::ResponseBody::Runtime(v::RuntimeSnapshot::Client(serde_json::json!({})))
-                }
                 v::RequestBody::Execute {
                     operation_id,
                     command: v::Command::NetworkDiagnostics { instance, request },

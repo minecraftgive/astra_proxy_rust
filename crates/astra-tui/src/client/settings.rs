@@ -36,7 +36,6 @@ pub enum Field {
     Accent,
     Colors,
     Motion,
-    VimKeys,
     Mouse,
     StartPage,
     ExitIp,
@@ -56,7 +55,6 @@ pub const ALL_FIELDS: &[Field] = &[
     Field::Accent,
     Field::Colors,
     Field::Motion,
-    Field::VimKeys,
     Field::Mouse,
     Field::StartPage,
     Field::ExitIp,
@@ -73,9 +71,9 @@ pub const ALL_FIELDS: &[Field] = &[
 ];
 pub const SECTIONS: [(&str, std::ops::Range<usize>); 4] = [
     ("Appearance", 0..4),
-    ("Interaction", 4..7),
-    ("Exit probe", 7..11),
-    ("Startup", 11..ALL_FIELDS.len()),
+    ("Interaction", 4..6),
+    ("Exit probe", 6..10),
+    ("Startup", 10..ALL_FIELDS.len()),
 ];
 
 impl Field {
@@ -85,7 +83,6 @@ impl Field {
             Self::Accent => "Accent color",
             Self::Colors => "Colors",
             Self::Motion => "Motion",
-            Self::VimKeys => "Vim navigation",
             Self::Mouse => "Mouse",
             Self::StartPage => "Start page",
             Self::ExitIp => "Exit IP",
@@ -115,7 +112,6 @@ impl Field {
             Self::Accent => "Color of the active page tab, key badges and selections.",
             Self::Colors => "Auto uses what the terminal reports. Pick fewer colors if highlights look wrong over SSH or in a basic console.",
             Self::Motion => "Normal animates overlays opening and closing. Reduced and Off show every change at once.",
-            Self::VimKeys => "h j k l g G move in lists and logs, in addition to the arrow keys.",
             Self::Mouse => "Off returns the mouse to the terminal so you can select and copy text.",
             Self::StartPage => "Page shown when a window opens without --view.",
             Self::ExitIp => "Every connect or node switch looks up the exit IP once. On keeps its place in the header and retries a failed lookup; off shows the IP only once found.",
@@ -165,13 +161,9 @@ impl Field {
             Self::SilentStartup => &["On", "Off"],
             #[cfg(windows)]
             Self::WindowsService => &["On", "Off"],
-            Self::VimKeys
-            | Self::Mouse
-            | Self::ExitIp
-            | Self::ExitLatency
-            | Self::ExitKeepAlive => &["On", "Off"],
+            Self::Mouse | Self::ExitIp | Self::ExitLatency | Self::ExitKeepAlive => &["On", "Off"],
             Self::ExitInterval => &[],
-            Self::StartPage => &crate::client::navigation::PAGES,
+            Self::StartPage => &crate::client::navigation::PAGE_NAMES,
         }
     }
     pub fn get(self, p: &Preferences) -> usize {
@@ -184,7 +176,6 @@ impl Field {
                 MotionMode::Reduced => 1,
                 MotionMode::Off => 2,
             },
-            Self::VimKeys => usize::from(!p.vim_keys),
             Self::Mouse => usize::from(!p.mouse),
             Self::StartPage => p.start_page.page(),
             Self::ExitIp => usize::from(!p.exit_ip),
@@ -227,7 +218,6 @@ impl Field {
             Self::Motion => {
                 p.motion = [MotionMode::Normal, MotionMode::Reduced, MotionMode::Off][index]
             }
-            Self::VimKeys => p.vim_keys = index == 0,
             Self::Mouse => p.mouse = index == 0,
             Self::StartPage => p.start_page = StartPage::ALL[index],
             Self::ExitIp => p.exit_ip = index == 0,
@@ -288,7 +278,7 @@ impl Client {
     }
     /// Load preferences at startup and apply all of them.
     pub fn load_preferences(&mut self, path: PathBuf) {
-        let (preferences, error) = load(&path, &self.session);
+        let (preferences, error) = load(&path);
         self.overlays.preferences_path = Some(path);
         self.preferences = preferences;
         self.apply_preferences(None);
@@ -415,14 +405,6 @@ impl Client {
             && !(previous.is_none() && crate::client::i18n::command_line_language())
         {
             crate::client::i18n::set_language(p.language.language());
-        }
-        self.session.motion = p.motion;
-        self.session.vim_keys = p.vim_keys;
-        for viewer in [&mut self.viewer, &mut self.tui_viewer]
-            .into_iter()
-            .flatten()
-        {
-            viewer.set_vim_navigation(p.vim_keys);
         }
     }
     pub fn choose_setting(&mut self, field: Field, index: usize) {

@@ -36,11 +36,10 @@ impl Instances {
             self.awaiting_snapshot = false;
             self.pending = candidates(&ui.rows, &ui.details);
         }
-        // Serial dispatch avoids overflowing the bounded job queue. A config
-        // created by PrepareConfig or a failed start must remain reviewable.
+        // Serial dispatch avoids overflowing the bounded job queue. A failed
+        // start remains reviewable in the task status line.
         let ready = !self.pending.is_empty()
             && !ui.client.tasks.running()
-            && ui.recovery.is_none()
             && ui.prompt.is_none()
             && ui.editor.is_none();
         if !ready {
@@ -103,7 +102,7 @@ impl Instances {
             Err(error) => {
                 // Do not act on stale state when the manager is unavailable.
                 self.pending.clear();
-                ui.fail(format!("{error:#}"), Resume::Request(Action::List));
+                ui.notify_error(format!("{error:#}"));
                 None
             }
         }

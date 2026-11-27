@@ -1,39 +1,8 @@
 use super::*;
 
-#[tokio::test]
-async fn remote_process_picker_reads_target_agent_and_filters_before_limiting() {
-    let root = tempfile::tempdir().unwrap();
-    let agent = AgentService::new(ManagerConfig {
-        state_dir: root.path().join("state"),
-        config_dir: root.path().join("config"),
-        ..Default::default()
-    })
-    .unwrap();
-    let exe = std::env::current_exe().unwrap();
-    let request = Request::new(
-        "picker",
-        RequestBody::Query(Query::RunningProcesses {
-            filter: exe.file_name().unwrap().to_string_lossy().into_owned(),
-        }),
-    );
-    let Ok(ResponseBody::RunningProcesses { programs, .. }) = agent.handle(request).await.result
-    else {
-        panic!("expected executable identities from the selected Agent");
-    };
-    assert!(programs.len() <= 128);
-    let own = programs
-        .iter()
-        .find(|p| p.pid == std::process::id())
-        .unwrap();
-    assert_eq!(
-        Path::new(&own.path).canonicalize().unwrap(),
-        exe.canonicalize().unwrap()
-    );
-}
-
 #[cfg(windows)]
 #[tokio::test]
-async fn execute_tun_carries_no_uac_policy_and_accepts_the_service_replacement_pid() {
+async fn local_enable_tun_executes_runtime_command_and_returns_snapshot() {
     let root = tempfile::tempdir().unwrap();
     let agent = AgentService::new(ManagerConfig {
         state_dir: root.path().join("state"),
@@ -73,38 +42,6 @@ async fn execute_tun_carries_no_uac_policy_and_accepts_the_service_replacement_p
     .unwrap();
     assert!(agent.native.set(client).is_ok());
 
-    for (id, instance) in [("enabled", "proxy"), ("missing", "missing-service")] {
-        let response = agent
-            .handle(Request::new(
-                id,
-                RequestBody::Execute {
-                    operation_id: format!("tun-{id}"),
-                    command: Command::Runtime {
-                        instance: instance.into(),
-                        command: astra_model::runtime::Command::Tun(true),
-                        expected_pid: Some(123),
-                    },
-                },
-            ))
-            .await;
-        if instance == "proxy" {
-            let ResponseBody::Runtime(RuntimeSnapshot::Client(snapshot)) = response.result.unwrap()
-            else {
-                panic!("expected runtime snapshot");
-            };
-            assert_eq!(snapshot["pid"], 456);
-            assert_eq!(snapshot["tun"], true);
-        } else {
-            assert!(matches!(
-                response.result,
-                Err(ApiError {
-                    code: ErrorCode::RequiresLocalAction,
-                    ..
-                })
-            ));
-        }
-    }
-
     let local = Request::new(
         "local-tun",
         RequestBody::Local(LocalCommand::EnableTun {
@@ -112,15 +49,13 @@ async fn execute_tun_carries_no_uac_policy_and_accepts_the_service_replacement_p
             expected_pid: Some(123),
         }),
     );
-    assert!(agent.handle(local).await.result.is_ok());
-    assert_eq!(
-        *seen.lock().unwrap(),
-        vec![
-            ("proxy".into(), Some(123), false),
-            ("missing-service".into(), Some(123), false),
-            ("proxy".into(), Some(123), true),
-        ]
-    );
+    let response = agent.handle(local).await;
+    let ResponseBody::Local(snapshot) = response.result.unwrap() else {
+        panic!("expected local runtime snapshot");
+    };
+    assert_eq!(snapshot["pid"], 456);
+    assert_eq!(snapshot["tun"], true);
+    assert_eq!(*seen.lock().unwrap(), vec![("proxy".into(), Some(123), true)]);
     drop(agent);
     tokio::time::timeout(std::time::Duration::from_secs(1), actor)
         .await
@@ -202,7 +137,7 @@ async fn remote_instance_metadata_refreshes_per_config_auto_start_for_every_core
 }
 
 #[tokio::test]
-async fn monitor_queries_resolve_instance_ids_and_are_readonly_for_core_and_server() {
+async fn instances_query_resolves_uuids_and_start_exposes_config_and_socket_details() {
     let root = tempfile::tempdir().unwrap();
     let config = ManagerConfig {
         state_dir: root.path().join("state"),
@@ -212,100 +147,99 @@ async fn monitor_queries_resolve_instance_ids_and_are_readonly_for_core_and_serv
         ..Default::default()
     };
     let agent = AgentService::new(config.clone()).unwrap();
-    let core_path = config.config_dir.join("core-monitor.toml");
+    let missing_core_path = config.config_dir.join("core-missing.toml");
+    let silent_missing_path = config.config_dir.join("core-silent-missing.toml");
     std::fs::create_dir_all(&config.config_dir).unwrap();
-    std::fs::write(
-        &core_path,
-        astra_model::config::template(astra_model::CoreKind::Core),
-    )
-    .unwrap();
-    agent
-        .registry
-        .add_instance(crate::registry::StoredInstance {
-            name: "core-monitor".into(),
-            kind: astra_model::CoreKind::Core,
-            config: core_path,
-            log_level: Default::default(),
-        })
-        .unwrap();
+    for (name, path) in [
+        ("core-missing", &missing_core_path),
+        ("core-silent", &silent_missing_path),
+    ] {
+        agent
+            .registry
+            .add_instance(crate::registry::StoredInstance {
+                name: name.into(),
+                kind: astra_model::CoreKind::Core,
+                config: path.clone(),
+                log_level: Default::default(),
+            })
+            .unwrap();
+    }
     let native = agent.start_native().await.unwrap();
     let server_path = config.config_dir.join("server-monitor.toml");
-    std::fs::write(&server_path, "# monitor fixture").unwrap();
+    std::fs::write(&server_path, "# server fixture").unwrap();
     agent
         .registry
         .add_server("server-monitor", &server_path)
         .unwrap();
     let instances = agent.instances().await.unwrap();
-    assert_eq!(instances.len(), 2);
-    for instance in instances {
+    assert_eq!(instances.len(), 3);
+    for instance in &instances {
         assert_ne!(
             instance.id, instance.name,
             "Fixture must exercise durable UUID addressing"
         );
-        assert!(instance.capabilities.iter().any(|c| c == "monitor"));
-        if instance.kind == CoreKind::Core {
-            assert!(instance.capabilities.iter().any(|c| c == "explain_route"));
-            assert!(!instance.capabilities.iter().any(|c| c == "bind_start"));
-        }
-        let response = agent
-            .handle(Request::new(
-                "monitor",
-                RequestBody::Query(Query::Monitor {
-                    instance: instance.id.clone(),
-                }),
-            ))
-            .await;
-        let ResponseBody::Monitor(sample) = response.result.unwrap() else {
-            panic!("Expected monitor response");
+        let details = instance.details.as_ref().unwrap();
+        let expected_socket = if instance.kind == CoreKind::Server {
+            config
+                .state_dir
+                .join(format!("server-{}.sock", instance.name))
+        } else {
+            config.state_dir.join(format!("{}.sock", instance.name))
         };
-        assert_eq!(sample.instance, instance.id);
-        assert_eq!(sample.pid, None);
-        assert_eq!(sample.cpu_percent, None);
-        assert_eq!(sample.upload_bytes, None);
-        assert_eq!(sample.error, None);
+        assert_eq!(details.control_socket.as_ref(), Some(&expected_socket));
+        assert_eq!(details.boot_id, None);
     }
-    assert!(
-        matches!(agent.query(Query::Tasks { limit: None }).await.unwrap(), ResponseBody::Tasks(tasks) if tasks.is_empty())
-    );
-    assert!(agent
-        .query(Query::Monitor {
-            instance: "unknown-monitor".into()
-        })
-        .await
-        .is_err());
-    let core_id = agent
-        .instances()
-        .await
+
+    let core_id = instances
+        .iter()
+        .find(|i| i.name == "core-missing")
         .unwrap()
-        .into_iter()
-        .find(|i| i.kind == CoreKind::Core)
+        .id
+        .clone();
+    let silent_id = instances
+        .iter()
+        .find(|i| i.name == "core-silent")
         .unwrap()
-        .id;
-    let stopped_explain = agent
+        .id
+        .clone();
+
+    let start_response = agent
         .handle(Request::new(
-            "explain-stopped",
+            "start-missing",
             RequestBody::Execute {
-                operation_id: "explain-stopped".into(),
-                command: Command::ExplainRoute {
-                    instance: core_id,
-                    request: astra_ipc::management::v2::RouteQuery {
-                        host: "example.com".into(),
-                        port: 443,
-                        network: astra_model::Network::Tcp,
-                        inbound: astra_model::Inbound::Socks5,
-                        destination_ip: None,
-                        process: None,
-                    },
+                operation_id: "start-missing".into(),
+                command: Command::Start {
+                    instance: core_id.clone(),
                 },
             },
         ))
         .await;
-    assert!(
-        stopped_explain.result.as_ref().is_err_and(|e| e
-            .message
-            .contains("Start the core instance before querying a route")),
-        "unexpected explain_route response for stopped core: {stopped_explain:?}"
-    );
+    let ResponseBody::StartOutcome(StartOutcome::ConfigRegenerated(doc)) =
+        start_response.result.unwrap()
+    else {
+        panic!("expected ConfigRegenerated start outcome");
+    };
+    assert_eq!(doc.instance, core_id);
+    assert_eq!(doc.kind, CoreKind::Core);
+    assert_eq!(doc.path, std::fs::canonicalize(&missing_core_path).unwrap());
+    assert!(!doc.text.is_empty());
+    assert!(!doc.revision.is_empty());
+    assert!(missing_core_path.exists());
+
+    let silent_response = agent
+        .handle(Request::new(
+            "silent-missing",
+            RequestBody::Execute {
+                operation_id: "silent-missing".into(),
+                command: Command::StartSilent {
+                    instance: silent_id,
+                },
+            },
+        ))
+        .await;
+    assert!(silent_response.result.is_err());
+    assert!(!silent_missing_path.exists());
+
     agent.supervisor().unwrap().shutdown().await.unwrap();
     native.await.unwrap().unwrap();
 }
@@ -619,7 +553,7 @@ async fn save_config_validates_backs_up_and_writes_server_config_atomically() {
 }
 
 #[tokio::test]
-async fn server_logs_remain_readable_without_log_level_control() {
+async fn server_rejects_log_level_control_as_unsupported() {
     let root = tempfile::tempdir().unwrap();
     let config = ManagerConfig {
         state_dir: root.path().join("state"),
@@ -633,17 +567,6 @@ async fn server_logs_remain_readable_without_log_level_control() {
     std::fs::write(&path, "# registered server fixture").unwrap();
     agent.registry.add_server("server", &path).unwrap();
     let identity = agent.registry.identity("server").unwrap();
-    let ResponseBody::Capabilities(capabilities) = agent
-        .query(Query::Capabilities {
-            instance: identity.clone(),
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("Expected server capabilities");
-    };
-    assert!(capabilities.iter().any(|c| c == "logs"));
-    assert!(!capabilities.iter().any(|c| c == "log_level"));
     for body in [
         RequestBody::Query(Query::LogLevel {
             instance: identity.clone(),
@@ -662,71 +585,13 @@ async fn server_logs_remain_readable_without_log_level_control() {
         assert!(error.message.contains("log capture level"));
         assert!(!error.message.contains("Unknown instance"));
     }
-    let text = b"Server ready: saved log remains available\n";
-    let older =
-        astra_platform::log_sessions::new_session(&config.state_dir, "server-server").unwrap();
-    std::fs::write(&older, text).unwrap();
-    let ResponseBody::LogChunk(LogChunk::Data { bytes, .. }) = agent
-        .query(Query::LogChunk {
-            instance: identity.clone(),
-            cursor: None,
-            session: None,
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("Stopped servers must retain access to their log file");
-    };
-    assert_eq!(bytes.as_slice(), text);
-    // A later session becomes current; the earlier one stays selectable.
-    let newer =
-        astra_platform::log_sessions::new_session(&config.state_dir, "server-server").unwrap();
-    std::fs::write(&newer, b"second session\n").unwrap();
-    let ResponseBody::LogSessions(sessions) = agent
-        .query(Query::LogSessions {
-            instance: identity.clone(),
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("Log sessions must be listed");
-    };
-    assert_eq!(sessions.len(), 2);
-    assert!(sessions[0].current && !sessions[1].current);
-    for (session, expected) in [
-        (None, b"second session\n".as_slice()),
-        (Some(sessions[1].id.clone()), text.as_slice()),
-    ] {
-        let ResponseBody::LogChunk(LogChunk::Data { bytes, more, .. }) = agent
-            .query(Query::LogChunk {
-                instance: identity.clone(),
-                cursor: None,
-                session,
-            })
-            .await
-            .unwrap()
-        else {
-            panic!("Selected sessions must be readable");
-        };
-        assert_eq!(bytes.as_slice(), expected);
-        assert!(!more);
-    }
-    let error = agent
-        .query(Query::LogChunk {
-            instance: identity,
-            cursor: None,
-            session: Some("../manager".into()),
-        })
-        .await
-        .unwrap_err();
-    assert!(format!("{error:#}").contains("log session not found"));
     agent.supervisor().unwrap().shutdown().await.unwrap();
     native.await.unwrap().unwrap();
 }
 
 #[tokio::test]
 #[ignore = "requires freshly built server core binary"]
-async fn live_server_prepare_starts_existing_profile_and_streams_logs() {
+async fn live_server_start_returns_start_outcome_and_exposes_socket_and_boot_id() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let binaries = std::env::var_os("ASTRA_UPDATE_TEST_BIN")
         .map(PathBuf::from)
@@ -765,23 +630,7 @@ async fn live_server_prepare_starts_existing_profile_and_streams_logs() {
     agent.registry.add_server("server", &path).unwrap();
     let instance = agent.registry.identity("server").unwrap();
     let result: Result<()> = async {
-        let prepared = agent
-            .execute(
-                "prepare-server".into(),
-                Command::PrepareConfig {
-                    instance: instance.clone(),
-                },
-            )
-            .await?;
-        anyhow::ensure!(
-            matches!(prepared, ResponseBody::Done { message } if message.is_empty()),
-            "A valid existing server profile must not be returned as a new document"
-        );
-        anyhow::ensure!(
-            std::fs::read_to_string(&path)? == text,
-            "Preparation changed the profile"
-        );
-        agent
+        let started = agent
             .execute(
                 "start-server".into(),
                 Command::Start {
@@ -789,6 +638,34 @@ async fn live_server_prepare_starts_existing_profile_and_streams_logs() {
                 },
             )
             .await?;
+        anyhow::ensure!(
+            matches!(
+                started,
+                ResponseBody::StartOutcome(StartOutcome::Started { .. })
+            ),
+            "Server start must return StartOutcome::Started"
+        );
+        let instances = agent.instances().await?;
+        let server_row = instances
+            .iter()
+            .find(|row| row.id == instance)
+            .context("running server missing from instances")?;
+        let details = server_row
+            .details
+            .as_ref()
+            .context("running server missing details")?;
+        anyhow::ensure!(
+            details.control_socket.as_ref()
+                == Some(&config.state_dir.join("server-server.sock")),
+            "server control_socket missing"
+        );
+        anyhow::ensure!(
+            details
+                .boot_id
+                .as_deref()
+                .is_some_and(|boot| !boot.is_empty()),
+            "running server boot_id missing"
+        );
         let mut connection = tokio::net::TcpStream::connect(address).await?;
         connection.write_all(&[5, 1, 2]).await?;
         let mut method = [0; 2];
@@ -802,18 +679,6 @@ async fn live_server_prepare_starts_existing_profile_and_streams_logs() {
             "Server did not negotiate SOCKS authentication"
         );
         drop(connection);
-        let logs = agent
-            .query(Query::LogChunk {
-                instance: instance.clone(),
-                cursor: None,
-                session: None,
-            })
-            .await?;
-        anyhow::ensure!(
-            matches!(logs, ResponseBody::LogChunk(LogChunk::Data { bytes, .. })
-            if String::from_utf8_lossy(&bytes).contains("Server ready: 1 listeners")),
-            "Server startup log was not streamed"
-        );
         Ok(())
     }
     .await;

@@ -1,7 +1,7 @@
 use super::*;
 use crate::client::protocol::{Instance, Row};
 fn setup() -> Client {
-    let mut ui = Client::from_session(Session::default());
+    let mut ui = Client::new(Kind::Core);
     ui.rows = vec![
         Row {
             instance: Instance {
@@ -67,11 +67,13 @@ fn navigation_retains_draft_and_does_not_push_history_when_returning() {
     ));
     assert!(client.editor.is_none());
     assert_eq!(client.drafts.len(), 1);
-    client.navigate(crate::client::navigation::RULES);
-    assert_eq!(client.overlays.navigation_stack, vec![0, 1]);
-    client.navigate_back();
-    assert_eq!(client.page, 1);
-    assert_eq!(client.overlays.navigation_stack, vec![0]);
+    assert!(matches!(
+        client.navigate(crate::client::navigation::DNS),
+        Input::Idle
+    ));
+    assert_eq!(client.page, crate::client::navigation::DNS);
+    assert!(matches!(client.navigate(99), Input::Idle));
+    assert_eq!(client.page, crate::client::navigation::SETTINGS);
 }
 
 #[test]

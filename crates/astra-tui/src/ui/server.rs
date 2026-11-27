@@ -40,7 +40,7 @@ impl Ui {
     }
     pub(super) fn render_server(&self, f: &mut Frame<'_>, area: Rect) {
         let Some(row) = self.selected() else {
-            f.render_widget(Paragraph::new("No server selected. Open Profiles (7), select Servers and press n to initialize a configuration.").wrap(Wrap{trim:false}).block(self.focused_card("Server",focus::Region::Main)),area);
+            f.render_widget(Paragraph::new("No server selected. Open Profiles (7) or the command palette (F2 / Ctrl-K) to create a server.").wrap(Wrap{trim:false}).block(self.focused_card("Server",focus::Region::Main)),area);
             return;
         };
         let mut lines = vec![

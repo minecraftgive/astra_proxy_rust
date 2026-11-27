@@ -59,38 +59,23 @@ pub(super) async fn save_request(
     original: &str,
     text: &str,
 ) -> (LocalStream, Request) {
-    loop {
-        let (stream, request) = next(listener).await;
-        if matches!(request.body, RequestBody::Query(Query::Events { .. })) {
-            reply(
-                stream,
-                request,
-                ResponseBody::Events(EventBatch {
-                    events: vec![],
-                    cursor: "0".into(),
-                    resync_required: false,
-                }),
-            )
-            .await;
-            continue;
-        }
-        assert!(
-            matches!(
-                &request.body,
-                RequestBody::Execute {
-                    command: Command::SaveConfig {
-                        original: actual_original,
-                        text: actual_text,
-                        ..
-                    },
+    let (stream, request) = next(listener).await;
+    assert!(
+        matches!(
+            &request.body,
+            RequestBody::Execute {
+                command: Command::SaveConfig {
+                    original: actual_original,
+                    text: actual_text,
                     ..
-                } if actual_original == original && actual_text == text
-            ),
-            "expected SaveConfig request, got {:?}",
-            request.body
-        );
-        return (stream, request);
-    }
+                },
+                ..
+            } if actual_original == original && actual_text == text
+        ),
+        "expected SaveConfig request, got {:?}",
+        request.body
+    );
+    (stream, request)
 }
 
 #[tokio::test]

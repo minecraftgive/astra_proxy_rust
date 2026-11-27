@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 impl InstanceSupervisor {
     /// Exercise the real Agent -> InstanceSupervisor -> Work path without launching
@@ -156,7 +157,9 @@ async fn ordinary_dns_telemetry_survives_runtime_query_and_live_subscription() {
 }
 
 #[tokio::test]
-async fn idle_status_polling_pauses_after_three_seconds_and_wakes_on_activity() {
+async fn on_demand_list_probes_status_without_background_polling() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     let home = tempfile::tempdir().unwrap();
     let state = home.path().join("state");
     private_dir(&state).unwrap();
@@ -229,6 +232,7 @@ async fn idle_status_polling_pauses_after_three_seconds_and_wakes_on_activity() 
         }
     });
     let identity = astra_platform::lifecycle::identity(None).unwrap();
+    let expected_boot_id = identity.boot_id.clone();
     manager.running.insert(
         "core".into(),
         crate::manager::Running {
@@ -239,45 +243,40 @@ async fn idle_status_polling_pauses_after_three_seconds_and_wakes_on_activity() 
             config: String::new(),
             routing_config: None,
             config_path: home.path().join("core.toml"),
+            boot_id: Some(expected_boot_id.clone()),
         },
     );
-    let activity = Arc::new(ActivityTracker::new());
     let (ready_tx, ready_rx) = oneshot::channel();
-    let server_task = tokio::spawn(run(manager, Some(ready_tx), activity.clone()));
-    let _supervisor = ready_rx.await.unwrap();
+    let server_task = tokio::spawn(run(manager, Some(ready_tx)));
+    let supervisor = ready_rx.await.unwrap();
 
-    // Active period polls Status.
-    timeout(Duration::from_secs(2), async {
-        while polls.load(Ordering::SeqCst) == 0 {
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-
-    // Mark idle > 3s and ensure polling pauses completely across > 1 UI refresh interval.
-    activity.set_idle_for_test(Duration::from_secs(5));
-    sleep(Duration::from_millis(100)).await;
-    let paused_count = polls.load(Ordering::SeqCst);
-    sleep(Duration::from_millis(700)).await;
+    // No background 500ms polling runs while idle.
+    sleep(Duration::from_millis(650)).await;
     assert_eq!(
         polls.load(Ordering::SeqCst),
-        paused_count,
-        "status polling should remain paused while idle > 3s"
+        0,
+        "background status polling must not run automatically"
     );
 
-    // Touching activity wakes the polling loop immediately.
-    activity.touch();
-    timeout(Duration::from_millis(400), async {
-        while polls.load(Ordering::SeqCst) <= paused_count {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("status polling must wake promptly on frontend activity");
+    // Querying instances probes Status on demand.
+    let rows = supervisor.list().await.unwrap();
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, "Running");
+    assert_eq!(rows[0].uptime, 1);
+    assert_eq!(rows[0].details.control_socket.as_ref(), Some(&socket));
+    assert_eq!(
+        rows[0].details.boot_id.as_deref(),
+        Some(expected_boot_id.as_str())
+    );
+
+    // When the socket drops for an unresponsive process, list() marks it Unresponsive.
+    mock_core.abort();
+    let _ = mock_core.await;
+    let rows = supervisor.list().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, "Unresponsive");
 
     server_task.abort();
     let _ = server_task.await;
-    mock_core.abort();
-    let _ = mock_core.await;
 }

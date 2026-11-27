@@ -10,8 +10,7 @@
 
 解压 `astra-client-<版本>-<target>.tar.gz` 后进入 `client/` 目录：
 - `astra-core`：单进程客户端核心（内置代理入站、出站、伴随 `.routing.toml` 分流与 DNS）
-- `astra-tui`：终端管理界面（自动拉起同目录 `astra-manager`）
-- `astra-manager`：本地 Agent 管理守护进程（兼任隔离网络诊断执行器）
+- `astra-tui`：终端管理界面（内置 `--manager` 本地管理守护模式及隔离网络诊断执行器）
 - `astra-convert`：Mihomo YAML / 订阅 / 分享链接转换与 `merge-legacy` 工具
 - `client.example.toml`、`client.example.routing.toml`、`manifest.json`
 - Windows 另附 `astra-service.exe`（TUN 权限服务）及（若已准备）`wintun.dll`
@@ -33,8 +32,7 @@
 
 解压 `astra-server-<版本>-<target>.tar.gz` 后进入 `server/` 目录：
 - `astra-server-core`：独立多用户认证服务端核心
-- `astra-server-tui`：独立服务端终端管理入口（默认打开服务端配置档视图）
-- `astra-manager`：本地管理守护进程
+- `astra-server-tui`：独立服务端终端管理入口（内置 `--manager` 本地管理守护模式，默认打开服务端配置档视图）
 - `server.example.toml`、`manifest.json`
 
 按注释替换域名、凭据与证书后运行 `astra-server-core --config server.example.toml --check`，或直接启动 `astra-server-tui`。详情见 [服务端说明](SERVER.md) 与 [服务端扩展](SERVER_EXTENSIONS.md)。
@@ -47,7 +45,7 @@
 - 运行时缓存：`~/.astra/runtime`（`ASTRA_RUNTIME_DIR`）— 保存订阅缓存、GeoIP/GeoSite/规则集下载、运行时开关覆盖与恢复记录。
 
 平台特性与登录自启动（已移除内置安装器与 `astra-update`，请直接从解压目录或自选部署路径启动）：
-- **静默后台启动**：`astra-tui --silent`（或 `astra-server-tui --silent`）不打开终端窗口，在后台拉起 `astra-manager` 并启动配置了 `auto_start = true` 的实例，错误记录到 `STATE_DIR/startup.log`。
+- **静默后台启动**：`astra-tui --silent`（或 `astra-server-tui --silent`）不打开终端窗口，在后台拉起自身 `--manager` 守护模式并启动配置了 `auto_start = true` 的实例，错误记录到 `STATE_DIR/startup.log`。
 - **外部终端宿主与登录自启动**：在 TUI **8 设置 → 启动** 中可选择用于打开界面窗口的外部终端宿主（如 Windows Terminal / WezTerm / Alacritty / 原生控制台、macOS Terminal、Linux 桌面终端），并生成 Windows 登录快捷方式、macOS LaunchAgent 或 Linux systemd 用户服务文件（要求 systemd 242+，均支持 `--silent` 后台自启动），详见 [TUI 使用指南](TUI.md)。
 - **Windows TUN 权限服务**：在本地 TUI **8 设置 → 启动 → Windows 权限服务** 完成一次 UAC 注册后，受保护的 `astra-service.exe`、`astra-core.exe` 与 `wintun.dll` 副本会用于后续手动、自动及静默 TUN 启动，无需每次弹出 UAC。替换程序文件后需先停止 TUN 实例，再在设置中关闭并重新开启服务以更新受保护副本。
 
@@ -101,7 +99,7 @@ python3 scripts/test.py --artifact-dir dist/<构建目录> --debug package manag
 | `architecture` | `scripts/check_architecture.py` 模块边界与依赖方向检查 |
 | `check` | `cargo check --workspace --all-targets` |
 | `unit` | `cargo test --workspace`（含 `tools`） |
-| `live` | `astra-tui` 与 `astra-manager` 驱动真实 `astra-core` 的端到端测试 |
+| `live` | `astra-tui` 与 `astra-manager`（内嵌管理库）驱动真实 `astra-core` 的端到端测试 |
 | `client` | 订阅诊断、DNS、路由日志、规则集、代理组、单/多订阅回归（Windows 含 `windows_regression`；管理员场景见 `windows_regression.py --modes` / `--global-tun` / `--tun-reuse`） |
 | `server` | 服务端协议互通与生命周期回归 |
 | `management` | 本地 Agent、实例/保存/日志/诊断生命周期及角色包集成测试 |

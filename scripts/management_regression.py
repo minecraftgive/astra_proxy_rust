@@ -80,19 +80,20 @@ def verify_manager_lifecycle(manager, directory, bin_dir, agent_id, passed):
         directory / 'management.toml',
         manager_toml(directory, bin_dir, agent_id=agent_id, agent_name=f'Local {agent_id}', endpoint=endpoint),
     )
-    stop = StopPolicy(mode='control', timeout=20, command=(str(manager), '--config', str(config), '--shutdown'))
+    stop = StopPolicy(mode='control', timeout=20, command=(str(manager), '--manager', '--config', str(config), '--shutdown'))
 
     def query_status():
-        result = subprocess.run([str(manager), '--config', str(config), '--status'],
+        result = subprocess.run([str(manager), '--manager', '--config', str(config), '--status'],
                                 check=True, capture_output=True, text=True, timeout=15)
         payload = json.loads(result.stdout)
-        assert payload['type'] == 'agents', payload
-        agents = payload['data']
-        assert len(agents) == 1 and agents[0]['id'] == agent_id and agents[0]['online'] is True, payload
-        assert agents[0]['boot_id'] and agents[0]['last_seen_ms'].isdigit(), payload
-        return agents[0]
+        assert payload['type'] == 'hello', payload
+        hello = payload['data']
+        assert hello['role'] == 'agent', payload
+        assert hello['version'] == 6, payload
+        assert hello['epoch'] and hello['build_id'], payload
+        return hello
 
-    with process([str(manager), '--config', str(config)], directory, f'manager-{agent_id}', stop=stop) as (child, log):
+    with process([str(manager), '--manager', '--config', str(config)], directory, f'manager-{agent_id}', stop=stop) as (child, log):
         wait_socket(endpoint, child, log, timeout=20)
         first = query_status()
         # Existing management endpoints must never be silently replaced.
@@ -103,27 +104,27 @@ def verify_manager_lifecycle(manager, directory, bin_dir, agent_id, passed):
             manager_toml(contender_dir, bin_dir, agent_id=f'{agent_id}-contender',
                          agent_name='Contender', endpoint=endpoint),
         )
-        contender = subprocess.run([str(manager), '--config', str(contender_cfg)],
+        contender = subprocess.run([str(manager), '--manager', '--config', str(contender_cfg)],
                                    capture_output=True, text=True, timeout=15)
         assert contender.returncode != 0, 'duplicate management endpoint unexpectedly started'
         assert child.poll() is None, 'contender disturbed active manager'
         query_status()
-        subprocess.run([str(manager), '--config', str(config), '--shutdown'], check=True, capture_output=True, timeout=15)
+        subprocess.run([str(manager), '--manager', '--config', str(config), '--shutdown'], check=True, capture_output=True, timeout=15)
         assert child.wait(timeout=15) == 0, log.read_text(encoding='utf-8')
     assert not endpoint.exists(), 'manager left stale management endpoint'
     instances_path = directory / 'state/instances.toml'
     assert not (directory / 'state/management.sqlite').exists(), 'manager created legacy management.sqlite'
     assert not instances_path.exists(), 'clean state dir unexpectedly created state/instances.toml'
 
-    # Seed state/instances.toml and restart against it to verify a fresh boot_id and preserved registry.
+    # Seed state/instances.toml and restart against it to verify a fresh epoch and preserved registry.
     instances_path.write_text('instances = []\n', encoding='utf-8')
     persisted_instances = []
 
-    with process([str(manager), '--config', str(config)], directory, f'manager-{agent_id}-restart', stop=stop) as (child, log):
+    with process([str(manager), '--manager', '--config', str(config)], directory, f'manager-{agent_id}-restart', stop=stop) as (child, log):
         wait_socket(endpoint, child, log, timeout=20)
         second = query_status()
-        assert second['boot_id'] != first['boot_id'], 'manager restart kept identical boot_id'
-        subprocess.run([str(manager), '--config', str(config), '--shutdown'], check=True, capture_output=True, timeout=15)
+        assert second['epoch'] != first['epoch'], 'manager restart kept identical epoch'
+        subprocess.run([str(manager), '--manager', '--config', str(config), '--shutdown'], check=True, capture_output=True, timeout=15)
         assert child.wait(timeout=15) == 0, log.read_text(encoding='utf-8')
     assert not endpoint.exists(), 'restarted manager left stale management endpoint'
     assert instances_path.is_file(), 'restarted manager lost state/instances.toml'
@@ -227,8 +228,8 @@ def verify_server_core(bin_dir, directory, destination, passed):
 
 def run(args, work, report):
     bins, archives = resolve_role_binaries(args, work)
-    client_manager = bins['client'] / executable('astra-manager')
-    server_manager = bins['server'] / executable('astra-manager')
+    client_manager = bins['client'] / executable('astra-tui')
+    server_manager = bins['server'] / executable('astra-server-tui')
     assert client_manager.is_file(), f'Missing {client_manager}; build client role first'
 
     has_client = (bins['client'] / executable('astra-core')).is_file()
@@ -244,17 +245,17 @@ def run(args, work, report):
         report['checks'].append(name)
         print(f'PASS {name}', flush=True)
 
-    for binary in (client_manager, bins['client'] / executable('astra-tui'), bins['client'] / executable('astra-convert')):
+    for binary in (client_manager, bins['client'] / executable('astra-convert')):
         if binary.is_file():
             subprocess.run([str(binary), '--help'], check=True, capture_output=True, timeout=10)
     if has_server:
-        for binary in (server_manager, bins['server'] / executable('astra-server-core'), bins['server'] / executable('astra-server-tui')):
+        for binary in (bins['server'] / executable('astra-server-core'), server_manager):
             if binary.is_file():
                 subprocess.run([str(binary), '--help'], check=True, capture_output=True, timeout=10)
     passed('role binaries report --help cleanly')
 
     verify_manager_lifecycle(client_manager, work / 'agent-client', bins['client'], 'local-client', passed)
-    if server_manager.is_file() and (bins['server'] != bins['client']):
+    if server_manager.is_file():
         verify_manager_lifecycle(server_manager, work / 'agent-server', bins['server'], 'local-server', passed)
 
     with EchoServer(('127.0.0.1', 0), Echo) as echo:

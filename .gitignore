@@ -33,4 +33,9 @@ Desktop.ini
 *.swp
 *.swo
 *~
+*.lnk
 /Local/
+
+# IDE and AI tool local configs
+.idea/
+.claude/

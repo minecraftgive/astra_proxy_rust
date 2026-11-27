@@ -1,7 +1,7 @@
 # Native physical path diagnostics
 
 The structured trace/echo diagnostics in `astra-nettool` are executed by
-`astra-manager` via `--network-diagnostics-stream` in an isolated diagnostic
+`astra-tui --manager` (via `astra-tui --network-diagnostics-stream`) in an isolated diagnostic
 environment. Runtime socket permission is reported separately; building or
 passing binary verification does not grant raw-socket privileges or promise a
 route.
@@ -62,7 +62,7 @@ quotation fixtures are macOS adapter tests. Historical Windows native execution
 (4 path tests, 8 network-snapshot tests, physical binding readback, and early
 remote task flow prior to Controller removal) is recorded in
 [Windows native validation](history/network-windows-validation.md); current
-diagnostics run through local `astra-manager` and `astra-nettool`. Windows
+diagnostics run through local `astra-tui --manager` (`astra-manager` library) and `astra-nettool`. Windows
 positive IPv4 ICMP, service-account and physical hot-removal scenarios remain
 unverified. Cross-compilation alone is not runtime evidence.
 

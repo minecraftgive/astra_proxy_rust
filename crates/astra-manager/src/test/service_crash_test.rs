@@ -69,7 +69,7 @@ async fn live_manager_crash_preserves_committed_cores_and_reaps_uncommitted_cand
     };
     let config_path = root.join("manager.toml");
     std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
-    let manager_exe = bins.join(astra_platform::platform::executable("astra-manager"));
+    let manager_exe = bins.join(astra_platform::platform::executable("astra-tui"));
     let spawn = || {
         let log = std::fs::OpenOptions::new()
             .create(true)
@@ -78,6 +78,7 @@ async fn live_manager_crash_preserves_committed_cores_and_reaps_uncommitted_cand
             .unwrap();
         let mut command = tokio::process::Command::new(&manager_exe);
         command
+            .arg("--manager")
             .arg("--config")
             .arg(&config_path)
             .stdin(std::process::Stdio::null())
@@ -213,7 +214,14 @@ async fn live_manager_crash_preserves_committed_cores_and_reaps_uncommitted_cand
         manager = spawn();
         let rows = ready(&client).await?;
         anyhow::ensure!(
-            rows.len() == 1 && rows.iter().all(|row| row.pid.is_some()),
+            rows.len() == 1
+                && rows.iter().all(|row| {
+                    row.pid.is_some()
+                        && row.details.as_ref().is_some_and(|d| {
+                            d.control_socket.as_ref() == Some(&identities[0].0)
+                                && d.boot_id.as_deref() == Some(identities[0].1.boot_id.as_str())
+                        })
+                }),
             "restart did not adopt the core"
         );
         stream.write_all(b"adopted").await?;

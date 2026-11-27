@@ -1,6 +1,6 @@
 # 网络诊断：实现与验收状态
 
-后台诊断支持系统路由、指定网卡、配置 DIRECT，以及可确认的 SOCKS5 / HTTP CONNECT 固定代理路径，覆盖 Ping（ICMP）、TCP（单端口及多端口）、DNS（UDP/TCP/DoT/DoH）、逐跳路径（Trace）、HTTP(S)、公网 IP、Fake-IP 查询与批量完整检查。历史联合验收记录（含早期三平台样本与重构前校验样本）归档在 [历史计划验收清单](history/network-plan-acceptance.md) 与 [Windows 历史验证记录](history/network-windows-validation.md)；当前架构已合并为单进程 `astra-core` 与轻量本地 `astra-manager`，并移除 STUN/NAT 分级、X.509 证书快照抓取与旧版 Gen-1 `--nettool` 入口。
+后台诊断支持系统路由、指定网卡、配置 DIRECT，以及可确认的 SOCKS5 / HTTP CONNECT 固定代理路径，覆盖 Ping（ICMP）、TCP（单端口及多端口）、DNS（UDP/TCP/DoT/DoH）、逐跳路径（Trace）、HTTP(S)、公网 IP、Fake-IP 查询与批量完整检查。历史联合验收记录（含早期三平台样本与重构前校验样本）归档在 [历史计划验收清单](history/network-plan-acceptance.md) 与 [Windows 历史验证记录](history/network-windows-validation.md)；当前架构已合并为单进程 `astra-core` 与内置于 `astra-tui --manager` 的轻量本地管理服务（`astra-manager` 库），并移除 STUN/NAT 分级、X.509 证书快照抓取与旧版 Gen-1 `--nettool` 入口。
 
 TCP、HTTP(S)、DNS 共用受约束解析；代理 DNS 仅支持 TCP/DoT/DoH。其他不支持的协议组合明确拒绝，不静默改走系统路由或 DIRECT。单项任务和完整诊断批次均可恢复查询、取消及保留部分结果。
 
@@ -8,22 +8,22 @@ TCP、HTTP(S)、DNS 共用受约束解析；代理 DNS 仅支持 TCP/DoT/DoH。�
 
 ## 协议版本与目标核对
 
-发起管理操作前读取目标 Agent 的 `Query::Hello`，校验单版本精确握手（`v2::VERSION == 5`、`role == "agent"` 且 `build_id` 与当前版本一致）：
+发起管理操作前读取目标 Agent 的 `Query::Hello`，校验单版本精确握手（`v2::VERSION == 6`、`role == "agent"` 且 `build_id` 与当前版本一致）：
 
-- 异步诊断任务与报告接口统一由 `v2::VERSION == 5` 提供，不再拆分或探测旧能力标签。
-- 版本或 `build_id` 不匹配时直接拒绝提交并提示重启匹配版本的 `astra-manager`，不做静默字段裁剪或旧工具降级。通信失败或响应类型错误报告原错误，不误判为版本过旧。
+- 异步诊断任务与报告接口统一由 `v2::VERSION == 6` 提供，不再拆分或探测旧能力标签。
+- 版本或 `build_id` 不匹配时直接拒绝提交并提示重启匹配版本的 `--manager` 后台服务（`astra-tui --shutdown`），不做静默字段裁剪或旧工具降级。通信失败或响应类型错误报告原错误，不误判为版本过旧。
 
 诊断客户端模块位于 `astra-tui` 内部（随前端状态机合并至 `astra-tui`）；`Client::new` 在创建时固定当前本地管理端点，`submit`、`submit_batch`、`task`、`report`、`cancel` 分别对应提交、批量提交、通用任务查询、报告分页与取消确认。
 
 Manager 在执行诊断与核心查询时，另做以下明确校验：
 
-- 运行核心身份通过 `Identity` 读取，`Query::FakeIpLookup` 最多查询 64 个地址，不依赖追加能力尾标；通信失败、协议错误、核心拒绝、请求越界分类处理，未命中不按地址段推断 Fake-IP。细节见 [核心能力与 Fake-IP 查询](core-capabilities.md)。
-- 探测时，Manager 直接以自身可执行文件运行 `astra-manager --network-diagnostics-stream <config_path>`，从 stdin 读取结构化 `DetailedRequest` 并调用 `astra-nettool::run_detailed_context` 执行探测；不再经由 `astra-core --nettool` 或 `--nettool-stream` 执行。
+- 运行核心身份通过 `Identity` 读取，Fake-IP 查询（TUI 直连 `astra_ipc::control::fake_ip_lookup`）最多查询 64 个地址，不依赖追加能力尾标；通信失败、协议错误、核心拒绝、请求越界分类处理，未命中不按地址段推断 Fake-IP。细节见 [核心能力与 Fake-IP 查询](core-capabilities.md)。
+- 探测时，Manager 直接以自身可执行文件运行 `astra-tui --network-diagnostics-stream <config_path>`（或 `astra-server-tui --network-diagnostics-stream <config_path>`），从 stdin 读取结构化 `DetailedRequest` 并调用 `astra-nettool::run_detailed_context` 执行探测；不再经由 `astra-core --nettool` 或 `--nettool-stream` 执行。
 - 报告只保留解析端点的协议、主机和端口，省略可能含令牌的 URL 路径、查询参数及用户信息；用于实际请求的 URL 不因此改变。
 
 ## 诊断进程环境与准确性边界
 
-环境隔离以诊断准确性为优先：**由 `astra-manager` 启动的**每次诊断探测，默认使用私有运行目录、临时目录与工作目录，移除继承的 `ASTRA_*` 应用控制变量，再显式设置本次私有 `ASTRA_RUNTIME_DIR`。这些目录只承载本次探测的临时状态，正常结束、失败或取消并确认回收子进程后清理；回收未确认或执行流程异常中断时保留目录，避免移除仍被子进程使用的文件。清理失败保留错误，不能当作已清理成功。持久任务和报告均由 `astra-manager` 在有界内存队列中管理。既有节点测速 `--diagnose-stream` 与订阅刷新流程仍由 `astra-core` 执行，不在本次诊断目录隔离范围内。
+环境隔离以诊断准确性为优先：**由管理守护进程（`astra-tui --manager`）启动的**每次诊断探测，默认使用私有运行目录、临时目录与工作目录，移除继承的 `ASTRA_*` 应用控制变量，再显式设置本次私有 `ASTRA_RUNTIME_DIR`。这些目录只承载本次探测的临时状态，正常结束、失败或取消并确认回收子进程后清理；回收未确认或执行流程异常中断时保留目录，避免移除仍被子进程使用的文件。清理失败保留错误，不能当作已清理成功。持久任务和报告均由 `astra-manager` 在有界内存队列中管理。既有节点测速 `--diagnose-stream` 与订阅刷新流程仍由 `astra-core` 执行，不在本次诊断目录隔离范围内。
 
 子进程继续处于目标 Agent 当前网络命名空间，保留其账户、权限、真实网卡与路由、TUN、系统解析服务和账户可见信任库。不会为了隔离创建额外虚拟网卡、容器网络、替代 DNS、替代根证书，也不会自动提权或降权改变探测能力。私有目录隔离的是应用运行状态；同账户仍可读取诊断所需的系统配置和明确指定的信任文件，不提供完整文件系统访问沙箱。
 
@@ -71,7 +71,7 @@ DNS 单独缓存 30 秒；整快照缓存 2 秒以合并并发刷新，读取结
 
 ## DNS、解析边界与探测上下文
 
-受约束解析层的共享诊断实现位于 `crates/astra-nettool/src/`，由 `astra-manager --network-diagnostics-stream` 运行。对于显式指定的网卡、解析器或固定代理链路，诊断先按受约束策略解析目标或保留代理端解析，不使用无绑定约束的系统 `lookup_host` 冒充已走所选出口。
+受约束解析层的共享诊断实现位于 `crates/astra-nettool/src/`，由 `astra-tui --network-diagnostics-stream` 运行。对于显式指定的网卡、解析器或固定代理链路，诊断先按受约束策略解析目标或保留代理端解析，不使用无绑定约束的系统 `lookup_host` 冒充已走所选出口。
 
 详细 DNS 支持 `udp://`、`tcp://` 与 `tls://` / `dot://`（`DetailedRequest` 通过 HTTP 路径同时支持 DoH `https://`）。DoH 通过同一路径的 HTTPS POST 发送 DNS 报文，不跟随重定向；校验 HTTP 状态和 DNS 内容类型，并限制报文大小。响应展示查询类型、记录类型、RCODE、标志、EDNS、问题区、answer/authority/additional 三个记录区段、TTL 和 CNAME 链。DNS AD 是服务器断言，不表示本机执行了 DNSSEC 验证。
 
@@ -90,7 +90,7 @@ DNS 单独缓存 30 秒；整快照缓存 2 秒以合并并发刷新，读取结
 
 DoT/DoH 与 HTTPS 探测使用 rustls + `webpki-roots` 校验服务端证书，不再捕获系统根证书快照或导出 DER 证书链。
 
-每个新报告首先记录 `Context`：探测程序自身身份（`astra-manager`）、采样时间、请求出口及来源、是否使用配置、可用的运行核心身份和配置摘要。运行配置采样前后核对核心身份与配置摘要，匹配时标 `matched_running`；停止实例的已保存配置标 `saved_not_applied`；变化、失败或超时保留 `unconfirmed` 原因。
+每个新报告首先记录 `Context`：探测程序自身身份、采样时间、请求出口及来源、是否使用配置、可用的运行核心身份和配置摘要。运行配置采样前后核对核心身份与配置摘要，匹配时标 `matched_running`；停止实例的已保存配置标 `saved_not_applied`；变化、失败或超时保留 `unconfirmed` 原因。
 
 系统/显式网卡任务使用 `config_used=false`、`egress_source=requested`。配置出口任务通过已保存配置和同版本 Runtime 重建，固定后使用 `config_used=true`、`egress_source=pinned_request`，`actual_egress` 为固定叶节点；`selection_chain` 保留每层的 `group/mode/selected/source/interface`，并记录 `effective_interface/interface_source`。上下文仍不是已经发包或证明物理路径的证据，实际连接、绑定与握手结果由后续事件说明。
 
@@ -116,11 +116,11 @@ ICMP/逐跳按目标平台原生能力执行：Linux UDP TTL/Hop-Limit 错误队
 
 ## 提交与读取示例
 
-以下是管理 v2（`VERSION = 5`）的 JSON 请求体示例，经本地私有管理传输发送。`id` 标识一次通信；`operation_id` 标识一次逻辑操作，调用者应在发送前保存。
+以下是管理 v2（`VERSION = 6`）的 JSON 请求体示例，经本地私有管理传输发送。`id` 标识一次通信；`operation_id` 标识一次逻辑操作，调用者应在发送前保存。
 
 ```json
 {
-  "version": 5,
+  "version": 6,
   "id": "request-1",
   "body": {
     "type": "execute",
@@ -165,7 +165,7 @@ DNS 请求可将 `probe` 替换为以下内容（示例本身不触发请求）�
 
 ```json
 {
-  "version": 5,
+  "version": 6,
   "id": "request-2",
   "body": {
     "type": "query",
@@ -214,7 +214,7 @@ DNS 请求可将 `probe` 替换为以下内容（示例本身不触发请求）�
 
 ## 调度、断线与取消
 
-`astra-manager` 最多运行 2 个诊断任务，另排队 4 个；达到上限后立即返回 `Conflict` 繁忙错误，不隐式排入更长队列。只读诊断命令绕过配置变更的串行锁。普通项目另受全局四份项目许可约束；顶部出口探测与手动组测速也协调同一诊断许可。用户业务流量和核心后台自动健康检查不在此调度器内，不因诊断暂停。
+管理服务（`astra-tui --manager` / `astra-manager` 库）最多运行 2 个诊断任务，另排队 4 个；达到上限后立即返回 `Conflict` 繁忙错误，不隐式排入更长队列。只读诊断命令绕过配置变更的串行锁。普通项目另受全局四份项目许可约束；顶部出口探测与手动组测速也协调同一诊断许可。用户业务流量和核心后台自动健康检查不在此调度器内，不因诊断暂停。
 
 任务总时限为 180 秒，包含排队时间。到期后发送取消信号，停止并等待子进程退出，保留已有结果，报告 `partial`。这不是单次 TCP 或 DNS 请求的超时：单次请求仍受 `timeout_ms` 控制。当前请求限制为 `count` 1–50、单次超时 100–30000 毫秒、间隔 0–10000 毫秒；逐跳单次超时最多 1000 毫秒，接收请求时即校验。
 

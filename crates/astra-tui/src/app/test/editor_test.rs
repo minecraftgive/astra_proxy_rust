@@ -327,7 +327,7 @@ fn subscription_list_creates_multiple_named_sources_and_keeps_ownership_internal
         .schema_rows(&doc, &path)
         .iter()
         .any(|row| matches!(row, Row::Field(spec) if spec.key == "include_in_proxy")));
-    let mut saved: Editor = serde_json::from_str(&serde_json::to_string(&editor).unwrap()).unwrap();
+    let mut saved = editor.clone();
     saved.normalize();
     assert_eq!(saved.text(), editor.text());
 }
@@ -347,7 +347,7 @@ fn node_references_filter_complete_select_cancel_and_follow_draft_tags() {
     open_field(&mut e, "dialer_proxy");
     e.paste("中文");
     press(&mut e, KeyCode::Down);
-    let mut restored: Editor = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+    let mut restored = e.clone();
     let saved = restored.prepare_save().unwrap();
     assert_eq!(
         saved.parse::<DocumentMut>().unwrap()["outbounds"][2]["dialer_proxy"].as_str(),
@@ -808,16 +808,29 @@ fn typed_numbers_reject_invalid_values_and_keep_pending_input_for_retry() {
         .unwrap();
     press(&mut e, KeyCode::Enter);
     e.paste("0");
-    assert!(e.key(key(KeyCode::Enter)).is_err());
+    assert!(e.key(key(KeyCode::Enter)).is_ok());
     assert_eq!(
         e.document().unwrap()["max_connections"].as_integer(),
         Some(8)
     );
-    let snapshot = serde_json::to_vec(&e).unwrap();
-    let mut e: Editor = serde_json::from_slice(&snapshot).unwrap();
-    assert!(matches!(&e.form.mode,Mode::Field{input,..} if input.text == "0"));
+    assert!(matches!(
+        &e.form.mode,
+        Mode::Field {
+            input,
+            error: Some(err),
+            ..
+        } if input.text == "0" && !err.is_empty()
+    ));
     e.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
         .unwrap();
+    assert!(matches!(
+        &e.form.mode,
+        Mode::Field {
+            input,
+            error: None,
+            ..
+        } if input.text.is_empty()
+    ));
     e.paste("16");
     press(&mut e, KeyCode::Enter);
     assert_eq!(
@@ -1107,7 +1120,7 @@ fn optional_fields_delete_and_required_fields_remain_protected() {
         .is_none());
 }
 #[test]
-fn rule_categories_fold_with_vim_keys_without_changing_configuration() {
+fn rule_categories_fold_with_arrows_without_changing_configuration() {
     let mut e = rules();
     let original = e.text();
     let doc = e.document().unwrap();
@@ -1115,27 +1128,34 @@ fn rule_categories_fold_with_vim_keys_without_changing_configuration() {
         .visible_rows(&doc)
         .iter()
         .any(|r| matches!(r, FlatRow::Rule { .. })));
-    press(&mut e, KeyCode::Char('z'));
-    press(&mut e, KeyCode::Char('M'));
     let rows = e.visible_rows(&doc);
-    assert!(!rows.iter().any(|r| matches!(r, FlatRow::Rule { .. })));
+    e.form.selected = rows
+        .iter()
+        .position(|row| matches!(row, FlatRow::RuleGroup { .. }))
+        .unwrap();
+    press(&mut e, KeyCode::Left);
+    let rows = e.visible_rows(&doc);
+    assert!(!rows.iter().any(|r| matches!(r, FlatRow::Rule { index: 0, .. })));
     e.form.selected = rows
         .iter()
         .position(
             |row| matches!(row,FlatRow::Collection {path,..} if last_key(path)==Some("rules")),
         )
         .unwrap();
-    press(&mut e, KeyCode::Char('l'));
+    press(&mut e, KeyCode::Left);
+    let rows = e.visible_rows(&doc);
+    assert!(!rows.iter().any(|r| matches!(r, FlatRow::Rule { .. } | FlatRow::RuleGroup { .. })));
+    press(&mut e, KeyCode::Right);
     assert!(e
         .visible_rows(&doc)
         .iter()
         .any(|row| matches!(row, FlatRow::RuleGroup { .. })));
-    assert!(!e
-        .visible_rows(&doc)
+    let group_rows = e.visible_rows(&doc);
+    e.form.selected = group_rows
         .iter()
-        .any(|row| matches!(row, FlatRow::Rule { .. })));
-    press(&mut e, KeyCode::Char('z'));
-    press(&mut e, KeyCode::Char('R'));
+        .position(|row| matches!(row, FlatRow::RuleGroup { .. }))
+        .unwrap();
+    press(&mut e, KeyCode::Right);
     let rows = e.visible_rows(&doc);
     for index in 0..2 {
         for key in ["kind", "value", "action"] {
@@ -1156,22 +1176,15 @@ fn rule_categories_fold_with_vim_keys_without_changing_configuration() {
         indexes,
         (0..doc["rules"].as_array_of_tables().unwrap().len()).collect::<Vec<_>>()
     );
-    press(&mut e, KeyCode::Char('G'));
+    press(&mut e, KeyCode::End);
     assert_eq!(e.form.selected, rows.len() - 1);
-    press(&mut e, KeyCode::Char('g'));
-    press(&mut e, KeyCode::Char('g'));
+    press(&mut e, KeyCode::Home);
     assert_eq!(e.form.selected, 0);
-    press(&mut e, KeyCode::Char('z'));
-    press(&mut e, KeyCode::Char('M'));
-    assert!(!e
-        .visible_rows(&doc)
-        .iter()
-        .any(|row| matches!(row, FlatRow::Rule { .. })));
     assert_eq!(e.text(), original);
     assert!(!e.can_close());
 }
 #[test]
-fn vim_navigation_does_not_capture_field_text_or_reorder_rule_groups() {
+fn arrow_navigation_folds_rule_groups_without_capturing_field_text() {
     let mut e = Editor::new_routing("rules".into(), "default_action='direct'\nrules=[{kind='domain_exact',value='first.test',action='block'},{kind='ip_cidr',value='10.0.0.0/8',action='direct'},{kind='domain_exact',value='last.test',action='block'}]".into());
     let original = e.text();
     let doc = e.document().unwrap();
@@ -1180,21 +1193,33 @@ fn vim_navigation_does_not_capture_field_text_or_reorder_rule_groups() {
         groups.iter().map(|v| v.0).collect::<Vec<_>>(),
         vec![0, 1, 2]
     );
+    e.form.selected = 0;
+    let row_count = e.visible_rows(&doc).len();
+    assert!(row_count >= 2);
+    press(&mut e, KeyCode::Char('j'));
+    assert_eq!(e.form.selected, 1);
+    press(&mut e, KeyCode::Char('k'));
+    assert_eq!(e.form.selected, 0);
+    press(&mut e, KeyCode::Char('G'));
+    assert_eq!(e.form.selected, row_count - 1);
+    press(&mut e, KeyCode::Char('g'));
+    press(&mut e, KeyCode::Char('g'));
+    assert_eq!(e.form.selected, 0);
     e.focus_field(&doc, &[], "default_action");
-    press(&mut e, KeyCode::Char('l'));
-    for ch in "hjklgg".chars() {
+    press(&mut e, KeyCode::Enter);
+    for ch in "hjklgg:".chars() {
         press(&mut e, KeyCode::Char(ch));
     }
-    assert!(matches!(&e.form.mode,Mode::Field{input,..} if input.text == "hjklgg"));
+    assert!(matches!(&e.form.mode, Mode::Field { input, .. } if input.text == "hjklgg:"));
     press(&mut e, KeyCode::Esc);
     assert_eq!(e.text(), original);
     e.focus_field(&doc, &[Part::Key("rules".into()), Part::Index(1)], "value");
-    press(&mut e, KeyCode::Char('h'));
+    press(&mut e, KeyCode::Left);
     assert!(matches!(
         e.visible_rows(&doc).get(e.form.selected),
         Some(FlatRow::RuleGroup { start: 1, .. })
     ));
-    press(&mut e, KeyCode::Char('h'));
+    press(&mut e, KeyCode::Left);
     assert!(matches!(
         e.visible_rows(&doc).get(e.form.selected),
         Some(FlatRow::Collection { .. })
@@ -1255,8 +1280,8 @@ fn only_nodes_fold_and_their_nested_fields_share_the_same_page() {
         .unwrap();
     press(&mut e, KeyCode::Enter);
     assert_eq!(e.visible_rows(&doc).len(), rows.len());
-    assert!(!e.can_close());
-    press(&mut e, KeyCode::Esc);
+    assert!(e.can_close());
+    press(&mut e, KeyCode::Left);
     assert!(e.can_close());
     assert!(!e
         .visible_rows(&doc)
@@ -1265,7 +1290,7 @@ fn only_nodes_fold_and_their_nested_fields_share_the_same_page() {
     assert_eq!(e.text(), original);
 }
 #[test]
-fn node_fold_state_follows_reordering_and_deletion_and_survives_session_restore() {
+fn node_fold_state_follows_reordering_and_deletion() {
     let mut e = native();
     let mut doc = e.document().unwrap();
     doc["outbounds"]
@@ -1283,7 +1308,7 @@ fn node_fold_state_follows_reordering_and_deletion_and_survives_session_restore(
     e.focus_item(&doc, "outbounds", 0);
     press(&mut e, KeyCode::Char('d'));
     assert_eq!(e.form.expanded_nodes, vec![0]);
-    let mut restored: Editor = serde_json::from_slice(&serde_json::to_vec(&e).unwrap()).unwrap();
+    let mut restored = e.clone();
     restored.normalize();
     assert_eq!(restored.form.expanded_nodes, vec![0]);
     assert_eq!(
@@ -1406,4 +1431,84 @@ fn server_editor_exposes_listeners_and_users_without_inserting_rules() {
     let text = editor.text();
     editor.import(text).unwrap();
     assert_eq!(editor.interfaces, vec!["en0".to_owned()]);
+}
+
+#[test]
+fn vim_navigation_and_fold_chords_work_without_conflicting_with_inputs() {
+    let mut e = Editor::new_routing(
+        "rules".into(),
+        "default_action='direct'\nrules=[{kind='domain_exact',value='first.test',action='block'},{kind='ip_cidr',value='10.0.0.0/8',action='direct'},{kind='domain_exact',value='last.test',action='block'}]".into(),
+    );
+    let doc = e.document().unwrap();
+
+    // zM folds everything and moves selection to the top; zR expands everything.
+    press(&mut e, KeyCode::Char('z'));
+    assert!(e.form.vim_z);
+    press(&mut e, KeyCode::Char('R'));
+    assert!(!e.form.vim_z);
+    let expanded_rows = e.visible_rows(&doc).len();
+
+    press(&mut e, KeyCode::Char('z'));
+    press(&mut e, KeyCode::Char('M'));
+    let collapsed_rows = e.visible_rows(&doc).len();
+    assert!(collapsed_rows < expanded_rows);
+    assert_eq!(e.form.selected, 0);
+
+    // Move to the `rules` collection and test zo / zc and l / h folding.
+    let rules_row = e
+        .visible_rows(&doc)
+        .iter()
+        .position(|r| matches!(r, FlatRow::Collection { .. }))
+        .unwrap();
+    e.form.selected = rules_row;
+    press(&mut e, KeyCode::Char('z'));
+    press(&mut e, KeyCode::Char('o'));
+    assert!(e.visible_rows(&doc).len() > collapsed_rows);
+
+    press(&mut e, KeyCode::Char('z'));
+    press(&mut e, KeyCode::Char('c'));
+    assert_eq!(e.visible_rows(&doc).len(), collapsed_rows);
+
+    press(&mut e, KeyCode::Char('l'));
+    assert!(e.visible_rows(&doc).len() > collapsed_rows);
+    press(&mut e, KeyCode::Char('h'));
+    assert_eq!(e.visible_rows(&doc).len(), collapsed_rows);
+
+    // Expand all again, then verify G, Ctrl-u, Ctrl-d, gg, j, k.
+    press(&mut e, KeyCode::Char('z'));
+    press(&mut e, KeyCode::Char('R'));
+    let total = e.visible_rows(&doc).len();
+    assert!(total > 3);
+
+    press(&mut e, KeyCode::Char('G'));
+    assert_eq!(e.form.selected, total - 1);
+    e.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(e.form.selected < total - 1);
+    e.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(e.form.selected > 0);
+
+    press(&mut e, KeyCode::Char('g'));
+    assert!(e.form.vim_g);
+    press(&mut e, KeyCode::Char('g'));
+    assert!(!e.form.vim_g);
+    assert_eq!(e.form.selected, 0);
+
+    press(&mut e, KeyCode::Char('j'));
+    assert_eq!(e.form.selected, 1);
+    press(&mut e, KeyCode::Char('k'));
+    assert_eq!(e.form.selected, 0);
+
+    // Entering Mode::Field preserves chord letters, :, and Ctrl-u clear-input.
+    e.focus_field(&doc, &[], "default_action");
+    press(&mut e, KeyCode::Enter);
+    for ch in "zcrMgg:".chars() {
+        press(&mut e, KeyCode::Char(ch));
+    }
+    assert!(matches!(&e.form.mode, Mode::Field { input, .. } if input.text == "zcrMgg:"));
+    e.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(matches!(&e.form.mode, Mode::Field { input, .. } if input.text.is_empty()));
+    press(&mut e, KeyCode::Esc);
 }

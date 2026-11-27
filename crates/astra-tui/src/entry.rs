@@ -2,7 +2,7 @@
 use crate::client::bootstrap::configure_manager_background;
 #[cfg(test)]
 use crate::client::bootstrap::{finish_launch, validate_silent_launch};
-use crate::client::bootstrap::{headless_options, is_host_binary, manager_executable};
+use crate::client::bootstrap::{headless_options, manager_executable};
 use crate::{i18n, protocol, ui, windows};
 use anyhow::{Context, Result};
 #[cfg(all(unix, test))]
@@ -12,15 +12,39 @@ use std::{path::PathBuf, time::Duration};
 // Shared cadence for passive UI data, core subscriptions and log tailing.
 pub(crate) const UI_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 
+pub(crate) fn is_manager_invocation(args: &[std::ffi::OsString]) -> bool {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.to_str() {
+            Some(
+                "--network-diagnostics-stream"
+                | "--manager"
+                | "--config"
+                | "--status"
+                | "--agent-id",
+            ) => return true,
+            Some(
+                "--endpoint" | "--lang" | "--state-dir" | "--config-dir" | "--bin-dir"
+                | "--view" | "--instance" | "--core",
+            ) => {
+                iter.next();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 pub(crate) async fn run(default_kind: Option<protocol::Kind>) -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if is_manager_invocation(&args) {
+        return astra_manager::run().await;
+    }
     // Decide before localization/argument validation can fail. Silent launches
     // must never allocate a console and must log early failures as well.
     let (mut silent, _daemon) = headless_options(&args);
     #[cfg(windows)]
-    let daemon = _daemon || is_host_binary(&std::env::current_exe()?);
-    #[cfg(windows)]
-    let console = if !silent && !daemon {
+    let console = if !silent {
         // CLI help/errors can use the invoking shell, preserving redirected
         // output. An interactive UI gets its own console after validation.
         windows::prepare_console(windows::ConsoleMode::CommandLine)
@@ -51,7 +75,7 @@ pub(crate) async fn run(default_kind: Option<protocol::Kind>) -> Result<()> {
         }
     }
     #[cfg(windows)]
-    if !silent && !daemon {
+    if !silent {
         if let Err(error) = &result {
             // A double-clicked GUI frontend may fail before it opens the TUI.
             // Keep such errors visible without changing redirected CLI errors.
@@ -178,11 +202,7 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
     #[cfg(not(windows))]
     let _ = native_console;
     if help {
-        let program = if is_host_binary(&executable) {
-            "astra-manager"
-        } else {
-            "astra-tui"
-        };
+        let program = "astra-tui";
         println!(
             "{program} [--lang en|zh-CN|zh-TW] [--state-dir DIR] [--config-dir DIR] [--bin-dir DIR]\n{}",
             i18n::t("--manager: run manager · --shutdown: stop all\nq: close UI; instances keep running")
@@ -247,25 +267,7 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
     bin = std::fs::canonicalize(bin)?;
     let socket = crate::client::bootstrap::local_endpoint(&home);
     astra_platform::platform::validate_state_directory(&home)?;
-    if daemon && !shutdown {
-        anyhow::ensure!(
-            manager_binary != executable,
-            "The separate astra-manager executable is required; install a complete package"
-        );
-        let status = tokio::process::Command::new(&manager_binary)
-            .arg("--manager")
-            .arg("--state-dir")
-            .arg(&home)
-            .arg("--config-dir")
-            .arg(&config_home)
-            .arg("--bin-dir")
-            .arg(&bin)
-            .status()
-            .await
-            .context("Start the independent manager")?;
-        anyhow::ensure!(status.success(), "Manager exited with {status}");
-        return Ok(());
-    }
+    anyhow::ensure!(!daemon, "--manager must dispatch before frontend startup");
     if shutdown {
         let message = protocol::run_cli(&socket, protocol::Action::Shutdown).await?;
         println!("{}", i18n::t(&message));

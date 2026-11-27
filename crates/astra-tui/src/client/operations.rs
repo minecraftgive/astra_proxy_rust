@@ -1,6 +1,6 @@
 //! Background requests carry explicit input and typed results, never another UI.
 use crate::client::{
-    drafts,
+    core_link, drafts,
     editor::{Editor, EditorScope},
     i18n::t,
     logs,
@@ -8,9 +8,11 @@ use crate::client::{
     state::*,
     tr,
 };
-use anyhow::Result;
-use std::collections::BTreeMap;
-use std::{collections::HashMap, path::PathBuf};
+use anyhow::{Context, Result};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+};
 
 pub struct OperationInput {
     notify: std::sync::Arc<tokio::sync::Notify>,
@@ -21,7 +23,7 @@ pub struct OperationInput {
     routing_drafts: HashMap<String, drafts::Draft>,
     metadata_name: Option<String>,
     log_settings: HashMap<String, logs::Settings>,
-    vim_keys: bool,
+    state_dir: PathBuf,
 }
 impl OperationInput {
     pub fn with_notify(mut self, notify: std::sync::Arc<tokio::sync::Notify>) -> Self {
@@ -33,9 +35,14 @@ impl OperationInput {
         if let Some(editor) = &ui.editor {
             let (key, path) = ui.draft_key(&editor.name);
             let old = drafts.get(&key);
+            let kind = ui
+                .rows
+                .iter()
+                .find(|r| r.instance.name == editor.name)
+                .map_or(ui.kind, |r| r.instance.kind);
             let draft = drafts::Draft {
                 path,
-                kind: ui.kind,
+                kind,
                 editor: editor.clone(),
                 conflict: old.is_some_and(|d| d.conflict),
                 observed_disk: old.and_then(|d| d.observed_disk.clone()),
@@ -64,7 +71,7 @@ impl OperationInput {
             routing_drafts,
             metadata_name: ui.active_editor().map(|e| e.name.clone()),
             log_settings: ui.log_settings.clone(),
-            vim_keys: ui.vim_keys,
+            state_dir: ui.state_dir.clone(),
         }
     }
     fn target(&self, name: &str) -> MetadataTarget {
@@ -106,7 +113,10 @@ impl OperationInput {
             saved.editor.name = name;
             let message = if saved.conflict {
                 t("Configuration changed on disk; draft retained. Saving will not overwrite external changes.")
-            } else { t("Restored configuration draft") }.into();
+            } else {
+                t("Restored configuration draft")
+            }
+            .into();
             DocumentReady {
                 editor: saved.editor.clone(),
                 kind: saved.kind,
@@ -270,6 +280,10 @@ pub enum JobResult {
         rows: Option<RowsSnapshot>,
         quit: bool,
     },
+    StaleSession {
+        name: String,
+        message: String,
+    },
     Document {
         prepared: DocumentReady,
         binding: Option<RowsSnapshot>,
@@ -293,7 +307,6 @@ pub enum JobResult {
     Explanation(crate::client::explanation::View),
     Failed {
         message: String,
-        resume: Option<Resume>,
         observed: Option<DocumentReady>,
     },
 }
@@ -304,6 +317,7 @@ impl JobResult {
     pub fn message(&self) -> String {
         match self {
             Self::Done { message, .. }
+            | Self::StaleSession { message, .. }
             | Self::Metadata { message, .. }
             | Self::Runtime { message, .. }
             | Self::Failed { message, .. } => message.clone(),
@@ -314,10 +328,9 @@ impl JobResult {
         }
     }
 }
-fn failure(error: impl std::fmt::Display, resume: Option<Resume>) -> JobResult {
+fn failure(error: impl std::fmt::Display) -> JobResult {
     JobResult::Failed {
         message: error.to_string(),
-        resume,
         observed: None,
     }
 }
@@ -336,7 +349,7 @@ pub fn perform(
     // including the operations that this task will never execute. Dispatch
     // before polling so the progress scope also carries only a pinned pointer.
     if let Action::Runtime { name, .. } | Action::WaitElevation { name, .. } = &action {
-        return Box::pin(perform_runtime(socket, name.clone(), action));
+        return Box::pin(perform_runtime(socket, input, name.clone(), action));
     }
     if let Action::Diagnostics(name) = action {
         return Box::pin(async move {
@@ -355,7 +368,29 @@ pub fn perform(
     Box::pin(perform_profile(socket, input, action, origin))
 }
 
-async fn perform_runtime(socket: &std::path::Path, name: String, action: Action) -> JobResult {
+async fn resolve_core_target(
+    socket: &std::path::Path,
+    input: &OperationInput,
+    name: &str,
+) -> Result<(Option<u32>, PathBuf, Option<String>)> {
+    let target = input.target(name);
+    if let Some(control_socket) = target.details.control_socket {
+        let pid = input
+            .rows
+            .iter()
+            .find(|r| r.instance.name == name)
+            .and_then(|r| r.pid);
+        return Ok((pid, control_socket, target.details.boot_id));
+    }
+    core_link::resolve_socket(socket, name).await
+}
+
+async fn perform_runtime(
+    socket: &std::path::Path,
+    input: OperationInput,
+    name: String,
+    action: Action,
+) -> JobResult {
     let message = match &action {
         Action::WaitElevation { .. } => t("TUN enabled by the elevated core"),
         Action::Runtime {
@@ -367,14 +402,6 @@ async fn perform_runtime(socket: &std::path::Path, name: String, action: Action)
     .into();
     let result = match action {
         Action::WaitElevation { name, ticket } => wait_elevation(socket, name, ticket).await,
-        Action::Runtime {
-            name,
-            command: astra_model::runtime::Command::Snapshot,
-            ..
-        } => match query(socket, v2::Query::Runtime { instance: name }).await {
-            Ok(body) => decode_runtime_snapshot(body),
-            Err(error) => Err(error),
-        },
         Action::Runtime {
             name,
             command: astra_model::runtime::Command::Tun(true),
@@ -398,17 +425,16 @@ async fn perform_runtime(socket: &std::path::Path, name: String, action: Action)
             command,
             expected_pid,
         } => {
-            match execute(
-                socket,
-                v2::Command::Runtime {
-                    instance: name,
-                    command,
-                    expected_pid,
-                },
-            )
-            .await
-            {
-                Ok(body) => decode_runtime_snapshot(body),
+            match resolve_core_target(socket, &input, &name).await {
+                Ok((pid, control_socket, boot_id)) => {
+                    core_link::runtime_cmd(
+                        &control_socket,
+                        command,
+                        expected_pid.or(pid),
+                        boot_id.as_deref(),
+                    )
+                    .await
+                }
                 Err(error) => Err(error),
             }
         }
@@ -420,7 +446,7 @@ async fn perform_runtime(socket: &std::path::Path, name: String, action: Action)
             snapshot,
             message,
         },
-        Err(error) => failure(format!("{error:#}"), None),
+        Err(error) => failure(format!("{error:#}")),
     }
 }
 
@@ -438,58 +464,50 @@ async fn perform_logs(
         input.log_settings.remove(&name).unwrap_or_default(),
     );
     viewer = viewer.with_notify(input.notify.clone());
-    viewer.set_vim_navigation(input.vim_keys);
     viewer.set_capture_supported(capture_supported);
     let result: Result<()> = async {
         if capture_supported {
             viewer.capture_level = log_level(socket, &name).await?;
         }
+        let state_dir = if !input.state_dir.as_os_str().is_empty() {
+            input.state_dir.clone()
+        } else {
+            match storage_paths(socket).await {
+                Ok(paths) => paths.state,
+                Err(_) => socket
+                    .parent()
+                    .unwrap_or(std::path::Path::new("."))
+                    .to_path_buf(),
+            }
+        };
         let source = match crate::client::tui_log::source_name(&name) {
             Some(source) => source.to_owned(),
             None if server => format!("server-{name}"),
             None => name.clone(),
         };
-        let directory = socket
-            .parent()
-            .unwrap_or(std::path::Path::new("."))
-            .join("logs")
-            .join(source);
-        viewer.set_sessions(log_sessions(socket, &name).await, directory);
-        viewer.connect(socket).await
+        let directory = astra_platform::log_sessions::session_dir(&state_dir, &source);
+        let sessions = tokio::task::spawn_blocking({
+            let state_dir = state_dir.clone();
+            let source = source.clone();
+            move || logs::list_sessions(&state_dir, &source)
+        })
+        .await
+        .context("List log sessions")?;
+        viewer.set_sessions(sessions, directory);
+        viewer.connect(&state_dir).await
     }
     .await;
     match result {
         Ok(()) => JobResult::Logs(viewer),
-        Err(error) => failure(
-            format!("{error:#}"),
-            Some(Resume::Request(Action::Logs(name))),
-        ),
+        Err(error) => failure(format!("{error:#}")),
     }
-}
-
-async fn prepare_profile(
-    socket: &std::path::Path,
-    input: &OperationInput,
-    name: &str,
-) -> Result<Option<DocumentReady>> {
-    progress(t("Checking saved configuration").into());
-    let text = prepare_config(socket, name.into()).await?;
-    if text.is_empty() {
-        return Ok(None);
-    }
-    let mut prepared = input.prepare(name.into(), text);
-    metadata(socket, input.target(name))
-        .await
-        .apply_editor(&mut prepared.editor);
-    prepared.message = "Review configuration · Ctrl-S save".into();
-    Ok(Some(prepared))
 }
 
 async fn profile_failure(
     socket: &std::path::Path,
     input: &OperationInput,
     action: Action,
-    origin: Option<(Prompt, String)>,
+    _origin: Option<(Prompt, String)>,
     error: anyhow::Error,
 ) -> JobResult {
     let mut message = format!("{error:#}");
@@ -500,26 +518,19 @@ async fn profile_failure(
             Action::Save { name, .. } => {
                 if let Ok(text) = document(socket, name.clone()).await {
                     observed = Some(input.prepare(name.clone(), text));
-                    message.push_str("\nDraft retained. Cancel this error, then F2 → Compare draft with observed disk.");
+                    message.push_str("\nDraft retained. Overwrite disk or reload from disk.");
                 }
             }
             Action::SaveRouting { name, .. } => {
                 if let Ok(text) = routing_document(socket, name.clone()).await {
                     observed = Some(input.prepare_routing(name.clone(), text));
-                    message.push_str("\nDraft retained. Cancel this error, then F2 → Compare draft with observed disk.");
+                    message.push_str("\nDraft retained. Overwrite disk or reload from disk.");
                 }
             }
             _ => {}
         }
     }
-    let resume = origin
-        .map(|(p, text)| Resume::Prompt(p, text))
-        .unwrap_or(Resume::Request(action));
-    JobResult::Failed {
-        message,
-        resume: Some(resume),
-        observed,
-    }
+    JobResult::Failed { message, observed }
 }
 
 async fn read_profile(
@@ -617,15 +628,6 @@ async fn perform_profile(
 ) -> JobResult {
     let mut binding = None;
     loop {
-        if let Action::Start(name) | Action::Restart(name) | Action::Validate(name) = &action {
-            match prepare_profile(socket, &input, name).await {
-                Ok(Some(prepared)) => {
-                    return JobResult::Document { prepared, binding };
-                }
-                Ok(None) => {}
-                Err(error) => return failure(format!("{error:#}"), Some(Resume::Request(action))),
-            }
-        }
         progress(format!(
             "{} · {}",
             action_description(&action),
@@ -720,23 +722,20 @@ async fn perform_profile(
                 }
             }
             Action::ExplainRoute { name, request } => {
-                match explain_route(socket, name.clone(), request.clone()).await {
+                let result = async {
+                    let (pid, control_socket, boot_id) =
+                        resolve_core_target(socket, &input, &name).await?;
+                    core_link::explain_route(&control_socket, pid, boot_id.as_deref(), request).await
+                }
+                .await;
+                match result {
                     Ok(report) => {
                         return JobResult::Explanation(crate::client::explanation::View {
                             report,
                             scroll: 0,
                         })
                     }
-                    Err(error) => {
-                        return profile_failure(
-                            socket,
-                            &input,
-                            Action::ExplainRoute { name, request },
-                            origin,
-                            error,
-                        )
-                        .await
-                    }
+                    Err(error) => return failure(format!("{error:#}")),
                 }
             }
             _ => {}
@@ -745,7 +744,45 @@ async fn perform_profile(
             Ok(command) => command,
             Err(error) => return profile_failure(socket, &input, action, origin, error).await,
         };
-        let message = match execute(socket, command).await.and_then(done_message) {
+        let response = match execute(socket, command).await {
+            Ok(response) => response,
+            Err(error) => return profile_failure(socket, &input, action, origin, error).await,
+        };
+        if let v2::ResponseBody::StartOutcome(outcome) = response {
+            let target_name = match &action {
+                Action::Start(n) | Action::Restart(n) | Action::Validate(n) => n.clone(),
+                _ => String::new(),
+            };
+            match outcome {
+                v2::StartOutcome::Started { message } => {
+                    return JobResult::Done {
+                        message,
+                        rows: None,
+                        quit: false,
+                    };
+                }
+                v2::StartOutcome::ConfigRegenerated(doc) => {
+                    let name = if target_name.is_empty() {
+                        doc.instance
+                    } else {
+                        target_name
+                    };
+                    let mut prepared = input.prepare(name.clone(), doc.text);
+                    metadata(socket, input.target(&name))
+                        .await
+                        .apply_editor(&mut prepared.editor);
+                    prepared.message = "Review configuration · Ctrl-S save".into();
+                    return JobResult::Document { prepared, binding };
+                }
+                v2::StartOutcome::StaleSession { message } => {
+                    return JobResult::StaleSession {
+                        name: target_name,
+                        message,
+                    };
+                }
+            }
+        }
+        let message = match done_message(response) {
             Ok(message) => message,
             Err(error) => return profile_failure(socket, &input, action, origin, error).await,
         };
@@ -844,6 +881,7 @@ pub fn merge_observation(ui: &mut Client, prepared: &DocumentReady) {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct ApplyContext {
     pub same: bool,
     pub log_target_current: bool,
@@ -898,7 +936,7 @@ pub fn apply_operation<H: OperationHost>(
     if failed {
         ui.reject_proxy_selection(action);
     }
-    let mut message = result.message();
+    let message = result.message();
     let mut quit = false;
     ui.overlays.operation_failed = failed;
     if failed {
@@ -912,7 +950,9 @@ pub fn apply_operation<H: OperationHost>(
         text,
     } = action
     {
+        let connect = ui.pending_connect.take();
         if !failed {
+            ui.clear_editor_error();
             for draft in ui
                 .drafts
                 .values_mut()
@@ -928,7 +968,21 @@ pub fn apply_operation<H: OperationHost>(
                 .filter(|e| e.name == *name && (e.original == *original || e.original == *text))
             {
                 editor.original = text.clone();
+                editor.banner_error = None;
             }
+            if connect.as_deref() == Some(name.as_str()) {
+                let running = ui
+                    .rows
+                    .iter()
+                    .any(|r| r.instance.name == *name && r.pid.is_some());
+                ui.pending_post_save_action = Some(if running {
+                    Action::Reload(name.clone())
+                } else {
+                    Action::Start(name.clone())
+                });
+            }
+        } else {
+            ui.pending_post_save_action = None;
         }
     }
     if let Action::SaveRouting {
@@ -937,7 +991,9 @@ pub fn apply_operation<H: OperationHost>(
         text,
     } = action
     {
+        let connect = ui.pending_connect.take();
         if !failed {
+            ui.clear_editor_error();
             for draft in ui
                 .routing_drafts
                 .values_mut()
@@ -953,7 +1009,21 @@ pub fn apply_operation<H: OperationHost>(
                 .filter(|e| e.name == *name && (e.original == *original || e.original == *text))
             {
                 editor.original = text.clone();
+                editor.banner_error = None;
             }
+            if connect.as_deref() == Some(name.as_str()) {
+                let running = ui
+                    .rows
+                    .iter()
+                    .any(|r| r.instance.name == *name && r.pid.is_some());
+                ui.pending_post_save_action = Some(if running {
+                    Action::Reload(name.clone())
+                } else {
+                    Action::Start(name.clone())
+                });
+            }
+        } else {
+            ui.pending_post_save_action = None;
         }
     }
     match result {
@@ -983,6 +1053,9 @@ pub fn apply_operation<H: OperationHost>(
                 }
             }
         }
+        JobResult::StaleSession { name, .. } => {
+            ui.prompt(Prompt::ForceStart(name));
+        }
         JobResult::Document { prepared, binding } => {
             merge_observation(ui, &prepared);
             let name = prepared.editor.name.clone();
@@ -998,10 +1071,10 @@ pub fn apply_operation<H: OperationHost>(
                 {
                     ui.active_profile = Some(name.clone());
                 }
-                if let Some(index) = ui.rows().iter().position(|r| r.instance.name == name) {
-                    let kind = ui.index();
-                    ui.selections[kind] = index;
+                if let Some(index) = ui.rows.iter().position(|r| r.instance.name == name) {
+                    ui.selected_profile = index;
                 }
+                ui.clear_editor_error();
                 ui.editor = Some(prepared.editor);
                 ui.apply_pending_search();
             } else {
@@ -1046,16 +1119,20 @@ pub fn apply_operation<H: OperationHost>(
                 ui.overlays.explanation = Some(view);
             }
         }
-        JobResult::Failed {
-            resume, observed, ..
-        } => {
+        JobResult::Failed { observed, .. } => {
+            let has_conflict = observed.is_some();
             if let Some(observed) = observed {
                 merge_observation(ui, &observed);
             }
-            if matches!(action,Action::Logs(name) if crate::client::tui_log::source_name(name).is_some())
+            if matches!(action, Action::Logs(name) if crate::client::tui_log::source_name(name).is_some())
                 && context.log_target_current
             {
                 ui.tui_viewer = None;
+            }
+            if has_conflict && matches!(action, Action::Save { .. } | Action::SaveRouting { .. }) {
+                ui.prompt(Prompt::OverwriteConflict {
+                    routing: matches!(action, Action::SaveRouting { .. }),
+                });
             }
             let critical_mutation = matches!(
                 action,
@@ -1067,17 +1144,11 @@ pub fn apply_operation<H: OperationHost>(
             );
             if (context.same || critical_mutation)
                 && context.log_target_current
-                && (!context.background || (ui.prompt.is_none() && ui.recovery.is_none()))
+                && (!context.background || ui.prompt.is_none())
             {
-                if let Some(resume) = resume {
-                    ui.fail(message.clone(), resume);
-                }
+                ui.notify_error(message.clone());
+                return quit;
             }
-        }
-    }
-    if !context.background && failed {
-        if let Some(recovery) = &ui.recovery {
-            message = recovery.message.clone();
         }
     }
     ui.message = message;

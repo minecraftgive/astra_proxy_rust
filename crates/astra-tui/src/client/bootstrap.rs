@@ -10,23 +10,9 @@ use std::{
 };
 
 pub const UI_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
-pub fn is_host_binary(executable: &Path) -> bool {
-    executable
-        .file_stem()
-        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("astra-manager"))
-}
 
 pub fn manager_executable(executable: &Path) -> PathBuf {
-    let host = executable.with_file_name(if cfg!(windows) {
-        "astra-manager.exe"
-    } else {
-        "astra-manager"
-    });
-    if host.is_file() {
-        host
-    } else {
-        executable.to_owned()
-    }
+    executable.to_owned()
 }
 
 pub fn finish_launch(launch: &mut windows::Launch, default_kind: Option<protocol::Kind>) {
@@ -112,7 +98,7 @@ impl Options {
             .parent()
             .context("Missing executable directory")?
             .to_path_buf();
-        let mut daemon = is_host_binary(&executable);
+        let mut daemon = false;
         let mut shutdown = false;
         let mut endpoint = None;
         let mut launch = windows::Launch {
@@ -225,10 +211,6 @@ pub async fn ensure_manager(
     silent: bool,
 ) -> Result<()> {
     if protocol::instances(socket).await.is_err() {
-        anyhow::ensure!(
-            manager_binary != context.executable,
-            "The separate astra-manager executable is required; install a complete package"
-        );
         if socket.exists() {
             astra_platform::platform::recover_stale_manager_endpoint(socket)
                 .with_context(|| format!("Manager endpoint is unavailable and could not be safely recovered: {}. Inspect {} and running cores", socket.display(), context.home.join("manager.log").display()))?;

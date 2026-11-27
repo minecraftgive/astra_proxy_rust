@@ -3,7 +3,6 @@ use super::*;
 #[cfg(windows)]
 #[tokio::test]
 async fn concurrent_group_scopes_bind_real_tcp_and_udp_sockets_independently() {
-    use socket2_05 as socket2;
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::{NetworkManagement::IpHelper::*, Networking::WinSock::*};
     let mut pointer = std::ptr::null_mut();

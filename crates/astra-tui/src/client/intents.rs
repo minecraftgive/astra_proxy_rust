@@ -22,9 +22,12 @@ impl Client {
         self.kind = kind;
     }
     pub fn operation(&mut self, operation: Operation) -> Input {
-        let Some(row) = self.selected() else {
+        let Some(row) = self.selected().cloned() else {
             return Input::Idle;
         };
+        self.operate_on(&row, operation)
+    }
+    pub fn operate_on(&mut self, row: &Row, operation: Operation) -> Input {
         let name = row.instance.name.clone();
         let running = row.pid.is_some();
         let action = match operation {
@@ -125,7 +128,7 @@ impl Client {
                 });
                 match text.and_then(|text| crate::client::export::export_config(&text)) {
                     Ok(text) => self.prompt(Prompt::ExportConfig { text }),
-                    Err(error) => self.fail(format!("{error:#}"), Resume::Editor),
+                    Err(error) => self.notify_error(format!("{error:#}")),
                 }
                 None
             }
@@ -161,7 +164,7 @@ impl Client {
         self.active_log = None;
     }
     pub fn open_logs(&mut self, name: String) -> Input {
-        self.remember_page(LOGS);
+        self.page = LOGS;
         if self.viewer.as_ref().is_some_and(|v| v.name == name) {
             return Input::Idle;
         }
@@ -170,7 +173,7 @@ impl Client {
     }
     pub fn toggle_active(&mut self) -> Input {
         let Some(row) = self.active_core() else {
-            self.message = t("No profile yet · 6 then n to create one").into();
+            self.message = t("No profile yet · 7 then n to create one").into();
             return Input::Idle;
         };
         let name = row.instance.name.clone();
@@ -187,34 +190,21 @@ impl Client {
         if self.kind == Kind::Server {
             return self.operation(operation);
         }
-        if self.active_core().is_none() {
-            self.message = t("No profile yet · 6 then n to create one").into();
-            return Input::Idle;
-        }
-        let previous = self.selections;
-        self.kind = Kind::Core;
-        if let Some(name) = self.active_core().map(|r| r.instance.name.clone()) {
-            if let Some(index) = self.rows().iter().position(|r| r.instance.name == name) {
-                self.selections[0] = index;
-            }
-        }
-        let input = self.operation(operation);
-        self.selections = previous;
-        input
-    }
-    pub fn core_operation(&mut self, operation: Operation) -> Input {
-        let Some(name) = self.active_core().map(|r| r.instance.name.clone()) else {
-            self.message = t("No profile yet · 6 then n to create one").into();
+        let Some(row) = self.active_core().cloned() else {
+            self.message = t("No profile yet · 7 then n to create one").into();
             return Input::Idle;
         };
-        let previous = self.selections;
+        self.kind = Kind::Core;
+        self.operate_on(&row, operation)
+    }
+    pub fn core_operation(&mut self, operation: Operation) -> Input {
+        let Some(row) = self.active_core().cloned() else {
+            self.message = t("No profile yet · 7 then n to create one").into();
+            return Input::Idle;
+        };
         let previous_kind = self.kind;
         self.kind = Kind::Core;
-        if let Some(index) = self.rows().iter().position(|r| r.instance.name == name) {
-            self.selections[0] = index;
-        }
-        let input = self.operation(operation);
-        self.selections = previous;
+        let input = self.operate_on(&row, operation);
         if !matches!(operation, Operation::Edit) {
             self.kind = previous_kind;
         }
@@ -222,7 +212,7 @@ impl Client {
     }
     pub fn explain_active_route(&mut self) -> Input {
         let Some(row) = self.active_core() else {
-            self.message = t("No profile yet · 6 then n to create one").into();
+            self.message = t("No profile yet · 7 then n to create one").into();
             return Input::Idle;
         };
         if row.pid.is_none() {
@@ -322,49 +312,24 @@ impl Client {
             }
             text
         };
-        let other = if self.kind == Kind::Core {
-            Kind::Server
-        } else {
-            Kind::Core
-        };
-        let list = |kind: Kind| -> Vec<&Row> {
-            self.rows
-                .iter()
-                .filter(|r| r.instance.kind == kind)
-                .collect()
-        };
-        let selected = self.selections[self.index()];
-        let same = list(self.kind);
-        // After the selection, then the other list, then wrap around.
-        let candidates = (selected + 1..same.len())
-            .map(|i| (self.kind, i, same[i]))
-            .chain(
-                list(other)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, r)| (other, i, r)),
-            )
-            .chain(
-                (0..=selected.min(same.len().saturating_sub(1)))
-                    .filter(|&i| i < same.len())
-                    .map(|i| (self.kind, i, same[i])),
-            );
-        let mut matches: Vec<_> = candidates
-            .filter(|(_, _, row)| hit(&text(row)))
-            .map(|(kind, index, _)| (kind, index))
-            .collect();
-        if backwards {
-            matches.reverse();
-            if matches.first() == Some(&(self.kind, selected)) && matches.len() > 1 {
-                matches.rotate_left(1);
-            }
+        let count = self.rows.len();
+        if count == 0 {
+            return false;
         }
-        let Some((kind, index)) = matches.into_iter().next() else {
+        let selected = self.selected_profile.min(count - 1);
+        let order: Vec<usize> = if backwards {
+            (0..selected)
+                .rev()
+                .chain((selected..count).rev())
+                .collect()
+        } else {
+            ((selected + 1)..count).chain(0..=selected).collect()
+        };
+        let Some(index) = order.into_iter().find(|&i| hit(&text(&self.rows[i]))) else {
             return false;
         };
-        self.kind = kind;
-        let slot = self.index();
-        self.selections[slot] = index;
+        self.selected_profile = index;
+        self.kind = self.rows[index].instance.kind;
         true
     }
     pub fn log_source(&self) -> Option<String> {
@@ -584,17 +549,28 @@ impl Client {
         }
         Input::Idle
     }
-    pub fn monitor_target(&self) -> Option<String> {
+    pub fn monitor_target_row(&self) -> Option<&Row> {
         if self.page == PROFILES || self.kind == Kind::Server {
             self.selected()
         } else {
             self.active_core().or_else(|| self.selected())
         }
-        .map(|row| row.instance.name.clone())
+    }
+    pub fn monitor_target(&self) -> Option<String> {
+        self.monitor_target_row()
+            .map(|row| row.instance.name.clone())
     }
     pub fn open_monitor(&mut self) {
-        if let Some(name) = self.monitor_target() {
-            let mut monitor = crate::client::monitor::View::new(name);
+        if let Some(row) = self.monitor_target_row().cloned() {
+            let control_socket = self
+                .details
+                .get(&row.instance.name)
+                .and_then(|d| d.control_socket.clone());
+            let mut monitor = crate::client::monitor::View::new(row.instance.name).with_target(
+                row.instance.kind,
+                row.pid,
+                control_socket,
+            );
             monitor.notify = self.notify.clone();
             self.overlays.monitor = Some(monitor);
         } else {
@@ -626,37 +602,12 @@ pub enum EditorAction {
     Suspend,
 }
 impl Client {
-    pub fn checkpoint(&mut self, path: &std::path::Path) -> bool {
-        self.remember_draft();
-        if let Some(viewer) = &self.viewer {
-            let name = viewer.name.clone();
-            let settings = viewer.settings.clone();
-            self.log_settings.insert(name, settings);
-        }
-
-        if self.overlays.persistence_paused {
-            return true;
-        }
-        if let Err(error) = self.session.save(path) {
-            if self.recovery.is_none() {
-                self.fail(
-                    tr!("Cannot save session: {}", format!("{error:#}")),
-                    Resume::Session,
-                );
-            }
-            return false;
-        }
-        true
-    }
     pub fn paste_content(&mut self, text: &str) {
         if self.prompt.is_some() {
             self.paste_prompt(text);
         } else if self.active_editor().is_some_and(Editor::browsing) {
             if let Err(error) = self.submit(Prompt::Import, text.to_owned()) {
-                self.fail(
-                    format!("{error:#}"),
-                    Resume::Prompt(Prompt::Import, text.to_owned()),
-                );
+                self.notify_error(format!("{error:#}"));
             }
         } else if let Some(editor) = self.active_editor_mut() {
             editor.paste(text);
@@ -667,7 +618,7 @@ impl Client {
     pub fn profile_action(&mut self, action: ProfileAction) -> Input {
         match action {
             ProfileAction::Create => {
-                self.prompt(Prompt::AddName);
+                self.prompt(Prompt::AddName(self.kind));
                 Input::Idle
             }
             ProfileAction::Toggle => {
@@ -722,7 +673,7 @@ impl Client {
                     } else if editor.selected_rule_index().is_ok() {
                         match editor.export_selected_rule() {
                             Ok(text) => self.prompt(Prompt::ExportRule { text }),
-                            Err(error) => self.fail(format!("{error:#}"), Resume::Editor),
+                            Err(error) => self.notify_error(format!("{error:#}")),
                         }
                     } else {
                         self.message = t("Select a rule to export").into();
@@ -766,13 +717,12 @@ impl Client {
         let Some(index) = self
             .rows
             .iter()
-            .filter(|row| row.instance.kind == kind)
-            .position(|row| row.instance.name == name)
+            .position(|row| row.instance.kind == kind && row.instance.name == name)
         else {
             return false;
         };
         self.kind = kind;
-        self.selections[kind_index(kind)] = index;
+        self.selected_profile = index;
         true
     }
 }

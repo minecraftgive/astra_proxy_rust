@@ -1,7 +1,7 @@
 use crate::client::{i18n::t, protocol};
 use astra_model::diagnostics::Event;
 use astra_model::diagnostics::Report;
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -345,6 +345,7 @@ impl View {
             }
             return;
         }
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
         match key.code {
             KeyCode::Char('n') => self.open_tools_page(),
             KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
@@ -352,11 +353,15 @@ impl View {
                 self.cursor = (self.cursor + 1).min(self.targets.len().saturating_sub(1))
             }
             KeyCode::PageUp => self.cursor = self.cursor.saturating_sub(10),
+            KeyCode::Char('u') if ctrl => self.cursor = self.cursor.saturating_sub(10),
             KeyCode::PageDown => {
                 self.cursor = (self.cursor + 10).min(self.targets.len().saturating_sub(1))
             }
+            KeyCode::Char('d') if ctrl => {
+                self.cursor = (self.cursor + 10).min(self.targets.len().saturating_sub(1))
+            }
             KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = self.targets.len().saturating_sub(1),
+            KeyCode::End | KeyCode::Char('G') => self.cursor = self.targets.len().saturating_sub(1),
             KeyCode::Char(' ') => {
                 if let Some(tag) = self.targets.get(self.cursor) {
                     if !self.checked.remove(tag) {
@@ -408,59 +413,21 @@ async fn stream_diagnostics(
 ) -> anyhow::Result<()> {
     use protocol::v2;
     let operation_id = protocol::id();
-    let operation = protocol::request(
-        socket,
-        v2::RequestBody::Execute {
-            operation_id: operation_id.clone(),
-            command: v2::Command::Diagnostics {
-                instance,
-                targets: Some(targets),
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(45),
+        protocol::request(
+            socket,
+            v2::RequestBody::Execute {
+                operation_id,
+                command: v2::Command::Diagnostics {
+                    instance,
+                    targets: Some(targets),
+                },
             },
-        },
-    );
-    tokio::pin!(operation);
-    let mut timer = tokio::time::interval(std::time::Duration::from_millis(100));
-    let mut cursor = None;
-    let mut seen = std::collections::HashSet::new();
-    let mut last_activity = Instant::now();
-    let result = loop {
-        tokio::select! {
-            result = &mut operation => break result?,
-            _ = timer.tick() => {
-                anyhow::ensure!(
-                    last_activity.elapsed() <= std::time::Duration::from_secs(45),
-                    "Diagnostics timed out"
-                );
-                if let Ok(v2::ResponseBody::Events(batch)) = protocol::query(
-                    socket,
-                    v2::Query::Events {
-                        after: cursor.clone(),
-                        limit: Some(256),
-                    },
-                )
-                .await
-                {
-                    cursor = Some(batch.cursor);
-                    for event in batch.events {
-                        if event.operation_id.as_deref() == Some(&operation_id)
-                            && event.kind == "diagnostics_event"
-                        {
-                            let Some(v2::EventPayload::Diagnostics(value)) = event.payload else {
-                                continue;
-                            };
-                            let text = serde_json::to_string(&value)?;
-                            if seen.insert(text) {
-                                last_activity = Instant::now();
-                                let event: Event = serde_json::from_value(value)?;
-                                sender.send(Ok(Update::Event(event))).await?;
-                                notify.notify_one();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    };
+        ),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Diagnostics timed out"))??;
     let v2::ResponseBody::Diagnostics(value) = result else {
         anyhow::bail!("Expected diagnostics report, received {result:?}");
     };
@@ -481,11 +448,8 @@ async fn stream_diagnostics(
     }
     events.push(Event::Done);
     for event in events {
-        let text = serde_json::to_string(&serde_json::to_value(&event)?)?;
-        if seen.insert(text) {
-            sender.send(Ok(Update::Event(event))).await?;
-            notify.notify_one();
-        }
+        sender.send(Ok(Update::Event(event))).await?;
+        notify.notify_one();
     }
     Ok(())
 }

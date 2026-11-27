@@ -17,9 +17,9 @@ async fn late_tui_log_failure_does_not_reopen_a_replaced_overlay_and_current_fai
                     entered.notify_one();finish.notified().await;
                     test_rpc::error(stream,request,"TUI log unavailable in test").await;
                 });
-                let mut ui = Ui::new(Session::default());
+                let mut ui = Ui::new(Kind::Core);
                 ui.editor = Some(Editor::new("draft".into(), "auto_start=true\n".into()));
-                let draft = serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap();
+                let draft_text = ui.editor.as_ref().unwrap().text();
                 let mut jobs = Jobs::new(&socket, ui.notify.clone());
                 let Input::Run(action, origin) =
                     ui.key(event::KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE))
@@ -45,20 +45,11 @@ async fn late_tui_log_failure_does_not_reopen_a_replaced_overlay_and_current_fai
                 .await
                 .unwrap();
                 assert!(ui.tui_viewer.is_none());
-                assert_eq!(
-                    serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap(),
-                    draft
-                );
+                assert_eq!(ui.editor.as_ref().unwrap().text(), draft_text);
                 if switch_to_palette {
                     assert!(ui.palette.is_some());
-                    assert!(ui.recovery.is_none());
                 } else {
-                    assert!(ui
-                        .recovery
-                        .as_ref()
-                        .unwrap()
-                        .message
-                        .contains("TUI log unavailable in test"));
+                    assert!(ui.message.contains("TUI log unavailable in test"));
                 }
                 crate::i18n::with_language(crate::i18n::Language::English, || {
                     let mut terminal =
@@ -88,7 +79,7 @@ async fn late_tui_log_failure_does_not_reopen_a_replaced_overlay_and_current_fai
 }
 #[test]
 fn details_and_tui_log_capture_input_without_touching_editor() {
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.editor = Some(Editor::new("draft".into(), "auto_start=true\n".into()).with_kind(Kind::Core));
     let draft = ui.editor.as_ref().unwrap().text();
     ui.tasks.records.push_back(Record {

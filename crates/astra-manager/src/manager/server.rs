@@ -1,75 +1,13 @@
-//! A serialized mutation actor with fast non-blocking reads and background status polling.
+//! A serialized mutation actor with fast non-blocking reads and on-demand status checks.
 use super::*;
 mod group_diagnostic;
 use astra_ipc::progress;
 use futures_util::{stream, StreamExt};
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
 };
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
-
-const IDLE_PAUSE_AFTER: Duration = Duration::from_secs(3);
-const MONOTONIC_BASE_MS: u64 = 365 * 24 * 60 * 60 * 1000;
-
-static MONOTONIC_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-
-fn monotonic_ms() -> u64 {
-    let origin = MONOTONIC_EPOCH.get_or_init(std::time::Instant::now);
-    MONOTONIC_BASE_MS.saturating_add(origin.elapsed().as_millis() as u64)
-}
-
-#[derive(Debug)]
-pub(crate) struct ActivityTracker {
-    last_rpc_ms: AtomicU64,
-    wake: tokio::sync::Notify,
-}
-
-impl Default for ActivityTracker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ActivityTracker {
-    pub(crate) fn new() -> Self {
-        Self {
-            last_rpc_ms: AtomicU64::new(monotonic_ms()),
-            wake: tokio::sync::Notify::new(),
-        }
-    }
-
-    pub(crate) fn touch(&self) {
-        self.last_rpc_ms.store(monotonic_ms(), Ordering::Release);
-        self.wake.notify_one();
-    }
-
-    pub(crate) fn idle_elapsed(&self) -> Duration {
-        let now = monotonic_ms();
-        let last = self.last_rpc_ms.load(Ordering::Acquire);
-        Duration::from_millis(now.saturating_sub(last))
-    }
-
-    pub(crate) async fn wait_if_idle(&self, idle_limit: Duration) -> bool {
-        let mut paused = false;
-        while self.idle_elapsed() > idle_limit {
-            paused = true;
-            let notified = self.wake.notified();
-            tokio::pin!(notified);
-            if self.idle_elapsed() > idle_limit {
-                notified.await;
-            }
-        }
-        paused
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_idle_for_test(&self, idle: Duration) {
-        let now = monotonic_ms();
-        let past = now.saturating_sub(idle.as_millis() as u64);
-        self.last_rpc_ms.store(past, Ordering::Release);
-    }
-}
 
 struct AbortTasks(Vec<tokio::task::AbortHandle>);
 impl Drop for AbortTasks {
@@ -88,7 +26,6 @@ struct Route {
 }
 #[derive(Clone)]
 struct Base {
-    generation: u64,
     rows: Vec<SupervisedRow>,
     routes: HashMap<String, Route>,
     registry: Registry,
@@ -102,8 +39,6 @@ pub(super) struct Hub {
     bin: PathBuf,
     state: crate::registry::Registry,
     base: watch::Sender<Base>,
-    list: watch::Sender<Vec<SupervisedRow>>,
-    generation: AtomicU64,
     log: Arc<crate::tui_log::Log>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     elevations: std::sync::Mutex<HashMap<String, ElevationSlot>>,
@@ -118,7 +53,6 @@ struct ElevationSlot {
 impl Hub {
     fn new(manager: &Manager) -> Result<Arc<Self>> {
         let initial = Base {
-            generation: 0,
             rows: Vec::new(),
             routes: HashMap::new(),
             registry: Registry::default(),
@@ -132,8 +66,6 @@ impl Hub {
             bin: manager.bin.clone(),
             state: manager.state.clone(),
             base: watch::channel(initial).0,
-            list: watch::channel(Vec::new()).0,
-            generation: AtomicU64::new(0),
             log: Arc::new(crate::tui_log::Log::session(&manager.home, "tui")?),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             elevations: std::sync::Mutex::new(HashMap::new()),
@@ -161,7 +93,6 @@ impl Hub {
         })
     }
     pub(super) fn publish(&self, manager: &Manager) {
-        let previous = self.list.borrow().clone();
         let mut rows = Vec::with_capacity(manager.registry.instances.len());
         let mut routes = HashMap::new();
         for instance in &manager.registry.instances {
@@ -187,22 +118,17 @@ impl Hub {
                         .cloned()
                         .unwrap_or_else(|| "Stopped".into())
                 },
-                uptime: previous
-                    .iter()
-                    .find(|r| r.instance.name == instance.name && r.pid == pid)
-                    .map_or(0, |r| r.uptime),
+                uptime: 0,
                 changed: run.is_some_and(|r| crate::manager::instance_changed(instance, r, None)),
                 details: manager.details(instance),
             });
         }
         self.base.send_replace(Base {
-            generation: self.generation.fetch_add(1, Ordering::Relaxed) + 1,
-            rows: rows.clone(),
+            rows,
             routes,
             registry: manager.registry.clone(),
             levels: manager.runtime.log_levels.clone(),
         });
-        self.list.send_replace(rows);
     }
     fn reader(&self) -> Manager {
         let base = self.base.borrow();
@@ -413,28 +339,96 @@ impl InstanceSupervisor {
         }
     }
 
+    async fn probe_rows(
+        base: &Base,
+        statuses: &mut HashMap<(String, u32), u64>,
+        failed: &mut HashSet<(String, u32)>,
+    ) -> bool {
+        let targets: Vec<(String, u32, PathBuf)> = base
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let pid = row.pid?;
+                let key = (row.instance.name.clone(), pid);
+                if statuses.contains_key(&key) || failed.contains(&key) {
+                    return None;
+                }
+                base.routes
+                    .get(&row.instance.name)
+                    .map(|route| (row.instance.name.clone(), pid, route.socket.clone()))
+            })
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        let results: Vec<(String, u32, Option<u64>)> = stream::iter(targets)
+            .map(|(name, pid, socket)| async move {
+                let uptime = match control::request(&socket, Command::Status).await {
+                    Ok(status) if status.pid == pid => Some(status.uptime_secs),
+                    _ => None,
+                };
+                (name, pid, uptime)
+            })
+            .buffered(8)
+            .collect()
+            .await;
+        let mut any_failed = false;
+        for (name, pid, uptime) in results {
+            match uptime {
+                Some(uptime) => {
+                    statuses.insert((name, pid), uptime);
+                }
+                None => {
+                    failed.insert((name, pid));
+                    any_failed = true;
+                }
+            }
+        }
+        any_failed
+    }
+
     pub(crate) async fn list(&self) -> Result<Vec<SupervisedRow>> {
-        // Runtime observations can use the pushed snapshot, but startup
-        // opt-in must reflect the saved file at this explicit refresh.
-        // Keep filesystem reads independent of the mutation actor and
-        // off the async worker, including while a long action is running.
-        let rows = self.hub.list.borrow().clone();
+        // Probe running core status on demand and trigger a prompt reap if any
+        // core exited or stopped answering; keep disk reads off the actor.
+        let mut base = self.hub.base.borrow().clone();
+        let mut statuses = HashMap::new();
+        let mut failed = HashSet::new();
+        if Self::probe_rows(&base, &mut statuses, &mut failed).await {
+            let (reply, receiver) = oneshot::channel();
+            let (progress, _) = watch::channel(None);
+            if self
+                .sender
+                .try_send(Work {
+                    command: SupervisorCommand::Reap,
+                    allow_runtime_uac: true,
+                    reply,
+                    progress,
+                })
+                .is_ok()
+            {
+                let _ = timeout(Duration::from_millis(100), receiver).await;
+            }
+            base = self.hub.base.borrow().clone();
+            Self::probe_rows(&base, &mut statuses, &mut failed).await;
+        }
+        let mut rows = base.rows;
+        for row in &mut rows {
+            if let Some(pid) = row.pid {
+                let key = (row.instance.name.clone(), pid);
+                if let Some(&uptime) = statuses.get(&key) {
+                    row.uptime = uptime;
+                    row.state = "Running".into();
+                } else if failed.contains(&key) {
+                    row.state = "Unresponsive".into();
+                }
+            }
+        }
         tokio::task::spawn_blocking(move || refresh_startup_details(rows))
             .await
             .unwrap_or_else(|error| Err(error.into()))
     }
 
-    pub(crate) async fn monitor(&self, name: &str) -> Result<MonitorSnapshot> {
-        let route = self.hub.route(name)?;
-        let snapshot =
-            crate::monitor::core(name, route.instance.kind, route.pid, &route.socket).await?;
-        anyhow::ensure!(
-            self.hub.route(name)?.pid == route.pid,
-            "Core PID changed during monitor sample"
-        );
-        Ok(snapshot)
-    }
-
+    #[cfg(test)]
     pub(crate) async fn runtime_sample(&self, name: &str) -> Result<serde_json::Value> {
         let route = self.hub.route(name)?;
         anyhow::ensure!(
@@ -448,27 +442,6 @@ impl InstanceSupervisor {
             "Core PID changed"
         );
         Ok(value)
-    }
-
-    pub(crate) async fn enable_tun_without_uac(
-        &self,
-        name: String,
-        expected_pid: Option<u32>,
-    ) -> Result<astra_model::runtime::Snapshot> {
-        match self
-            .execute_with_runtime_policy(
-                SupervisorCommand::Runtime {
-                    name,
-                    command: astra_model::runtime::Command::Tun(true),
-                    expected_pid,
-                },
-                false,
-            )
-            .await?
-        {
-            SupervisorResult::Runtime(snapshot) => Ok(snapshot),
-            _ => Err(anyhow::anyhow!("Unexpected supervisor runtime response")),
-        }
     }
 
     pub(crate) async fn node_tags(&self, name: &str) -> Result<Vec<String>> {
@@ -519,6 +492,7 @@ impl InstanceSupervisor {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn logs(&self, name: &str) -> Result<String> {
         let reader = self.hub.reader();
         let name = name.to_owned();
@@ -749,7 +723,6 @@ impl InstanceSupervisor {
 pub(super) async fn run(
     mut manager: Manager,
     ready: Option<oneshot::Sender<InstanceSupervisor>>,
-    activity: Arc<ActivityTracker>,
 ) -> Result<()> {
     let hub = Hub::new(&manager)?;
     manager.publisher = Some(hub.clone());
@@ -805,55 +778,16 @@ pub(super) async fn run(
                     }
                 }
                 _ = tick.tick() => {
-                    let _ = manager.reap();
-                    actor_hub.publish(&manager);
+                    let reaped = manager.reap().unwrap_or(false);
+                    if reaped || !manager.running.is_empty() {
+                        actor_hub.publish(&manager);
+                    }
                 }
             }
         }
         Ok::<(), anyhow::Error>(())
     });
     owned_tasks.0.push(actor.abort_handle());
-    let poll_hub = hub.clone();
-    let poll_activity = activity;
-    let mut polling = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(crate::UI_REFRESH_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            if poll_activity.wait_if_idle(IDLE_PAUSE_AFTER).await {
-                tick.reset();
-            } else {
-                tick.tick().await;
-                if poll_activity.wait_if_idle(IDLE_PAUSE_AFTER).await {
-                    tick.reset();
-                }
-            }
-            let base = poll_hub.base.borrow().clone();
-            let rows = base.rows;
-            let routes = &base.routes;
-            let rows: Vec<SupervisedRow> = stream::iter(rows)
-                .map(|mut row| async move {
-                    if let Some(pid) = row.pid {
-                        match control::request(&routes[&row.instance.name].socket, Command::Status)
-                            .await
-                        {
-                            Ok(status) if status.pid == pid => {
-                                row.uptime = status.uptime_secs;
-                                row.state = "Running".into();
-                            }
-                            _ => row.state = "Unresponsive".into(),
-                        }
-                    }
-                    row
-                })
-                .buffered(8)
-                .collect()
-                .await;
-            if poll_hub.base.borrow().generation == base.generation {
-                poll_hub.list.send_replace(rows);
-            }
-        }
-    });
-    owned_tasks.0.push(polling.abort_handle());
     let diagnostics = Arc::new(Semaphore::new(2));
     if let Some(ready) = ready {
         let _ = ready.send(InstanceSupervisor {
@@ -878,11 +812,9 @@ pub(super) async fn run(
             }
             result
         }
-        result = &mut polling => Err(anyhow::anyhow!("manager status observer stopped unexpectedly: {result:?}")),
         result = &mut signal => result.map_err(Into::into),
         _ = stop.recv() => Ok(()),
     };
-    polling.abort();
     if outcome.is_err() {
         // Aborting management detaches committed services; candidates retain RAII cleanup.
         actor.abort();

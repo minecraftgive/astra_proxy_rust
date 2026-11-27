@@ -12,7 +12,7 @@ impl Config {
         Self(path)
     }
     fn ui(&self) -> Client {
-        let mut ui = Client::from_session(Session::default());
+        let mut ui = Client::new(Kind::Core);
         ui.page = PROFILES;
         ui.rows.push(Row {
             instance: Instance {
@@ -50,7 +50,6 @@ fn terminal_export_copies_shell_commands_without_a_path_prompt() {
                 .unwrap()
         );
         assert!(ui.prompt.is_none());
-        assert!(ui.recovery.is_none());
         assert!(!ui.overlays.operation_failed);
         assert_eq!(ui.message, "Terminal proxy commands copied to clipboard");
         assert!(!ui.tasks.notice_is_old());
@@ -68,7 +67,6 @@ fn terminal_export_reports_clipboard_errors_without_claiming_success() {
             "Cannot copy terminal proxy commands: clipboard busy"
         );
         assert!(ui.prompt.is_none());
-        assert!(ui.recovery.is_none());
     });
 }
 #[test]

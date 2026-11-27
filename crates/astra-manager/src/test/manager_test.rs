@@ -370,7 +370,7 @@ async fn live_diagnostics_stream_updates_early_and_cancel_closes_core() {
 #[ignore = "requires freshly built core binaries"]
 async fn live_stopped_subscription_update_keeps_manager_responsive() {
     use astra_ipc::management::config::ManagerConfig;
-    use astra_ipc::management::v2::{LogChunk, Query, Request, RequestBody, ResponseBody};
+    use astra_ipc::management::v2::{Query, Request, RequestBody, ResponseBody};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let temp = Temp::new();
     let home = temp.0.join("state");
@@ -438,23 +438,18 @@ async fn live_stopped_subscription_update_keeps_manager_responsive() {
         .unwrap();
     assert!(rows[0].pid.is_none());
     assert_eq!(rows[0].instance.name, "proxy");
-    let log = timeout(
+    let query_rows = timeout(
         Duration::from_millis(200),
         service.handle(Request::new(
-            "log",
-            RequestBody::Query(Query::LogChunk {
-                instance: "@tui".into(),
-                cursor: None,
-                session: None,
-            }),
+            "instances",
+            RequestBody::Query(Query::Instances),
         )),
     )
     .await
     .unwrap();
     assert!(matches!(
-        log.result,
-        Ok(ResponseBody::LogChunk(LogChunk::Data { bytes, .. }))
-            if String::from_utf8_lossy(&bytes).contains("manager")
+        query_rows.result,
+        Ok(ResponseBody::Instances(ref listed)) if listed.len() == 1 && listed[0].name == "proxy"
     ));
 
     let SupervisorResult::Done(update_text) = update.await.unwrap().unwrap() else {
@@ -731,8 +726,16 @@ async fn live_force_start_replaces_blocked_session_and_keeps_running_core() {
     #[cfg(unix)]
     drop(std::os::unix::net::UnixListener::bind(manager.socket("core")).unwrap());
     manager.recover_processes().await.unwrap();
+    assert!(matches!(
+        manager
+            .execute(SupervisorCommand::Start("core".into()))
+            .await
+            .unwrap(),
+        SupervisorResult::Start(astra_ipc::management::v2::StartOutcome::StaleSession { message })
+            if message.contains("Force start")
+    ));
     assert!(manager
-        .execute(SupervisorCommand::Start("core".into()))
+        .execute(SupervisorCommand::StartSilent("core".into()))
         .await
         .is_err());
     drop(reservation);
@@ -838,9 +841,6 @@ fn atomic_save_and_private_permissions() {
 #[ignore = "run after cargo build --workspace"]
 async fn live_core_config_streaming_and_runtime_log_level() {
     use astra_ipc::management::config::ManagerConfig;
-    use astra_ipc::management::v2::{
-        LogChunk, LogCursor, Query, Request, RequestBody, ResponseBody,
-    };
     let temp = Temp::new();
     let home = temp.0.join("state");
     let bin = test_binaries();
@@ -885,63 +885,26 @@ async fn live_core_config_streaming_and_runtime_log_level() {
         })
         .await
         .is_err());
-    let initial = service
-        .handle(Request::new(
-            "log-initial",
-            RequestBody::Query(Query::LogChunk {
-                instance: "core".into(),
-                cursor: None,
-                session: None,
-            }),
-        ))
-        .await;
-    assert!(matches!(
-        initial.result,
-        Ok(ResponseBody::LogChunk(LogChunk::Waiting))
-    ));
+    assert!(supervisor.logs("core").await.is_err());
     supervisor
         .execute(SupervisorCommand::Start("core".into()))
         .await
         .unwrap();
-    async fn until(
-        service: &crate::agent::AgentService,
-        cursor: &mut Option<LogCursor>,
-        needle: &str,
-    ) -> String {
+    async fn until(supervisor: &crate::manager::InstanceSupervisor, needle: &str) -> String {
         timeout(Duration::from_secs(5), async {
-            let mut output = String::new();
             loop {
-                let response = service
-                    .handle(Request::new(
-                        "log-poll",
-                        RequestBody::Query(Query::LogChunk {
-                            instance: "core".into(),
-                            cursor: cursor.clone(),
-                            session: None,
-                        }),
-                    ))
-                    .await;
-                if let Ok(ResponseBody::LogChunk(LogChunk::Data {
-                    bytes,
-                    cursor: next,
-                    ..
-                })) = response.result
-                {
-                    *cursor = Some(next);
-                    output.push_str(&String::from_utf8_lossy(&bytes));
-                    if output.contains(needle) {
-                        return output;
+                if let Ok(text) = supervisor.logs("core").await {
+                    if text.contains(needle) {
+                        return text;
                     }
-                } else {
-                    sleep(Duration::from_millis(25)).await;
                 }
+                sleep(Duration::from_millis(25)).await;
             }
         })
         .await
         .unwrap()
     }
-    let mut cursor = None;
-    until(&service, &mut cursor, "configuration committed").await;
+    until(&supervisor, "configuration committed").await;
     let pid = supervisor.list().await.unwrap()[0].pid;
     supervisor
         .execute(SupervisorCommand::SetLogLevel {
@@ -960,7 +923,7 @@ async fn live_core_config_streaming_and_runtime_log_level() {
         .await
         .unwrap();
     assert_eq!(pid, supervisor.list().await.unwrap()[0].pid);
-    let _ = until(&service, &mut cursor, "listening").await;
+    let _ = until(&supervisor, "listening").await;
     supervisor
         .execute(SupervisorCommand::SetLogLevel {
             name: "core".into(),
@@ -1122,150 +1085,6 @@ async fn live_core_and_config_lifecycle() {
     let manager = Manager::load(home, PathBuf::new()).await.unwrap();
     assert_eq!(manager.registry.instances.len(), 2);
     assert!(manager.running.is_empty());
-}
-
-#[tokio::test]
-async fn tui_log_source_streams_private_file() {
-    use astra_ipc::management::config::ManagerConfig;
-    use astra_ipc::management::v2::{LogChunk, Query, Request, RequestBody, ResponseBody};
-    let temp = Temp::new();
-    let service = crate::agent::AgentService::new(ManagerConfig {
-        state_dir: temp.0.clone(),
-        config_dir: temp.0.join("config"),
-        bin_dir: PathBuf::from("/nonexistent"),
-        ..Default::default()
-    })
-    .unwrap();
-    let task = service.start_native().await.unwrap();
-    let supervisor = service.supervisor().unwrap().clone();
-    let tui_session = astra_platform::log_sessions::new_session(&temp.0, "tui").unwrap();
-    crate::tui_log::Log::open(&tui_session)
-        .unwrap()
-        .write("tui", "terminal-window-ready");
-    let response = timeout(
-        Duration::from_secs(1),
-        service.handle(Request::new(
-            "log",
-            RequestBody::Query(Query::LogChunk {
-                instance: "@tui".into(),
-                cursor: None,
-                session: None,
-            }),
-        )),
-    )
-    .await
-    .unwrap();
-    assert!(matches!(
-        response.result,
-        Ok(ResponseBody::LogChunk(LogChunk::Data { bytes, .. }))
-            if String::from_utf8_lossy(&bytes).contains("terminal-window-ready")
-    ));
-    let removed = timeout(
-        Duration::from_secs(1),
-        service.handle(Request::new(
-            "log",
-            RequestBody::Query(Query::LogChunk {
-                instance: "@gui".into(),
-                cursor: None,
-                session: None,
-            }),
-        )),
-    )
-    .await
-    .unwrap();
-    assert!(removed.result.is_err());
-    supervisor.shutdown().await.unwrap();
-    task.await.unwrap().unwrap();
-}
-
-#[tokio::test]
-async fn explain_route_queries_running_core_control_socket_directly() {
-    let temp = Temp::new();
-    let config = temp.0.join("core.toml");
-    fs::write(&config, "socks5_listen='127.0.0.1:1080'\n").unwrap();
-    let mut manager = Manager::load(temp.0.clone(), PathBuf::from("unused"))
-        .await
-        .unwrap();
-    manager
-        .insert_test_instance(SupervisedInstance {
-            name: "core".into(),
-            kind: CoreKind::Core,
-            config: config.clone(),
-        })
-        .await
-        .unwrap();
-    let socket = manager.socket("core");
-    let control = control::Control::bind(Some(socket.clone())).unwrap();
-    let explain_config = config.clone();
-    let task = tokio::spawn(async move {
-        control
-            .run_with_runtime(
-                |_| async { Ok(()) },
-                || async { Err("no config".into()) },
-                move |req| {
-                    let config = explain_config.clone();
-                    async move {
-                        Ok(astra_model::control::RouteExplanation {
-                            api_version: astra_ipc::API_VERSION,
-                            pid: std::process::id(),
-                            revision: 7,
-                            config,
-                            request: req,
-                            action: astra_model::RouteAction::Proxy("edge".into()),
-                            path: "rule#0 domain_suffix example.com".into(),
-                            default_action: "direct".into(),
-                            condition: Some(("domain_suffix".into(), "example.com".into())),
-                        })
-                    }
-                },
-                || async { Ok(()) },
-                |_| async { Err("no runtime".into()) },
-            )
-            .await
-            .unwrap();
-    });
-    let identity = control::identity(&socket).await.unwrap();
-    manager
-        .start_with_options(
-            "core",
-            Some(ManagedChild::Reattached(recovery::Reattached {
-                identity,
-                endpoint: socket.clone(),
-            })),
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-    let request = astra_model::RouteRequest {
-        target: astra_model::Target {
-            host: "app.example.com".into(),
-            port: 443,
-        },
-        network: astra_model::Network::Tcp,
-        inbound: astra_model::Inbound::Socks5,
-        destination_ip: None,
-        process: None,
-    };
-    let SupervisorResult::RouteExplanation(explanation) = manager
-        .execute(SupervisorCommand::ExplainRoute {
-            name: "core".into(),
-            request,
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("expected RouteExplanation");
-    };
-    assert_eq!(explanation.pid, std::process::id());
-    assert_eq!(
-        explanation.action,
-        astra_model::RouteAction::Proxy("edge".into())
-    );
-    assert_eq!(explanation.path, "rule#0 domain_suffix example.com");
-    manager.running.remove("core");
-    control::request(&socket, Command::Stop).await.unwrap();
-    let _ = task.await.unwrap();
 }
 
 #[tokio::test]

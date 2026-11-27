@@ -12,24 +12,19 @@ impl Ui {
         key: event::KeyEvent,
         copy: impl FnOnce(&str) -> Result<()>,
     ) -> Option<Input> {
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
         let action = match key.code {
-            KeyCode::Tab | KeyCode::Left | KeyCode::Right => TransferAction::SwitchDestination,
-            KeyCode::Up => TransferAction::Previous,
-            KeyCode::Char('k')
-                if matches!(self.prompt, Some(Prompt::ImportNodeSelection { .. })) =>
-            {
-                TransferAction::Previous
+            KeyCode::Tab | KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {
+                TransferAction::SwitchDestination
             }
-            KeyCode::Down => TransferAction::Next,
-            KeyCode::Char('j')
-                if matches!(self.prompt, Some(Prompt::ImportNodeSelection { .. })) =>
-            {
-                TransferAction::Next
-            }
+            KeyCode::Up | KeyCode::Char('k') => TransferAction::Previous,
+            KeyCode::Down | KeyCode::Char('j') => TransferAction::Next,
             KeyCode::Home => TransferAction::First,
-            KeyCode::End => TransferAction::Last,
+            KeyCode::End | KeyCode::Char('G') => TransferAction::Last,
             KeyCode::PageUp => TransferAction::PagePrevious,
+            KeyCode::Char('u') if ctrl => TransferAction::PagePrevious,
             KeyCode::PageDown => TransferAction::PageNext,
+            KeyCode::Char('d') if ctrl => TransferAction::PageNext,
             KeyCode::Char(' ') | KeyCode::Char('v') => TransferAction::Toggle,
             KeyCode::Char('a') | KeyCode::Char('V') => TransferAction::ToggleAll,
             KeyCode::Enter => TransferAction::Confirm,

@@ -6,8 +6,8 @@ use astra_ipc::progress::Progress;
 use crate::client::tasks::Record;
 #[derive(Default)]
 pub(super) struct TaskView {
-    viewport_height: std::cell::Cell<u16>,
-    content_height: std::cell::Cell<u16>,
+    pub(super) viewport_height: std::cell::Cell<u16>,
+    pub(super) content_height: std::cell::Cell<u16>,
 }
 pub(super) struct Jobs(crate::client::jobs::Jobs);
 impl std::ops::Deref for Jobs {
@@ -34,11 +34,10 @@ impl Jobs {
             return;
         }
         if matches!(&action,Action::Logs(name) if name=="@tui") && ui.tui_viewer.is_none() {
-            let mut viewer = logs::Viewer::new(
+            let viewer = logs::Viewer::new(
                 "@tui".into(),
                 ui.log_settings.get("@tui").cloned().unwrap_or_default(),
             );
-            viewer.set_vim_navigation(ui.vim_keys);
             ui.tui_viewer = Some(viewer);
         }
         let id = self.next + 1;
@@ -314,7 +313,7 @@ impl Ui {
         } else if area.height > 0 {
             let status =
                 ratatui::layout::Rect::new(area.x, area.y + area.height - 1, area.width, 1);
-            if self.menu.is_none() && self.prompt.is_none() {
+            if self.prompt.is_none() {
                 self.hit(status, dashboard::Target::TaskDetails);
             }
             f.render_widget(Paragraph::new(self.status_line(status.width)), status);

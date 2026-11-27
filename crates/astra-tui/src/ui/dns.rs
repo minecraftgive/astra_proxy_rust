@@ -105,28 +105,19 @@ impl Ui {
             }
             return Some(Input::Idle);
         }
-        if key
+        let mut code = key.code;
+        if key.modifiers == KeyModifiers::CONTROL {
+            match code {
+                KeyCode::Char('d') => code = KeyCode::PageDown,
+                KeyCode::Char('u') => code = KeyCode::PageUp,
+                _ => return None,
+            }
+        } else if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
-            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('f') {
-                self.dns_state.filtering = true;
-                self.dns_state.detail = false;
-                return Some(Input::Idle);
-            }
             return None;
         }
-        let code = if self.vim_keys {
-            match key.code {
-                KeyCode::Char('j') => KeyCode::Down,
-                KeyCode::Char('k') => KeyCode::Up,
-                KeyCode::Char('g') => KeyCode::Home,
-                KeyCode::Char('G') => KeyCode::End,
-                code => code,
-            }
-        } else {
-            key.code
-        };
         if self.dns_state.detail {
             match code {
                 KeyCode::Esc | KeyCode::Enter => self.dns_state.detail = false,
@@ -135,10 +126,10 @@ impl Ui {
                     self.dns_state.filtering = true;
                     self.dns_state.detail = false;
                 }
-                KeyCode::Up => {
+                KeyCode::Up | KeyCode::Char('k') => {
                     self.dns_state.detail_scroll = self.dns_state.detail_scroll.saturating_sub(1)
                 }
-                KeyCode::Down => {
+                KeyCode::Down | KeyCode::Char('j') => {
                     self.dns_state.detail_scroll = self
                         .dns_state
                         .detail_scroll
@@ -156,7 +147,9 @@ impl Ui {
                     self.dns_state.detail_scroll = self.dns_state.detail_scroll.saturating_sub(8)
                 }
                 KeyCode::Home => self.dns_state.detail_scroll = 0,
-                KeyCode::End => self.dns_state.detail_scroll = self.dns_detail_max.get(),
+                KeyCode::End | KeyCode::Char('G') => {
+                    self.dns_state.detail_scroll = self.dns_detail_max.get()
+                }
                 _ => return None,
             }
             return Some(Input::Idle);
@@ -170,12 +163,12 @@ impl Ui {
         match code {
             KeyCode::Char('/') => self.dns_state.filtering = true,
             KeyCode::Char(' ') => self.toggle_dns_pause(),
-            KeyCode::Up => self.select_dns(index.saturating_sub(1)),
-            KeyCode::Down => self.select_dns((index + 1).min(last)),
+            KeyCode::Up | KeyCode::Char('k') => self.select_dns(index.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => self.select_dns((index + 1).min(last)),
             KeyCode::PageUp => self.select_dns(index.saturating_sub(step)),
             KeyCode::PageDown => self.select_dns(index.saturating_add(step).min(last)),
             KeyCode::Home => self.select_dns(0),
-            KeyCode::End => self.select_dns(last),
+            KeyCode::End | KeyCode::Char('G') => self.select_dns(last),
             KeyCode::Enter if !self.dns_rows().is_empty() => {
                 self.select_dns(index);
                 self.open_dns_detail();

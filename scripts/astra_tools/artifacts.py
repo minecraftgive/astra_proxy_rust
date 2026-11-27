@@ -21,10 +21,10 @@ class Role:
 
 
 ROLES = {
-    'client': Role(('astra-core', 'astra-tui', 'astra-manager', 'astra-convert'),
+    'client': Role(('astra-core', 'astra-tui', 'astra-convert'),
                    'client.example.toml', ('astra-service',),
                    ('client.example.routing.toml',)),
-    'server': Role(('astra-server-core', 'astra-server-tui', 'astra-manager'),
+    'server': Role(('astra-server-core', 'astra-server-tui'),
                    'server.example.toml'),
 }
 COMPONENT_PACKAGES = {

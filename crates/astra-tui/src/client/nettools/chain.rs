@@ -80,7 +80,7 @@ fn default_interface(network: &Value) -> Option<String> {
         .map(|id| interface_name(network, id))
 }
 
-/// `runtime` is the `Query::Runtime` client value, `network` the
+/// `runtime` is the `RuntimeView` client value, `network` the
 /// `Query::NetworkState` snapshot; both are already polled by the page.
 pub fn live_chain(runtime: Option<&Value>, network: Option<&Value>, egress: &Egress) -> LiveChain {
     let mut chain = LiveChain {

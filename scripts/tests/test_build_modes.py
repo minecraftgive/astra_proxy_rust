@@ -125,16 +125,17 @@ class BuildCommandTests(unittest.TestCase):
                     self.assertNotIn(helper, packages)
 
     def test_tui_artifacts_exclude_stale_helper_and_keep_platform_specific_components(self):
-        helper = 'astra-tui-startup'
+        obsolete = ('astra-tui-startup', 'astra-manager')
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             bins = root / 'bins'
             bins.mkdir()
             for binary in role_binaries(('client', 'server'), target='x86_64-pc-windows-msvc'):
                 (bins / executable(binary)).write_bytes(b'executable fixture')
-            # An old build output must not leak into new packages or manifests.
-            (bins / executable(helper)).write_bytes(b'obsolete helper fixture')
-            versions = {name: '0.1.0' for name in role_packages(('client', 'server'))}
+            # Old build outputs must not leak into new packages or manifests.
+            for helper in obsolete:
+                (bins / executable(helper)).write_bytes(b'obsolete binary fixture')
+            versions = {name: '0.1.0' for name in role_packages(('client', 'server'), target='x86_64-pc-windows-msvc')}
             for target in ('x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu', 'aarch64-apple-darwin'):
                 index = ArtifactIndex(root / target, target)
                 for role in ('client', 'server'):
@@ -143,10 +144,11 @@ class BuildCommandTests(unittest.TestCase):
                                        versions=versions, label='0.1.0', profile='release')
                         manifest = verify_manifest(staged, role)
                         index.add(role=role, profile='release', binary_dir=bins, staged=staged)
-                        self.assertFalse((staged / executable(helper)).exists())
-                        self.assertNotIn(helper, manifest['components'])
-                        self.assertNotIn(executable(helper), {entry['path'] for entry in manifest['files']})
-                        self.assertNotIn(helper, index.entries[-1]['binaries'])
+                        for helper in obsolete:
+                            self.assertFalse((staged / executable(helper)).exists())
+                            self.assertNotIn(helper, manifest['components'])
+                            self.assertNotIn(executable(helper), {entry['path'] for entry in manifest['files']})
+                            self.assertNotIn(helper, index.entries[-1]['binaries'])
                         tui = 'astra-tui' if role == 'client' else 'astra-server-tui'
                         self.assertTrue((staged / executable(tui)).is_file())
                         self.assertEqual(manifest['components'][tui], versions['astra-tui'])
@@ -224,17 +226,24 @@ class BuildCommandTests(unittest.TestCase):
             calls, index = self.run_build(Path(temporary), ['--role', 'all', '--profile', 'both'])
             for command in calls:
                 binaries = [command[i + 1] for i, value in enumerate(command) if value == '--bin']
-                self.assertIn('astra-manager', binaries)
+                self.assertNotIn('astra-manager', binaries)
+                self.assertIn('astra-tui', binaries)
+                self.assertIn('astra-server-tui', binaries)
                 self.assertEqual(set(binaries), set(role_binaries(build.BUILD_ROLES, target='host')))
             for entry in index.entries:
                 if entry['role'] not in ('client', 'server'):
                     continue
                 bins = Path(entry['binary_dir'])
-                manager = bins / executable('astra-manager')
-                self.assertTrue(manager.is_file())
+                self.assertFalse((bins / executable('astra-manager')).exists())
                 staged = index.directory / entry['staged']
-                self.assertEqual((staged / manager.name).read_bytes(), manager.read_bytes())
+                self.assertFalse((staged / executable('astra-manager')).exists())
+                tui = 'astra-tui' if entry['role'] == 'client' else 'astra-server-tui'
+                tui_bin = bins / executable(tui)
+                self.assertTrue(tui_bin.is_file())
+                self.assertEqual((staged / tui_bin.name).read_bytes(), tui_bin.read_bytes())
                 manifest = json.loads((staged / 'manifest.json').read_text())
+                self.assertNotIn('astra-manager', manifest['components'])
+                self.assertIn(tui, manifest['components'])
                 expected_binaries = set(role_binaries((entry['role'],), target=manifest['target']))
                 self.assertTrue({executable(name) for name in expected_binaries} <= {p.name for p in bins.iterdir()})
                 self.assertEqual(set(manifest['components']), expected_binaries)

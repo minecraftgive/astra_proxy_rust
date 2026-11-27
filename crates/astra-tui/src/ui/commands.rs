@@ -2,6 +2,7 @@
 use super::*;
 
 pub use crate::client::commands::*;
+
 impl Ui {
     pub(super) fn text_input_active(&self) -> bool {
         self.prompt
@@ -13,13 +14,11 @@ impl Ui {
             || self.viewer.as_ref().is_some_and(|v| !v.browsing())
             || self.palette.is_some()
     }
+
     pub(super) fn repeat_text_input_active(&self) -> bool {
-        if self.overlays.monitor.is_some() {
-            return false;
-        }
-        if self.client.tasks.showing_details()
+        if self.overlays.monitor.is_some()
+            || self.client.tasks.showing_details()
             || self.help_scroll.is_some()
-            || self.recovery.is_some()
         {
             return false;
         }
@@ -32,9 +31,6 @@ impl Ui {
         if let Some(prompt) = &self.prompt {
             return !prompt.confirmation() && !prompt.picker();
         }
-        if self.menu.is_some() {
-            return false;
-        }
         self.live_state.connection_filtering
             || (self.page == shell::DNS && (self.dns_state.filtering || self.dns_state.query_open))
             || self.active_editor().is_some_and(Editor::accepts_text_input)
@@ -43,6 +39,7 @@ impl Ui {
                 .as_ref()
                 .is_some_and(logs::Viewer::accepts_text_input)
     }
+
     pub(super) fn run_command(&mut self, id: Id) -> Input {
         if let Some(reason) = self.command_available(id) {
             self.message = t(reason).into();
@@ -60,10 +57,6 @@ impl Ui {
                 let was_open = self.help_scroll.is_some();
                 self.close_replaceable_overlays();
                 self.set_help_scroll((!was_open).then_some(0));
-            }
-            Id::Profiles => {
-                self.close_replaceable_overlays();
-                self.palette = Some(shell::Palette::profiles(self.kind));
             }
             Id::Tasks => {
                 let was_open = self.client.tasks.showing_details();
@@ -88,6 +81,30 @@ impl Ui {
                 self.close_replaceable_overlays();
                 return self.navigate(shell::SETTINGS);
             }
+            Id::CreateCore => {
+                self.prompt(Prompt::AddName(Kind::Core));
+            }
+            Id::CreateServer => {
+                self.prompt(Prompt::AddName(Kind::Server));
+            }
+            Id::Restart => {
+                return if self.page == shell::PROFILES {
+                    self.operation(Operation::Restart)
+                } else {
+                    self.active_operation(Operation::Restart)
+                };
+            }
+            Id::Quit => {
+                self.client.remember_draft();
+                if !self.quit_confirmed
+                    && self.has_unsaved_drafts()
+                    && !matches!(self.prompt, Some(Prompt::QuitUnsaved))
+                {
+                    self.prompt(Prompt::QuitUnsaved);
+                } else {
+                    return Input::Quit;
+                }
+            }
             Id::CopyTerminal => return self.copy_terminal_commands(),
             _ => {
                 let previous = self.client.preferences.clone();
@@ -98,15 +115,16 @@ impl Ui {
         }
         Input::Idle
     }
+
     fn close_replaceable_overlays(&mut self) {
         self.overlays.overlay_epoch = self.overlays.overlay_epoch.wrapping_add(1);
         self.palette = None;
         self.set_help_scroll(None);
-        self.overlays.help_override = None;
         self.client.tasks.details = None;
         self.tui_viewer = None;
         self.overlays.monitor = None;
     }
+
     pub(super) fn command_key(&mut self, key: event::KeyEvent) -> Option<Input> {
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
         if ctrl && key.code == KeyCode::Char('c') {
@@ -120,17 +138,14 @@ impl Ui {
             && self.tui_viewer.is_none()
             && self.overlays.monitor.is_none()
             && self.prompt.is_none()
-            && self.menu.is_none()
-            && self.recovery.is_none()
             && self
                 .active_editor()
                 .is_some_and(|e| matches!(e.form.mode, crate::editor::Mode::Field { .. }))
         {
             return None;
         }
-        if let Some(
-            id @ (Id::Help | Id::Palette | Id::Profiles | Id::Tasks | Id::Logs | Id::Monitor),
-        ) = shortcut(key)
+        if let Some(id @ (Id::Help | Id::Palette | Id::Tasks | Id::Logs | Id::Monitor)) =
+            shortcut(key)
         {
             return Some(self.run_command(id));
         }
@@ -141,37 +156,21 @@ impl Ui {
             || self.client.tasks.showing_details()
             || self.tui_viewer.is_some()
             || self.overlays.monitor.is_some()
+            || self
+                .prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt.confirmation() || prompt.picker())
         {
             return None;
         }
-        if self
-            .prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.confirmation() || prompt.picker())
-            || self.menu.is_some()
-            || self.recovery.is_some()
-        {
-            return None;
-        }
-        let id = shortcut(key);
-        if let Some(id) = id {
+        if let Some(id) = shortcut(key) {
             return Some(self.run_command(id));
         }
         if self.text_input_active()
-            || self.help_scroll.is_some()
             || self.overlays.diagnostics.is_some()
             || self.overlays.explanation.is_some()
         {
             return None;
-        }
-        if ctrl && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
-            let next = if key.code == KeyCode::PageUp {
-                (shell::page_position(self.page) + shell::PAGES.len() - 1) % shell::PAGES.len()
-            } else {
-                (shell::page_position(self.page) + 1) % shell::PAGES.len()
-            };
-            self.suspend_editor();
-            return Some(self.navigate(shell::page_at(next)));
         }
         if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
             match key.code {
@@ -180,14 +179,19 @@ impl Ui {
                     self.focus = Default::default();
                     return Some(self.navigate(shell::page_at((c as u8 - b'1') as usize)));
                 }
-                KeyCode::Char('p') => return Some(self.run_command(Id::Profiles)),
-                KeyCode::Char(':') => return Some(self.run_command(Id::Palette)),
-                KeyCode::Char('Q' | 'R' | '0') if self.active_editor().is_none() => {
-                    self.message =
-                        t("Use Ctrl-K / F2 for restart, reset or stop-all actions").into();
-                    return Some(Input::Idle);
-                }
                 KeyCode::Char('q') => return Some(self.run_command(Id::Quit)),
+                KeyCode::Char('?') => return Some(self.run_command(Id::Help)),
+                KeyCode::Char(':') => return Some(self.run_command(Id::Palette)),
+                KeyCode::Char('R')
+                    if !matches!(self.page, shell::PROFILES | shell::RULES | shell::SETTINGS) =>
+                {
+                    return Some(self.active_operation(Operation::Restart));
+                }
+                KeyCode::Char('r')
+                    if !matches!(self.page, shell::PROFILES | shell::RULES | shell::SETTINGS) =>
+                {
+                    return Some(self.active_operation(Operation::Reload));
+                }
                 _ => {}
             }
         }

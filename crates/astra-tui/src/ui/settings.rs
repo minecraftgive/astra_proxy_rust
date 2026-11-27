@@ -94,9 +94,11 @@ impl Ui {
         if self.terminals.picker.is_some() {
             return self.terminal_picker_key(key);
         }
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        if !(ctrl && matches!(key.code, KeyCode::Char('d' | 'u')))
+            && key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
             return None;
         }
@@ -151,13 +153,18 @@ impl Ui {
                 self.move_settings_view(key.code == KeyCode::PageDown, step);
                 return Some(Input::Idle);
             }
+            KeyCode::Char('u' | 'd') if ctrl => {
+                let step = self.settings_view.height.get().saturating_sub(1).max(1);
+                self.move_settings_view(key.code == KeyCode::Char('d'), step);
+                return Some(Input::Idle);
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.settings_cursor = self.settings_cursor.saturating_sub(1)
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 self.settings_cursor = (self.settings_cursor + 1).min(ALL_FIELDS.len() - 1)
             }
-            KeyCode::Home | KeyCode::Char('g') => {
+            KeyCode::Home => {
                 self.settings_cursor = 0;
                 self.settings_view.offset.set(0);
                 self.settings_view.follow_selection.set(false);

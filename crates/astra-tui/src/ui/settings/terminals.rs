@@ -2,14 +2,13 @@
 use super::*;
 impl Ui {
     pub(super) fn terminal_picker_key(&mut self, key: event::KeyEvent) -> Option<Input> {
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        if !(ctrl && matches!(key.code, KeyCode::Char('d' | 'u')))
+            && key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
             return None;
-        }
-        if !self.vim_keys && matches!(key.code, KeyCode::Char('j' | 'k')) {
-            return Some(Input::Idle);
         }
         let choices = self.terminal_choices();
         let current = choices
@@ -23,8 +22,10 @@ impl Ui {
             }
             KeyCode::Up | KeyCode::Char('k') => current.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => (current + 1).min(choices.len() - 1),
+            KeyCode::Char('u') if ctrl => current.saturating_sub(8),
+            KeyCode::Char('d') if ctrl => (current + 8).min(choices.len() - 1),
             KeyCode::Home => 0,
-            KeyCode::End => choices.len() - 1,
+            KeyCode::End | KeyCode::Char('G') => choices.len() - 1,
             KeyCode::Enter | KeyCode::Char(' ') => {
                 self.choose_terminal(current);
                 return Some(Input::Idle);

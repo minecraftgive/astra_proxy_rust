@@ -73,7 +73,9 @@ pub async fn run() -> Result<()> {
                 args.next().context("--lang requires value")?;
             }
             "--help" | "-h" => {
-                println!("astra-manager --config manager.toml\nLocal management v2 service.");
+                println!(
+                    "astra-tui --manager [--config manager.toml] [--state-dir DIR] [--config-dir DIR] [--bin-dir DIR] [--status] [--shutdown]\nLocal management v{VERSION} service."
+                );
                 return Ok(());
             }
             _ => anyhow::bail!("Unknown manager argument: {arg}"),
@@ -87,7 +89,7 @@ pub async fn run() -> Result<()> {
                 command: Command::Shutdown,
             }
         } else {
-            RequestBody::Query(Query::Agents)
+            RequestBody::Query(Query::Hello)
         };
         let response = astra_ipc::management::ManagerClient::new(config.endpoint())
             .request_v2(Request::new(id, body))

@@ -8,8 +8,6 @@ pub(super) enum Region {
     Main,
     Secondary,
     Controls,
-    Header,
-    Tabs,
     Tasks,
 }
 #[derive(Default)]
@@ -23,8 +21,6 @@ impl Region {
             Self::Main => "Content",
             Self::Secondary => "Details / members",
             Self::Controls => "Controls",
-            Self::Header => "Profile",
-            Self::Tabs => "Pages",
             Self::Tasks => "Tasks",
         }
     }
@@ -50,8 +46,6 @@ impl Ui {
                 || self.dns_state.status_open))
             || self.live_detail_open()
             || self.prompt.is_some()
-            || self.recovery.is_some()
-            || self.menu.is_some()
             || self.overlays.diagnostics.is_some()
             || self.overlays.explanation.is_some()
             || self.help_scroll.is_some()
@@ -78,20 +72,10 @@ impl Ui {
                 Region::Main,
                 Region::Secondary,
                 Region::Controls,
-                Region::Header,
-                Region::Tabs,
-                Region::Tasks,
-            ]
-        } else if self.page == PROFILES {
-            &[
-                Region::Main,
-                Region::Controls,
-                Region::Header,
-                Region::Tabs,
                 Region::Tasks,
             ]
         } else {
-            &[Region::Main, Region::Header, Region::Tabs, Region::Tasks]
+            &[Region::Main, Region::Tasks]
         };
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
             let index = regions
@@ -104,11 +88,7 @@ impl Ui {
                 (index + 1) % regions.len()
             };
             self.focus.region = regions[next];
-            self.focus.cursor = if self.focus.region == Region::Tabs {
-                page_position(self.page)
-            } else {
-                0
-            };
+            self.focus.cursor = 0;
             if self.page == PROXIES {
                 if self.focus.region == Region::Secondary {
                     self.open_runtime_group();
@@ -133,9 +113,7 @@ impl Ui {
             return self.live_secondary_key(key);
         }
         let count = match self.focus.region {
-            Region::Tabs => PAGES.len(),
             Region::Controls if self.editor.is_some() => 3,
-            Region::Controls if self.page == PROFILES => 2,
             Region::Controls if self.page == OVERVIEW && self.active_core().is_some() => {
                 if self.live().is_some() {
                     8
@@ -148,22 +126,15 @@ impl Ui {
         };
         self.focus.cursor = self.focus.cursor.min(count - 1);
         match key.code {
-            KeyCode::Left | KeyCode::Up => {
+            KeyCode::Left | KeyCode::Up | KeyCode::Char('h' | 'k') => {
                 self.focus.cursor = self.focus.cursor.saturating_sub(1);
                 Some(Input::Idle)
             }
-            KeyCode::Right | KeyCode::Down => {
+            KeyCode::Right | KeyCode::Down | KeyCode::Char('l' | 'j') => {
                 self.focus.cursor = (self.focus.cursor + 1).min(count - 1);
                 Some(Input::Idle)
             }
             KeyCode::Enter | KeyCode::Char(' ') => Some(match self.focus.region {
-                Region::Tabs => {
-                    let page = page_at(self.focus.cursor);
-                    self.suspend_editor();
-                    self.focus = Default::default();
-                    self.navigate(page)
-                }
-                Region::Header => self.run_command(commands::Id::Profiles),
                 Region::Tasks => self.run_command(commands::Id::Tasks),
                 Region::Controls if self.editor.is_some() => {
                     self.run_command(match self.focus.cursor {
@@ -171,11 +142,6 @@ impl Ui {
                         1 => commands::Id::Import,
                         _ => commands::Id::Discard,
                     })
-                }
-                Region::Controls if self.page == PROFILES => {
-                    let kind = [Kind::Core, Kind::Server][self.focus.cursor.min(1)];
-                    self.switch_core(kind);
-                    Input::Idle
                 }
                 Region::Controls => {
                     use astra_model::runtime::Command;
@@ -209,16 +175,8 @@ impl Ui {
     }
     pub(super) fn focus_label(&self) -> String {
         match self.focus.region {
-            Region::Tabs => format!(
-                "{}: {}",
-                t("Pages"),
-                t(PAGES[self.focus.cursor.min(PAGES.len() - 1)].1)
-            ),
             Region::Controls if self.editor.is_some() => {
                 t(["Save draft", "Import", "Discard draft"][self.focus.cursor.min(2)]).into()
-            }
-            Region::Controls if self.page == PROFILES => {
-                t(["Profiles", "Servers"][self.focus.cursor.min(1)]).into()
             }
             Region::Controls
                 if self.page == OVERVIEW

@@ -1,7 +1,8 @@
 use super::*;
-use crate::client::state::Session;
 #[test]
 fn every_field_round_trips_each_choice() {
+    assert_eq!(Field::StartPage.choices().len(), 8);
+    assert_eq!(Field::StartPage.choices()[3], "DNS queries");
     for field in ALL_FIELDS {
         for index in 0..field.choices().len() {
             let mut p = Preferences::default();
@@ -95,15 +96,11 @@ fn silent_startup_is_opt_in_and_persists_without_registering_startup() {
     ui.choose_setting(Field::SilentStartup, 0);
     assert!(ui.preferences.silent_startup);
     assert!(!ui.preferences.startup_enabled);
-    let (loaded, error) = load(&dir.0.as_path().join(FILE), &Session::default());
+    let (loaded, error) = load(&dir.0.as_path().join(FILE));
     assert!(error.is_none());
     assert!(loaded.silent_startup);
     ui.choose_setting(Field::SilentStartup, 1);
-    assert!(
-        !load(&dir.0.as_path().join(FILE), &Session::default())
-            .0
-            .silent_startup
-    );
+    assert!(!load(&dir.0.as_path().join(FILE)).0.silent_startup);
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -150,19 +147,13 @@ async fn privilege_service_result_updates_without_persisting_authorization() {
     assert!(!dir.0.as_path().join(FILE).exists());
 }
 #[test]
-fn missing_file_keeps_session_choices_and_damaged_file_reports() {
+fn missing_file_uses_defaults_and_damaged_file_reports() {
     let dir = crate::client::import::tests::Fixture::new();
-    let session = Session {
-        motion: MotionMode::Off,
-        vim_keys: true,
-        ..Default::default()
-    };
-    let (p, error) = load(&dir.0.as_path().join(FILE), &session);
+    let (p, error) = load(&dir.0.as_path().join(FILE));
     assert!(error.is_none());
-    assert_eq!(p.motion, MotionMode::Off);
-    assert!(p.vim_keys);
+    assert_eq!(p, Preferences::default());
     std::fs::write(dir.0.as_path().join(FILE), b"{ not json").unwrap();
-    let (p, error) = load(&dir.0.as_path().join(FILE), &session);
+    let (p, error) = load(&dir.0.as_path().join(FILE));
     assert_eq!(p, Preferences::default());
     assert!(error.is_some());
 }

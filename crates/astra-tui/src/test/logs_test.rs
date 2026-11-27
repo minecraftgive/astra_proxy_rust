@@ -72,19 +72,6 @@ fn fixed_capture_logs_discard_pending_capture_and_keep_display_filtering() {
     assert_eq!(view.visible().len(), 1);
     assert_eq!(view.visible()[0].text.as_ref(), "ERROR failed");
 }
-fn event(bytes: &[u8], offset: u64, reset: bool) -> LogChunk {
-    LogChunk::Data {
-        bytes: bytes.to_vec(),
-        cursor: LogCursor {
-            device: "1".into(),
-            inode: "2".into(),
-            offset: offset.to_string(),
-        },
-        reset,
-        skip_prefix: false,
-        more: false,
-    }
-}
 fn key(c: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
 }
@@ -92,7 +79,8 @@ fn key(c: char) -> KeyEvent {
 fn log_view_renders_filter_status_and_level_picker() {
     use ratatui::{backend::TestBackend, Terminal};
     let mut view = Viewer::new("rules".into(), Settings::default());
-    view.apply(event(b"INFO ready\nERROR failed\n", 30, true));
+    view.push("INFO ready".into());
+    view.push("ERROR failed".into());
     view.settings.filter = "ready".into();
     view.settings.search = "INFO".into();
     let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();

@@ -1,8 +1,8 @@
 //! Typed management v2 client transport and lightweight frontend UI actions.
 use anyhow::Result;
+pub use crate::client::logs::{LogChunk, LogCursor, LogSession};
 pub use astra_ipc::management::v2::{
-    self, InstanceDetails, LogChunk, LogCursor, LogLevel, LogSession, StoragePaths,
-    SubscriptionNodes,
+    self, InstanceDetails, LogLevel, StoragePaths, SubscriptionNodes,
 };
 use astra_ipc::management::{v2 as v, ManagerClient};
 pub use astra_model::CoreKind as Kind;
@@ -242,32 +242,14 @@ pub fn execute_id(
     c: v::Command,
 ) -> futures_util::future::BoxFuture<'_, Result<v::ResponseBody>> {
     Box::pin(async move {
-        let operation = request(
+        request(
             p,
             v::RequestBody::Execute {
-                operation_id: operation_id.clone(),
+                operation_id,
                 command: c,
             },
-        );
-        tokio::pin!(operation);
-        let period = Duration::from_millis(500);
-        let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        let mut cursor = None;
-        loop {
-            tokio::select! {
-                result = &mut operation => return result,
-                _ = timer.tick() => {
-                    if let Ok(v::ResponseBody::Events(batch)) = query(p, v::Query::Events { after: cursor.clone(), limit: Some(128) }).await {
-                        cursor = Some(batch.cursor);
-                        for event in batch.events {
-                            if event.operation_id.as_deref() == Some(&operation_id) {
-                                astra_ipc::progress::report(event.kind, event.message);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        )
+        .await
     })
 }
 
@@ -282,23 +264,6 @@ pub async fn storage_paths(socket: &Path) -> Result<StoragePaths> {
     match query(socket, v::Query::StoragePaths).await? {
         v::ResponseBody::StoragePaths(paths) => Ok(paths),
         other => anyhow::bail!("Expected storage paths, received {other:?}"),
-    }
-}
-
-pub async fn monitor(socket: &Path, name: String) -> Result<v::MonitorSnapshot> {
-    match query(
-        socket,
-        v::Query::Monitor {
-            instance: name.clone(),
-        },
-    )
-    .await?
-    {
-        v::ResponseBody::Monitor(mut snapshot) => {
-            snapshot.instance = name;
-            Ok(snapshot)
-        }
-        other => anyhow::bail!("Expected monitor snapshot, received {other:?}"),
     }
 }
 
@@ -324,21 +289,6 @@ pub async fn exit_probe(
     {
         v::ResponseBody::ExitProbe(value) => Ok(serde_json::from_value(value)?),
         other => anyhow::bail!("Expected exit probe, received {other:?}"),
-    }
-}
-
-/// Sessions of a log source; empty for managers that predate log sessions.
-pub async fn log_sessions(socket: &Path, name: &str) -> Vec<v::LogSession> {
-    match query(
-        socket,
-        v::Query::LogSessions {
-            instance: name.to_owned(),
-        },
-    )
-    .await
-    {
-        Ok(v::ResponseBody::LogSessions(sessions)) => sessions,
-        _ => vec![],
     }
 }
 
@@ -445,18 +395,6 @@ pub fn save_document(
     })
 }
 
-pub async fn prepare_config(socket: &Path, instance: String) -> Result<String> {
-    match execute(socket, v::Command::PrepareConfig { instance }).await? {
-        v::ResponseBody::Done { message } => Ok(message),
-        v::ResponseBody::Document(doc) => Ok(doc.text),
-        v::ResponseBody::Task(t) => {
-            anyhow::ensure!(matches!(t.state, v::TaskState::Complete), "{}", t.message);
-            Ok(t.message)
-        }
-        other => anyhow::bail!("Expected config preparation response, received {other:?}"),
-    }
-}
-
 pub async fn node_tags(socket: &Path, instance: String) -> Result<Vec<String>> {
     match query(socket, v::Query::NodeTags { instance }).await? {
         v::ResponseBody::NodeTags(tags) => Ok(tags),
@@ -481,52 +419,18 @@ pub async fn diagnostic_targets(socket: &Path, instance: String) -> Result<Vec<S
     }
 }
 
-pub async fn explain_route(
-    socket: &Path,
-    instance: String,
-    request: astra_model::RouteRequest,
-) -> Result<astra_model::control::RouteExplanation> {
-    match execute(
-        socket,
-        v::Command::ExplainRoute {
-            instance,
-            request: v::RouteQuery {
-                host: request.target.host,
-                port: request.target.port,
-                network: request.network,
-                inbound: request.inbound,
-                destination_ip: request.destination_ip,
-                process: request.process,
-            },
-        },
-    )
-    .await?
-    {
-        v::ResponseBody::RouteExplanation(value) => Ok(serde_json::from_value(value)?),
-        other => anyhow::bail!("Expected route explanation, received {other:?}"),
-    }
-}
-
 pub fn decode_runtime_snapshot(body: v::ResponseBody) -> Result<astra_model::runtime::Snapshot> {
     let value = match body {
-        v::ResponseBody::Runtime(v::RuntimeSnapshot::Client(value))
-        | v::ResponseBody::Local(value) => value,
+        v::ResponseBody::Local(value) => value,
         other => anyhow::bail!("Expected runtime snapshot, received {other:?}"),
     };
-    if value.get("snapshot").is_some() {
+    if let Some(inner) = value.get("snapshot") {
+        Ok(serde_json::from_value(inner.clone())?)
+    } else if value.get("telemetry").is_some() {
         let view: astra_model::runtime::RuntimeView = serde_json::from_value(value)?;
         Ok(view.snapshot)
     } else {
         Ok(serde_json::from_value(value)?)
-    }
-}
-
-pub fn decode_runtime_view(body: v::ResponseBody) -> Result<astra_model::runtime::RuntimeView> {
-    match body {
-        v::ResponseBody::Runtime(v::RuntimeSnapshot::Client(value)) => {
-            Ok(serde_json::from_value(value)?)
-        }
-        other => anyhow::bail!("Expected client runtime view, received {other:?}"),
     }
 }
 

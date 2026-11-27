@@ -9,12 +9,6 @@ use crate::client::{
     state::*,
 };
 use astra_model::runtime::{Command, Mode};
-#[derive(Clone, Copy, Default)]
-pub enum PaletteMode {
-    #[default]
-    Commands,
-    Profiles(Kind),
-}
 #[derive(Clone)]
 pub enum Intent {
     Page(usize),
@@ -103,29 +97,14 @@ pub fn filter_and_rank_entries(
 }
 
 impl Client {
-    pub fn palette_entries_in(&self, language: Language, mode: PaletteMode) -> Vec<Entry> {
-        self.palette_entries_for_page(language, mode, self.page)
+    pub fn palette_entries_in(&self, language: Language) -> Vec<Entry> {
+        self.palette_entries_for_page(language, self.page)
     }
-    pub fn palette_entries_for_page(
-        &self,
-        language: Language,
-        mode: PaletteMode,
-        page: usize,
-    ) -> Vec<Entry> {
+    pub fn palette_entries_for_page(&self, language: Language, page: usize) -> Vec<Entry> {
         let mut entries = Vec::new();
-        let chooser = match mode {
-            PaletteMode::Commands => None,
-            PaletteMode::Profiles(kind) => Some(kind),
-        };
-        let kind = chooser.unwrap_or(self.kind);
-        let profiles: Vec<_> = self
-            .rows
-            .iter()
-            .filter(|r| r.instance.kind == kind)
-            .collect();
-        for row in profiles {
+        for row in &self.rows {
             entries.push(Entry {
-                scope: match kind {
+                scope: match row.instance.kind {
                     Kind::Core => "Profile",
                     Kind::Server => "Server",
                 },
@@ -141,23 +120,20 @@ impl Client {
                         language,
                     )
                 ),
-                key: if chooser.is_some() { "" } else { "p" },
+                key: "",
                 run: Intent::Activate {
                     name: row.instance.name.clone(),
-                    kind,
+                    kind: row.instance.kind,
                 },
                 unavailable: None,
             });
         }
-        if chooser.is_some() {
-            return entries;
-        }
-        for (index, page) in PAGES.iter().enumerate() {
+        for (index, (page_id, name)) in PAGES.iter().enumerate() {
             entries.push(Entry {
                 scope: "Go to",
-                label: translate(page, language).into(),
-                key: ["1", "2", "3", "4", "5", "6", "7"][index],
-                run: Intent::Page(index),
+                label: translate(name, language).into(),
+                key: ["1", "2", "3", "4", "5", "6", "7", "8"][index],
+                run: Intent::Page(*page_id),
                 unavailable: None,
             });
         }
@@ -411,28 +387,23 @@ impl Client {
         }
         entries
     }
-    pub fn palette_matches(&self, mode: PaletteMode, query: &str) -> Vec<Entry> {
-        self.palette_matches_for_page(mode, query, self.page)
+    pub fn palette_matches(&self, query: &str) -> Vec<Entry> {
+        self.palette_matches_for_page(query, self.page)
     }
-    pub fn palette_matches_for_page(
-        &self,
-        mode: PaletteMode,
-        query: &str,
-        page: usize,
-    ) -> Vec<Entry> {
+    pub fn palette_matches_for_page(&self, query: &str, page: usize) -> Vec<Entry> {
         let current_language = language();
-        let entries = self.palette_entries_for_page(current_language, mode, page);
+        let entries = self.palette_entries_for_page(current_language, page);
         if query.trim().is_empty() {
             return entries;
         }
-        let english_entries = self.palette_entries_for_page(Language::English, mode, page);
+        let english_entries = self.palette_entries_for_page(Language::English, page);
         filter_and_rank_entries(entries, english_entries, current_language, query)
     }
     pub fn command_help(&self) -> String {
         let mut result = commands::help();
         result.push_str("\nPage and profile actions · F2 opens these commands\n");
         for entry in self
-            .palette_entries_in(language(), PaletteMode::Commands)
+            .palette_entries_in(language())
             .into_iter()
             .filter(|entry| entry.scope != "General")
         {
@@ -476,7 +447,7 @@ impl Client {
             Intent::EditRules => self.edit_rules(),
             Intent::NewInstance => {
                 self.navigate(PROFILES);
-                self.prompt(Prompt::AddName);
+                self.prompt(Prompt::AddName(self.kind));
                 Input::Idle
             }
             Intent::Op(operation) => self.active_operation(operation),
@@ -485,20 +456,18 @@ impl Client {
                 if let Some(index) = self
                     .rows
                     .iter()
-                    .filter(|r| r.instance.kind == kind)
-                    .position(|r| r.instance.name == name)
+                    .position(|r| r.instance.kind == kind && r.instance.name == name)
                 {
+                    self.selected_profile = index;
                     if kind == Kind::Core {
                         let input = self.activate_profile(name);
                         if self.page == PROFILES {
                             self.kind = Kind::Core;
-                            self.selections[0] = index;
                         }
                         return input;
                     } else {
                         self.navigate(PROFILES);
                         self.kind = kind;
-                        self.selections[kind_index(kind)] = index;
                     }
                 }
                 Input::Idle

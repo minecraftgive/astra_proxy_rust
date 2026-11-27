@@ -18,7 +18,51 @@ impl Drop for Directory {
     }
 }
 
-#[tokio::test]
+fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--network-diagnostics-stream")
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        if let Err(error) = runtime.block_on(astra_manager::run()) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let test_name = "detailed_diagnostics_entrypoint_ignores_unrelated_broken_profiles";
+    if args.iter().any(|arg| arg == "--list") {
+        println!("{test_name}: test");
+        return;
+    }
+    let filters: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+    let exact = args.iter().any(|arg| arg == "--exact");
+    let matched = filters.is_empty()
+        || filters.iter().any(|filter| {
+            if exact {
+                *filter == test_name
+            } else {
+                test_name.contains(filter)
+            }
+        });
+    if !matched {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(detailed_diagnostics_entrypoint_ignores_unrelated_broken_profiles());
+}
+
 async fn detailed_diagnostics_entrypoint_ignores_unrelated_broken_profiles() {
     let root = Directory::new();
     let profile = root.0.join("broken.toml");
@@ -31,7 +75,7 @@ async fn detailed_diagnostics_entrypoint_ignores_unrelated_broken_profiles() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_astra-manager"));
+    let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .env("ASTRA_RUNTIME_DIR", &runtime)
         .arg("--network-diagnostics-stream")

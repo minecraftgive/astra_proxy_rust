@@ -12,9 +12,7 @@ pub(super) enum Target {
     TaskDetails,
     Page(usize),
     Row(usize),
-    Menu(usize),
     Back,
-    Core,
     Runtime(astra_model::runtime::Command),
     Group(usize),
     Member(usize),
@@ -60,12 +58,6 @@ impl Ui {
     pub(super) fn navigate(&mut self, page: usize) -> Input {
         self.focus = Default::default();
         let input = self.client.navigate(page);
-        self.sync_overview_cursor(None);
-        input
-    }
-    pub(super) fn navigate_back(&mut self) -> Input {
-        self.focus = Default::default();
-        let input = self.client.navigate_back();
         self.sync_overview_cursor(None);
         input
     }
@@ -964,12 +956,6 @@ impl Ui {
         }
     }
 
-    pub(super) fn menu_hits(&self, area: Rect, offset: usize) {
-        let count = self.operations().len();
-        let rows = crate::kit::RenderedRows::fixed(card("").inner(area), offset, count, 1);
-        self.hits.borrow_mut().bind_rows(&rows, Target::Menu);
-    }
-
     pub(super) fn mouse(&mut self, mouse: MouseEvent) -> Input {
         if self.overlays.monitor.is_some() {
             return Input::Idle;
@@ -1000,7 +986,6 @@ impl Ui {
         }
         if self.help_scroll.is_some()
             || self.prompt.is_some()
-            || self.recovery.is_some()
             || self.overlays.diagnostics.is_some()
             || self.overlays.explanation.is_some()
         {
@@ -1091,27 +1076,10 @@ impl Ui {
             Some(Target::Page(page)) if self.can_switch_page() => self.navigate(page),
             Some(Target::Setting(row, choice)) => self.click_setting(row, choice),
             Some(Target::Row(index)) => {
-                let slot = self.index();
-                self.selections[slot] = index;
-                self.menu = Some(0);
+                self.selected_profile = index;
                 Input::Idle
-            }
-            Some(Target::Menu(index)) => {
-                self.menu = None;
-                if let Some(op) = self.operations().get(index).copied() {
-                    self.operation(op)
-                } else {
-                    Input::Idle
-                }
             }
             Some(Target::Back) => self.key(event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-            Some(Target::Core) => {
-                let kind = next_kind(self.kind);
-                self.switch_core(kind);
-                self.focus.region = focus::Region::Controls;
-                self.focus.cursor = kind_index(kind);
-                Input::Idle
-            }
             _ => Input::Idle,
         }
     }

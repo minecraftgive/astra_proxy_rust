@@ -504,6 +504,7 @@ async fn commit(
                                 config: pending.config_text,
                                 routing_config: pending.routing_config,
                                 config_path: instance.config,
+                                boot_id: None,
                             },
                         );
                         manager.exits.remove(name);

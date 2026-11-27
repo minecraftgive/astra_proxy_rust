@@ -2,8 +2,8 @@ use super::*;
 
 #[test]
 fn background_disk_observation_preserves_newer_foreground_draft_and_conflict_diff() {
-    let mut ui = Ui::new(Session::default());
-    ui.open_draft("proxy".into(), "auto_start=true\n".into());
+    let mut ui = Ui::new(Kind::Core);
+    ui.editor = Some(Editor::new("proxy".into(), "auto_start=true\n".into()).with_kind(Kind::Core));
     ui.editor
         .as_mut()
         .unwrap()
@@ -23,12 +23,6 @@ fn background_disk_observation_preserves_newer_foreground_draft_and_conflict_dif
     let draft = ui.drafts.values().next().unwrap();
     assert!(draft.conflict);
     assert!(draft.observed_disk.as_ref().unwrap().contains("external"));
-    ui.compare_draft();
-    assert!(ui
-        .overlays
-        .help_override
-        .as_ref()
-        .is_some_and(|text| text.contains("external") && text.contains("newer local")));
 }
 #[tokio::test]
 async fn slow_save_keeps_navigation_live_and_preserves_newer_draft() {
@@ -45,7 +39,7 @@ async fn slow_save_keeps_navigation_live_and_preserves_newer_draft() {
             entered.notify_one();finish.notified().await;
             test_rpc::reply(stream,request,astra_ipc::management::v2::ResponseBody::SaveOutcome(test_rpc::save_outcome(""))).await;
         });
-        let mut ui=Ui::new(Session::default());
+        let mut ui = Ui::new(Kind::Core);
         ui.editor=Some(Editor::new("proxy".into(),"auto_start=true\n".into()).with_kind(Kind::Core));
         let mut jobs=Jobs::new(&path, ui.notify.clone());
         jobs.start(&mut ui,Action::Save{name:"proxy".into(),original:"auto_start=false\n".into(),text:"auto_start=true\n".into()},None);

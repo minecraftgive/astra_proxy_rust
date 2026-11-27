@@ -1,7 +1,7 @@
 [workspace]
 members = ["crates/astra-model", "crates/astra-platform", "crates/astra-manager", "crates/astra-dns", "crates/astra-nettool", "crates/astra-protocols", "crates/astra-ipc", "crates/astra-core", "crates/astra-tui", "crates/astra-convert", "crates/astra-server-core"]
 resolver = "2"
-exclude = ["vendor/meow-proxy", "vendor/netstack-smoltcp", "vendor/meow-common"]
+exclude = ["vendor/meow-proxy", "vendor/netstack-smoltcp", "vendor/meow-common", "vendor/tokio-tfo", "vendor/quiche"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,6 +21,8 @@ anyhow = "1"
 meow-common = { path = "vendor/meow-common" }
 meow-proxy = { path = "vendor/meow-proxy" }
 netstack-smoltcp = { path = "vendor/netstack-smoltcp" }
+tokio-tfo = { path = "vendor/tokio-tfo" }
+quiche = { path = "vendor/quiche" }
 
 # Exactly two build profiles are supported: `dev` and `release`.
 # Do not add custom [profile.*] sections; the built-in `test` and `bench`

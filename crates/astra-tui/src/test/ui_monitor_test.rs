@@ -168,7 +168,7 @@ fn monitor_renders_in_all_languages_and_small_terminals() {
 
 #[test]
 fn shortcut_captures_input_and_preserves_the_underlying_draft() {
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.page = PROFILES;
     ui.rows.push(Row {
         instance: Instance {
@@ -182,9 +182,9 @@ fn shortcut_captures_input_and_preserves_the_underlying_draft() {
         changed: false,
     });
     ui.editor = Some(Editor::new("proxy".into(), "auto_start=true\n".into()));
-    ui.prompt(Prompt::AddName);
+    ui.prompt(Prompt::AddName(Kind::Core));
     ui.paste_prompt("pending name");
-    let editor = serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap();
+    let editor_text = ui.editor.as_ref().unwrap().text();
     ui.key(event::KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE));
     assert_eq!(ui.overlays.monitor.as_ref().unwrap().name, "proxy");
     ui.paste("must not reach the draft");
@@ -197,10 +197,7 @@ fn shortcut_captures_input_and_preserves_the_underlying_draft() {
     ui.key(event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(ui.overlays.monitor.is_none());
     assert_eq!(ui.input, "pending name");
-    assert_eq!(
-        serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap(),
-        editor
-    );
+    assert_eq!(ui.editor.as_ref().unwrap().text(), editor_text);
     ui.key(event::KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE));
     ui.key(event::KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
     assert!(ui.overlays.monitor.is_none());

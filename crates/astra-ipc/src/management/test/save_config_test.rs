@@ -158,3 +158,111 @@ fn removed_draft_wire_variants_fail_to_deserialize() {
     });
     assert!(serde_json::from_value::<ResponseBody>(legacy_response).is_err());
 }
+
+#[test]
+fn v6_instance_details_and_start_outcome_roundtrip() {
+    assert_eq!(VERSION, 6);
+
+    let defaulted: InstanceDetails = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(defaulted.control_socket, None);
+    assert_eq!(defaulted.boot_id, None);
+
+    let details = InstanceDetails {
+        control_socket: Some(std::path::PathBuf::from("/tmp/proxy.sock")),
+        boot_id: Some("boot-123".into()),
+        ..Default::default()
+    };
+    let encoded_details = serde_json::to_value(&details).unwrap();
+    let decoded_details: InstanceDetails = serde_json::from_value(encoded_details).unwrap();
+    assert_eq!(
+        decoded_details.control_socket,
+        Some(std::path::PathBuf::from("/tmp/proxy.sock"))
+    );
+    assert_eq!(decoded_details.boot_id.as_deref(), Some("boot-123"));
+
+    for (expected_status, outcome) in [
+        (
+            "started",
+            StartOutcome::Started {
+                message: "Started".into(),
+            },
+        ),
+        (
+            "config_regenerated",
+            StartOutcome::ConfigRegenerated(Document {
+                instance: "proxy".into(),
+                path: std::path::PathBuf::from("/tmp/proxy.toml"),
+                text: "mode = \"rule\"\n".into(),
+                revision: "rev-1".into(),
+                kind: CoreKind::Core,
+            }),
+        ),
+        (
+            "stale_session",
+            StartOutcome::StaleSession {
+                message: "Use Force start".into(),
+            },
+        ),
+    ] {
+        let response = Response::success("start-1".into(), ResponseBody::StartOutcome(outcome));
+        let encoded = serde_json::to_value(&response).unwrap();
+        assert_eq!(encoded["result"]["Ok"]["type"], "start_outcome");
+        assert_eq!(encoded["result"]["Ok"]["data"]["status"], expected_status);
+        let decoded: Response = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.version, VERSION);
+        assert!(matches!(decoded.result, Ok(ResponseBody::StartOutcome(_))));
+    }
+}
+
+#[test]
+fn removed_v5_wire_variants_fail_to_deserialize() {
+    for legacy_query in [
+        serde_json::json!({"type": "agents"}),
+        serde_json::json!({"type": "capabilities", "data": {"instance": "proxy"}}),
+        serde_json::json!({"type": "running_processes", "data": {"instance": "proxy"}}),
+        serde_json::json!({"type": "logs", "data": {"instance": "proxy"}}),
+        serde_json::json!({"type": "log_chunk", "data": {"instance": "proxy", "session_id": null, "cursor": null, "limit": 64}}),
+        serde_json::json!({"type": "log_sessions", "data": {"instance": "proxy"}}),
+        serde_json::json!({"type": "tasks"}),
+        serde_json::json!({"type": "events", "data": {"after_seq": 0, "limit": 10}}),
+        serde_json::json!({"type": "runtime", "data": {"instance": "proxy"}}),
+        serde_json::json!({"type": "monitor", "data": {"instance": "proxy"}}),
+        serde_json::json!({"type": "fake_ip_lookup", "data": {"instance": "proxy", "addresses": []}}),
+    ] {
+        assert!(
+            serde_json::from_value::<Query>(legacy_query.clone()).is_err(),
+            "expected removed query to fail: {legacy_query}"
+        );
+    }
+
+    for legacy_command in [
+        serde_json::json!({"type": "prepare_config", "data": {"instance": "proxy"}}),
+        serde_json::json!({"type": "explain_route", "data": {"instance": "proxy", "request": {}}}),
+        serde_json::json!({"type": "runtime", "data": {"instance": "proxy", "command": {}}}),
+    ] {
+        assert!(
+            serde_json::from_value::<Command>(legacy_command.clone()).is_err(),
+            "expected removed command to fail: {legacy_command}"
+        );
+    }
+
+    for legacy_response in [
+        serde_json::json!({"type": "agents", "data": []}),
+        serde_json::json!({"type": "capabilities", "data": []}),
+        serde_json::json!({"type": "running_processes", "data": {"programs": [], "truncated": false}}),
+        serde_json::json!({"type": "logs", "data": {"text": ""}}),
+        serde_json::json!({"type": "log_chunk", "data": {"type": "waiting"}}),
+        serde_json::json!({"type": "log_sessions", "data": []}),
+        serde_json::json!({"type": "tasks", "data": []}),
+        serde_json::json!({"type": "events", "data": {"events": [], "latest_seq": 0}}),
+        serde_json::json!({"type": "runtime", "data": {"kind": "client", "snapshot": {}}}),
+        serde_json::json!({"type": "monitor", "data": {}}),
+        serde_json::json!({"type": "route_explanation", "data": {}}),
+        serde_json::json!({"type": "fake_ip_lookup", "data": {}}),
+    ] {
+        assert!(
+            serde_json::from_value::<ResponseBody>(legacy_response.clone()).is_err(),
+            "expected removed response to fail: {legacy_response}"
+        );
+    }
+}

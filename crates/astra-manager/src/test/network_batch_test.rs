@@ -102,7 +102,7 @@ esac
 printf '%s\n' '{{"event":"done"}}'
 "##
         );
-        for name in ["astra-core", "astra-manager"] {
+        for name in ["astra-core", "astra-diagnostic-fixture"] {
             let binary = config.bin_dir.join(name);
             std::fs::write(&binary, &script).unwrap();
             std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();

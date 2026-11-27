@@ -1,11 +1,12 @@
 //! Rendering-free monitor history, sampling and keyboard controls.
-use crate::client::i18n::t;
+use crate::client::{core_link, i18n::t, protocol::Kind};
 use anyhow::{Context, Result};
 use astra_ipc::management::v2::MonitorSnapshot;
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use futures_util::FutureExt;
 use std::{
     collections::VecDeque,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 use tokio::task::JoinHandle;
@@ -20,6 +21,9 @@ pub struct Sample {
 pub struct View {
     pub notify: std::sync::Arc<tokio::sync::Notify>,
     pub name: String,
+    pub kind: Kind,
+    pub pid: Option<u32>,
+    pub control_socket: Option<PathBuf>,
     pub samples: VecDeque<Sample>,
     pub baseline: Option<MonitorSnapshot>,
     pub pending: Option<JoinHandle<Result<MonitorSnapshot>>>,
@@ -41,9 +45,23 @@ impl View {
         self.notify = notify;
         self
     }
+    pub fn with_target(
+        mut self,
+        kind: Kind,
+        pid: Option<u32>,
+        control_socket: Option<PathBuf>,
+    ) -> Self {
+        self.kind = kind;
+        self.pid = pid;
+        self.control_socket = control_socket;
+        self
+    }
     pub fn new(name: String) -> Self {
         Self {
             name,
+            kind: Kind::Core,
+            pid: None,
+            control_socket: None,
             notify: Default::default(),
             samples: VecDeque::new(),
             baseline: None,
@@ -63,15 +81,22 @@ impl View {
     }
 
     pub fn key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
         match key.code {
+            KeyCode::Char('d') if ctrl => {
+                self.scroll = self.scroll.saturating_add(10).min(self.max_scroll)
+            }
+            KeyCode::Char('u') if ctrl => self.scroll = self.scroll.saturating_sub(10),
             KeyCode::Char(' ') => self.set_paused(!self.paused),
             KeyCode::Char('c') => self.clear(),
-            KeyCode::Down => self.scroll = self.scroll.saturating_add(1).min(self.max_scroll),
-            KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.scroll = self.scroll.saturating_add(1).min(self.max_scroll)
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_add(10).min(self.max_scroll),
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(10),
             KeyCode::Home => self.scroll = 0,
-            KeyCode::End => self.scroll = self.max_scroll,
+            KeyCode::End | KeyCode::Char('G') => self.scroll = self.max_scroll,
             _ => {}
         }
     }
@@ -119,12 +144,30 @@ impl View {
         if !self.paused && self.pending.is_none() && Instant::now() >= self.next {
             let socket = socket.to_owned();
             let name = self.name.clone();
+            let kind = self.kind;
+            let pid = self.pid;
+            let control_socket = self.control_socket.clone();
             let notify = self.notify.clone();
             self.pending = Some(tokio::spawn(async move {
-                let result = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    crate::client::protocol::monitor(&socket, name),
-                )
+                let result = tokio::time::timeout(Duration::from_secs(5), async {
+                    let (kind, pid, control_socket) = if control_socket.is_none()
+                        && (pid.is_some() || kind == Kind::Server)
+                        && !socket.as_os_str().is_empty()
+                    {
+                        let snapshot = crate::client::protocol::instances(&socket).await?;
+                        let row = snapshot.rows.iter().find(|r| r.instance.name == name);
+                        let row_kind = row.map_or(kind, |r| r.instance.kind);
+                        let row_pid = row.and_then(|r| r.pid);
+                        let sock = snapshot
+                            .details
+                            .and_then(|mut map| map.remove(&name))
+                            .and_then(|d| d.control_socket);
+                        (row_kind, row_pid, sock)
+                    } else {
+                        (kind, pid, control_socket)
+                    };
+                    core_link::monitor_snapshot(&name, kind, pid, control_socket.as_deref()).await
+                })
                 .await
                 .context("Monitor request timed out")?;
                 notify.notify_one();

@@ -47,17 +47,18 @@ impl View {
             Self::Diagnostics => "diagnostics",
         }
     }
-    /// Page index shared by the page bar, 1–7 and Alt+1–7.
+    /// Page index shared by the page bar, 1–8 and Alt+1–8.
     pub fn page(self) -> Option<usize> {
+        use crate::client::navigation;
         match self {
-            Self::Dashboard => Some(0),
-            Self::Proxies => Some(1),
-            Self::Connections => Some(2),
-            Self::Rules => Some(3),
-            Self::Logs => Some(4),
-            Self::Profiles => Some(5),
-            Self::Settings => Some(6),
-            Self::Dns => Some(crate::client::navigation::DNS),
+            Self::Dashboard => Some(navigation::OVERVIEW),
+            Self::Proxies => Some(navigation::PROXIES),
+            Self::Connections => Some(navigation::CONNECTIONS),
+            Self::Dns => Some(navigation::DNS),
+            Self::Rules => Some(navigation::RULES),
+            Self::Logs => Some(navigation::LOGS),
+            Self::Profiles => Some(navigation::PROFILES),
+            Self::Settings => Some(navigation::SETTINGS),
             _ => None,
         }
     }

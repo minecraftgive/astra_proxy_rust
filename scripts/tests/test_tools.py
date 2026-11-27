@@ -177,10 +177,19 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual(resolve_binary_dir('somewhere'), Path('somewhere').resolve())
 
     def test_binary_ownership_and_roles(self):
-        self.assertEqual(set(ROLES['client'].binaries), {'astra-core','astra-tui','astra-manager','astra-convert'})
-        self.assertEqual(set(ROLES['server'].binaries), {'astra-server-core','astra-server-tui','astra-manager'})
+        self.assertEqual(set(ROLES['client'].binaries), {'astra-core', 'astra-tui', 'astra-convert'})
+        self.assertEqual(ROLES['client'].windows_binaries, ('astra-service',))
+        self.assertEqual(set(ROLES['server'].binaries), {'astra-server-core', 'astra-server-tui'})
         self.assertEqual(set(ROLES), {'client', 'server'})
-        self.assertEqual(role_packages(['server']), ['astra-manager','astra-server-core','astra-tui'])
+        self.assertEqual(role_packages(['server']), ['astra-server-core', 'astra-tui'])
+        self.assertEqual(
+            role_packages(['client'], target='x86_64-pc-windows-msvc'),
+            ['astra-convert', 'astra-core', 'astra-manager', 'astra-tui'],
+        )
+        self.assertEqual(
+            role_packages(['client'], target='x86_64-unknown-linux-gnu'),
+            ['astra-convert', 'astra-core', 'astra-tui'],
+        )
 
 
 class ArtifactTests(unittest.TestCase):

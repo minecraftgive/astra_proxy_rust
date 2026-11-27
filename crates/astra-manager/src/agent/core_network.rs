@@ -21,18 +21,6 @@ fn io_failure(error: std::io::Error) -> Failure {
         error.to_string(),
     )
 }
-fn lookup_failure(error: astra_ipc::control::FakeIpLookupError) -> Failure {
-    use astra_ipc::control::FakeIpLookupErrorKind as E;
-    (
-        match error.kind {
-            E::Communication => CoreQueryStatus::CommunicationError,
-            E::Protocol => CoreQueryStatus::ProtocolError,
-            E::Core => CoreQueryStatus::CoreError,
-            E::InvalidRequest => CoreQueryStatus::InvalidRequest,
-        },
-        error.message,
-    )
-}
 
 impl AgentService {
     async fn network_core_target(&self, instance: &str) -> Result<(PathBuf, u32), TargetFailure> {
@@ -110,61 +98,6 @@ impl AgentService {
                     pid: identity.process.pid,
                     applied_digest: identity.applied.map(|applied| applied.digest.to_string()),
                 });
-            }
-            Err(TargetFailure::Observation((status, message))) => {
-                reply.status = status;
-                reply.message = Some(message);
-            }
-            Err(TargetFailure::Internal(error)) => return Err(error),
-        }
-        Ok(reply)
-    }
-
-    pub(super) async fn fake_ip_lookup(
-        &self,
-        instance: String,
-        addresses: Vec<std::net::IpAddr>,
-    ) -> Result<FakeIpLookupReply> {
-        let mut reply = FakeIpLookupReply {
-            schema_version: 1,
-            instance: instance.clone(),
-            sampled_at_ms: registry::now(),
-            status: CoreQueryStatus::Ok,
-            message: None,
-            boot_id: None,
-            mappings: Vec::new(),
-        };
-        let result = async {
-            if addresses.len() > astra_model::control::MAX_FAKE_IP_LOOKUP {
-                return Err((
-                    CoreQueryStatus::InvalidRequest,
-                    "Fake-IP lookup accepts at most 64 addresses".into(),
-                )
-                    .into());
-            }
-            let (endpoint, _) = self.network_core_target(&instance).await?;
-            astra_ipc::control::fake_ip_lookup(&endpoint, addresses)
-                .await
-                .map_err(|error| TargetFailure::Observation(lookup_failure(error)))
-        }
-        .await;
-        match result {
-            Ok(result) => {
-                reply.boot_id = Some(result.boot_id);
-                if let astra_model::control::FakeIpLookupOutcome::Mappings(mappings) =
-                    result.outcome
-                {
-                    reply.mappings = mappings
-                        .into_iter()
-                        .map(|mapping| FakeIpMapping {
-                            address: mapping.address.to_string(),
-                            domain: mapping.domain,
-                        })
-                        .collect();
-                } else {
-                    reply.status = CoreQueryStatus::ProtocolError;
-                    reply.message = Some("Unexpected decoded Fake-IP outcome".into());
-                }
             }
             Err(TargetFailure::Observation((status, message))) => {
                 reply.status = status;

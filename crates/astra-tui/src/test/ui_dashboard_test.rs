@@ -4,10 +4,9 @@ use astra_model::runtime::Mode;
 use ratatui::backend::TestBackend;
 
 #[test]
-fn escape_returns_through_page_history_after_closing_dialogs() {
-    let mut ui = Ui::new(Session::default());
+fn escape_closes_dialog_without_leaving_current_page() {
+    let mut ui = Ui::new(Kind::Core);
     ui.navigate(PROFILES);
-    ui.navigate(PROFILES); // Reselecting a page must not add a frame.
     ui.navigate(PROXIES);
     ui.help_scroll = Some(0);
     let escape = event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
@@ -15,16 +14,11 @@ fn escape_returns_through_page_history_after_closing_dialogs() {
     assert!(ui.help_scroll.is_none());
     assert_eq!(ui.page, PROXIES);
     ui.key(escape);
-    assert_eq!(ui.page, PROFILES);
-    ui.key(escape);
-    assert_eq!(ui.page, OVERVIEW);
-    ui.key(escape);
-    assert_eq!(ui.page, OVERVIEW);
-    assert!(ui.overlays.navigation_stack.is_empty());
+    assert_eq!(ui.page, PROXIES);
 }
 
 fn sample() -> Ui {
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.rows = (0..24)
         .map(|index| Row {
             instance: Instance {
@@ -668,19 +662,11 @@ fn mouse_navigation_actions_scrolling_and_modal_capture() {
         .unwrap()
         .0;
     ui.mouse(click(rect));
-    assert_eq!(ui.selections[0], 1);
-    assert_eq!(ui.menu, Some(0));
-    render(&ui, 120, 36);
-    assert!(ui
-        .hits
-        .borrow()
-        .iter()
-        .all(|(_, hit)| matches!(hit, Target::Menu(_))));
-    let rect = ui.hits.borrow()[0].0;
-    assert!(
-        matches!(ui.mouse(click(rect)), Input::Run(Action::Stop(name), _) if name == "proxy-01")
-    );
-    ui.menu = None;
+    assert_eq!(ui.selected_profile, 1);
+    assert!(matches!(
+        ui.key(event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)),
+        Input::Run(Action::Stop(name), _) if name == "proxy-01"
+    ));
     for _ in 0..20 {
         ui.mouse(MouseEvent {
             kind: MouseEventKind::ScrollDown,
@@ -689,7 +675,7 @@ fn mouse_navigation_actions_scrolling_and_modal_capture() {
             modifiers: KeyModifiers::NONE,
         });
     }
-    assert_eq!(ui.selections[0], 21);
+    assert_eq!(ui.selected_profile, 21);
     render(&ui, 120, 36);
     assert!(ui
         .hits
@@ -725,7 +711,7 @@ fn overview_resizes_follows_active_profile_and_palette_runs_commands() {
             ui.key(event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)),
             Input::Run(Action::Stop(name), _) if name == "proxy-00"
         ));
-        ui.key(event::KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        ui.key(event::KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
         for c in "node".chars() {
             ui.key(event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
@@ -735,11 +721,12 @@ fn overview_resizes_follows_active_profile_and_palette_runs_commands() {
             Input::Run(Action::Diagnostics(name), _) if name == "proxy-00"
         ));
         assert!(ui.palette.is_none());
-        // p lists profiles; choosing one makes it active everywhere.
-        ui.key(event::KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        // Profiles (7) selects a profile with Enter to make it active everywhere.
+        ui.key(event::KeyEvent::new(KeyCode::Char('7'), KeyModifiers::NONE));
         ui.key(event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         ui.key(event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        ui.key(event::KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
         assert_eq!(ui.active_core().unwrap().instance.name, "proxy-02");
         assert_eq!(ui.page, OVERVIEW);
         if std::env::var_os("ASTRA_TUI_PREVIEW").is_some() {
@@ -1036,10 +1023,7 @@ fn dns_filter_pause_navigation_and_identity_reset() {
         let key = |code| event::KeyEvent::new(code, KeyModifiers::NONE);
         ui.key(key(KeyCode::Char('4')));
         assert_eq!(ui.page, shell::DNS);
-        ui.key(event::KeyEvent::new(
-            KeyCode::Char('f'),
-            KeyModifiers::CONTROL,
-        ));
+        ui.key(key(KeyCode::Char('/')));
         assert!(ui.dns_state.filtering);
         for c in "query-3".chars() {
             ui.key(key(KeyCode::Char(c)));
@@ -1118,7 +1102,7 @@ fn dns_page_handles_small_sizes_empty_and_older_cores() {
 }
 
 #[test]
-fn reordered_dns_page_keeps_shortcuts_tabs_palette_and_history_consistent() {
+fn reordered_dns_page_keeps_shortcuts_tabs_and_palette_consistent() {
     crate::i18n::with_language(crate::i18n::Language::English, || {
         use super::super::shell::{CONNECTIONS, DNS, LOGS, RULES, SETTINGS};
         let mut ui = dns_sample();
@@ -1133,26 +1117,6 @@ fn reordered_dns_page_keeps_shortcuts_tabs_palette_and_history_consistent() {
             assert_eq!(ui.page, page);
         }
         ui.navigate(CONNECTIONS);
-        ui.key(event::KeyEvent::new(
-            KeyCode::PageDown,
-            KeyModifiers::CONTROL,
-        ));
-        assert_eq!(ui.page, DNS);
-        ui.key(event::KeyEvent::new(
-            KeyCode::PageDown,
-            KeyModifiers::CONTROL,
-        ));
-        assert_eq!(ui.page, RULES);
-        ui.key(event::KeyEvent::new(KeyCode::PageUp, KeyModifiers::CONTROL));
-        assert_eq!(ui.page, DNS);
-        ui.navigate(CONNECTIONS);
-        ui.focus.region = focus::Region::Tabs;
-        ui.focus.cursor = 2;
-        ui.key(event::KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
-        ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(ui.page, DNS);
-        ui.key(event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert_eq!(ui.page, CONNECTIONS);
         ui.palette = Some(super::super::shell::Palette::default());
         ui.palette.as_mut().unwrap().query = "DNS queries 4".into();
         ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));

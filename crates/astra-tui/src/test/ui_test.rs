@@ -50,7 +50,7 @@ async fn nettools_shortcuts_precede_global_navigation_but_not_overlays() {
 }
 
 fn sample_ui(running: bool) -> Ui {
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     // Instance-level shortcuts live on the Profiles page.
     ui.page = PROFILES;
     ui.rows = vec![
@@ -120,13 +120,6 @@ fn help_is_context_specific_and_popups_fit_content_and_small_terminals() {
             running.contains("F2")
                 && running.contains("All other actions are in the command palette")
         );
-        let mut ui = sample_ui(false);
-        ui.overlays.help_override = Some("Context help\nSpecific action".into());
-        let context = ui.command_help();
-        assert_eq!(context, "Context help\nSpecific action");
-        let area = ratatui::layout::Rect::new(0, 0, 200, 60);
-        let popup = crate::help::popup(area, &context);
-        assert!(popup.width < 76 && popup.height < 12 && popup.x > 0 && popup.y > 0);
         for (w, h) in [(10, 5), (30, 12), (80, 24)] {
             let area = ratatui::layout::Rect::new(0, 0, w, h);
             let popup = crate::help::popup(area, &running);
@@ -137,15 +130,15 @@ fn help_is_context_specific_and_popups_fit_content_and_small_terminals() {
 #[test]
 fn help_overlay_preserves_state_and_does_not_capture_question_marks_in_inputs() {
     let mut ui = sample_ui(true);
-    let selected = ui.selections;
+    let selected = ui.selected_profile;
     assert!(matches!(ui.key(key('?')), Input::Idle));
     assert_eq!(ui.help_scroll, Some(0));
     assert!(matches!(press(&mut ui, KeyCode::Down), Input::Idle));
     assert_eq!(ui.help_scroll, Some(1));
-    assert_eq!(ui.selections, selected);
+    assert_eq!(ui.selected_profile, selected);
     ui.key(key('?'));
     assert!(ui.help_scroll.is_none());
-    ui.prompt(Prompt::AddName);
+    ui.prompt(Prompt::AddName(Kind::Core));
     ui.key(key('?'));
     assert!(ui.help_scroll.is_none());
     assert_eq!(ui.input, "?");
@@ -168,34 +161,33 @@ fn help_overlay_preserves_state_and_does_not_capture_question_marks_in_inputs() 
     assert!(ui.help_scroll.is_none());
 }
 #[test]
-fn vim_list_navigation_and_log_shortcut_leave_prompt_text_intact() {
+fn profiles_list_navigation_supports_vim_keys_and_keeps_prompt_text_intact() {
     let mut ui = sample_ui(false);
-    ui.vim_keys = true;
     let mut second = ui.rows[0].clone();
     second.instance.name = "second".into();
     ui.rows.insert(1, second);
     ui.key(key('j'));
-    assert_eq!(ui.selections[0], 1);
+    assert_eq!(ui.selected_profile, 1);
     ui.key(key('k'));
-    assert_eq!(ui.selections[0], 0);
+    assert_eq!(ui.selected_profile, 0);
     ui.key(key('G'));
-    assert_eq!(ui.selections[0], 1);
+    assert_eq!(ui.selected_profile, 2);
     ui.key(key('g'));
     ui.key(key('g'));
-    assert_eq!(ui.selections[0], 0);
-    press(&mut ui, KeyCode::Enter);
-    ui.key(key('j'));
-    assert_eq!(ui.menu, Some(1));
-    ui.key(key('h'));
-    assert!(ui.menu.is_none());
-    ui.key(key('l'));
-    assert_eq!(ui.kind, Kind::Server);
-    assert!(matches!(ui.key(key('L')), Input::Run(Action::Logs(name), _) if name == "server"));
-    ui.prompt(Prompt::AddName);
-    for ch in "hjklgg".chars() {
+    assert_eq!(ui.selected_profile, 0);
+    press(&mut ui, KeyCode::Down);
+    assert_eq!(ui.selected_profile, 1);
+    press(&mut ui, KeyCode::Up);
+    assert_eq!(ui.selected_profile, 0);
+    press(&mut ui, KeyCode::End);
+    assert_eq!(ui.selected_profile, 2);
+    press(&mut ui, KeyCode::Home);
+    assert_eq!(ui.selected_profile, 0);
+    ui.prompt(Prompt::AddName(Kind::Core));
+    for ch in "hjklgg:".chars() {
         ui.key(key(ch));
     }
-    assert_eq!(ui.input, "hjklgg");
+    assert_eq!(ui.input, "hjklgg:");
 }
 #[test]
 fn diagnostics_are_only_offered_for_core_instances_and_supported_managers() {
@@ -206,17 +198,17 @@ fn diagnostics_are_only_offered_for_core_instances_and_supported_managers() {
         .iter()
         .any(|op| matches!(op, Operation::Diagnostics)));
     assert!(
-        matches!(ui.key(key('t')), Input::Run(Action::Diagnostics(name), None) if name == "proxy")
+        matches!(ui.operation(Operation::Diagnostics), Input::Run(Action::Diagnostics(name), None) if name == "proxy")
     );
     ui.details.get_mut("proxy").unwrap().diagnostics_supported = false;
-    assert!(matches!(ui.key(key('t')), Input::Idle));
+    assert!(matches!(ui.operation(Operation::Diagnostics), Input::Idle));
     assert_eq!(ui.message, "Restart manager to enable diagnostics");
-    ui.kind = Kind::Server;
+    ui.selected_profile = 1;
     assert!(!ui
         .operations()
         .iter()
         .any(|op| matches!(op, Operation::Diagnostics)));
-    assert!(matches!(ui.key(key('t')), Input::Idle));
+    assert!(matches!(ui.operation(Operation::Diagnostics), Input::Idle));
 }
 #[tokio::test]
 #[ignore = "requires freshly built core binaries"]
@@ -254,7 +246,7 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
     )
     .await
     .unwrap();
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.kind = Kind::Core;
     ui.page = shell::RULES;
     ui.execute(&socket, Action::List, None).await;
@@ -306,9 +298,12 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
     )
     .await
     .unwrap();
-    let report = crate::client::protocol::explain_route(
-        &socket,
-        "core".into(),
+    ui.execute(&socket, Action::List, None).await;
+    let details = ui.details.get("core").unwrap();
+    let report = crate::client::core_link::explain_route(
+        details.control_socket.as_deref().unwrap(),
+        ui.rows[0].pid,
+        details.boot_id.as_deref(),
         crate::explanation::request("a.example.test").unwrap(),
     )
     .await
@@ -347,7 +342,7 @@ async fn live_rule_editor_completes_a_core_node_and_saves_valid_action() {
     )
     .await
     .unwrap();
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.kind = Kind::Core;
     ui.execute(&socket, Action::List, None).await;
     let Input::Run(read_routing, None) = ui.navigate(shell::RULES) else {
@@ -355,7 +350,7 @@ async fn live_rule_editor_completes_a_core_node_and_saves_valid_action() {
     };
     assert!(matches!(read_routing, Action::ReadRouting(ref name) if name == "core"));
     ui.execute(&socket, read_routing, None).await;
-    assert!(ui.recovery.is_none());
+    assert!(!ui.overlays.operation_failed);
     let editor = ui.rule_editor.as_mut().unwrap();
     let doc = editor.document().unwrap();
     editor.focus_field(&doc, &[], "default_action");
@@ -383,7 +378,7 @@ async fn live_rule_editor_completes_a_core_node_and_saves_valid_action() {
     };
     assert!(matches!(save, Action::SaveRouting { .. }));
     ui.execute(&socket, save, None).await;
-    assert!(ui.recovery.is_none());
+    assert!(!ui.overlays.operation_failed);
     let saved = crate::client::protocol::routing_document(&socket, "core".into())
         .await
         .unwrap();
@@ -404,13 +399,10 @@ fn profiles_and_rules_pages_search() {
         ui.key(key(c));
     }
     press(&mut ui, KeyCode::Enter);
-    assert_eq!(ui.kind, Kind::Server);
+    assert_eq!(ui.selected_profile, 1);
     assert_eq!(ui.selected().unwrap().instance.name, "server");
-    // The previous query is prefilled; Enter wraps back through both lists.
-    ui.key(event::KeyEvent::new(
-        KeyCode::Char('f'),
-        KeyModifiers::CONTROL,
-    ));
+    // The previous query is prefilled; Enter wraps back through the unified list.
+    ui.key(key('/'));
     assert_eq!(ui.input, "server");
     ui.key(key('p'));
     ui.key(key('r'));
@@ -508,7 +500,7 @@ fn dropped_config_and_import_shortcut_replace_only_draft_then_use_normal_save() 
     }
 }
 #[test]
-fn import_failure_cancel_and_confirmation_preserve_draft_and_survive_restore() {
+fn import_failure_cancel_and_confirmation_preserve_draft() {
     let fixture = crate::import::tests::Fixture::new();
     let path = fixture.write(
         "new.toml",
@@ -522,9 +514,12 @@ fn import_failure_cancel_and_confirmation_preserve_draft_and_survive_restore() {
         .unwrap();
     let old = ui.editor.as_ref().unwrap().text();
     ui.paste("missing-file.toml");
-    assert!(ui.recovery.is_some());
+    assert!(ui.overlays.operation_failed);
     assert_eq!(ui.editor.as_ref().unwrap().text(), old);
-    press(&mut ui, KeyCode::Char('c'));
+    ui.key(event::KeyEvent::new(
+        KeyCode::Char('o'),
+        KeyModifiers::CONTROL,
+    ));
     assert!(matches!(ui.prompt, Some(Prompt::Import)));
     press(&mut ui, KeyCode::Esc);
     ui.paste(path.to_str().unwrap());
@@ -534,21 +529,11 @@ fn import_failure_cancel_and_confirmation_preserve_draft_and_survive_restore() {
     press(&mut ui, KeyCode::Esc);
     assert_eq!(ui.editor.as_ref().unwrap().text(), old);
     ui.paste(path.to_str().unwrap());
-    let session_path = fixture.0.join("ui-session.json");
-    ui.session.save(&session_path).unwrap();
-    let mut restored = Ui::new(Session::load(&session_path).unwrap());
-    assert!(matches!(
-        restored.prompt,
-        Some(Prompt::ImportConfirm { .. })
-    ));
-    press(&mut restored, KeyCode::Tab);
-    press(&mut restored, KeyCode::Enter);
-    assert!(restored.prompt.is_none());
-    assert!(restored.editor.as_ref().unwrap().text().contains("9876"));
-    assert_eq!(
-        restored.editor.as_ref().unwrap().original,
-        "auto_start=true\n"
-    );
+    assert!(matches!(ui.prompt, Some(Prompt::ImportConfirm { .. })));
+    press(&mut ui, KeyCode::Char('y'));
+    assert!(ui.prompt.is_none());
+    assert!(ui.editor.as_ref().unwrap().text().contains("9876"));
+    assert_eq!(ui.editor.as_ref().unwrap().original, "auto_start=true\n");
 }
 #[test]
 fn pasting_inside_a_field_keeps_field_editing_and_ctrl_o_does_not_discard_input() {
@@ -563,7 +548,7 @@ fn pasting_inside_a_field_keeps_field_editing_and_ctrl_o_does_not_discard_input(
     ));
     assert!(ui.prompt.is_none());
     ui.paste("true");
-    assert!(ui.recovery.is_none());
+    assert!(ui.prompt.is_none());
     assert!(!ui.editor.as_ref().unwrap().browsing());
 }
 #[test]
@@ -586,8 +571,7 @@ fn yaml_import_review_renders_in_three_languages_and_small_windows() {
             }
         });
     }
-    press(&mut ui, KeyCode::Tab);
-    press(&mut ui, KeyCode::Enter);
+    press(&mut ui, KeyCode::Char('y'));
     assert_eq!(ui.editor.as_ref().unwrap().original, "auto_start=true\n");
     assert!(ui.editor.as_ref().unwrap().text().contains("1088"));
 }
@@ -607,7 +591,7 @@ async fn live_import_saves_each_core_without_changing_source_or_binding() {
     }
     let source = "socks-port: 11088\nrules: ['MATCH,DIRECT']\n";
     let path = fixture.write("导入 file.yaml", source);
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     for (name, kind) in [("proxy", Kind::Core)] {
         ui.kind = kind;
         ui.execute(
@@ -619,7 +603,7 @@ async fn live_import_saves_each_core_without_changing_source_or_binding() {
             None,
         )
         .await;
-        assert!(ui.recovery.is_none());
+        assert!(!ui.overlays.operation_failed);
         let original = ui.editor.as_ref().unwrap().original.clone();
         ui.execute(&socket, Action::List, None).await;
         let bound = ui
@@ -632,12 +616,7 @@ async fn live_import_saves_each_core_without_changing_source_or_binding() {
             .clone();
         ui.paste(path.to_str().unwrap());
         assert!(matches!(ui.prompt, Some(Prompt::ImportConfirm { .. })));
-        assert!(
-            !ui.overlays.confirmation_accept,
-            "each import starts with Cancel selected"
-        );
-        press(&mut ui, KeyCode::Tab);
-        press(&mut ui, KeyCode::Enter);
+        press(&mut ui, KeyCode::Char('y'));
         assert_eq!(std::fs::read_to_string(&bound).unwrap(), original);
         let Input::Run(action, _) = ui.key(event::KeyEvent::new(
             KeyCode::Char('s'),
@@ -646,7 +625,7 @@ async fn live_import_saves_each_core_without_changing_source_or_binding() {
             panic!("save");
         };
         ui.execute(&socket, action, None).await;
-        assert!(ui.recovery.is_none());
+        assert!(!ui.overlays.operation_failed);
         let saved = std::fs::read_to_string(&bound).unwrap();
         assert_ne!(saved, original);
         ui.execute(&socket, Action::List, None).await;
@@ -667,22 +646,44 @@ async fn live_import_saves_each_core_without_changing_source_or_binding() {
     manager.await.unwrap().unwrap();
 }
 #[test]
-fn context_menu_only_offers_applicable_actions_and_keeps_shortcuts() {
+fn profiles_page_shortcuts_and_activation_replace_context_menu() {
     let mut ui = sample_ui(true);
     assert!(!ui
         .operations()
         .iter()
         .any(|operation| matches!(operation, Operation::Start | Operation::Remove)));
-    press(&mut ui, KeyCode::Enter);
-    assert_eq!(ui.menu, Some(0));
-    for _ in 0..3 {
-        press(&mut ui, KeyCode::Down);
-    }
-    assert!(
-        matches!(press(&mut ui, KeyCode::Enter), Input::Run(Action::Read(name), None) if name == "proxy")
-    );
+
+    // Down/Up moves selection through unified [C]/[S] rows; Enter activates instead of opening a menu.
+    press(&mut ui, KeyCode::Down);
+    assert_eq!(ui.selected_profile, 1);
+    press(&mut ui, KeyCode::Up);
+    assert_eq!(ui.selected_profile, 0);
+    assert!(matches!(press(&mut ui, KeyCode::Enter), Input::Idle));
+    assert_eq!(ui.active_profile.as_deref(), Some("proxy"));
+    assert_eq!(ui.kind, Kind::Core);
+
+    // Direct instance shortcuts on Profiles.
+    assert!(matches!(ui.key(key('e')), Input::Run(Action::Read(name), None) if name == "proxy"));
+    assert!(matches!(ui.key(key('o')), Input::Idle));
+    assert!(matches!(&ui.prompt, Some(Prompt::Config(name)) if name == "proxy"));
+    press(&mut ui, KeyCode::Esc);
+    assert!(ui.prompt.is_none());
+
     assert!(matches!(ui.key(key('d')), Input::Idle));
     assert!(ui.prompt.is_none());
+    assert!(matches!(ui.key(key('r')), Input::Run(Action::Reload(name), None) if name == "proxy"));
+    assert!(matches!(ui.key(key('R')), Input::Run(Action::Restart(name), None) if name == "proxy"));
+    assert!(matches!(ui.key(key('c')), Input::Run(Action::Stop(name), None) if name == "proxy"));
+    assert!(matches!(ui.key(key('n')), Input::Idle));
+    assert!(matches!(ui.prompt, Some(Prompt::AddName(Kind::Core))));
+    press(&mut ui, KeyCode::Esc);
+
+    // Selecting Server row with Enter switches view kind to Server Overview.
+    press(&mut ui, KeyCode::Down);
+    assert!(matches!(press(&mut ui, KeyCode::Enter), Input::Idle));
+    assert_eq!(ui.kind, Kind::Server);
+    assert_eq!(ui.page, shell::OVERVIEW);
+
     let mut ui = sample_ui(false);
     assert!(ui
         .operations()
@@ -692,13 +693,10 @@ fn context_menu_only_offers_applicable_actions_and_keeps_shortcuts() {
         operation,
         Operation::Stop | Operation::Restart | Operation::Reload
     )));
-    // Restart is available through the command palette, never a capital-letter default.
-    assert!(matches!(ui.key(key('r')), Input::Idle));
-    assert!(matches!(ui.key(key('R')), Input::Idle));
-    assert!(
-        matches!(ui.operation(Operation::Restart), Input::Run(Action::Start(name), None) if name == "proxy")
-    );
     assert!(matches!(ui.key(key('c')), Input::Run(Action::Start(name), None) if name == "proxy"));
+    assert!(matches!(ui.key(key('R')), Input::Run(Action::Start(name), None) if name == "proxy"));
+    assert!(matches!(ui.key(key('d')), Input::Idle));
+    assert!(matches!(&ui.prompt, Some(Prompt::Remove(name)) if name == "proxy"));
 }
 #[test]
 fn force_start_requires_confirmation_and_is_only_offered_for_stopped_cores() {
@@ -710,22 +708,22 @@ fn force_start_requires_confirmation_and_is_only_offered_for_stopped_cores() {
         .any(|op| matches!(op, Operation::ForceStart)));
     assert!(matches!(ui.operation(Operation::ForceStart), Input::Idle));
     assert!(matches!(&ui.prompt, Some(Prompt::ForceStart(name)) if name == "proxy"));
-    assert!(!ui.overlays.confirmation_accept);
     assert!(matches!(press(&mut ui, KeyCode::Enter), Input::Idle));
     assert!(ui.prompt.is_none());
 
     ui.operation(Operation::ForceStart);
-    press(&mut ui, KeyCode::Tab);
+    assert!(matches!(ui.key(key('n')), Input::Idle));
+    assert!(ui.prompt.is_none());
+
+    ui.operation(Operation::ForceStart);
     assert!(matches!(
-        press(&mut ui, KeyCode::Enter),
+        ui.key(key('y')),
         Input::Run(Action::ForceStart(name), Some(origin))
             if name == "proxy" && matches!(&origin.0, Prompt::ForceStart(_))
     ));
+    assert!(ui.prompt.is_none());
+
     ui.operation(Operation::ForceStart);
-    assert!(
-        !ui.overlays.confirmation_accept,
-        "Each replacement requires fresh confirmation"
-    );
     press(&mut ui, KeyCode::Esc);
     assert!(ui.prompt.is_none());
 
@@ -769,43 +767,44 @@ fn force_start_confirmation_explains_replacement_and_retained_processes() {
     });
 }
 #[test]
-fn confirmations_default_to_cancel_and_require_fresh_explicit_selection() {
+fn confirmations_require_y_and_cancel_safely_on_enter_n_or_esc() {
     let mut ui = sample_ui(false);
     ui.key(key('d'));
+    assert!(matches!(&ui.prompt, Some(Prompt::Remove(name)) if name == "proxy"));
+    press(&mut ui, KeyCode::Tab);
+    press(&mut ui, KeyCode::Right);
     assert!(matches!(press(&mut ui, KeyCode::Enter), Input::Idle));
     assert!(ui.prompt.is_none());
+
     ui.key(key('d'));
-    press(&mut ui, KeyCode::Tab);
-    let mut repeated = event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-    repeated.kind = KeyEventKind::Repeat;
-    assert!(matches!(ui.key(repeated), Input::Idle));
-    assert!(ui.prompt.is_some());
-    assert!(
-        matches!(press(&mut ui, KeyCode::Enter), Input::Run(Action::Remove(name), _) if name == "proxy")
-    );
-    ui.key(key('Q'));
+    assert!(matches!(ui.key(key('n')), Input::Idle));
     assert!(ui.prompt.is_none());
+
+    ui.key(key('d'));
+    assert!(matches!(ui.key(key('y')), Input::Run(Action::Remove(name), _) if name == "proxy"));
+    assert!(ui.prompt.is_none());
+
     ui.run_command(commands::Id::Shutdown);
+    assert!(matches!(ui.prompt, Some(Prompt::Shutdown)));
     press(&mut ui, KeyCode::Esc);
     assert!(ui.prompt.is_none());
+
     ui.run_command(commands::Id::Shutdown);
-    assert!(matches!(ui.key(key('y')), Input::Idle));
-    press(&mut ui, KeyCode::Right);
-    assert!(matches!(
-        press(&mut ui, KeyCode::Enter),
-        Input::Run(Action::Shutdown, _)
-    ));
+    assert!(matches!(press(&mut ui, KeyCode::Enter), Input::Idle));
+    assert!(ui.prompt.is_none());
+
+    ui.run_command(commands::Id::Shutdown);
+    assert!(matches!(ui.key(key('y')), Input::Run(Action::Shutdown, _)));
 }
 #[test]
 fn configuration_paths_are_prefilled_and_paste_replaces_the_default() {
     let mut ui = sample_ui(false);
-    // The path dialog moved to the action menu and command palette; c connects.
     ui.operation(Operation::Config);
     assert!(ui.input.ends_with("proxy.toml"));
     ui.paste_prompt("new path.toml");
     assert_eq!(ui.input, "new path.toml");
     press(&mut ui, KeyCode::Esc);
-    ui.key(key('y'));
+    ui.operation(Operation::Copy);
     assert!(ui.input.ends_with("proxy-copy.toml"));
     ui.key(event::KeyEvent::new(
         KeyCode::Char('u'),
@@ -860,36 +859,49 @@ fn instance_overview_and_overlays_render_in_all_languages_and_small_windows() {
 }
 #[test]
 fn new_instance_name_creates_bound_config_without_a_second_path_prompt() {
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.kind = Kind::Core;
-    ui.prompt(Prompt::AddName);
+    ui.prompt(Prompt::AddName(Kind::Core));
     ui.input = "core".into();
     let Input::Run(Action::Create { name, kind }, Some(origin)) =
         ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
     else {
         panic!("create action")
     };
-    let (Prompt::AddName, input) = *origin else {
+    let (Prompt::AddName(prompt_kind), input) = *origin else {
         panic!("create origin")
     };
     assert_eq!(name, "core");
     assert_eq!(input, "core");
     assert_eq!(kind, Kind::Core);
+    assert_eq!(prompt_kind, Kind::Core);
     assert!(ui.prompt.is_none());
 }
 #[test]
-fn retry_restores_path_step_name_input_and_core() {
-    let mut ui = Ui::new(Session::default());
-    ui.kind = Kind::Core;
-    ui.fail(
-        "permission denied",
-        Resume::Prompt(Prompt::AddPath("core".into()), "/private/core.toml".into()),
-    );
-    assert!(matches!(ui.key(key('c')), Input::Idle));
-    assert!(matches!(&ui.prompt, Some(Prompt::AddPath(name)) if name == "core"));
-    assert_eq!(ui.input, "/private/core.toml");
-    assert_eq!(ui.kind, Kind::Core);
-    assert!(ui.recovery.is_none());
+fn invalid_prompt_displays_error_inline_and_preserves_input() {
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut ui = sample_ui(false);
+        ui.prompt(Prompt::Config("proxy".into()));
+        ui.input.clear();
+        ui.input_cursor = 0;
+        assert!(matches!(press(&mut ui, KeyCode::Enter), Input::Idle));
+        assert!(matches!(&ui.prompt, Some(Prompt::Config(name)) if name == "proxy"));
+        let error = ui.prompt_error.clone().expect("inline prompt error");
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| ui.render(frame)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains(&error), "missing inline prompt error in {screen}");
+
+        ui.key(key('x'));
+        assert_eq!(ui.input, "x");
+    });
 }
 #[tokio::test]
 async fn save_conflicts_read_disk_once_and_keep_original_and_draft() {
@@ -911,7 +923,7 @@ async fn save_conflicts_read_disk_once_and_keep_original_and_draft() {
             test_rpc::error(stream, request, error).await;
             let (stream, request) = test_rpc::next(&listener).await;
             assert!(
-                matches!(&request.body,RequestBody::Query(Query::Document{instance}) if instance=="proxy")
+                matches!(&request.body, RequestBody::Query(Query::Document { instance }) if instance == "proxy")
             );
             test_rpc::reply(
                 stream,
@@ -928,7 +940,7 @@ async fn save_conflicts_read_disk_once_and_keep_original_and_draft() {
         });
         let original = "auto_start=true\n";
         let changed = "auto_start=false\n";
-        let mut ui = Ui::new(Session::default());
+        let mut ui = Ui::new(Kind::Core);
         ui.editor = Some(Editor::new("proxy".into(), original.into()).with_kind(Kind::Core));
         ui.editor.as_mut().unwrap().import(changed.into()).unwrap();
         tokio::time::timeout(
@@ -948,24 +960,36 @@ async fn save_conflicts_read_disk_once_and_keep_original_and_draft() {
         server.await.unwrap();
         assert_eq!(ui.editor.as_ref().unwrap().text(), changed);
         assert_eq!(ui.editor.as_ref().unwrap().original, original);
-        assert!(ui.recovery.as_ref().unwrap().message.contains(error));
+        assert!(matches!(
+            ui.prompt,
+            Some(Prompt::OverwriteConflict { routing: false })
+        ));
         let observed = ui.drafts.values().next().unwrap();
         assert!(observed.conflict);
         assert_eq!(observed.observed_disk.as_deref(), Some(disk));
-        ui.recover_key(KeyCode::Esc);
-        ui.compare_draft();
-        assert!(ui
-            .overlays
-            .help_override
-            .as_ref()
-            .unwrap()
-            .contains("- # external edit"));
+
+        // Enter safely cancels conflict confirmation without overwriting or losing draft.
+        assert!(matches!(press(&mut ui, KeyCode::Enter), Input::Idle));
+        assert!(ui.prompt.is_none());
+        assert_eq!(ui.editor.as_ref().unwrap().text(), changed);
+
+        // 'o' overwrites disk with draft; 'l' reloads from disk.
+        ui.prompt(Prompt::OverwriteConflict { routing: false });
+        assert!(matches!(
+            ui.key(key('o')),
+            Input::Run(Action::Save { name, text, .. }, _) if name == "proxy" && text == changed
+        ));
+        ui.prompt(Prompt::OverwriteConflict { routing: false });
+        assert!(matches!(
+            ui.key(key('l')),
+            Input::Run(Action::Read(name), _) if name == "proxy"
+        ));
         astra_platform::platform::remove_socket(&socket);
     }
 }
 #[test]
-fn retry_save_preserves_form_draft_and_b_ends_only_operation() {
-    let mut ui = Ui::new(Session::default());
+fn form_save_error_preserves_draft_and_sets_banner_error_without_paused_recovery() {
+    let mut ui = Ui::new(Kind::Core);
     let mut editor = Editor::new(
         "rules".into(),
         r#"socket = "/tmp/original.sock"
@@ -981,27 +1005,21 @@ default_action = "direct"
         .key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     let draft = editor.text();
-    let snapshot = serde_json::to_value(&editor).unwrap();
-    let action = Action::Save {
-        name: "rules".into(),
-        original: editor.original.clone(),
-        text: draft.clone(),
-    };
+    let selected = editor.form.selected;
     ui.editor = Some(editor);
-    ui.fail("read only", Resume::Request(action.clone()));
-    ui.key(key('c'));
-    assert_eq!(
-        serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap(),
-        snapshot
-    );
-    ui.fail("still read only", Resume::Request(action));
-    ui.key(key('b'));
-    assert!(ui.recovery.is_none());
-    assert_eq!(ui.editor.as_ref().unwrap().text(), draft);
+
+    ui.notify_error("read only");
+    assert!(ui.overlays.operation_failed);
+    assert_eq!(ui.editor_error.as_deref(), Some("read only"));
+    let editor = ui.editor.as_ref().unwrap();
+    assert_eq!(editor.banner_error.as_deref(), Some("read only"));
+    assert_eq!(editor.text(), draft);
+    assert_eq!(editor.form.selected, selected);
+    assert_eq!(ui.top_layer(), Some(layers::Layer::Editor));
 }
 #[test]
-fn invalid_entry_uses_c_to_resume_and_b_to_cancel_the_field_only() {
-    let mut ui = Ui::new(Session::default());
+fn invalid_entry_stays_inside_field_and_displays_inline_error() {
+    let mut ui = Ui::new(Kind::Core);
     let mut editor = Editor::new(
         "proxy".into(),
         include_str!("../../../../configs/native.toml").into(),
@@ -1012,31 +1030,33 @@ fn invalid_entry_uses_c_to_resume_and_b_to_cancel_the_field_only() {
         .key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     editor.paste("0");
-    let snapshot = serde_json::to_value(&editor).unwrap();
     let original = editor.text();
     ui.editor = Some(editor);
-    ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    // Confirming an invalid value keeps Mode::Field open and populates inline error.
+    press(&mut ui, KeyCode::Enter);
     assert!(matches!(
-        ui.recovery.as_ref().unwrap().resume,
-        Resume::Editor
+        &ui.editor.as_ref().unwrap().form.mode,
+        crate::editor::Mode::Field { key, error: Some(_), .. } if key == "connect_timeout_secs"
     ));
-    ui.key(key('c'));
-    assert_eq!(
-        serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap(),
-        snapshot
-    );
+
+    // Ctrl-S while invalid surfaces an error without mutating the underlying document.
     ui.key(event::KeyEvent::new(
         KeyCode::Char('s'),
         KeyModifiers::CONTROL,
     ));
-    assert!(ui.recovery.is_some());
-    ui.key(key('b'));
-    assert!(ui.recovery.is_none());
+    assert!(ui.editor_error.is_some());
     assert_eq!(ui.editor.as_ref().unwrap().text(), original);
-    // A subsequent Enter reopens the unchanged field with its original value.
-    ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    // Esc cancels only the field and restores Mode::Browse with the original value.
+    press(&mut ui, KeyCode::Esc);
+    assert!(ui.editor.as_ref().unwrap().browsing());
+    assert_eq!(ui.editor.as_ref().unwrap().text(), original);
+
+    // Reopening the field and entering a valid number succeeds.
+    press(&mut ui, KeyCode::Enter);
     ui.editor.as_mut().unwrap().paste("16");
-    ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    press(&mut ui, KeyCode::Enter);
     assert!(ui
         .editor
         .as_ref()
@@ -1058,8 +1078,6 @@ fn external_editor_roundtrip_keeps_original_and_recovers_invalid_or_conflicting_
     let (draft, _) = ui.prepare_external(&home).unwrap();
     let changed = original.replace("1080", "1088");
     std::fs::write(&draft.path, &changed).unwrap();
-    let session = serde_json::to_string(&ui.session).unwrap();
-    let mut ui = Ui::new(serde_json::from_str(&session).unwrap());
     ui.run_command(commands::Id::ReadExternal);
     assert_eq!(ui.editor.as_ref().unwrap().text(), changed);
     assert_eq!(ui.editor.as_ref().unwrap().original, original);
@@ -1086,67 +1104,229 @@ fn external_editor_roundtrip_keeps_original_and_recovers_invalid_or_conflicting_
     std::fs::remove_dir(home).unwrap();
 }
 #[test]
-fn occupied_start_retries_same_action_and_cancel_does_not_execute() {
-    let mut ui = Ui::new(Session::default());
-    ui.fail(
-        "address in use",
-        Resume::Request(Action::Start("proxy".into())),
-    );
-    assert!(matches!(ui.key(key('c')), Input::Run(Action::Start(name), None) if name == "proxy"));
-    ui.fail(
-        "address in use",
-        Resume::Request(Action::Start("proxy".into())),
-    );
-    assert!(matches!(ui.key(key('b')), Input::Idle));
-    assert!(ui.recovery.is_none());
-}
-#[test]
-fn bad_local_input_is_recoverable() {
-    let mut ui = Ui::new(Session::default());
+fn bad_local_input_keeps_prompt_open_with_inline_error() {
+    let mut ui = Ui::new(Kind::Core);
     ui.prompt(Prompt::Config("proxy".into()));
-    ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(ui.recovery.is_some());
-    ui.key(key('c'));
+    press(&mut ui, KeyCode::Enter);
     assert!(matches!(&ui.prompt, Some(Prompt::Config(name)) if name == "proxy"));
+    assert!(ui.prompt_error.is_some());
 }
 #[test]
-fn session_roundtrip_retains_draft_recovery_and_selection() {
-    let mut ed = Editor::new("core".into(), "socks5_listen = \"127.0.0.1:1080\"\n".into());
-    let doc = ed.document().unwrap();
-    ed.focus_field(&doc, &[], "socks5_listen");
-    let mut session = Session {
-        kind: Kind::Core,
-        selections: [2, 3],
-        editor: Some(ed),
-        prompt: Some(Prompt::AddPath("other".into())),
-        input: "/tmp/a b.toml".into(),
-        recovery: Some(Recovery {
-            message: "permission denied".into(),
-            resume: Resume::Request(Action::Read("core".into())),
-        }),
-        working_dir: launch_directory(),
-        log_settings: HashMap::new(),
-        active_log: None,
-        external_draft: None,
-        ..Session::default()
+fn layer_stack_precedence_consumes_closes_and_passes_globals() {
+    let mut ui = sample_ui(false);
+    let mut editor = Editor::new(
+        "proxy".into(),
+        "[[outbounds]]\ntag='n1'\nkind='vless'\nserver='1.1.1.1:443'\nuuid='secret'\n".into(),
+    )
+    .with_kind(Kind::Core);
+    let doc = editor.document().unwrap();
+    let path = vec![
+        astra_model::document::PathPart::Key("outbounds".into()),
+        astra_model::document::PathPart::Index(0),
+    ];
+    editor.form.path = path.clone();
+    editor.focus_field(&doc, &path, "uuid");
+    ui.editor = Some(editor);
+    assert_eq!(ui.top_layer(), Some(layers::Layer::Editor));
+
+    // Mode::Field owns digits, q, ?, and F2 before global/page shortcuts.
+    press(&mut ui, KeyCode::Enter);
+    assert!(matches!(
+        ui.key(key('1')),
+        Input::Idle
+    ));
+    assert_eq!(ui.page, PROFILES);
+    assert!(matches!(ui.key(key('q')), Input::Idle));
+    assert!(matches!(ui.key(key('?')), Input::Idle));
+    assert!(ui.help_scroll.is_none());
+    press(&mut ui, KeyCode::F(2));
+    assert!(ui.palette.is_none());
+    press(&mut ui, KeyCode::Esc);
+    assert!(ui.editor.as_ref().unwrap().browsing());
+
+    // Open Palette above Editor, confirm Esc restores Editor, then test Help above Palette.
+    ui.key(event::KeyEvent::new(
+        KeyCode::Char('k'),
+        KeyModifiers::CONTROL,
+    ));
+    assert_eq!(ui.top_layer(), Some(layers::Layer::Palette));
+    assert!(matches!(ui.key(key('q')), Input::Idle));
+
+    // Help replaces Palette when opened via F1 while keeping Editor underneath.
+    press(&mut ui, KeyCode::F(1));
+    assert_eq!(ui.top_layer(), Some(layers::Layer::Help));
+    assert!(ui.palette.is_none());
+
+    // When both Help and Palette are active, Esc unwinds strictly top-down: Help -> Palette -> Editor -> None.
+    ui.palette = Some(shell::Palette::default());
+    assert_eq!(ui.top_layer(), Some(layers::Layer::Help));
+
+    press(&mut ui, KeyCode::Esc);
+    assert!(ui.help_scroll.is_none());
+    assert_eq!(ui.top_layer(), Some(layers::Layer::Palette));
+
+    press(&mut ui, KeyCode::Esc);
+    assert!(ui.palette.is_none());
+    assert_eq!(ui.top_layer(), Some(layers::Layer::Editor));
+
+    press(&mut ui, KeyCode::Esc);
+    assert!(ui.editor.is_none());
+    assert_eq!(ui.top_layer(), None);
+}
+#[test]
+fn quit_unsaved_saves_discards_cancels_and_handles_double_ctrl_c() {
+    let mut ui = sample_ui(false);
+    let mut editor = Editor::new("proxy".into(), "auto_start=true\n".into()).with_kind(Kind::Core);
+    editor.import("auto_start=false\n".into()).unwrap();
+    ui.editor = Some(editor);
+    assert!(ui.has_unsaved_drafts());
+
+    // Pressing q with unsaved drafts opens QuitUnsaved confirmation instead of quitting.
+    assert!(matches!(ui.key(key('q')), Input::Idle));
+    assert!(matches!(ui.prompt, Some(Prompt::QuitUnsaved)));
+    assert_eq!(ui.top_layer(), Some(layers::Layer::Confirm));
+
+    // Enter safely cancels.
+    assert!(matches!(press(&mut ui, KeyCode::Enter), Input::Idle));
+    assert!(ui.prompt.is_none());
+    assert!(!ui.quit_after_save);
+
+    // y saves dirty draft(s) and arms quit_after_save.
+    ui.key(key('q'));
+    assert!(matches!(
+        ui.key(key('y')),
+        Input::Run(Action::Save { name, text, .. }, None)
+            if name == "proxy" && text == "auto_start=false\n"
+    ));
+    assert!(ui.quit_after_save);
+    assert!(ui.prompt.is_none());
+
+    // d discards and quits immediately.
+    ui.quit_after_save = false;
+    ui.key(key('q'));
+    assert!(matches!(ui.key(key('d')), Input::Quit));
+    assert!(ui.quit_confirmed);
+    assert!(ui.prompt.is_none());
+
+    // Double Ctrl-C: first opens QuitUnsaved, second quits unconditionally.
+    ui.quit_confirmed = false;
+    let ctrl_c = event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(matches!(ui.key(ctrl_c), Input::Idle));
+    assert!(matches!(ui.prompt, Some(Prompt::QuitUnsaved)));
+    assert!(matches!(ui.key(ctrl_c), Input::Quit));
+    assert!(ui.quit_confirmed);
+}
+#[tokio::test]
+async fn start_outcome_handles_started_config_regenerated_and_stale_session() {
+    let fixture = crate::import::tests::Fixture::new();
+    let socket = fixture.0.join("start-outcome.sock");
+    let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        use astra_ipc::management::v2::*;
+        let (stream, request) = test_rpc::next(&listener).await;
+        test_rpc::reply(
+            stream,
+            request,
+            ResponseBody::StartOutcome(StartOutcome::Started {
+                message: "Started".into(),
+            }),
+        )
+        .await;
+
+        let (stream, request) = test_rpc::next(&listener).await;
+        test_rpc::reply(
+            stream,
+            request,
+            ResponseBody::StartOutcome(StartOutcome::ConfigRegenerated(Document {
+                instance: "proxy".into(),
+                path: "/configs/proxy.toml".into(),
+                text: "auto_start=true\n".into(),
+                revision: "rev-1".into(),
+                kind: astra_model::CoreKind::Core,
+            })),
+        )
+        .await;
+
+        let (stream, request) = test_rpc::next(&listener).await;
+        test_rpc::reply(
+            stream,
+            request,
+            ResponseBody::StartOutcome(StartOutcome::StaleSession {
+                message: "Stale session".into(),
+            }),
+        )
+        .await;
+    });
+
+    let mut ui = sample_ui(false);
+    ui.execute(&socket, Action::Start("proxy".into()), None).await;
+    assert!(!ui.overlays.operation_failed);
+    assert!(ui.prompt.is_none());
+
+    ui.execute(&socket, Action::Start("proxy".into()), None).await;
+    assert!(!ui.overlays.operation_failed);
+    assert!(ui.editor.is_some());
+    assert_eq!(ui.editor.as_ref().unwrap().text(), "auto_start=true\n");
+    ui.editor = None;
+
+    ui.execute(&socket, Action::Start("proxy".into()), None).await;
+    assert!(matches!(&ui.prompt, Some(Prompt::ForceStart(name)) if name == "proxy"));
+    assert!(matches!(
+        ui.key(key('y')),
+        Input::Run(Action::ForceStart(name), _) if name == "proxy"
+    ));
+
+    server.await.unwrap();
+    astra_platform::platform::remove_socket(&socket);
+}
+#[test]
+fn editor_single_esc_suspends_and_c_saves_dirty_draft_before_starting() {
+    let mut ui = sample_ui(false);
+    let mut editor = Editor::new(
+        "proxy".into(),
+        "auto_start = true\nsocks5_listen = \"127.0.0.1:1080\"\n[tun]\nenabled = false\n".into(),
+    )
+    .with_kind(Kind::Core);
+    editor.form.path = vec![astra_model::document::PathPart::Key("tun".into())];
+    ui.editor = Some(editor);
+
+    // Pressing Esc once from nested Browse mode suspends the editor without collapsing sections first.
+    assert!(matches!(press(&mut ui, KeyCode::Esc), Input::Idle));
+    assert!(ui.editor.is_none());
+
+    // Pressing c on a dirty draft emits Action::Save and queues Start via take_pending_action().
+    let mut editor = Editor::new("proxy".into(), "auto_start=true\n".into()).with_kind(Kind::Core);
+    editor.import("auto_start=false\n".into()).unwrap();
+    ui.editor = Some(editor);
+    let Input::Run(save, None) = ui.key(key('c')) else {
+        panic!("expected save before start")
     };
-    session
-        .editor
-        .as_mut()
-        .unwrap()
-        .key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-        .unwrap();
-    session.editor.as_mut().unwrap().paste("127.0.0.1:2080");
-    let form = serde_json::to_value(session.editor.as_ref().unwrap()).unwrap();
-    let restored: Session = serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
-    assert_eq!(restored.kind, Kind::Core);
-    assert_eq!(restored.selections, [2, 3]);
-    assert_eq!(restored.input, "/tmp/a b.toml");
-    assert_eq!(
-        serde_json::to_value(restored.editor.unwrap()).unwrap(),
-        form
+    assert!(matches!(&save, Action::Save { name, text, .. } if name == "proxy" && text == "auto_start=false\n"));
+    assert_eq!(ui.pending_connect.as_deref(), Some("proxy"));
+
+    ui.apply_operation(
+        crate::client::operations::JobResult::Done {
+            message: "Saved".into(),
+            rows: None,
+            quit: false,
+        },
+        &save,
+        crate::client::operations::ApplyContext {
+            same: true,
+            log_target_current: true,
+            background: false,
+        },
     );
-    assert!(restored.recovery.is_some());
+    assert!(matches!(
+        ui.take_pending_action(),
+        Some(Action::Start(name)) if name == "proxy"
+    ));
+
+    // Once clean, c emits Start (when stopped) or Stop (when running) directly.
+    assert!(matches!(
+        ui.key(key('c')),
+        Input::Run(Action::Start(name), None) if name == "proxy"
+    ));
 }
 #[tokio::test]
 #[ignore = "run after cargo build --workspace"]
@@ -1165,27 +1345,26 @@ async fn live_recovery_and_defaults() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
+    ui.client.state_dir = home.clone();
     ui.kind = Kind::Core;
-    let path = directory.join("new/core.toml");
-    let instance = Instance {
-        name: "core".into(),
-        kind: Kind::Core,
-        config: path.clone(),
-    };
     ui.execute(
         &socket,
-        Action::Add(instance),
-        Some((Prompt::AddPath("core".into()), path.display().to_string())),
+        Action::Create {
+            name: "core".into(),
+            kind: Kind::Core,
+        },
+        Some((Prompt::AddName(Kind::Core), "core".into())),
     )
     .await;
+    let path = ui.rows[0].instance.config.clone();
     assert!(path.is_file());
-    assert!(ui.recovery.is_none());
+    assert!(!ui.overlays.operation_failed);
     assert_eq!(
         ui.editor.as_ref().unwrap().text(),
         std::fs::read_to_string(&path).unwrap()
     );
-    // An invalid listen address is rejected by the core; all form state survives c.
+    // An invalid listen address is rejected by the core; form state & banner error survive without pausing UI.
     let editor = ui.editor.as_mut().unwrap();
     let doc = editor.document().unwrap();
     editor.focus_field(&doc, &[], "socks5_listen");
@@ -1196,7 +1375,7 @@ async fn live_recovery_and_defaults() {
     editor
         .key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
-    let snapshot = serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap();
+    let draft_text = ui.editor.as_ref().unwrap().text();
     let Input::Run(save, _) = ui.key(event::KeyEvent::new(
         KeyCode::Char('s'),
         KeyModifiers::CONTROL,
@@ -1204,12 +1383,9 @@ async fn live_recovery_and_defaults() {
         panic!("save action");
     };
     ui.execute(&socket, save, None).await;
-    assert!(ui.recovery.is_some());
-    ui.key(key('c'));
-    assert_eq!(
-        serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap(),
-        snapshot
-    );
+    assert!(ui.editor_error.is_some());
+    assert!(ui.editor.as_ref().unwrap().banner_error.is_some());
+    assert_eq!(ui.editor.as_ref().unwrap().text(), draft_text);
     assert!(!std::fs::read_to_string(&path)
         .unwrap()
         .contains("invalid-addr"));
@@ -1219,14 +1395,14 @@ async fn live_recovery_and_defaults() {
     ui.execute(&socket, Action::Start("core".into()), None)
         .await;
     assert!(ui.editor.is_some());
-    assert!(ui.recovery.is_none());
+    assert!(!ui.overlays.operation_failed);
     assert!(crate::client::protocol::instances(&socket)
         .await
         .unwrap()
         .rows[0]
         .pid
         .is_none());
-    // Path occupied by a directory: c restores the path prompt and instance name.
+    // Path occupied by a directory surfaces operation failure cleanly.
     let blocked = directory.join("occupied.toml");
     std::fs::create_dir(&blocked).unwrap();
     ui.editor = None;
@@ -1236,12 +1412,8 @@ async fn live_recovery_and_defaults() {
         Some((Prompt::Config("core".into()), blocked.display().to_string())),
     )
     .await;
-    assert!(ui.recovery.is_some());
-    ui.key(key('c'));
-    assert_eq!(ui.input, blocked.display().to_string());
-    assert!(matches!(&ui.prompt, Some(Prompt::Config(name)) if name == "core"));
-    ui.prompt = None;
-    // Repair a real filesystem error and retry without restarting the UI.
+    assert!(ui.overlays.operation_failed);
+    // Repair a real filesystem error and run SetConfig without restarting the UI.
     let locked = directory.join("locked");
     #[cfg(unix)]
     {
@@ -1260,6 +1432,7 @@ async fn live_recovery_and_defaults() {
         )),
     )
     .await;
+    assert!(ui.overlays.operation_failed);
     #[cfg(unix)]
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
     #[cfg(windows)]
@@ -1267,49 +1440,18 @@ async fn live_recovery_and_defaults() {
         std::fs::remove_file(&locked).unwrap();
         std::fs::create_dir(&locked).unwrap();
     }
-    assert!(ui.recovery.is_some());
-    ui.key(key('c'));
-    let Input::Run(retry, origin) =
-        ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-    else {
-        panic!("retry action");
-    };
-    ui.execute(&socket, retry, origin.map(|origin| *origin))
-        .await;
-    assert!(ui.recovery.is_none());
+    ui.execute(
+        &socket,
+        Action::SetConfig("core".into(), locked_path.clone()),
+        Some((
+            Prompt::Config("core".into()),
+            locked_path.display().to_string(),
+        )),
+    )
+    .await;
+    assert!(!ui.overlays.operation_failed);
     assert!(ui.editor.is_some());
     assert!(locked_path.is_file());
-    // Draft + cursor + recovery survive a real file roundtrip with private permissions.
-    {
-        let editor = ui.editor.as_mut().unwrap();
-        let doc = editor.document().unwrap();
-        editor.focus_field(&doc, &[], "socks5_listen");
-        editor
-            .key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .unwrap();
-        editor.paste("127.0.0.1:2080");
-    }
-    ui.fail(
-        "recoverable error",
-        Resume::Request(Action::Validate("core".into())),
-    );
-    let session_path = home.join("ui-session.json");
-    assert!(ui.checkpoint(&session_path));
-    let restored = Session::load(&session_path).unwrap();
-    assert_eq!(
-        restored.editor.as_ref().unwrap().text(),
-        ui.editor.as_ref().unwrap().text()
-    );
-    assert!(restored.recovery.is_some());
-    #[cfg(unix)]
-    assert_eq!(
-        std::fs::metadata(&session_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
     crate::client::protocol::execute(&socket, crate::client::protocol::v2::Command::Shutdown)
         .await
         .unwrap();
@@ -1465,4 +1607,88 @@ fn rules_page_renders_rule_editor_edits_reorders_searches_tests_and_saves_routin
     };
     assert!(matches!(save, Action::SaveRouting { ref name, .. } if name == "proxy"));
     assert!(ui.drafts.is_empty());
+}
+
+#[test]
+fn vim_chords_palette_and_editor_fold_never_conflict_with_connect_or_inputs() {
+    let mut ui = sample_ui(false);
+    let ctrl = |c| event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+
+    // `:` opens the Command Palette from Profiles and Overview.
+    assert!(matches!(ui.key(key(':')), Input::Idle));
+    assert!(ui.palette.is_some());
+    press(&mut ui, KeyCode::Esc);
+    assert!(ui.palette.is_none());
+
+    ui.page = shell::OVERVIEW;
+    assert!(matches!(ui.key(key(':')), Input::Idle));
+    assert!(ui.palette.is_some());
+    press(&mut ui, KeyCode::Esc);
+
+    // Help overlay supports j / k and Ctrl-D / Ctrl-U without mutating background pages.
+    press(&mut ui, KeyCode::F(1));
+    assert_eq!(ui.help_scroll, Some(0));
+    ui.key(key('j'));
+    assert_eq!(ui.help_scroll, Some(1));
+    ui.key(key('k'));
+    assert_eq!(ui.help_scroll, Some(0));
+    ui.key(ctrl('d'));
+    assert!(ui.help_scroll.unwrap_or(0) > 0);
+    ui.key(ctrl('u'));
+    assert_eq!(ui.help_scroll, Some(0));
+    press(&mut ui, KeyCode::Esc);
+    assert!(ui.help_scroll.is_none());
+
+    // `:` opens the Command Palette from LogViewer browse.
+    ui.viewer = Some(crate::client::logs::Viewer::new("proxy".into(), Default::default()));
+    assert!(matches!(ui.key(key(':')), Input::Idle));
+    assert!(ui.palette.is_some());
+    press(&mut ui, KeyCode::Esc);
+    assert!(ui.palette.is_none());
+    ui.viewer = None;
+
+    // Input prompts capture `:` rather than opening the palette.
+    ui.prompt(Prompt::Explain("proxy".into()));
+    assert!(matches!(ui.key(key(':')), Input::Idle));
+    assert!(ui.palette.is_none());
+    press(&mut ui, KeyCode::Esc);
+    assert!(ui.prompt.is_none());
+
+    // In Editor browse: `zc` folds cleanly without connecting, standalone `c` starts the instance,
+    // `:` opens the Command Palette, and Mode::Field captures `:`.
+    ui.editor = Some(
+        Editor::new(
+            "proxy".into(),
+            "auto_start = false\nsocks5_listen = \"127.0.0.1:1080\"\n\n[[outbounds]]\ntag = \"edge\"\nkind = \"socks5\"\nserver = \"127.0.0.1:1080\"\n".into(),
+        )
+        .with_kind(Kind::Core),
+    );
+    ui.key(key('z'));
+    assert!(ui.editor.as_ref().unwrap().form.vim_z);
+    assert!(matches!(ui.key(key('c')), Input::Idle));
+    assert!(!ui.editor.as_ref().unwrap().form.vim_z);
+    assert!(matches!(
+        ui.key(key('c')),
+        Input::Run(Action::Start(ref name), None) if name == "proxy"
+    ));
+
+    assert!(matches!(ui.key(key(':')), Input::Idle));
+    assert!(ui.palette.is_some());
+    press(&mut ui, KeyCode::Esc);
+    assert!(ui.palette.is_none());
+
+    ui.key(key('j'));
+    press(&mut ui, KeyCode::Enter);
+    assert!(!ui.editor.as_ref().unwrap().browsing());
+    assert!(matches!(ui.key(key(':')), Input::Idle));
+    assert!(ui.palette.is_none());
+    press(&mut ui, KeyCode::Esc);
+    assert!(ui.editor.as_ref().unwrap().browsing());
+
+    // OverwriteConflict preserves single-key `l` reload.
+    ui.prompt(Prompt::OverwriteConflict { routing: false });
+    assert!(matches!(
+        ui.key(key('l')),
+        Input::Run(Action::Read(ref name), _) if name == "proxy"
+    ));
 }

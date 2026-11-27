@@ -49,14 +49,19 @@ libraries = (
     'astra-convert',
 )
 application_cores = {'astra-core', 'astra-server-core', 'astra-manager'}
+core_binaries = {'astra-core', 'astra-server-core'}
 for name in graph:
     all_deps = reachable(name)
     if name not in ui_crates and all_deps & frontends:
         errors.append(f'Non-TUI package depends on terminal rendering: {name}: {sorted(all_deps & frontends)}')
-    if name in (*libraries, *ui_crates):
+    if name in libraries:
         forbidden = all_deps & application_cores
         if forbidden:
-            errors.append(f'Library/frontend depends on application core: {name}: {sorted(forbidden)}')
+            errors.append(f'Library depends on application core: {name}: {sorted(forbidden)}')
+    if name in ui_crates:
+        forbidden = all_deps & core_binaries
+        if forbidden:
+            errors.append(f'Frontend depends on core binary crate: {name}: {sorted(forbidden)}')
     if name in libraries and (all_deps & ui_crates):
         errors.append(f'Library depends on UI crate: {name}: {sorted(all_deps & ui_crates)}')
     if name in ('astra-tui', 'astra-model', 'astra-convert', 'astra-dns', 'astra-protocols') and (graph.get(name, set()) & {'windows', 'windows-sys', 'libc'}):

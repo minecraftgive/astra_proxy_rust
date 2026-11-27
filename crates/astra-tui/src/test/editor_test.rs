@@ -129,9 +129,6 @@ mod node_selection_tests {
         editor.restore(true).unwrap();
         assert!(editor.form.marked_nodes.is_empty());
         mark(&mut editor, 0);
-        let restored: Editor =
-            serde_json::from_str(&serde_json::to_string(&editor).unwrap()).unwrap();
-        assert!(restored.form.marked_nodes.is_empty());
         editor
             .import(editor.text().replace("first", "imported"))
             .unwrap();
@@ -184,8 +181,6 @@ fn rule_set_management_renames_references_toggles_and_blocks_dangling_deletion()
     editor.focus_field(&doc, &set_path, "enabled");
     press(&mut editor, KeyCode::Char('r'));
     editor.paste("renamed");
-    let saved = serde_json::to_string(&editor).unwrap();
-    editor = serde_json::from_str(&saved).unwrap();
     press(&mut editor, KeyCode::Enter);
     let doc = editor.document().unwrap();
     assert!(doc["rule_sets"].get("ads").is_none());
@@ -313,8 +308,6 @@ fn proxy_group_picker_selection_renaming_and_references_survive_draft_restore() 
         panic!("expected member picker");
     }
     press(&mut e, KeyCode::Char(' '));
-    let encoded = serde_json::to_string(&e).unwrap();
-    let mut e: Editor = serde_json::from_str(&encoded).unwrap();
     e.normalize();
     press(&mut e, KeyCode::Enter);
     assert_eq!(
@@ -438,7 +431,11 @@ fn egress_adapter_picker_selects_physical_virtual_and_automatic() {
     editor.focus_field(&doc, &path(&["tun"]), "interface");
     press(&mut editor, KeyCode::Enter);
     editor.paste("not-a-local-adapter");
-    assert!(editor.key(key(KeyCode::Enter)).is_err());
+    assert!(editor.key(key(KeyCode::Enter)).is_ok());
+    assert!(matches!(
+        editor.form.mode,
+        crate::editor::Mode::Field { error: Some(_), .. }
+    ));
     press(&mut editor, KeyCode::Esc);
     assert_eq!(
         editor.document().unwrap()["tun"]["interface"].as_str(),

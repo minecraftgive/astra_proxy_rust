@@ -61,7 +61,7 @@ impl AsyncWrite for Writer {
 async fn coalesced_json_frame_preserves_bytes_and_flush() {
     let request = Request::new(
         "节点\0id",
-        crate::management::v2::RequestBody::Query(crate::management::v2::Query::Agents),
+        crate::management::v2::RequestBody::Query(crate::management::v2::Query::Hello),
     );
     let body = serde_json::to_vec(&request).unwrap();
     let mut expected = b"AMV2".to_vec();

@@ -78,7 +78,12 @@ fn pause_freezes_display_while_collection_and_rotation_continue() {
 fn search_escape_restores_query_and_control_chords_do_not_pause() {
     let mut view = Viewer::new("test".into(), Settings::default());
     view.settings.search = "original".into();
-    view.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    assert!(matches!(
+        view.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        Command::None
+    ));
+    assert!(view.browsing());
+    view.key(key('/'));
     view.paste(" changed");
     view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert_eq!(view.settings.search, "original");
@@ -86,18 +91,20 @@ fn search_escape_restores_query_and_control_chords_do_not_pause() {
     assert!(!view.paused());
 }
 #[test]
-fn vim_log_navigation_preserves_search_input_and_level_selection() {
+fn log_navigation_supports_vim_keys_and_preserves_search_input() {
     let mut view = Viewer::new("proxy".into(), Settings::default());
-    view.settings.vim_navigation = true;
     for index in 0..30 {
         view.push(format!("INFO {index}"));
     }
-    view.key(key('g'));
-    view.key(key('g'));
+    view.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
     assert_eq!(view.top, 0);
     view.key(key('j'));
     assert_eq!(view.top, 1);
     view.key(key('k'));
+    assert_eq!(view.top, 0);
+    view.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    assert!(view.top > 1);
+    view.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
     assert_eq!(view.top, 0);
     view.key(key('l'));
     assert_eq!(view.horizontal, 8);
@@ -105,11 +112,25 @@ fn vim_log_navigation_preserves_search_input_and_level_selection() {
     assert_eq!(view.horizontal, 0);
     view.key(key('G'));
     assert!(view.settings.follow);
+    view.key(key('g'));
+    view.key(key('g'));
+    assert!(!view.settings.follow);
+    assert_eq!(view.top, 0);
+    view.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(view.top, 1);
+    view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(view.top, 0);
+    view.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(view.horizontal, 8);
+    view.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    assert_eq!(view.horizontal, 0);
+    view.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    assert!(view.settings.follow);
     view.key(key('/'));
-    for ch in "hjklgg".chars() {
+    for ch in "hjklgg:".chars() {
         view.key(key(ch));
     }
-    assert!(matches!(&view.settings.mode,Mode::Search(text) if text=="hjklgg"));
+    assert!(matches!(&view.settings.mode,Mode::Search(text) if text=="hjklgg:"));
     view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     view.key(key('v'));
     assert!(matches!(view.settings.mode, Mode::DisplayLevel(_)));
@@ -149,39 +170,7 @@ async fn real_log_stream_releases_rows_while_retaining_the_complete_local_file()
         .map(|i| format!("INFO line {i}\n"))
         .collect::<String>();
     std::fs::create_dir_all(fixture.0.join("logs/proxy")).unwrap();
-    let path = fixture.write("logs/proxy/20260101T000000.000Z.log", &text);
-    let socket = fixture.0.join("management.sock");
-    let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        use astra_ipc::management::{client, v2::*};
-        let request: Request = client::receive(&mut stream).await.unwrap();
-        assert!(matches!(
-            request.body,
-            RequestBody::Query(Query::LogChunk { .. })
-        ));
-        let bytes = std::fs::read(path).unwrap();
-        let offset = bytes.len().to_string();
-        client::send(
-            &mut stream,
-            &Response::success(
-                request.id,
-                ResponseBody::LogChunk(LogChunk::Data {
-                    bytes,
-                    cursor: LogCursor {
-                        device: "1".into(),
-                        inode: "1".into(),
-                        offset,
-                    },
-                    reset: true,
-                    skip_prefix: false,
-                    more: false,
-                }),
-            ),
-        )
-        .await
-        .unwrap();
-    });
+    fixture.write("logs/proxy/20260101T000000.000Z.log", &text);
     let mut view = Viewer::new(
         "proxy".into(),
         Settings {
@@ -190,7 +179,7 @@ async fn real_log_stream_releases_rows_while_retaining_the_complete_local_file()
         },
     );
     view.set_sessions(
-        vec![astra_ipc::management::v2::LogSession {
+        vec![LogSession {
             id: "20260101T000000.000Z".into(),
             started_ms: "1767225600000".into(),
             size: text.len().to_string(),
@@ -198,7 +187,7 @@ async fn real_log_stream_releases_rows_while_retaining_the_complete_local_file()
         }],
         fixture.0.join("logs/proxy"),
     );
-    view.connect(&socket).await.unwrap();
+    view.connect(&fixture.0).await.unwrap();
     for _ in 0..100 {
         view.poll();
         if view.dropped == 47 {
@@ -210,11 +199,6 @@ async fn real_log_stream_releases_rows_while_retaining_the_complete_local_file()
     assert_eq!(view.dropped, 47);
     assert_eq!(std::fs::read_to_string(&view.source).unwrap(), text);
     view.stop();
-    tokio::time::timeout(std::time::Duration::from_secs(2), server)
-        .await
-        .unwrap()
-        .unwrap();
-    astra_platform::platform::remove_socket(&socket);
 }
 #[test]
 fn route_is_between_debug_and_info_in_filter_and_capture_picker() {
@@ -339,7 +323,7 @@ fn session_picker_selects_earlier_sessions_without_persisting_the_choice() {
     // Without listed sessions the picker does not open.
     assert!(matches!(view.key(key(KeyCode::Char('s'))), Command::None));
     assert!(view.browsing());
-    let session = |id: &str, current| astra_ipc::management::v2::LogSession {
+    let session = |id: &str, current| LogSession {
         id: id.into(),
         started_ms: "1767225600000".into(),
         size: "2048".into(),

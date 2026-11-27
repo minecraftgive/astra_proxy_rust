@@ -158,12 +158,22 @@ async fn real_children_have_distinct_private_state_and_preserved_host_context() 
         (report(&first_report).await, &first_root),
         (report(&second_report).await, &second_root),
     ] {
-        assert_eq!(data["cwd"], private.join("work").to_string_lossy().as_ref());
+        assert_eq!(
+            Path::new(data["cwd"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            private.join("work")
+        );
         assert_eq!(
             data["runtime"],
             private.join("runtime").to_string_lossy().as_ref()
         );
-        assert_eq!(data["tmp"], private.join("tmp").to_string_lossy().as_ref());
+        assert_eq!(
+            Path::new(data["tmp"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            private.join("tmp")
+        );
         let vars = data["variables"].as_object().unwrap();
         assert_eq!(
             vars.keys()
@@ -281,12 +291,22 @@ async fn dynamic_loader_override_keeps_cwd_but_isolates_runtime_and_temporary_fi
     let private = environment.root.as_ref().unwrap().path().to_owned();
     assert!(child(&mut environment).wait().await.unwrap().success());
     let data = report(&path).await;
-    assert_eq!(data["cwd"], root.to_string_lossy().as_ref());
+    assert_eq!(
+        Path::new(data["cwd"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        *root
+    );
     assert_eq!(
         data["runtime"],
         private.join("runtime").to_string_lossy().as_ref()
     );
-    assert_eq!(data["tmp"], private.join("tmp").to_string_lossy().as_ref());
+    assert_eq!(
+        Path::new(data["tmp"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        private.join("tmp")
+    );
     assert_eq!(data["variables"]["LD_NETTOOL_TEST"], "relative/$ORIGIN");
     assert_eq!(data["variables"]["SSL_CERT_FILE"], "fixture.pem");
     environment.finish(Ok(())).unwrap();
@@ -381,12 +401,22 @@ async fn unrepresentable_rebased_path_lists_keep_original_cwd_and_variables_atom
         assert_eq!(environment.cwd, root);
         assert!(child(&mut environment).wait().await.unwrap().success());
         let data = report(&report_path).await;
-        assert_eq!(data["cwd"], root.to_string_lossy().as_ref());
+        assert_eq!(
+            Path::new(data["cwd"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            root
+        );
         assert_eq!(
             data["runtime"],
             private.join("runtime").to_string_lossy().as_ref()
         );
-        assert_eq!(data["tmp"], private.join("tmp").to_string_lossy().as_ref());
+        assert_eq!(
+            Path::new(data["tmp"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            private.join("tmp")
+        );
         assert_eq!(data["ssl_contents"], "fixture trust anchor");
         for (key, value) in before {
             assert_eq!(

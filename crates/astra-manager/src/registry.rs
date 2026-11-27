@@ -570,6 +570,13 @@ impl Registry {
         };
         record.task.message = error.clone().unwrap_or_else(|| match result {
             Some(ResponseBody::SaveOutcome(save)) => save.message.clone(),
+            Some(ResponseBody::StartOutcome(StartOutcome::Started { message }))
+            | Some(ResponseBody::StartOutcome(StartOutcome::StaleSession { message })) => {
+                message.clone()
+            }
+            Some(ResponseBody::StartOutcome(StartOutcome::ConfigRegenerated(_))) => {
+                "Default configuration created".into()
+            }
             _ => "Completed".into(),
         });
         record.task.finished_ms = Some(now());

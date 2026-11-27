@@ -2,7 +2,7 @@
 pub use crate::app::editor::node_transfer::*;
 use crate::client::{
     protocol::Kind,
-    state::{Client, Input, Prompt, Resume},
+    state::{Client, Input, Prompt},
 };
 use anyhow::{Context, Result};
 
@@ -30,7 +30,7 @@ impl Client {
                 share,
                 clipboard: false,
             }),
-            Err(error) => self.fail(format!("{error:#}"), Resume::Editor),
+            Err(error) => self.notify_error(format!("{error:#}")),
         }
         Input::Idle
     }
@@ -83,8 +83,8 @@ impl Client {
                 return None;
             }
             if let Err(error) = self.submit_transfer_with(copy) {
-                self.prompt = None;
-                self.fail(format!("{error:#}"), Resume::Prompt(prompt, String::new()));
+                self.prompt_error = Some(format!("{error:#}"));
+                self.notify_error(format!("{error:#}"));
             }
             return Some(Input::Idle);
         }

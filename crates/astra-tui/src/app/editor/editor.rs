@@ -4,51 +4,35 @@ use crate::app::i18n::{t, tr};
 use anyhow::{bail, Context, Result};
 use astra_model::CoreKind;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use toml_edit::ArrayOfTables;
 use toml_edit::{value, DocumentMut, Item, Table, TableLike};
 
 use astra_model::document::{DocumentPath as Path, PathPart as Part};
-#[derive(Default, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Clone)]
 pub struct Form {
     pub path: Path,
     pub selected: usize,
     pub stack: Vec<(Path, usize)>,
     pub mode: Mode,
-    #[serde(default)]
     pub expanded_nodes: Vec<usize>,
-    #[serde(default)]
     pub flat: bool,
-    #[serde(default)]
     pub rename_rule_set: Option<String>,
-    #[serde(default)]
     pub expanded_rule_sets: Vec<String>,
-    #[serde(default)]
     pub expanded_collections: Vec<String>,
-    #[serde(default)]
     pub expanded_rule_groups: Vec<usize>,
-    #[serde(default)]
     pub expanded_proxy_groups: Vec<String>,
-    #[serde(default)]
     pub rename_proxy_group: Option<String>,
     /// Entry whose placeholder fields are being filled one after another.
-    #[serde(default)]
     pub guide: Option<Path>,
-    #[serde(default)]
     pub last_search: String,
-    #[serde(skip)]
-    pub vim_g: bool,
-    #[serde(skip)]
     pub marked_rules: Vec<usize>,
     /// Tags identify the chosen nodes even while unrelated rows fold or expand.
-    #[serde(skip)]
     pub marked_nodes: Vec<String>,
-    #[serde(skip)]
+    pub vim_g: bool,
     pub vim_z: bool,
 }
-#[derive(Default, Clone, Serialize, Deserialize)]
+#[derive(Default, Clone)]
 pub enum Mode {
     #[default]
     Browse,
@@ -56,6 +40,7 @@ pub enum Mode {
         key: String,
         input: TextInput,
         reveal: bool,
+        error: Option<String>,
     },
     Header(TextInput),
     NewOutbound(usize),
@@ -64,7 +49,6 @@ pub enum Mode {
         chosen: Vec<String>,
         cursor: usize,
         /// `/` query while typing; Enter or Esc keeps the cursor on the match.
-        #[serde(default)]
         find: Option<String>,
     },
     Delete {
@@ -75,46 +59,32 @@ pub enum Mode {
 }
 use crate::kit::TextInput;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EditorScope {
     #[default]
     Config,
     Routing,
 }
 
-// Keep the old draft representation so existing ui-session.json files migrate without loss.
-#[derive(Default, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Clone)]
 pub struct Editor {
-    #[serde(skip)]
     pub interfaces: Vec<String>,
     pub lines: Vec<String>,
-    #[serde(default)]
     pub row: usize,
-    #[serde(default)]
     pub col: usize,
     pub original: String,
     /// Uncommitted source input is part of the draft, including invalid TOML.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_buffer: Option<String>,
     pub name: String,
-    #[serde(default)]
     pub kind: Option<CoreKind>,
-    #[serde(default)]
     pub scope: EditorScope,
-    #[serde(default)]
     pub form: Form,
-    #[serde(default)]
     pub node_tags: Vec<String>,
-    #[serde(default)]
     pub subscription_nodes: std::collections::BTreeMap<String, astra_model::SubscriptionNodes>,
-    #[serde(skip)]
     pub history: Vec<String>,
-    #[serde(skip)]
     pub future: Vec<String>,
-    #[serde(skip)]
     pub notice: Option<String>,
+    pub banner_error: Option<String>,
 }
 pub const HISTORY_LIMIT: usize = 200;
 
@@ -544,6 +514,7 @@ impl Editor {
         }
     }
     pub fn update(&mut self, mut doc: DocumentMut) {
+        self.banner_error = None;
         self.form.marked_rules.clear();
         self.form.marked_nodes.clear();
         position_tables(doc.as_table_mut(), &mut 0);
@@ -571,6 +542,7 @@ impl Editor {
             );
             return Ok(());
         };
+        self.banner_error = None;
         self.lines = text.split('\n').map(str::to_owned).collect();
         self.source_buffer = None;
         self.form.marked_rules.clear();
@@ -735,29 +707,11 @@ impl Editor {
         self.form.guide = None;
         self.form.rename_rule_set = None;
         self.form.rename_proxy_group = None;
+        self.form.vim_g = false;
+        self.form.vim_z = false;
     }
     pub fn can_close(&self) -> bool {
-        if self.scope == EditorScope::Routing {
-            return false;
-        }
-        if self.source_buffer.is_some() {
-            return false;
-        }
-        if !self.browsing() {
-            return false;
-        }
-        let Ok(doc) = self.document() else {
-            return true;
-        };
-        let rows = self.visible_rows(&doc);
-        let Some(row) = rows.get(self.form.selected) else {
-            return true;
-        };
-        let path = row.path();
-        !row.node().is_some_and(|i| self.form.expanded_nodes.contains(&i))
-            && !proxy_group_name(&path).is_some_and(|name| self.form.expanded_proxy_groups.iter().any(|v| v==name))
-            && !rule_set_name(&path).is_some_and(|name| self.form.expanded_rule_sets.iter().any(|v|v==name))
-            && !path.iter().any(|part| matches!(part, Part::Key(key) if self.form.expanded_collections.contains(key)))
+        self.scope != EditorScope::Routing && self.source_buffer.is_none() && self.browsing()
     }
     pub fn find_again(&mut self, backwards: bool) -> Result<()> {
         let query = self.form.last_search.clone();
@@ -1618,6 +1572,7 @@ impl Editor {
                     key: spec.key,
                     input,
                     reveal: false,
+                    error: None,
                 };
                 if toggle {
                     let result = self.commit_field();
@@ -1999,6 +1954,10 @@ impl Editor {
     }
     pub fn key(&mut self, key: KeyEvent) -> Result<()> {
         self.notice = None;
+        if !matches!(self.form.mode, Mode::Browse) {
+            self.form.vim_g = false;
+            self.form.vim_z = false;
+        }
         match &self.form.mode {
             Mode::Search(_) => self.key_search(key),
             Mode::Browse => self.key_browse(key),
@@ -2079,9 +2038,6 @@ impl Editor {
                 }
                 match key.code {
                     KeyCode::Char('/') => *find = Some(String::new()),
-                    KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        *find = Some(String::new())
-                    }
                     KeyCode::Esc => {
                         self.cancel_input();
                         return Ok(());
@@ -2099,10 +2055,16 @@ impl Editor {
                             chosen.swap(index, next);
                         }
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
+                    KeyCode::Down => {
                         *cursor = (*cursor + 1).min(options.len().saturating_sub(1))
                     }
-                    KeyCode::Up | KeyCode::Char('k') => *cursor = cursor.saturating_sub(1),
+                    KeyCode::Char('j') if key.modifiers.is_empty() => {
+                        *cursor = (*cursor + 1).min(options.len().saturating_sub(1))
+                    }
+                    KeyCode::Up => *cursor = cursor.saturating_sub(1),
+                    KeyCode::Char('k') if key.modifiers.is_empty() => {
+                        *cursor = cursor.saturating_sub(1)
+                    }
                     KeyCode::Char(' ') => {
                         if let Some(name) = options.get(*cursor) {
                             if chosen.contains(name) {
@@ -2136,8 +2098,19 @@ impl Editor {
                 return Ok(());
             }
             if key.code == KeyCode::Enter {
-                self.commit_field()?;
+                if let Err(err) = self.commit_field() {
+                    let message = format!("{err:#}");
+                    if let Mode::Field { error, .. } = &mut self.form.mode {
+                        *error = Some(message);
+                    }
+                    return Ok(());
+                }
                 return self.guide_next();
+            }
+            if key.code != KeyCode::F(2) {
+                if let Mode::Field { error, .. } = &mut self.form.mode {
+                    *error = None;
+                }
             }
             let doc = self.document()?;
             if matches!(
@@ -2209,8 +2182,10 @@ impl Editor {
         if let Mode::NewOutbound(selected) = &mut self.form.mode {
             match key.code {
                 KeyCode::Esc => self.cancel_input(),
-                KeyCode::Up => *selected = selected.saturating_sub(1),
-                KeyCode::Down => *selected = (*selected + 1).min(OUTBOUND_KINDS.len() - 1),
+                KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *selected = (*selected + 1).min(OUTBOUND_KINDS.len() - 1)
+                }
                 KeyCode::Enter => {
                     let selected = *selected;
                     self.create_outbound(selected)?;
@@ -2246,44 +2221,16 @@ impl Editor {
         }
     }
 
-    pub fn key_browse(&mut self, mut key: KeyEvent) -> Result<()> {
+    pub fn key_browse(&mut self, key: KeyEvent) -> Result<()> {
         if matches!(self.form.mode, Mode::Browse) {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-            match key.code {
-                KeyCode::Char('z') if ctrl => return self.restore(false),
-                KeyCode::Char('u') if key.modifiers.is_empty() => return self.restore(false),
-                KeyCode::Char('y') if ctrl => return self.restore(true),
-                KeyCode::Char('y') if key.modifiers.is_empty() => return self.duplicate(),
-                KeyCode::Char('/') => {
-                    let mut input = TextInput::new(self.form.last_search.clone());
-                    input.replace = true;
-                    self.form.mode = Mode::Search(input);
-                    return Ok(());
-                }
-                KeyCode::Char(' ') => {
-                    let doc = self.document()?;
-                    let boolean = matches!(self.visible_rows(&doc).get(self.form.selected), Some(FlatRow::Field { spec, .. }) if matches!(spec.kind, Type::Boolean));
-                    if boolean {
-                        return self.enter(false);
-                    }
-                    return Ok(());
-                }
-                _ => {}
-            }
-            if key.code == KeyCode::Char('g') && key.modifiers.is_empty() {
-                if !self.form.vim_g {
-                    self.form.vim_g = true;
-                    return Ok(());
-                }
-                key.code = KeyCode::Home;
-            }
-            self.form.vim_g = false;
-            if key.code == KeyCode::Char('z') && key.modifiers.is_empty() {
-                self.form.vim_z = true;
-                return Ok(());
-            }
+            let mut code = key.code;
             if std::mem::take(&mut self.form.vim_z) {
-                match key.code {
+                self.form.vim_g = false;
+                if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+                    return Ok(());
+                }
+                match code {
                     KeyCode::Char('M') => {
                         self.form.expanded_collections.clear();
                         self.form.expanded_rule_groups.clear();
@@ -2298,85 +2245,113 @@ impl Editor {
                         self.expand_all(&doc);
                         return Ok(());
                     }
-                    KeyCode::Char('c') => key.code = KeyCode::Left,
-                    KeyCode::Char('o') => key.code = KeyCode::Right,
+                    KeyCode::Char('c') => code = KeyCode::Left,
+                    KeyCode::Char('o') => code = KeyCode::Right,
                     _ => return Ok(()),
                 }
-            }
-            key.code = match key.code {
-                KeyCode::Char('j') if key.modifiers.is_empty() => KeyCode::Down,
-                KeyCode::Char('k') if key.modifiers.is_empty() => KeyCode::Up,
-                KeyCode::Char('h') if key.modifiers.is_empty() => KeyCode::Left,
-                KeyCode::Char('l') if key.modifiers.is_empty() => KeyCode::Right,
-                KeyCode::Char('G') => KeyCode::End,
-                KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    KeyCode::PageDown
+            } else if code == KeyCode::Char('z') && key.modifiers.is_empty() {
+                self.form.vim_g = false;
+                self.form.vim_z = true;
+                return Ok(());
+            } else if code == KeyCode::Char('g') && key.modifiers.is_empty() {
+                if std::mem::take(&mut self.form.vim_g) {
+                    code = KeyCode::Home;
+                } else {
+                    self.form.vim_g = true;
+                    return Ok(());
                 }
-                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    KeyCode::PageUp
+            } else {
+                self.form.vim_g = false;
+                match code {
+                    KeyCode::Char('z') if ctrl => return self.restore(false),
+                    KeyCode::Char('u') if key.modifiers.is_empty() => return self.restore(false),
+                    KeyCode::Char('y') if ctrl => return self.restore(true),
+                    KeyCode::Char('y') if key.modifiers.is_empty() => return self.duplicate(),
+                    KeyCode::Char('/') => {
+                        let mut input = TextInput::new(self.form.last_search.clone());
+                        input.replace = true;
+                        self.form.mode = Mode::Search(input);
+                        return Ok(());
+                    }
+                    KeyCode::Char(' ') => {
+                        let doc = self.document()?;
+                        let boolean = matches!(self.visible_rows(&doc).get(self.form.selected), Some(FlatRow::Field { spec, .. }) if matches!(spec.kind, Type::Boolean));
+                        if boolean {
+                            return self.enter(false);
+                        }
+                        return Ok(());
+                    }
+                    KeyCode::Char('j') if key.modifiers.is_empty() => code = KeyCode::Down,
+                    KeyCode::Char('k') if key.modifiers.is_empty() => code = KeyCode::Up,
+                    KeyCode::Char('h') if key.modifiers.is_empty() => code = KeyCode::Left,
+                    KeyCode::Char('l') if key.modifiers.is_empty() => code = KeyCode::Right,
+                    KeyCode::Char('G') => code = KeyCode::End,
+                    KeyCode::Char('d') if ctrl => code = KeyCode::PageDown,
+                    KeyCode::Char('u') if ctrl => code = KeyCode::PageUp,
+                    _ => {}
                 }
-                code => code,
-            };
-        }
-        let doc = self.document()?;
-        let rows = self.visible_rows(&doc);
-        let selected = rows.get(self.form.selected).cloned();
-        match key.code {
-            KeyCode::Up => self.form.selected = self.form.selected.saturating_sub(1),
-            KeyCode::Down => {
-                self.form.selected = (self.form.selected + 1).min(rows.len().saturating_sub(1))
             }
-            KeyCode::Char('r') => {
-                self.rename_selected()?;
-            }
-            KeyCode::Char('e') => {
-                self.toggle_rule_set()?;
-            }
-            KeyCode::PageUp => self.form.selected = self.form.selected.saturating_sub(10),
-            KeyCode::PageDown => {
-                self.form.selected = (self.form.selected + 10).min(rows.len().saturating_sub(1))
-            }
-            KeyCode::Home => self.form.selected = 0,
-            KeyCode::End => self.form.selected = rows.len().saturating_sub(1),
-            KeyCode::Enter | KeyCode::Right => self.enter(key.code == KeyCode::Right)?,
-            KeyCode::Left => {
-                if let Some(row) = &selected {
-                    self.collapse_selection(&doc, row);
+            let doc = self.document()?;
+            let rows = self.visible_rows(&doc);
+            let selected = rows.get(self.form.selected).cloned();
+            match code {
+                KeyCode::Up => self.form.selected = self.form.selected.saturating_sub(1),
+                KeyCode::Down => {
+                    self.form.selected = (self.form.selected + 1).min(rows.len().saturating_sub(1))
                 }
-            }
-            KeyCode::Esc => {
-                if let Some(row) = &selected {
-                    // Back leaves a rule's fields before its group; Left/h remains
-                    // the explicit collapse command and folds the group immediately.
-                    let path = row.path();
-                    if let Some(("rules", index)) =
-                        item_index(&path).filter(|_| !matches!(row, FlatRow::Rule { .. }))
-                    {
-                        self.focus_item(&doc, "rules", index);
-                    } else {
+                KeyCode::Char('r') => {
+                    self.rename_selected()?;
+                }
+                KeyCode::Char('e') => {
+                    self.toggle_rule_set()?;
+                }
+                KeyCode::PageUp => self.form.selected = self.form.selected.saturating_sub(10),
+                KeyCode::PageDown => {
+                    self.form.selected = (self.form.selected + 10).min(rows.len().saturating_sub(1))
+                }
+                KeyCode::Home => self.form.selected = 0,
+                KeyCode::End => self.form.selected = rows.len().saturating_sub(1),
+                KeyCode::Enter | KeyCode::Right => self.enter(code == KeyCode::Right)?,
+                KeyCode::Left => {
+                    if let Some(row) = &selected {
                         self.collapse_selection(&doc, row);
                     }
                 }
-            }
-            KeyCode::Char('n') => {
-                self.new_entry()?;
-            }
-            KeyCode::Char('d') => {
-                self.delete_selected()?;
-            }
-            KeyCode::Char('v') | KeyCode::Char('V') => {
-                self.mark_selected(key.code == KeyCode::Char('V'))?;
-            }
-            KeyCode::Char('m') if !self.form.marked_rules.is_empty() => {
-                let path = selected.as_ref().map(FlatRow::path).unwrap_or_default();
-                if let Some(("rules", target)) = item_index(&path) {
-                    self.move_marked_rules(Some(target), false)?;
+                KeyCode::Esc => {
+                    if let Some(row) = &selected {
+                        // Back leaves a rule's fields before its group; Left/h remains
+                        // the explicit collapse command and folds the group immediately.
+                        let path = row.path();
+                        if let Some(("rules", index)) =
+                            item_index(&path).filter(|_| !matches!(row, FlatRow::Rule { .. }))
+                        {
+                            self.focus_item(&doc, "rules", index);
+                        } else {
+                            self.collapse_selection(&doc, row);
+                        }
+                    }
                 }
+                KeyCode::Char('n') => {
+                    self.new_entry()?;
+                }
+                KeyCode::Char('d') => {
+                    self.delete_selected()?;
+                }
+                KeyCode::Char('v') | KeyCode::Char('V') => {
+                    self.mark_selected(code == KeyCode::Char('V'))?;
+                }
+                KeyCode::Char('m') if !self.form.marked_rules.is_empty() => {
+                    let path = selected.as_ref().map(FlatRow::path).unwrap_or_default();
+                    if let Some(("rules", target)) = item_index(&path) {
+                        self.move_marked_rules(Some(target), false)?;
+                    }
+                }
+                KeyCode::Char('K') | KeyCode::Char('J') => {
+                    self.move_selected(code == KeyCode::Char('J'))?;
+                }
+                _ => {}
             }
-            KeyCode::Char('K') | KeyCode::Char('J') => {
-                self.move_selected(key.code == KeyCode::Char('J'))?;
-            }
-            _ => {}
+            return Ok(());
         }
         Ok(())
     }
@@ -2481,7 +2456,7 @@ impl Editor {
                 t("Enter edit/fold · n new group · r rename · d delete").into()
             }
             Some(FlatRow::RuleGroup { .. }) | Some(FlatRow::Collection { .. }) => {
-                t("Enter / ←→ fold · n add · zM/zR fold/open all").into()
+                t("Enter / ←→ fold · n add").into()
             }
             Some(row) if rule_set_name(&row.path()).is_some() => {
                 t("Enter expand/collapse · r rename · e enable/disable · d delete").into()

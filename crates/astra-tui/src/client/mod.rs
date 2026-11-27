@@ -18,6 +18,7 @@ pub use astra_platform::tui_log;
 pub mod bootstrap;
 pub mod commands;
 pub mod connections;
+pub mod core_link;
 pub mod diagnostics;
 pub mod dns;
 pub mod exit_probe;

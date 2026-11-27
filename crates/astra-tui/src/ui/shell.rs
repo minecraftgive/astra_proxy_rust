@@ -7,70 +7,53 @@ use astra_model::runtime::Mode;
 use ratatui::{layout::Rect, style::Modifier};
 
 pub use crate::client::navigation::{
-    CONNECTIONS, DNS, LOGS, OVERVIEW, PROFILES, PROXIES, RULES, SETTINGS,
+    CONNECTIONS, DNS, LOGS, OVERVIEW, PAGES, PROFILES, PROXIES, RULES, SETTINGS,
 };
-// Display order is independent of the shared page IDs used by the native GUI.
-pub const PAGES: [(usize, &str); 8] = [
-    (OVERVIEW, "Overview"),
-    (PROXIES, "Proxies"),
-    (CONNECTIONS, "Connections"),
-    (DNS, "DNS queries"),
-    (RULES, "Rules"),
-    (LOGS, "Logs"),
-    (PROFILES, "Profiles"),
-    (SETTINGS, "Settings"),
-];
+
 pub(super) fn page_at(index: usize) -> usize {
     PAGES[index.min(PAGES.len() - 1)].0
 }
+
 pub(super) fn page_position(page: usize) -> usize {
     PAGES.iter().position(|&(id, _)| id == page).unwrap_or(0)
 }
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) enum PaletteFocus {
     #[default]
     Search,
-    Type,
     List,
 }
+
 #[derive(Clone)]
 pub(super) struct Palette {
     pub(super) query: String,
     pub(super) cursor: usize,
     pub(super) selected: usize,
-    /// Opened with Ctrl-P: choose a proxy profile or a rule core.
-    pub(super) profiles: bool,
-    pub(super) profile_kind: Kind,
     pub(super) focus: PaletteFocus,
     pub(super) viewport_height: std::cell::Cell<u16>,
 }
+
 impl Default for Palette {
     fn default() -> Self {
         Self {
             query: String::new(),
             cursor: 0,
             selected: 0,
-            profiles: false,
-            profile_kind: Kind::Core,
             focus: PaletteFocus::Search,
             viewport_height: std::cell::Cell::new(1),
         }
     }
 }
+
 impl Palette {
-    pub(super) fn profiles(kind: Kind) -> Self {
-        Self {
-            profiles: true,
-            profile_kind: kind,
-            ..Default::default()
-        }
-    }
     fn byte(&self) -> usize {
         self.query
             .char_indices()
             .nth(self.cursor)
             .map_or(self.query.len(), |(index, _)| index)
     }
+
     pub(super) fn insert(&mut self, text: &str) {
         self.focus = PaletteFocus::Search;
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
@@ -80,77 +63,48 @@ impl Palette {
     }
 }
 
-use crate::client::palette::{Entry, PaletteMode};
+use crate::client::palette::Entry;
 
 pub use crate::client::format::duration;
 
 impl Ui {
-    fn palette_mode(&self) -> PaletteMode {
-        self.palette
-            .as_ref()
-            .filter(|p| p.profiles)
-            .map_or(PaletteMode::Commands, |p| {
-                PaletteMode::Profiles(p.profile_kind)
-            })
+    fn palette_entries_in(&self, language: crate::i18n::Language) -> Vec<Entry> {
+        self.client.palette_entries_in(language)
     }
-    fn palette_entries_in(&self, language: crate::i18n::Language, mode: PaletteMode) -> Vec<Entry> {
-        use crate::client::{i18n::translate, palette::Intent};
-        let mut entries = self.client.palette_entries_in(language, mode);
-        if matches!(mode, PaletteMode::Commands) {
-            let at = entries
-                .iter()
-                .position(|entry| matches!(entry.run, Intent::Page(_)))
-                .unwrap_or(entries.len());
-            entries.retain(|entry| !matches!(entry.run, Intent::Page(_)));
-            entries.splice(
-                at..at,
-                PAGES
-                    .iter()
-                    .enumerate()
-                    .map(|(index, &(page, title))| Entry {
-                        scope: "Go to",
-                        label: translate(title, language).into(),
-                        key: ["1", "2", "3", "4", "5", "6", "7", "8"][index],
-                        run: Intent::Page(page),
-                        unavailable: None,
-                    }),
-            );
-        }
-        entries
-    }
+
     fn palette_matches(&self) -> Vec<Entry> {
         use crate::client::i18n::{language, Language};
         let query = self.palette.as_ref().map_or("", |p| p.query.as_str());
         let current = language();
-        let entries = self.palette_entries_in(current, self.palette_mode());
+        let entries = self.palette_entries_in(current);
         if query.trim().is_empty() {
             return entries;
         }
-        let english_entries = self.palette_entries_in(Language::English, self.palette_mode());
+        let english_entries = self.palette_entries_in(Language::English);
         crate::client::palette::filter_and_rank_entries(entries, english_entries, current, query)
     }
+
     pub(super) fn command_help(&self) -> String {
-        self.overlays.help_override.clone().unwrap_or_else(|| {
-            let mut text = commands::help().replace("1–7", "1–8");
-            text.push_str("\nPage and profile actions · F2 opens these commands\n");
-            for entry in self
-                .palette_entries_in(crate::i18n::language(), PaletteMode::Commands)
-                .into_iter()
-                .filter(|entry| entry.scope != "General")
-            {
-                text.push_str(&format!(
-                    "{}  {}{}\n",
-                    entry.key,
-                    entry.label,
-                    entry
-                        .unavailable
-                        .map(|reason| format!(" ({})", t(reason)))
-                        .unwrap_or_default()
-                ));
-            }
-            text
-        })
+        let mut text = commands::help();
+        text.push_str("\nPage and profile actions · F2 / Ctrl-K opens these commands\n");
+        for entry in self
+            .palette_entries_in(crate::i18n::language())
+            .into_iter()
+            .filter(|entry| entry.scope != "General")
+        {
+            text.push_str(&format!(
+                "{}  {}{}\n",
+                entry.key,
+                entry.label,
+                entry
+                    .unavailable
+                    .map(|reason| format!(" ({})", t(reason)))
+                    .unwrap_or_default()
+            ));
+        }
+        text
     }
+
     pub(super) fn palette_run(&mut self, index: usize) -> Input {
         let Some(entry) = self.palette_matches().into_iter().nth(index) else {
             return Input::Idle;
@@ -170,8 +124,6 @@ impl Ui {
     pub(super) fn can_switch_page(&self) -> bool {
         self.active_editor().is_none_or(Editor::browsing)
             && self.prompt.is_none()
-            && self.recovery.is_none()
-            && self.menu.is_none()
             && self.overlays.diagnostics.is_none()
             && self.overlays.explanation.is_none()
             && self.help_scroll.is_none()
@@ -179,16 +131,11 @@ impl Ui {
             && self.overlays.monitor.is_none()
             && self.viewer.as_ref().is_none_or(logs::Viewer::browsing)
     }
+
     /// Keys shared by every page; `None` lets the page handle the key.
     pub(super) fn page_key(&mut self, key: event::KeyEvent) -> Option<Input> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        if (control && key.code == KeyCode::Char('k')) || key.code == KeyCode::Char(':') {
-            self.palette = Some(Palette::default());
-            return Some(Input::Idle);
-        }
-        let find = (control && key.code == KeyCode::Char('f'))
-            || (key.code == KeyCode::Char('/') && !control);
-        if find {
+        if key.code == KeyCode::Char('/') && !control && !key.modifiers.contains(KeyModifiers::ALT) {
             match self.page {
                 PROXIES | PROFILES => {
                     let page = self.page;
@@ -209,15 +156,8 @@ impl Ui {
         {
             return None;
         }
-        match key.code {
-            KeyCode::Char(c @ '1'..='8') => {
-                return Some(self.navigate(page_at(c as usize - '1' as usize)))
-            }
-            KeyCode::Char('p') => {
-                self.palette = Some(Palette::profiles(self.kind));
-                return Some(Input::Idle);
-            }
-            _ => {}
+        if let KeyCode::Char(c @ '1'..='8') = key.code {
+            return Some(self.navigate(page_at(c as usize - '1' as usize)));
         }
         if self.page == PROFILES || self.viewer.is_some() {
             return None;
@@ -226,21 +166,18 @@ impl Ui {
             return self.server_key(key);
         }
         Some(match (self.page, key.code) {
-            (_, KeyCode::Char('q')) => Input::Quit,
+            (_, KeyCode::Char('q')) => self.run_command(commands::Id::Quit),
             (_, KeyCode::Char('c')) => self.toggle_active(),
             (page, KeyCode::Char('r')) if page != RULES => self.active_operation(Operation::Reload),
+            (page, KeyCode::Char('R')) if page != RULES => {
+                self.active_operation(Operation::Restart)
+            }
             (_, KeyCode::Char('U')) => self.active_operation(Operation::UpdateSubscriptions),
             (OVERVIEW | PROXIES, KeyCode::Char('e')) => self.active_operation(Operation::Edit),
             (OVERVIEW | PROXIES, KeyCode::Char('D')) => {
                 self.active_operation(Operation::Diagnostics)
             }
             (OVERVIEW | PROXIES, KeyCode::Char('N')) => self.active_operation(Operation::NetTools),
-            (OVERVIEW, KeyCode::Char('L')) => {
-                match self.active_core().map(|r| r.instance.name.clone()) {
-                    Some(name) => self.open_logs(name),
-                    None => Input::Idle,
-                }
-            }
             (RULES, KeyCode::Char('t')) => self.explain_active_route(),
             (LOGS, KeyCode::Enter | KeyCode::Char('[')) => match self.log_source() {
                 Some(name) => self.open_logs(name),
@@ -249,16 +186,9 @@ impl Ui {
             _ => return None,
         })
     }
+
     /// `[` and page numbers while a log is open on the Logs page.
     pub(super) fn viewer_page_key(&mut self, key: event::KeyEvent) -> Option<Input> {
-        if self.page == LOGS
-            && key.code == KeyCode::Char('f')
-            && key.modifiers == KeyModifiers::CONTROL
-        {
-            let viewer = self.viewer.as_mut().filter(|v| v.browsing())?;
-            viewer.begin_search();
-            return Some(Input::Idle);
-        }
         if self.page != LOGS
             || !self.viewer.as_ref().is_some_and(logs::Viewer::browsing)
             || key
@@ -273,10 +203,6 @@ impl Ui {
                 Some(self.open_logs(name))
             }
             KeyCode::Char(c @ '1'..='8') => Some(self.navigate(page_at(c as usize - '1' as usize))),
-            KeyCode::Char(':') => {
-                self.palette = Some(Palette::default());
-                Some(Input::Idle)
-            }
             _ => None,
         }
     }
@@ -285,53 +211,43 @@ impl Ui {
         let count = self.palette_matches().len();
         let palette = self.palette.as_mut().unwrap();
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-            let regions: &[PaletteFocus] = if palette.profiles {
-                &[PaletteFocus::Search, PaletteFocus::Type, PaletteFocus::List]
-            } else {
-                &[PaletteFocus::Search, PaletteFocus::List]
+            palette.focus = match palette.focus {
+                PaletteFocus::Search => PaletteFocus::List,
+                PaletteFocus::List => PaletteFocus::Search,
             };
-            let index = regions
-                .iter()
-                .position(|focus| *focus == palette.focus)
-                .unwrap_or(0);
-            let next = if key.code == KeyCode::BackTab {
-                (index + regions.len() - 1) % regions.len()
-            } else {
-                (index + 1) % regions.len()
-            };
-            palette.focus = regions[next];
-            return Input::Idle;
-        }
-        if palette.profiles && palette.focus == PaletteFocus::Type {
-            match key.code {
-                KeyCode::Left | KeyCode::Up => {
-                    palette.profile_kind = Kind::Core;
-                    palette.selected = 0;
-                }
-                KeyCode::Right | KeyCode::Down => {
-                    palette.profile_kind = Kind::Server;
-                    palette.selected = 0;
-                }
-                KeyCode::Enter => palette.focus = PaletteFocus::List,
-                KeyCode::Esc => self.palette = None,
-                _ => {}
-            }
             return Input::Idle;
         }
         let page_size = usize::from(palette.viewport_height.get().max(1));
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        let list_mode = palette.focus == PaletteFocus::List;
         match key.code {
             KeyCode::Esc => self.palette = None,
-            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('k') if ctrl => {
                 self.palette = None
             }
             KeyCode::Down => palette.selected = (palette.selected + 1).min(count.saturating_sub(1)),
+            KeyCode::Char('j') if list_mode && key.modifiers.is_empty() => {
+                palette.selected = (palette.selected + 1).min(count.saturating_sub(1))
+            }
             KeyCode::Up => palette.selected = palette.selected.saturating_sub(1),
+            KeyCode::Char('k') if list_mode && key.modifiers.is_empty() => {
+                palette.selected = palette.selected.saturating_sub(1)
+            }
             KeyCode::PageDown => {
                 palette.selected = (palette.selected + page_size).min(count.saturating_sub(1))
             }
+            KeyCode::Char('d') if ctrl => {
+                palette.selected = (palette.selected + page_size).min(count.saturating_sub(1))
+            }
             KeyCode::PageUp => palette.selected = palette.selected.saturating_sub(page_size),
+            KeyCode::Char('u') if ctrl && list_mode => {
+                palette.selected = palette.selected.saturating_sub(page_size)
+            }
             KeyCode::Home if palette.focus == PaletteFocus::List => palette.selected = 0,
             KeyCode::End if palette.focus == PaletteFocus::List => {
+                palette.selected = count.saturating_sub(1)
+            }
+            KeyCode::Char('G') if list_mode => {
                 palette.selected = count.saturating_sub(1)
             }
             KeyCode::Left if palette.focus == PaletteFocus::Search => {
@@ -407,6 +323,7 @@ impl Ui {
         f.render_widget(Paragraph::new(Line::from(spans)), hints);
         content
     }
+
     /// The same two header rows on every page: profile, mode and exit with upload
     /// rates; listeners, switches and telemetry health with download rates.
     fn render_status_bar(&self, f: &mut Frame<'_>, area: Rect) {
@@ -630,6 +547,7 @@ impl Ui {
             );
         }
     }
+
     fn render_page_bar(&self, f: &mut Frame<'_>, area: Rect) {
         let mut x = area.x + 1;
         let full_width: usize = PAGES
@@ -647,58 +565,52 @@ impl Ui {
             let width = Line::from(label.as_str()).width() as u16;
             let rect = Rect::new(x, area.y, width, 1).intersection(area);
             f.render_widget(
-                Paragraph::new(label).style(
-                    if self.focus.region == focus::Region::Tabs && index == self.focus.cursor {
-                        Style::default()
-                            .bg(Color::Cyan)
-                            .fg(Color::Black)
-                            .add_modifier(Modifier::BOLD)
-                    } else if page == self.page {
-                        Style::default()
-                            .bg(BLUE)
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(MUTED)
-                    },
-                ),
+                Paragraph::new(label).style(if page == self.page {
+                    Style::default()
+                        .bg(BLUE)
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(MUTED)
+                }),
                 rect,
             );
             self.hit(rect, Target::Page(page));
             x = x.saturating_add(width + 1);
         }
     }
+
     fn hint(&self) -> String {
+        if let Some(prompt) = self.prompt.as_ref().filter(|p| p.confirmation()) {
+            return format!(" {}", Self::confirm_footer(prompt));
+        }
         let text = if self.palette.is_some() {
             "↑↓ select · Enter run · Esc close · type to filter"
-        } else if self.recovery.is_some() {
-            "c retry · b cancel · ↑↓ scroll"
-        } else if self.prompt.as_ref().is_some_and(Prompt::confirmation) {
-            "Tab / ←→ choose · Enter apply · Esc cancel"
         } else if self.prompt.is_some() {
             "Enter confirm · Esc cancel · Ctrl-U clear"
         } else if self.editor.is_some() {
-            "Enter edit · Space toggle · Ctrl-S save · Ctrl-Z/Y undo/redo · Esc retain draft"
+            "Enter edit · Space toggle · c connect/stop · Ctrl-S save · Ctrl-Z/Y undo/redo · Esc leave"
         } else if self.editing_routing() {
-            "n add rule · Enter edit · d delete · K/J move · / search · t test route · Ctrl-S save"
+            "n add rule · Enter edit · d delete · K/J move · / search · t test route · c connect/stop · Ctrl-S save"
         } else if self.viewer.is_some() {
             "m memory limit · End bottom · / search · f filter · v level · Space pause · Esc close · ? all keys"
         } else if self.runtime_picker.is_some() {
             "↑↓ member · Enter select · / find · t test · Esc groups"
         } else {
             match self.page {
-                OVERVIEW => "e edit · L logs · ? help",
+                OVERVIEW => "e edit · D diagnostics · N net tools · ? help",
                 PROXIES => "↑↓ group · Enter members · / find · t test · D node tests · U update subscriptions",
                 CONNECTIONS => "↑↓ select · / filter · x close · X close all · Esc clear filter",
                 DNS => "↑↓ select · Enter details · / filter · Space pause · Esc back",
                 RULES => "t test a route · / search rules",
                 LOGS => "Enter open · [ core log · F7 TUI log",
                 SETTINGS => "↑↓ select · ←→ change · PgUp/PgDn scroll · Home top · r refresh",
-                _ => "↑↓ browse · Ctrl-P activate profile · Enter actions · e edit · Insert new · Delete remove",
+                _ => "↑↓ select · Enter use · e edit · o config · c start/stop · r reload · R restart · n new · d remove",
             }
         };
         format!(" {}", t(text))
     }
+
     pub(super) fn render_palette(&self, f: &mut Frame<'_>) {
         let Some(palette) = &self.palette else {
             return;
@@ -718,21 +630,10 @@ impl Ui {
             .borders(Borders::ALL)
             .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(Style::default().fg(BLUE))
-            .title(format!(
-                " {} ",
-                t(if palette.profiles {
-                    "Switch profile"
-                } else {
-                    "Commands"
-                })
-            ))
+            .title(format!(" {} ", t("Commands")))
             .title_bottom(format!(
                 " {} ",
-                t(if palette.profiles {
-                    "Tab: search / type / list · arrows choose · Enter select"
-                } else {
-                    "Right column: the same key on this page"
-                })
+                t("Right column: the same key on this page")
             ));
         let inner = block.inner(popup);
         f.render_widget(block, popup);
@@ -803,60 +704,7 @@ impl Ui {
             })
             .collect();
         let empty = items.is_empty();
-        if palette.profiles {
-            let type_style = |kind| {
-                if palette.profile_kind == kind {
-                    if palette.focus == PaletteFocus::Type {
-                        crate::theme::selected()
-                    } else {
-                        Style::default().fg(Color::Cyan)
-                    }
-                } else {
-                    Style::default().fg(MUTED)
-                }
-            };
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::raw(format!("{}: ", t("Type"))),
-                    Span::styled(
-                        format!(
-                            "{}{}{}",
-                            if palette.profile_kind == Kind::Core {
-                                "["
-                            } else {
-                                " "
-                            },
-                            t("Core"),
-                            if palette.profile_kind == Kind::Core {
-                                "]"
-                            } else {
-                                " "
-                            }
-                        ),
-                        type_style(Kind::Core),
-                    ),
-                    Span::raw("  "),
-                    Span::styled(
-                        format!(
-                            "{}{}{}",
-                            if palette.profile_kind == Kind::Server {
-                                "["
-                            } else {
-                                " "
-                            },
-                            t("Server"),
-                            if palette.profile_kind == Kind::Server {
-                                "]"
-                            } else {
-                                " "
-                            }
-                        ),
-                        type_style(Kind::Server),
-                    ),
-                ])),
-                rows[1],
-            );
-        } else if let Some(reason) = entries
+        if let Some(reason) = entries
             .get(palette.selected)
             .and_then(|entry| entry.unavailable)
         {
@@ -889,35 +737,6 @@ impl Ui {
         }
         self.hits.borrow_mut().clear();
         self.hits.borrow_mut().bind_rows(&geometry, Target::Palette);
-    }
-    /// Tab-like title: the shown list is highlighted, the other one muted.
-    pub(super) fn profiles_title(&self) -> Line<'static> {
-        let cores = self.cores_count();
-        let servers = self
-            .rows
-            .iter()
-            .filter(|r| r.instance.kind == Kind::Server)
-            .count();
-        let tab = |label: String, on: bool| {
-            Span::styled(
-                format!(" {label} "),
-                if on {
-                    crate::theme::selected()
-                } else {
-                    Style::default().fg(MUTED)
-                },
-            )
-        };
-        Line::from(vec![
-            Span::raw(" "),
-            tab(tr!("Profiles {}", cores), self.kind == Kind::Core),
-            Span::raw(" "),
-            tab(format!("Servers {servers}"), self.kind == Kind::Server),
-            Span::styled(
-                format!("  {} ", t("Tab controls · Enter switch")),
-                Style::default().fg(MUTED),
-            ),
-        ])
     }
 }
 

@@ -37,7 +37,7 @@ fn assert_start(action: Option<Action>, name: &str) {
 
 #[test]
 fn waits_for_initial_snapshot_and_only_starts_stopped_instances_once() {
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     enable_all(&mut ui);
     let mut startup = Instances::new();
     assert!(next(&mut startup, &ui, false).is_none());
@@ -58,7 +58,7 @@ fn waits_for_initial_snapshot_and_only_starts_stopped_instances_once() {
 
 #[test]
 fn unselected_instances_never_queue_starts() {
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.rows.push(row("core", Kind::Core, None));
     let mut disabled = Instances::new();
     assert!(next(&mut disabled, &ui, true).is_none());
@@ -66,7 +66,7 @@ fn unselected_instances_never_queue_starts() {
 
 #[test]
 fn only_configs_with_auto_start_and_healthy_states_are_selected() {
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.rows = vec![
         row("missing-details", Kind::Core, None),
         row("default-off", Kind::Core, None),
@@ -135,7 +135,7 @@ fn only_configs_with_auto_start_and_healthy_states_are_selected() {
 
 #[test]
 fn rechecks_running_and_removed_instances_before_dispatch() {
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.rows = vec![
         row("first", Kind::Core, None),
         row("already-up", Kind::Core, None),
@@ -153,7 +153,7 @@ fn rechecks_running_and_removed_instances_before_dispatch() {
 
 #[test]
 fn disabling_cancels_pending_starts_and_reenabling_does_not_rearm() {
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.rows = vec![
         row("first", Kind::Core, None),
         row("second", Kind::Core, None),
@@ -168,8 +168,8 @@ fn disabling_cancels_pending_starts_and_reenabling_does_not_rearm() {
 }
 
 #[test]
-fn a_recovery_prompt_pauses_pending_starts_until_dismissed() {
-    let mut ui = Ui::new(Session::default());
+fn a_prompt_pauses_pending_starts_until_dismissed() {
+    let mut ui = Ui::new(Kind::Core);
     ui.rows = vec![
         row("first", Kind::Core, None),
         row("second", Kind::Core, None),
@@ -177,18 +177,15 @@ fn a_recovery_prompt_pauses_pending_starts_until_dismissed() {
     enable_all(&mut ui);
     let mut startup = Instances::new();
     assert_start(next(&mut startup, &ui, true), "first");
-    ui.fail(
-        "Invalid saved configuration",
-        Resume::Request(Action::Start("first".into())),
-    );
+    ui.prompt(Prompt::ForceStart("first".into()));
     assert!(next(&mut startup, &ui, true).is_none());
-    ui.recovery = None;
+    ui.prompt = None;
     assert_start(next(&mut startup, &ui, true), "second");
 }
 
 #[test]
 fn configuration_review_pauses_remaining_starts() {
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.rows = vec![
         row("first", Kind::Core, None),
         row("second", Kind::Core, None),
@@ -262,7 +259,7 @@ async fn refresh_after_each_start_skips_externally_started_instances_even_when_u
             test_rpc::reply(stream, request, snapshot(rows)).await;
         }
     });
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.rows = initial;
     enable_all(&mut ui);
     let mut startup = Instances::new();
@@ -293,7 +290,7 @@ async fn refresh_failure_cancels_remaining_startup_requests() {
         ));
         test_rpc::error(stream, request, "manager unavailable").await;
     });
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.rows = vec![
         row("first", Kind::Core, None),
         row("second", Kind::Core, None),
@@ -304,14 +301,7 @@ async fn refresh_failure_cancels_remaining_startup_requests() {
     wait_refresh(&mut startup).await;
     assert!(startup.poll(&mut ui, &socket, true).await.is_none());
     assert!(startup.pending.is_empty());
-    assert!(ui.recovery.is_some());
-    assert!(ui
-        .recovery
-        .as_ref()
-        .unwrap()
-        .message
-        .contains("manager unavailable"));
-    ui.recovery = None;
+    assert!(ui.message.contains("manager unavailable"));
     assert!(startup.poll(&mut ui, &socket, true).await.is_none());
     assert!(startup.refresh.is_none());
     server.await.unwrap();
@@ -332,7 +322,7 @@ async fn refreshed_config_cancels_start_even_when_the_ui_still_shows_auto_start(
         }
         test_rpc::reply(stream, request, response).await;
     });
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.rows = vec![row("proxy", Kind::Core, None)];
     enable_all(&mut ui);
     let mut startup = Instances::new();
@@ -453,11 +443,6 @@ async fn silent_start_rechecks_instances_and_never_falls_back_to_interactive_com
                             }
                         }
                         Ok(response)
-                    }
-                    v::RequestBody::Query(v::Query::Events { .. }) => {
-                        Ok(v::ResponseBody::Events(v::EventBatch {
-                            events: vec![], cursor: "0".into(), resync_required: false,
-                        }))
                     }
                     v::RequestBody::Execute { command: v::Command::StartSilent { instance }, .. } => {
                         recorded.lock().unwrap().push(instance.clone());

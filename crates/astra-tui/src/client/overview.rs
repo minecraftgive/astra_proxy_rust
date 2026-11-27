@@ -54,6 +54,8 @@ impl Client {
     pub fn header(&self) -> Header {
         let row = if self.kind == Kind::Server {
             self.selected()
+                .filter(|r| r.instance.kind == Kind::Server)
+                .or_else(|| self.rows.iter().find(|r| r.instance.kind == Kind::Server))
         } else {
             self.active_core()
         };

@@ -117,7 +117,7 @@ fn internal_terminal_flags_reject_headless_and_conflicting_modes() {
     for executable in FRONTENDS {
         for args in [
             vec!["--terminal-child", "--terminal-native"],
-            vec!["--terminal-child", "--manager"],
+            vec!["--terminal-child", "--shutdown"],
             vec!["--terminal-native", "--shutdown"],
         ] {
             let output = Command::new(executable).args(args).output().unwrap();
@@ -125,5 +125,10 @@ fn internal_terminal_flags_reject_headless_and_conflicting_modes() {
             assert!(String::from_utf8_lossy(&output.stderr)
                 .contains("Terminal host flags require an interactive frontend"));
         }
+        let manager_output = Command::new(executable)
+            .args(["--terminal-child", "--manager"])
+            .output()
+            .unwrap();
+        assert!(!manager_output.status.success());
     }
 }

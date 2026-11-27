@@ -5,11 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "astra-manager"
-path = "src/main.rs"
-[[bin]]
 name = "astra-service"
 path = "src/service_main.rs"
+[[test]]
+name = "nettool_environment"
+harness = false
 [dependencies]
 astra-platform = { path = "../astra-platform" }
 anyhow.workspace = true

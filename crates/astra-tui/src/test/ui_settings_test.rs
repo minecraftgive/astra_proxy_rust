@@ -3,7 +3,7 @@ use ratatui::{backend::TestBackend, Terminal};
 
 fn settings_ui() -> (Ui, tempdir::Dir) {
     let dir = tempdir::Dir::new();
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.load_preferences(dir.path().join(FILE));
     ui.navigate(shell::SETTINGS);
     (ui, dir)
@@ -96,7 +96,15 @@ fn terminal_picker_saves_ids_handles_escape_and_keeps_choice_on_save_failure() {
     );
     let selected = ui.terminals.picker.clone();
     press(&mut ui, KeyCode::Char('j'));
-    assert_eq!(ui.terminals.picker, selected, "Vim aliases remain opt-in");
+    assert_ne!(
+        ui.terminals.picker, selected,
+        "j advances dropdown cursor cleanly"
+    );
+    press(&mut ui, KeyCode::Char('k'));
+    assert_eq!(
+        ui.terminals.picker, selected,
+        "k returns dropdown cursor to previous item"
+    );
     press(&mut ui, KeyCode::Esc);
     assert!(ui.terminals.picker.is_none());
     assert_eq!(
@@ -109,7 +117,7 @@ fn terminal_picker_saves_ids_handles_escape_and_keeps_choice_on_save_failure() {
     assert_eq!(ui.preferences.terminal, "wezterm");
     assert!(ui.terminals.picker.is_none());
     assert_eq!(
-        load(&dir.path().join(FILE), &Session::default()).0.terminal,
+        load(&dir.path().join(FILE)).0.terminal,
         "wezterm"
     );
     // Save failures must keep both the displayed and persisted choice intact.
@@ -200,27 +208,31 @@ fn terminal_dropdown_renders_and_mouse_selects_only_visible_choices() {
 #[test]
 fn keys_change_apply_and_persist_preferences() {
     let (mut ui, dir) = settings_ui();
-    // Motion is the fourth row.
-    for _ in 0..3 {
+    let motion_row = ALL_FIELDS
+        .iter()
+        .position(|f| *f == Field::Motion)
+        .unwrap();
+    for _ in 0..motion_row {
         press(&mut ui, KeyCode::Down);
     }
     press(&mut ui, KeyCode::Right);
     assert_eq!(ui.preferences.motion, MotionMode::Reduced);
     assert_eq!(ui.motion_mode(), MotionMode::Reduced);
-    assert_eq!(ui.session.motion, MotionMode::Reduced);
-    press(&mut ui, KeyCode::Down);
-    press(&mut ui, KeyCode::Enter);
-    assert!(ui.vim_keys);
-    press(&mut ui, KeyCode::Down);
+    let mouse_row = ALL_FIELDS
+        .iter()
+        .position(|f| *f == Field::Mouse)
+        .unwrap();
+    for _ in motion_row..mouse_row {
+        press(&mut ui, KeyCode::Down);
+    }
     press(&mut ui, KeyCode::Enter);
     assert_eq!(ui.mouse_request, Some(false));
     let saved = Preferences {
         motion: MotionMode::Reduced,
-        vim_keys: true,
         mouse: false,
         ..Default::default()
     };
-    let (loaded, error) = load(&dir.path().join(FILE), &Session::default());
+    let (loaded, error) = load(&dir.path().join(FILE));
     assert!(error.is_none());
     assert_eq!(loaded, saved);
     // Delete restores the default of the selected row.

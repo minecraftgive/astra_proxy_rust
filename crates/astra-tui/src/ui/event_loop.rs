@@ -6,8 +6,8 @@ pub(super) async fn run_local(
     context: crate::windows::Context,
     launch: crate::windows::Launch,
 ) -> Result<()> {
-    let session_path = crate::protocol::session_home(&context.home)?.join("ui-session.json");
-    let mut ui = restore_session(&session_path);
+    let mut ui = Ui::new(launch.kind.unwrap_or(Kind::Core));
+    ui.client.state_dir = context.home.clone();
     // Preferences are per user, shared by every launch and remote target.
     ui.load_preferences(context.home.join(settings::FILE));
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -45,11 +45,10 @@ pub(super) async fn run_local(
     let mut last_frame = Instant::now() - Duration::from_secs(1);
     let mut last_notice = (ui.client.message.clone(), false);
     let mut last_health = (ui.runtime_health(), ui.runtime_rates_available());
-    let mut checkpoint_at: Option<Instant> = None;
     let mut attempted_routing: Option<String> = None;
     let shutdown = astra_platform::platform::shutdown_signal();
     tokio::pin!(shutdown);
-    // Keep errors as loop outcomes so every exit reaches checkpoint and terminal restore.
+    // Keep errors as loop outcomes so every exit reaches terminal restore.
     // Avoid wrapping this large event loop in another async future (Windows stack budget).
     let outcome = 'ui: loop {
         if refresh {
@@ -71,23 +70,45 @@ pub(super) async fn run_local(
             {
                 redraw |= ui.poll_service_change().await;
             }
+            if !quit && !ui.client.tasks.running() {
+                if let Some(action) = ui.take_pending_action() {
+                    jobs.start(&mut ui, action, None);
+                    redraw = true;
+                }
+            }
+            if ui.quit_after_save && !ui.client.tasks.running() {
+                if ui.overlays.operation_failed || ui.prompt.is_some() {
+                    ui.quit_after_save = false;
+                } else {
+                    match ui.save_next_dirty_draft() {
+                        Ok(Some(action)) => {
+                            jobs.start(&mut ui, action, None);
+                            redraw = true;
+                        }
+                        Ok(None) => {
+                            ui.quit_after_save = false;
+                            ui.quit_confirmed = true;
+                            break 'ui Ok(());
+                        }
+                        Err(error) => {
+                            ui.quit_after_save = false;
+                            ui.notify_error(format!("{error:#}"));
+                            redraw = true;
+                        }
+                    }
+                }
+            }
             if !quit {
-                let recovering = ui.recovery.is_some();
                 if let Some(action) = startup.poll(&mut ui, &socket, feeds.ready).await {
                     jobs.start(&mut ui, action, None);
                     redraw = true;
                 }
-                redraw |= recovering != ui.recovery.is_some();
             }
             if ui.page != shell::RULES || ui.kind != Kind::Core {
                 attempted_routing = None;
             } else if let Some(editor) = &ui.rule_editor {
                 attempted_routing = Some(editor.name.clone());
-            } else if feeds.ready
-                && ui.editor.is_none()
-                && ui.recovery.is_none()
-                && ui.prompt.is_none()
-            {
+            } else if feeds.ready && ui.editor.is_none() && ui.prompt.is_none() {
                 let active_name = ui.active_core().map(|row| row.instance.name.clone());
                 if active_name.is_some() && active_name != attempted_routing {
                     attempted_routing = active_name;
@@ -99,10 +120,15 @@ pub(super) async fn run_local(
             }
             let changed = jobs.take_changed();
             redraw |= changed;
-            if changed || quit {
-                checkpoint_at.get_or_insert(Instant::now() + Duration::from_millis(250));
-                if quit && ui.checkpoint(&session_path) {
-                    break Ok(());
+            if quit {
+                if !ui.quit_confirmed
+                    && ui.has_unsaved_drafts()
+                    && !matches!(ui.prompt, Some(Prompt::QuitUnsaved))
+                {
+                    ui.prompt(Prompt::QuitUnsaved);
+                    redraw = true;
+                } else {
+                    break 'ui Ok(());
                 }
             }
             if let Some(view) = &mut ui.client.overlays.diagnostics {
@@ -147,9 +173,6 @@ pub(super) async fn run_local(
             Duration::from_millis(80)
         };
         let deadline = tokio::time::Instant::from_std(last_frame + frame_time);
-        let checkpoint_deadline = tokio::time::Instant::from_std(
-            checkpoint_at.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600)),
-        );
         let connection_expiry = ui.next_connection_expiry();
         let connection_deadline = tokio::time::Instant::from_std(
             connection_expiry.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600)),
@@ -178,16 +201,10 @@ pub(super) async fn run_local(
                 continue;
             }
             _ = tokio::time::sleep_until(deadline), if scheduled => { redraw = true; continue; }
-            _ = tokio::time::sleep_until(checkpoint_deadline), if checkpoint_at.is_some() => {
-                checkpoint_at = None;
-                if !ui.checkpoint(&session_path) { redraw = true; }
-                continue;
-            }
         };
-        let checkpoint_now = matches!(&event, Event::Key(key) if key.code == KeyCode::Esc);
         redraw = true;
         let input = match event {
-            Event::Paste(text) if ui.recovery.is_none() => {
+            Event::Paste(text) => {
                 ui.paste(&text);
                 Input::Idle
             }
@@ -197,7 +214,17 @@ pub(super) async fn run_local(
         };
         let quit = match input {
             Input::Frontend(_) => unreachable!("TUI commands consume their presentation effects"),
-            Input::Quit => true,
+            Input::Quit => {
+                if !ui.quit_confirmed
+                    && ui.has_unsaved_drafts()
+                    && !matches!(ui.prompt, Some(Prompt::QuitUnsaved))
+                {
+                    ui.prompt(Prompt::QuitUnsaved);
+                    false
+                } else {
+                    true
+                }
+            }
             Input::Run(action, origin) => {
                 if let Action::PrepareElevation { name, expected_pid } = action {
                     // sudo needs the real terminal, so this step cannot run as a
@@ -229,10 +256,6 @@ pub(super) async fn run_local(
                     let command = crate::external_editor::command()?;
                     let (draft, directory) =
                         ui.prepare_external(&crate::protocol::session_home(&context.home)?)?;
-                    anyhow::ensure!(
-                        ui.checkpoint(&session_path),
-                        t("Cannot open editor until the draft is checkpointed")
-                    );
                     let launched = (|| -> Result<()> {
                         screen.suspend()?;
                         crate::external_editor::launch(&command, &draft, &directory)
@@ -248,7 +271,7 @@ pub(super) async fn run_local(
                 }
                 events = Some(event::EventStream::new());
                 if let Err(error) = result {
-                    ui.fail(format!("{error:#}"), Resume::Editor);
+                    ui.notify_error(format!("{error:#}"));
                 }
                 false
             }
@@ -259,65 +282,15 @@ pub(super) async fn run_local(
             }
         }
         refresh = true;
-        if quit || checkpoint_now {
-            checkpoint_at = None;
-            // Failed persistence leaves the in-memory draft open and recoverable.
-            if ui.checkpoint(&session_path) && quit {
-                break Ok(());
-            }
-        } else {
-            // Coalesce fast typing without extending the loss window on every key.
-            checkpoint_at.get_or_insert(Instant::now() + Duration::from_millis(250));
+        if quit {
+            break Ok(());
         }
     };
     drop(events.take());
-    finish_session(
-        outcome,
-        || {
-            anyhow::ensure!(
-                ui.checkpoint(&session_path),
-                "Cannot save final UI session: {}",
-                session_path.display()
-            );
-            Ok(())
-        },
-        || screen.suspend().map_err(Into::into),
-    )
-}
-
-fn restore_session(path: &std::path::Path) -> Ui {
-    match Session::load(path) {
-        Ok(session) => Ui::new(session),
-        Err(error) => {
-            let mut ui = Ui::new(Session::default());
-            ui.fail(
-                tr!("Cannot restore session: {}", format!("{error:#}")),
-                Resume::Session,
-            );
-            ui
-        }
+    match (outcome, screen.suspend()) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(restore)) => Err(restore.into()),
+        (Err(error), Err(restore)) => Err(anyhow::anyhow!("{error:#}; terminal restore: {restore:#}")),
     }
 }
-
-fn finish_session(
-    outcome: Result<()>,
-    checkpoint: impl FnOnce() -> Result<()>,
-    restore: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let mut errors = Vec::new();
-    if let Err(error) = outcome {
-        errors.push(format!("{error:#}"));
-    }
-    if let Err(error) = checkpoint() {
-        errors.push(format!("checkpoint: {error:#}"));
-    }
-    if let Err(error) = restore() {
-        errors.push(format!("terminal restore: {error:#}"));
-    }
-    anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
-    Ok(())
-}
-
-#[cfg(test)]
-#[path = "../test/ui_event_loop_exit_test.rs"]
-mod exit_tests;

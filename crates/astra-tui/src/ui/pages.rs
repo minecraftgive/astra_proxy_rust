@@ -17,31 +17,35 @@ impl Ui {
             );
             return;
         };
-        let dirty = self
+        let editor_ref = self
             .rule_editor
             .as_ref()
-            .filter(|e| e.name == core.instance.name)
-            .is_some_and(Editor::is_dirty);
-        let banner = if core.changed && !dirty {
-            Some(t("Changed on disk but not applied · r reload"))
+            .filter(|e| e.name == core.instance.name);
+        let dirty = editor_ref.is_some_and(Editor::is_dirty);
+        let banner = if editor_ref.is_none() {
+            self.editor_error
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|err| (err.to_owned(), Color::Red))
+        } else if core.changed && !dirty {
+            Some((
+                t("Changed on disk but not applied · r reload").to_owned(),
+                Color::Yellow,
+            ))
         } else {
             None
         };
-        let body = if let Some(warning) = banner {
+        let body = if let Some((warning, color)) = banner {
             let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).split(area);
             f.render_widget(
-                Paragraph::new(format!(" {warning}")).style(Style::default().fg(Color::Yellow)),
+                Paragraph::new(format!(" {warning}")).style(Style::default().fg(color)),
                 parts[0],
             );
             parts[1]
         } else {
             area
         };
-        if let Some(editor) = self
-            .rule_editor
-            .as_ref()
-            .filter(|e| e.name == core.instance.name)
-        {
+        if let Some(editor) = editor_ref {
             crate::editor::render(editor, f, body);
         } else {
             f.render_widget(
@@ -118,17 +122,24 @@ impl Ui {
                             .join(" + ")
                     })
                     .unwrap_or_default();
+                let badge = match row.instance.kind {
+                    Kind::Core => "[C] ",
+                    Kind::Server => "[S] ",
+                };
                 let first = Line::from(vec![
                     Span::styled(
                         if row.pid.is_some() { "● " } else { "○ " },
                         Style::default().fg(color),
                     ),
+                    Span::styled(badge, Style::default().fg(MUTED)),
                     Span::styled(
                         format!("{}  ", row.instance.name),
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        if active.as_deref() == Some(&row.instance.name) {
+                        if row.instance.kind == Kind::Core
+                            && active.as_deref() == Some(&row.instance.name)
+                        {
                             format!("{}  ", t("active"))
                         } else {
                             String::new()
@@ -174,16 +185,16 @@ impl Ui {
                 ]))
             })
             .collect();
-        let empty = items.is_empty();
+        let count = items.len();
+        let empty = count == 0;
         let mut state = ListState::default();
         if !empty {
-            state.select(Some(self.selections[self.index()]));
+            state.select(Some(self.selected_profile.min(count - 1)));
         }
         let block = self
             .focused_card("", focus::Region::Main)
-            .title(self.profiles_title());
+            .title(format!(" {} {} ", t("Profiles"), count));
         let content = block.inner(area);
-        let count = items.len();
         let list = List::new(items)
             .block(block)
             .highlight_style(crate::theme::selected())
@@ -191,12 +202,6 @@ impl Ui {
         let rows = crate::kit::SelectableList::render(f, list, area, content, &mut state, count, 2);
         self.profile_viewport.set(rows.visible_capacity);
         self.hits.borrow_mut().bind_rows(&rows, Target::Row);
-        if area.width >= 40 {
-            self.hit(
-                Rect::new(area.x + 1, area.y, area.width.saturating_sub(2), 1),
-                Target::Core,
-            );
-        }
         if empty {
             f.render_widget(
                 Paragraph::new(t("n to add an instance")),

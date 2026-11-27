@@ -5,7 +5,7 @@ use astra_model::runtime::Group;
 use astra_model::runtime::Member;
 use ratatui::backend::TestBackend;
 fn sample() -> Ui {
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.rows.push(Row {
         instance: Instance {
             name: "proxy".into(),
@@ -469,15 +469,23 @@ fn live_paging_tracks_rendered_viewports_and_two_line_rows() {
     assert_eq!(ui.live_state.group_selection, 3);
 }
 #[test]
-fn live_aliases_respect_opt_in_and_delete_never_repeats_or_edits_filters() {
+fn live_navigation_supports_vim_keys_and_delete_never_repeats_or_edits_filters() {
     let mut ui = sample();
     ui.navigate(PROXIES);
-    ui.live_key(event::KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    key(&mut ui, KeyCode::Char('j'));
+    assert_eq!(ui.live_state.group_selection, 1);
+    key(&mut ui, KeyCode::Char('k'));
     assert_eq!(ui.live_state.group_selection, 0);
-    ui.live_secondary_key(event::KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    key(&mut ui, KeyCode::Char('G'));
+    assert_eq!(ui.live_state.group_selection, 1);
+    key(&mut ui, KeyCode::Char('g'));
+    key(&mut ui, KeyCode::Char('g'));
     assert_eq!(ui.live_state.group_selection, 0);
-    ui.vim_keys = true;
-    ui.live_key(event::KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    key(&mut ui, KeyCode::Char('l'));
+    assert!(ui.runtime_picker.is_some());
+    key(&mut ui, KeyCode::Char('h'));
+    assert!(ui.runtime_picker.is_none());
+    key(&mut ui, KeyCode::Down);
     assert_eq!(ui.live_state.group_selection, 1);
     assert!(ui
         .live_key(event::KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE))
@@ -496,10 +504,11 @@ fn live_aliases_respect_opt_in_and_delete_never_repeats_or_edits_filters() {
     let mut repeated = event::KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE);
     repeated.kind = KeyEventKind::Repeat;
     assert!(matches!(ui.key(repeated), Input::Idle));
-    ui.vim_keys = false;
     ui.live_state.connection_filtering = true;
-    ui.live_key(event::KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
-    assert_eq!(ui.live_state.connection_filter, "j");
+    for ch in ['j', 'g', ':'] {
+        key(&mut ui, KeyCode::Char(ch));
+    }
+    assert_eq!(ui.live_state.connection_filter, "jg:");
     assert!(matches!(key(&mut ui, KeyCode::Delete), Input::Idle));
 }
 #[test]
@@ -717,10 +726,10 @@ fn cursor_tabs_and_states_are_highlighted_on_every_list_page() {
     crate::i18n::with_language(crate::i18n::Language::English, || {
         ui.navigate(PROFILES);
         let buffer = draw(&ui);
-        assert!(styles(&buffer, "Profiles 1")
+        assert!(styles(&buffer, "[C] proxy")
             .iter()
             .all(|s| s.bg == selected.bg));
-        assert!(styles(&buffer, "Servers 1")
+        assert!(styles(&buffer, "[S] server")
             .iter()
             .all(|s| s.bg != selected.bg));
         let state = styles(&buffer, "State: Running");
@@ -728,16 +737,14 @@ fn cursor_tabs_and_states_are_highlighted_on_every_list_page() {
             state.iter().any(|s| s.fg == Some(Color::Green)),
             "state is colored"
         );
-        key(&mut ui, KeyCode::Tab);
-        key(&mut ui, KeyCode::Right);
-        key(&mut ui, KeyCode::Enter);
+        key(&mut ui, KeyCode::Down);
         let buffer = draw(&ui);
-        assert!(styles(&buffer, "Servers 1")
+        assert!(styles(&buffer, "[S] server")
             .iter()
             .all(|s| s.bg == selected.bg));
-        key(&mut ui, KeyCode::Left);
-        key(&mut ui, KeyCode::Enter);
+        key(&mut ui, KeyCode::Up);
         // With focus on members, the group cursor stays visible without competing.
+        ui.focus = Default::default();
         ui.navigate(PROXIES);
         key(&mut ui, KeyCode::Enter);
         let buffer = draw(&ui);
@@ -961,9 +968,8 @@ fn selecting_nodes_and_closing_filtered_connections_use_runtime_commands_with_pi
     assert!(matches!(key(&mut ui, KeyCode::Enter), Input::Idle));
     assert!(ui.prompt.is_none(), "confirmation defaults to cancel");
     key(&mut ui, KeyCode::Char('X'));
-    key(&mut ui, KeyCode::Tab);
     assert!(matches!(
-        key(&mut ui, KeyCode::Enter),
+        key(&mut ui, KeyCode::Char('y')),
         Input::Run(
             Action::Runtime {
                 command: Command::Disconnect(None),
@@ -996,10 +1002,9 @@ fn runtime_navigation_never_changes_hidden_instances_or_disconnects_on_ctrl_d() 
             KeyCode::Home,
             KeyCode::PageDown,
             KeyCode::PageUp,
-            KeyCode::Char('G'),
         ] {
             assert!(matches!(key(&mut ui, code), Input::Idle));
-            assert_eq!(ui.selections[0], 0);
+            assert_eq!(ui.selected_profile, 0);
         }
         assert!(matches!(
             ui.key(event::KeyEvent::new(
@@ -1008,18 +1013,17 @@ fn runtime_navigation_never_changes_hidden_instances_or_disconnects_on_ctrl_d() 
             )),
             Input::Idle
         ));
-        assert_eq!(ui.selections[0], 0);
+        assert_eq!(ui.selected_profile, 0);
     }
     ui.runtime.snapshot = None;
     assert!(matches!(key(&mut ui, KeyCode::Char('x')), Input::Idle));
     assert!(ui.prompt.is_none());
     key(&mut ui, KeyCode::Down);
-    assert_eq!(ui.selections[0], 0);
-    // Other tabs/instances in Profiles never replace the active profile's runtime.
+    assert_eq!(ui.selected_profile, 0);
+    // Other instances in Profiles never replace the active profile's runtime.
     ui.navigate(PROFILES);
-    ui.switch_core(Kind::Server);
+    ui.selected_profile = 1;
     assert_eq!(ui.active_profile.as_deref(), Some("proxy"));
-    ui.switch_core(Kind::Core);
     assert_eq!(ui.active_core().unwrap().instance.name, "proxy");
 }
 
@@ -1102,9 +1106,8 @@ fn tun_toggle_asks_for_elevation_only_when_supported() {
     assert!(matches!(ui.key(enter), Input::Idle));
     assert!(ui.prompt.is_none(), "elevation also defaults to cancel");
     ui.runtime_action(Command::Tun(true));
-    key(&mut ui, KeyCode::Tab);
     assert!(matches!(
-        ui.key(enter),
+        ui.key(event::KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
         Input::Run(Action::PrepareElevation { name, expected_pid: Some(42) }, _) if name == "proxy"
     ));
 

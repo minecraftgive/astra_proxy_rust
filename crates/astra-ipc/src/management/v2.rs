@@ -1,4 +1,4 @@
-//! Typed management v5. All counters and revisions crossing JSON are decimal strings.
+//! Typed management v6. All counters and revisions crossing JSON are decimal strings.
 pub use astra_model::{logging::LogLevel, CoreKind, SubscriptionNodes};
 pub use astra_platform::program_info::ProgramInfo;
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ pub use network::*;
 mod core_network;
 pub use core_network::*;
 
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,34 +43,15 @@ pub enum Query {
     NetworkCore {
         instance: String,
     },
-    FakeIpLookup {
-        instance: String,
-        addresses: Vec<std::net::IpAddr>,
-    },
     Hello,
     ProgramInfo,
     /// Read-only OS snapshot from the target Agent, never the frontend host.
     NetworkState,
-    /// On-demand executable picker, evaluated on the selected Agent.
-    RunningProcesses {
-        #[serde(default)]
-        filter: String,
-    },
-    Agents,
     Instances,
-    Monitor {
-        instance: String,
-    },
-    Runtime {
-        instance: String,
-    },
     Document {
         instance: String,
     },
     RoutingDocument {
-        instance: String,
-    },
-    Capabilities {
         instance: String,
     },
     NodeTags {
@@ -94,33 +75,12 @@ pub enum Query {
         instance: String,
     },
     StoragePaths,
-    LogChunk {
-        instance: String,
-        cursor: Option<LogCursor>,
-        /// A session id from `LogSessions`; absent follows the current session.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session: Option<String>,
-    },
-    /// Per-process log sessions of an instance, newest first.
-    LogSessions {
-        instance: String,
-    },
-    Tasks {
-        limit: Option<u16>,
-    },
-    Logs {
-        instance: String,
-    },
     Task {
         operation_id: String,
     },
     NetworkReport {
         operation_id: String,
         cursor: Option<String>,
-    },
-    Events {
-        after: Option<String>,
-        limit: Option<u16>,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,24 +124,12 @@ pub enum Command {
     Validate {
         instance: String,
     },
-    PrepareConfig {
-        instance: String,
-    },
-    Runtime {
-        instance: String,
-        command: astra_model::runtime::Command,
-        expected_pid: Option<u32>,
-    },
     UpdateSubscriptions {
         instance: String,
     },
     Diagnostics {
         instance: String,
         targets: Option<Vec<String>>,
-    },
-    ExplainRoute {
-        instance: String,
-        request: RouteQuery,
     },
     SetLogLevel {
         instance: String,
@@ -261,15 +209,6 @@ impl From<astra_model::nettool::Request> for NetworkDiagnosticsRequest {
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RouteQuery {
-    pub host: String,
-    pub port: u16,
-    pub network: astra_model::Network,
-    pub inbound: astra_model::Inbound,
-    pub destination_ip: Option<std::net::IpAddr>,
-    pub process: Option<astra_model::ProcessInfo>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response {
     pub version: u16,
     pub id: String,
@@ -318,51 +257,35 @@ pub struct ApiError {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ResponseBody {
     NetworkCore(NetworkCoreReply),
-    FakeIpLookup(FakeIpLookupReply),
     Local(serde_json::Value),
     Cancellation(Cancellation),
     Hello(Hello),
     ProgramInfo(ProgramInfo),
-    Agents(Vec<Agent>),
     Instances(Vec<Instance>),
-    Monitor(MonitorSnapshot),
-    Runtime(RuntimeSnapshot),
     Document(Document),
     SaveOutcome(SaveOutcome),
-    Capabilities(Vec<String>),
+    StartOutcome(StartOutcome),
     NodeTags(Vec<String>),
     SubscriptionNodes(std::collections::BTreeMap<String, SubscriptionNodes>),
     DiagnosticTargets(serde_json::Value),
     Diagnostics(serde_json::Value),
     ExitProbe(serde_json::Value),
-    RouteExplanation(serde_json::Value),
     NetworkReport(NetworkReport),
     NetworkState(astra_model::network_state::Snapshot),
-    RunningProcesses {
-        programs: Vec<astra_model::ProcessInfo>,
-        truncated: bool,
-    },
     LogLevel(LogLevel),
     StoragePaths(StoragePaths),
     Task(Task),
-    Tasks(Vec<Task>),
-    Events(EventBatch),
-    Logs {
-        text: String,
-    },
-    LogChunk(LogChunk),
-    LogSessions(Vec<LogSession>),
     Done {
         message: String,
     },
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Agent {
-    pub id: String,
-    pub name: String,
-    pub boot_id: String,
-    pub online: bool,
-    pub last_seen_ms: String,
+#[serde(tag = "status", content = "data", rename_all = "snake_case")]
+pub enum StartOutcome {
+    Started { message: String },
+    ConfigRegenerated(Document),
+    StaleSession { message: String },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hello {
@@ -435,46 +358,13 @@ pub struct InstanceDetails {
     pub runtime_supported: bool,
     /// Enabling TUN needs the sudo hand-off on this platform and account.
     pub elevation_supported: bool,
+    pub control_socket: Option<PathBuf>,
+    pub boot_id: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoragePaths {
     pub config: PathBuf,
     pub state: PathBuf,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LogCursor {
-    pub device: String,
-    pub inode: String,
-    pub offset: String,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
-pub enum LogChunk {
-    Data {
-        bytes: Vec<u8>,
-        cursor: LogCursor,
-        reset: bool,
-        skip_prefix: bool,
-        /// More bytes are already available; poll again without waiting.
-        #[serde(default)]
-        more: bool,
-    },
-    Waiting,
-    Error(String),
-}
-/// One per-process log file. `current` marks the session viewers show by default.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LogSession {
-    pub id: String,
-    pub started_ms: String,
-    pub size: String,
-    pub current: bool,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "snapshot", rename_all = "snake_case")]
-pub enum RuntimeSnapshot {
-    Client(serde_json::Value),
-    Server(ServerSnapshot),
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerSnapshot {

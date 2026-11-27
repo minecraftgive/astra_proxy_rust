@@ -1,4 +1,4 @@
-use crate::client::{state::Session, tr};
+use crate::client::tr;
 use serde::{Deserialize, Serialize};
 use std::io;
 pub const FILE: &str = "ui-preferences.json";
@@ -64,16 +64,18 @@ pub enum StartPage {
     Overview,
     Proxies,
     Connections,
+    Dns,
     Rules,
     Logs,
     Profiles,
     Settings,
 }
 impl StartPage {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Overview,
         Self::Proxies,
         Self::Connections,
+        Self::Dns,
         Self::Rules,
         Self::Logs,
         Self::Profiles,
@@ -100,7 +102,6 @@ pub struct Preferences {
     pub accent: Accent,
     pub colors: ColorDepth,
     pub motion: MotionMode,
-    pub vim_keys: bool,
     pub mouse: bool,
     pub start_page: StartPage,
     pub terminal: String,
@@ -162,7 +163,6 @@ impl Default for Preferences {
             accent: Accent::Indigo,
             colors: ColorDepth::Auto,
             motion: MotionMode::Normal,
-            vim_keys: false,
             mouse: true,
             start_page: StartPage::Overview,
             terminal: "auto".into(),
@@ -180,7 +180,7 @@ impl Default for Preferences {
     }
 }
 
-pub fn load(path: &std::path::Path, session: &Session) -> (Preferences, Option<String>) {
+pub fn load(path: &std::path::Path) -> (Preferences, Option<String>) {
     match std::fs::read(path) {
         Ok(bytes) => match serde_json::from_slice(&bytes) {
             Ok(preferences) => (preferences, None),
@@ -192,14 +192,7 @@ pub fn load(path: &std::path::Path, session: &Session) -> (Preferences, Option<S
                 )),
             ),
         },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (
-            Preferences {
-                motion: session.motion,
-                vim_keys: session.vim_keys,
-                ..Default::default()
-            },
-            None,
-        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (Preferences::default(), None),
         Err(error) => (
             Preferences::default(),
             Some(tr!(

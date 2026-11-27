@@ -56,13 +56,34 @@ pub(crate) fn render(editor: &Editor, frame: &mut Frame<'_>, area: Rect) {
         return;
     };
     let rows = editor.visible_rows(&doc);
-    let sections = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(2)])
-        .split(area);
-    let list = render_rows(editor, frame, sections[0], &doc, &rows, title);
-    render_footer(editor, frame, sections[1], &rows);
-    render_popup(editor, frame, area, sections[0], &doc, &list);
+    let banner = editor.banner_error.as_deref().filter(|s| !s.is_empty());
+    let (list_area, footer_area) = if let Some(err) = banner {
+        let sections = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Min(3),
+                Constraint::Length(2),
+            ])
+            .split(area);
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                format!(" {err}"),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )),
+            sections[0],
+        );
+        (sections[1], sections[2])
+    } else {
+        let sections = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(3), Constraint::Length(2)])
+            .split(area);
+        (sections[0], sections[1])
+    };
+    let list = render_rows(editor, frame, list_area, &doc, &rows, title);
+    render_footer(editor, frame, footer_area, &rows);
+    render_popup(editor, frame, area, list_area, &doc, &list);
 }
 
 fn render_rows(
@@ -376,7 +397,7 @@ fn render_footer(editor: &Editor, frame: &mut Frame<'_>, area: Rect, rows: &[Fla
             t(if editor.scope == EditorScope::Routing {
                 "n add rule · Enter edit · d delete · K/J move · / search · t test route · Ctrl-S save"
             } else {
-                "/ search · u undo · Ctrl-Y redo · Ctrl-S save · ? all keys · Esc back"
+                "/ search · Ctrl-Z undo · Ctrl-Y redo · Ctrl-S save · ? all keys · Esc back"
             })
         ),
         dim,
@@ -397,14 +418,16 @@ fn render_popup(
         let height = match &editor.form.mode {
             Mode::NewOutbound(_) => 15,
             Mode::Members { .. } => 15,
-            Mode::Field { key, input, .. } => {
+            Mode::Field {
+                key, input, error, ..
+            } => {
                 let choices = editor
                     .suggestions(doc, key, input)
                     .map_or(0, |values| values.len().clamp(1, 6) as u16);
                 let help = editor
                     .current_spec(doc, key)
                     .is_ok_and(|spec| !Editor::generic_help(&spec.help));
-                choices + u16::from(help) + 4
+                choices + u16::from(help) + u16::from(error.is_some()) + 4
             }
             _ => 7,
         };
@@ -447,11 +470,11 @@ fn render_popup(
                     Some(query) => format!("{} · /{}▏", t("Group members"), query),
                     None => t("Group members").to_owned(),
                 };
-                let hint = if find.is_some() { t("Type to find · ↑↓ next match · Enter / Esc done") } else { t("j/k move · Shift+↑/↓ order · Space toggle · Enter confirm · Esc cancel") };
+                let hint = if find.is_some() { t("Type to find · ↑↓ next match · Enter / Esc done") } else { t("↑↓ move · Shift+↑/↓ order · Space toggle · Enter confirm · Esc cancel") };
                 frame.render_stateful_widget(List::new(items).highlight_symbol("› ").highlight_style(crate::theme::selected())
                     .block(Block::default().title(title).title_bottom(hint).borders(Borders::ALL)), popup, &mut state);
             }
-            Mode::Field{key,input,reveal} => {
+            Mode::Field{key,input,reveal,error} => {
                 let spec = editor.current_spec(doc,key).ok();
                 let secret = spec.as_ref().is_some_and(Spec::secret) && !reveal;
                 let display = if secret { "•".repeat(input.text.chars().count()) } else { input.text.replace('\n'," ↵ ") };
@@ -470,6 +493,9 @@ fn render_popup(
                 let hint = if suggestions.is_some() { t("Type to filter · ↑↓ select · Tab complete · Enter confirm · Esc cancel") } else { t("Enter confirm · Esc cancel · Ctrl-U clear · F2 reveal") };
                 let help = spec.as_ref().map(|s| s.help.as_str()).filter(|help| !Editor::generic_help(help)).unwrap_or("");
                 let mut lines = vec![Line::from(first)];
+                if let Some(error) = error {
+                    lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)));
+                }
                 lines.extend([choices, help.into(), hint.into()].into_iter().filter(|line| !line.is_empty()).flat_map(|text| text.lines().map(|line| Line::raw(line.to_owned())).collect::<Vec<_>>()));
                 let paragraph = Paragraph::new(lines).wrap(Wrap{trim:false});
                 // Wrapped help lines on narrow screens must not push the key hints out.

@@ -4,7 +4,6 @@
 pub enum Id {
     Palette,
     Help,
-    Profiles,
     CopyTerminal,
     Settings,
     Search,
@@ -15,17 +14,18 @@ pub enum Id {
     Logs,
     Monitor,
     Quit,
+    Restart,
+    CreateCore,
+    CreateServer,
     Shutdown,
     Import,
     ExternalEditor,
     ReadExternal,
     Discard,
-    CompareDraft,
     OverwriteConflict,
     Undo,
     Redo,
     Pause,
-    VimKeys,
     MotionFull,
     MotionReduced,
     MotionOff,
@@ -64,13 +64,6 @@ pub const SPECS: &[Spec] = &[
         repeat: Repeat::Once,
     },
     Spec {
-        id: Id::Profiles,
-        label: "Switch current profile",
-        key: "Ctrl-P / p",
-        scope: Scope::Global,
-        repeat: Repeat::Once,
-    },
-    Spec {
         id: Id::CopyTerminal,
         label: "Copy terminal proxy commands to clipboard",
         key: "F4",
@@ -80,7 +73,7 @@ pub const SPECS: &[Spec] = &[
     Spec {
         id: Id::Search,
         label: "Find in current view",
-        key: "Ctrl-F / /",
+        key: "/",
         scope: Scope::Global,
         repeat: Repeat::Once,
     },
@@ -134,6 +127,27 @@ pub const SPECS: &[Spec] = &[
         repeat: Repeat::Once,
     },
     Spec {
+        id: Id::Restart,
+        label: "Restart",
+        key: "R",
+        scope: Scope::Global,
+        repeat: Repeat::Once,
+    },
+    Spec {
+        id: Id::CreateCore,
+        label: "New core profile",
+        key: "",
+        scope: Scope::Global,
+        repeat: Repeat::Once,
+    },
+    Spec {
+        id: Id::CreateServer,
+        label: "New server",
+        key: "",
+        scope: Scope::Global,
+        repeat: Repeat::Once,
+    },
+    Spec {
         id: Id::Shutdown,
         label: "Stop all instances and manager",
         key: "",
@@ -169,13 +183,6 @@ pub const SPECS: &[Spec] = &[
         repeat: Repeat::Once,
     },
     Spec {
-        id: Id::CompareDraft,
-        label: "Compare draft with observed disk",
-        key: "",
-        scope: Scope::Editor,
-        repeat: Repeat::Once,
-    },
-    Spec {
         id: Id::OverwriteConflict,
         label: "Overwrite disk with current draft",
         key: "",
@@ -206,14 +213,7 @@ pub const SPECS: &[Spec] = &[
     Spec {
         id: Id::Settings,
         label: "Open settings",
-        key: "7",
-        scope: Scope::Global,
-        repeat: Repeat::Once,
-    },
-    Spec {
-        id: Id::VimKeys,
-        label: "Toggle optional Vim navigation aliases",
-        key: "",
+        key: "8",
         scope: Scope::Global,
         repeat: Repeat::Once,
     },
@@ -246,31 +246,17 @@ pub fn shortcut(key: KeyEvent) -> Option<Id> {
     if key.kind == KeyEventKind::Release {
         return None;
     }
-    if key.modifiers == KeyModifiers::CONTROL {
-        return match key.code {
-            KeyCode::Char('k') => Some(Id::Palette),
-            KeyCode::Char('p') => Some(Id::Profiles),
-            KeyCode::Char('f') => Some(Id::Search),
-            KeyCode::Char('s') => Some(Id::Save),
-            _ => None,
-        };
-    }
-    if key.modifiers == KeyModifiers::SHIFT && key.code == KeyCode::F(3) {
-        return Some(Id::PreviousMatch);
-    }
-    if !key.modifiers.is_empty() {
-        return None;
-    }
-    match key.code {
-        KeyCode::F(1) => Some(Id::Help),
-        KeyCode::F(2) => Some(Id::Palette),
-        KeyCode::F(4) => Some(Id::CopyTerminal),
-        KeyCode::F(6) => Some(Id::Tasks),
-        KeyCode::F(7) => Some(Id::Logs),
-        KeyCode::F(9) => Some(Id::Monitor),
-        KeyCode::F(3) => Some(Id::NextMatch),
-        _ => None,
-    }
+    SPECS.iter().find_map(|spec| {
+        spec.chords()
+            .into_iter()
+            .any(|chord| {
+                (matches!(chord.code, KeyCode::F(_))
+                    || chord.modifiers.contains(KeyModifiers::CONTROL))
+                    && chord.modifiers == key.modifiers
+                    && chord.code == key.code
+            })
+            .then_some(spec.id)
+    })
 }
 pub fn repeatable(key: KeyEvent) -> bool {
     shortcut(key).is_some_and(|id| {
@@ -280,7 +266,7 @@ pub fn repeatable(key: KeyEvent) -> bool {
     })
 }
 pub fn help() -> String {
-    let mut text = String::from(t("Tab / Shift-Tab  Focus region\n↑↓ / Home / End / PgUp / PgDn  Navigate\nEnter  Activate focused item\nEsc  Back; configuration drafts are retained\n1–7  Pages (outside text input)\nCtrl-Z / Ctrl-Y  Undo / redo draft\nInsert / Delete  Add / remove selected item\n\n"));
+    let mut text = String::from(t("Tab / Shift-Tab  Focus region\n↑↓ / hjkl / gg / G / Ctrl-D / Ctrl-U  Navigate & scroll\nEnter  Activate focused item\nEsc  Back; configuration drafts are retained\n1–8  Pages (outside text input)\n:  Command palette\nzc / zo / zM / zR  Fold / expand section in editor\nCtrl-Z / Ctrl-Y  Undo / redo draft\ny / n  Confirm / cancel prompt\n\n"));
     for spec in SPECS.iter().filter(|s| !s.key.is_empty()) {
         text.push_str(&format!("{}  {}\n", spec.key, t(spec.label)));
     }
@@ -294,7 +280,7 @@ pub fn help() -> String {
         t("Rules"),
         t("n add rule · Enter edit · d delete · K/J move · v/V mark · m move · e toggle rule_set · r rename rule_set · / search · t test route · Ctrl-I import rules · Ctrl-E export rule · Ctrl-S save")
     ));
-    text.push_str(t("\nAll other actions are in the command palette. Q, R and 0 no longer execute destructive actions.\n"));
+    text.push_str(t("\nAll other actions are in the command palette.\n"));
     text
 }
 
@@ -331,7 +317,14 @@ impl Spec {
                     if chars.next().is_some() {
                         return None;
                     }
-                    KeyCode::Char(first.to_ascii_lowercase())
+                    let ch = if modifiers.contains(KeyModifiers::CONTROL)
+                        || modifiers.contains(KeyModifiers::ALT)
+                    {
+                        first.to_ascii_lowercase()
+                    } else {
+                        first
+                    };
+                    KeyCode::Char(ch)
                 };
                 Some(KeyEvent::new(code, modifiers))
             })

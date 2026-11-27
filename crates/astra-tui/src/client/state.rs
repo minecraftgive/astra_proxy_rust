@@ -1,18 +1,21 @@
 use crate::client::commands::{Id, Scope, SPECS};
 use crate::client::{drafts, editor::Editor, i18n::t, logs, protocol::*, tr};
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, io, path::PathBuf, time::Instant};
-#[derive(Clone, Serialize, Deserialize)]
+use std::{collections::HashMap, path::PathBuf, time::Instant};
+
+#[derive(Clone)]
 pub enum Prompt {
-    AddName,
-    AddPath(String),
+    AddName(Kind),
     Config(String),
     Clone(String),
     Remove(String),
     ForceStart(String),
     Shutdown,
     Discard,
+    OverwriteConflict {
+        routing: bool,
+    },
+    QuitUnsaved,
     Import,
     ImportNode(crate::client::import::MergeMode),
     ImportRule(crate::client::import::MergeMode),
@@ -73,6 +76,8 @@ impl Prompt {
                 | Self::ForceStart(_)
                 | Self::Shutdown
                 | Self::Discard
+                | Self::OverwriteConflict { .. }
+                | Self::QuitUnsaved
                 | Self::ImportConfirm { .. }
                 | Self::CloseAll { .. }
                 | Self::ElevateTun { .. }
@@ -80,32 +85,33 @@ impl Prompt {
     }
     pub fn title(&self) -> &str {
         match self {
-            Self::AddName => t("Name (1–24: a-z, 0-9, -_)"),
+            Self::AddName(_) => t("Name (1–24: a-z, 0-9, -_)"),
             Self::Find(_) => t("Find (Enter jumps to the next match)"),
-            Self::AddPath(_) => t("Configuration path"),
             Self::Config(_) => t("Configuration path"),
             Self::Clone(_) => t("Copy to path"),
             Self::Remove(_) => t("Remove instance? Configuration is kept."),
             Self::ForceStart(_) => t("Force start and replace previous sessions?"),
             Self::Shutdown => t("Stop all instances?"),
             Self::Discard => t("Discard changes?"),
+            Self::OverwriteConflict { .. } => t("Overwrite disk with current draft?"),
+            Self::QuitUnsaved => t("Save changes before quitting?"),
             Self::Import => t("Import config or proxy share links"),
             Self::ImportNode(_) => t("Import node files, TOML or share links"),
             Self::ImportNodeSelection { .. } => t("Select nodes to import"),
             Self::ImportRule(_) => t("Import rules TOML"),
             Self::ExportConfig { .. } => t("Export configuration to path"),
-            Self::ExportNode { .. } => t("Export nodes to file or folder (missing folders are created)"),
+            Self::ExportNode { .. } => {
+                t("Export nodes to file or folder (missing folders are created)")
+            }
             Self::ExportNodeDestination { .. } => t("Export selected nodes"),
             Self::ExportRule { .. } => t("Export selected rule to path"),
             Self::ExportTerminal { .. } => t("Export terminal proxy commands to path"),
-            Self::ImportConfirm { .. } => t("Replace editor draft?"),
-            Self::Explain(_) => t("Enter host[:port] [tcp|udp] [process name or path]"),
-            Self::CloseAll { .. } => {
-                t("Close all connections? Applications reconnect on their own.")
+            Self::ImportConfirm { .. } => t("Replace current draft with imported content?"),
+            Self::Explain(_) => {
+                t("Route query: host[:port] [udp] [ip] [inbound] [process] (example.com:443)")
             }
-            Self::ElevateTun { .. } => {
-                t("Enable TUN? sudo asks for your password; the current core keeps running until the replacement is ready.")
-            }
+            Self::CloseAll { .. } => t("Close all current connections?"),
+            Self::ElevateTun { .. } => t("Switch running core to administrator privilege?"),
         }
     }
 }
@@ -153,204 +159,9 @@ impl Operation {
         })
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
-pub enum Resume {
-    Prompt(Prompt, String),
-    Request(Action),
-    Session,
-    Editor,
-}
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Recovery {
-    pub message: String,
-    pub resume: Resume,
-}
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Session {
-    #[serde(default)]
-    pub session_version: u32,
-    #[serde(default)]
-    pub keymap_version: u32,
-    #[serde(default)]
-    pub keymap_notice_pending: bool,
-    #[serde(default)]
-    pub drafts: HashMap<String, drafts::Draft>,
-    #[serde(default)]
-    pub routing_drafts: HashMap<String, drafts::Draft>,
-    #[serde(default)]
-    pub active_profile: Option<String>,
-    #[serde(default)]
-    pub searches: HashMap<usize, String>,
-    #[serde(default)]
-    pub input_cursor: usize,
-    #[serde(default)]
-    pub motion: crate::client::preferences::MotionMode,
-    #[serde(default)]
-    pub vim_keys: bool,
-    pub kind: Kind,
-    #[serde(deserialize_with = "read_selections")]
-    pub selections: [usize; 2],
-    pub editor: Option<Editor>,
-    #[serde(default)]
-    pub rule_editor: Option<Editor>,
-    pub prompt: Option<Prompt>,
-    pub input: String,
-    pub recovery: Option<Recovery>,
-    #[serde(default = "launch_directory")]
-    pub working_dir: PathBuf,
-    #[serde(default)]
-    pub log_settings: HashMap<String, logs::Settings>,
-    #[serde(default)]
-    pub active_log: Option<String>,
-    #[serde(default)]
-    pub external_draft: Option<crate::client::external_editor::Draft>,
-}
-pub fn launch_directory() -> PathBuf {
+
+pub fn working_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
-}
-impl Default for Session {
-    fn default() -> Self {
-        Self {
-            session_version: 1,
-            keymap_version: drafts::KEYMAP_VERSION,
-            keymap_notice_pending: false,
-            drafts: HashMap::new(),
-            routing_drafts: HashMap::new(),
-            active_profile: None,
-            searches: HashMap::new(),
-            input_cursor: 0,
-            motion: Default::default(),
-            vim_keys: false,
-            kind: Kind::Core,
-            selections: [0; 2],
-            editor: None,
-            rule_editor: None,
-            prompt: None,
-            input: String::new(),
-            recovery: None,
-            working_dir: launch_directory(),
-            log_settings: HashMap::new(),
-            active_log: None,
-            external_draft: None,
-        }
-    }
-}
-pub const SESSION_LIMIT: u64 = 4 * 1024 * 1024;
-pub fn read_selections<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<[usize; 2], D::Error> {
-    let old = Vec::<usize>::deserialize(deserializer)?;
-    match old.as_slice() {
-        [core, server] => Ok([*core, *server]),
-        [proxy, _rule, server] => Ok([*proxy, *server]),
-        _ => Err(serde::de::Error::custom(
-            "Invalid saved instance selections; original session is retained",
-        )),
-    }
-}
-pub fn kind_index(kind: Kind) -> usize {
-    match kind {
-        Kind::Core => 0,
-        Kind::Server => 1,
-    }
-}
-pub fn next_kind(kind: Kind) -> Kind {
-    match kind {
-        Kind::Core => Kind::Server,
-        Kind::Server => Kind::Core,
-    }
-}
-impl Session {
-    pub fn load(path: &std::path::Path) -> Result<Self> {
-        use std::io::Read;
-        let file = match std::fs::File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(error) => return Err(error.into()),
-        };
-        let mut bytes = Vec::new();
-        file.take(SESSION_LIMIT + 1).read_to_end(&mut bytes)?;
-        anyhow::ensure!(
-            bytes.len() as u64 <= SESSION_LIMIT,
-            "Saved session exceeds 4 MiB"
-        );
-        let mut session: Self = serde_json::from_slice(&bytes)?;
-        anyhow::ensure!(
-            session.session_version <= 1,
-            "Saved session version is newer than this TUI; original file is retained: {}",
-            path.display()
-        );
-        anyhow::ensure!(
-            session.keymap_version <= drafts::KEYMAP_VERSION,
-            "Saved keymap version is newer than this TUI; original file is retained: {}",
-            path.display()
-        );
-        let needs_migration =
-            session.session_version == 0 || session.keymap_version < drafts::KEYMAP_VERSION;
-        if needs_migration {
-            use astra_platform::platform::OpenOptionsExt;
-            use std::io::Write;
-            let backup = path.with_extension("pre-v2.json");
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&backup)
-            {
-                Ok(mut output) => {
-                    astra_platform::platform::set_private(&backup, 0o600)?;
-                    output.write_all(&bytes)?;
-                    output.sync_all()?;
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    anyhow::ensure!(
-                        std::fs::symlink_metadata(&backup)?.is_file(),
-                        "Session migration backup is not a regular file: {}",
-                        backup.display()
-                    );
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        session.session_version = session.session_version.max(1);
-        if let Some(editor) = &mut session.editor {
-            editor.normalize();
-        }
-        for draft in session.drafts.values_mut() {
-            draft.editor.normalize();
-        }
-        if let Some(editor) = &mut session.rule_editor {
-            editor.normalize();
-        }
-        for draft in session.routing_drafts.values_mut() {
-            draft.editor.normalize();
-        }
-        if session.keymap_version < drafts::KEYMAP_VERSION {
-            if let Some(editor) = &session.editor {
-                session.drafts.insert(
-                    format!("{}\n", editor.name),
-                    drafts::Draft {
-                        path: PathBuf::new(),
-                        kind: session.kind,
-                        editor: editor.clone(),
-                        conflict: false,
-                        observed_disk: None,
-                    },
-                );
-            }
-            session.input_cursor = session.input.chars().count();
-            session.keymap_version = drafts::KEYMAP_VERSION;
-            session.keymap_notice_pending = true;
-        }
-        Ok(session)
-    }
-    pub fn save(&self, path: &std::path::Path) -> Result<()> {
-        let data = serde_json::to_vec(self)?;
-        anyhow::ensure!(data.len() as u64 <= SESSION_LIMIT, "Session exceeds 4 MiB");
-        Ok(astra_platform::storage::atomic_write_default(path, &data)?)
-    }
 }
 
 pub struct RuntimeState {
@@ -404,14 +215,11 @@ pub struct OverlayState {
     pub overlay_epoch: u64,
     pub scroll_reset_epoch: u64,
     pub help_open: bool,
-    pub help_override: Option<String>,
     pub confirmation_accept: bool,
     pub prefilled_input: bool,
-    pub persistence_paused: bool,
     pub refresh_paused: bool,
     pub notice_since: std::cell::RefCell<HashMap<String, Instant>>,
     pub notice_expiry: std::cell::Cell<Option<Instant>>,
-    pub navigation_stack: Vec<usize>,
     pub ready_editors: HashMap<String, Editor>,
     pub search_on_open: bool,
     pub details_supported: bool,
@@ -425,6 +233,27 @@ pub struct OverlayState {
 }
 
 pub struct Client {
+    pub default_kind: Kind,
+    pub kind: Kind,
+    pub selected_profile: usize,
+    pub active_profile: Option<String>,
+    pub editor: Option<Editor>,
+    pub rule_editor: Option<Editor>,
+    pub editor_error: Option<String>,
+    pub pending_connect: Option<String>,
+    pub pending_post_save_action: Option<Action>,
+    pub prompt: Option<Prompt>,
+    pub input: String,
+    pub input_cursor: usize,
+    pub prompt_error: Option<String>,
+    pub drafts: HashMap<String, drafts::Draft>,
+    pub routing_drafts: HashMap<String, drafts::Draft>,
+    pub searches: HashMap<usize, String>,
+    pub log_settings: HashMap<String, logs::Settings>,
+    pub active_log: Option<String>,
+    pub external_draft: Option<crate::client::external_editor::Draft>,
+    pub state_dir: PathBuf,
+    pub working_dir: PathBuf,
     pub terminals: crate::client::settings::TerminalState,
     pub runtime_picker: Option<(String, usize)>,
     pub live_state: crate::client::live::State,
@@ -433,7 +262,6 @@ pub struct Client {
     pub program_info: crate::client::tasks::ProgramInformation,
     pub notify: std::sync::Arc<tokio::sync::Notify>,
     pub tui_viewer: Option<logs::Viewer>,
-    pub session: Session,
     pub page: usize,
     pub rows: Vec<Row>,
     pub message: String,
@@ -444,15 +272,29 @@ pub struct Client {
     pub overlays: OverlayState,
 }
 impl Client {
-    pub fn new(kind: Kind) -> Self {
-        Self::from_session(Session {
-            kind,
-            ..Default::default()
-        })
-    }
-    pub fn from_session(session: Session) -> Self {
-        let migration = session.keymap_notice_pending;
+    pub fn new(default_kind: Kind) -> Self {
         Self {
+            default_kind,
+            kind: default_kind,
+            selected_profile: 0,
+            active_profile: None,
+            editor: None,
+            rule_editor: None,
+            editor_error: None,
+            pending_connect: None,
+            pending_post_save_action: None,
+            prompt: None,
+            input: String::new(),
+            input_cursor: 0,
+            prompt_error: None,
+            drafts: HashMap::new(),
+            routing_drafts: HashMap::new(),
+            searches: HashMap::new(),
+            log_settings: HashMap::new(),
+            active_log: None,
+            external_draft: None,
+            state_dir: PathBuf::new(),
+            working_dir: working_dir(),
             terminals: Default::default(),
             runtime_picker: None,
             live_state: Default::default(),
@@ -461,7 +303,6 @@ impl Client {
             tasks: Default::default(),
             notify: Default::default(),
             tui_viewer: None,
-            session,
             page: 0,
             rows: vec![],
             message: String::new(),
@@ -469,24 +310,14 @@ impl Client {
             details: HashMap::new(),
             preferences: Default::default(),
             runtime: Default::default(),
-            overlays: OverlayState {
-                help_open: migration,
-                help_override: migration.then(|| t("Keyboard layout updated\n\nTab / Shift-Tab now moves focus. Enter activates the focused item.\nSpace pauses connections and logs, or toggles a checkbox.\nF2 / Ctrl-K opens every command. Q, R and 0 no longer run destructive actions.\nEsc, page changes and quitting retain configuration drafts.\n\nF1 opens the complete key map. Enter / Esc dismisses this notice.").into()),
-                ..Default::default()
-            },
+            overlays: OverlayState::default(),
         }
     }
-    pub fn index(&self) -> usize {
-        kind_index(self.kind)
-    }
-    pub fn rows(&self) -> Vec<&Row> {
-        self.rows
-            .iter()
-            .filter(|r| r.instance.kind == self.kind)
-            .collect()
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
     }
     pub fn selected(&self) -> Option<&Row> {
-        self.rows().get(self.selections[self.index()]).copied()
+        self.rows.get(self.selected_profile)
     }
     pub fn update_rows(&mut self, snapshot: RowsSnapshot) {
         self.overlays.details_supported = snapshot.details.is_some();
@@ -502,20 +333,21 @@ impl Client {
         }
         if self.active_profile.is_none() {
             self.active_profile = self
-                .rows
-                .iter()
+                .selected()
                 .filter(|r| r.instance.kind == Kind::Core)
-                .nth(self.selections[0])
                 .or_else(|| self.rows.iter().find(|r| r.instance.kind == Kind::Core))
                 .map(|r| r.instance.name.clone());
         }
-        for (index, kind) in [Kind::Core, Kind::Server].into_iter().enumerate() {
-            let count = self
-                .rows
-                .iter()
-                .filter(|row| row.instance.kind == kind)
-                .count();
-            self.selections[index] = self.selections[index].min(count.saturating_sub(1));
+        self.selected_profile = self.selected_profile.min(self.rows.len().saturating_sub(1));
+        if let Some(monitor) = self.overlays.monitor.as_mut() {
+            if let Some(row) = self.rows.iter().find(|r| r.instance.name == monitor.name) {
+                monitor.kind = row.instance.kind;
+                monitor.pid = row.pid;
+                monitor.control_socket = self
+                    .details
+                    .get(&row.instance.name)
+                    .and_then(|d| d.control_socket.clone());
+            }
         }
         let active_name = self.active_core().map(|r| r.instance.name.as_str());
         if self
@@ -527,24 +359,83 @@ impl Client {
             self.rule_editor = None;
         }
     }
-    pub fn fail(&mut self, error: impl std::fmt::Display, resume: Resume) {
+    pub fn notify_error(&mut self, message: impl Into<String>) {
+        let message = message.into();
         self.overlays.operation_failed = true;
-        self.recovery = Some(Recovery {
-            message: error.to_string(),
-            resume,
-        });
+        self.message = message.clone();
+        self.tasks.notice_result(&self.message, true);
         self.overlays.scroll_reset_epoch = self.overlays.scroll_reset_epoch.wrapping_add(1);
+        if self.active_editor().is_some() {
+            self.editor_error = Some(message.clone());
+            if let Some(editor) = self.active_editor_mut() {
+                editor.banner_error = Some(message);
+            }
+        }
     }
-}
-impl std::ops::Deref for Client {
-    type Target = Session;
-    fn deref(&self) -> &Session {
-        &self.session
+    pub fn clear_editor_error(&mut self) {
+        self.editor_error = None;
+        if let Some(editor) = self.editor.as_mut() {
+            editor.banner_error = None;
+        }
+        if let Some(editor) = self.rule_editor.as_mut() {
+            editor.banner_error = None;
+        }
     }
-}
-impl std::ops::DerefMut for Client {
-    fn deref_mut(&mut self) -> &mut Session {
-        &mut self.session
+    pub fn has_unsaved_drafts(&self) -> bool {
+        self.editor.as_ref().is_some_and(Editor::is_dirty)
+            || self.rule_editor.as_ref().is_some_and(Editor::is_dirty)
+            || self.drafts.values().any(|draft| draft.editor.is_dirty())
+            || self
+                .routing_drafts
+                .values()
+                .any(|draft| draft.editor.is_dirty())
+    }
+    pub fn activate_selected(&mut self) -> Input {
+        let Some(row) = self.selected().cloned() else {
+            return Input::Idle;
+        };
+        if row.instance.kind == Kind::Core {
+            self.kind = Kind::Core;
+            let name = row.instance.name;
+            let input = self.activate_profile(name.clone());
+            self.message = tr!("Active profile switched to {}", name);
+            input
+        } else {
+            self.kind = Kind::Server;
+            self.navigate(crate::client::navigation::OVERVIEW)
+        }
+    }
+    pub fn editor_toggle_connect(&mut self) -> Input {
+        let Some(editor) = self.active_editor() else {
+            return Input::Idle;
+        };
+        let name = editor.name.clone();
+        let dirty = editor.is_dirty();
+        let running = self
+            .rows
+            .iter()
+            .find(|r| r.instance.name == name)
+            .is_some_and(|r| r.pid.is_some());
+        if dirty {
+            self.pending_connect = Some(name);
+            let input = self.run_command(Id::Save);
+            if matches!(input, Input::Idle) {
+                self.pending_connect = None;
+            }
+            return input;
+        }
+        self.pending_connect = None;
+        Input::Run(
+            if running {
+                Action::Stop(name)
+            } else {
+                Action::Start(name)
+            },
+            None,
+        )
+    }
+    pub fn take_pending_action(&mut self) -> Option<Action> {
+        self.pending_post_save_action.take()
     }
 }
 impl Client {
@@ -668,12 +559,14 @@ impl Client {
             });
             self.remember_draft();
             self.editor = None;
+            self.editor_error = None;
             if dirty {
                 self.message = t("Draft retained · reopen the configuration to continue").into();
             }
         }
     }
     pub fn discard_current_draft(&mut self) -> Option<Action> {
+        self.clear_editor_error();
         if let Some(editor) = self.editor.take() {
             let (key, _) = self.draft_key(&editor.name);
             self.drafts.remove(&key);
@@ -689,119 +582,13 @@ impl Client {
         }
         None
     }
-    pub fn compare_draft(&mut self) {
-        self.remember_draft();
-        let routing = self.editing_routing();
-        let Some(editor) = self.active_editor() else {
-            return;
-        };
-        let disk = if routing {
-            let (key, _) = self.routing_draft_key(&editor.name);
-            self.routing_drafts
-                .get(&key)
-                .and_then(|draft| draft.observed_disk.as_ref())
-        } else {
-            let (key, _) = self.draft_key(&editor.name);
-            self.drafts
-                .get(&key)
-                .and_then(|draft| draft.observed_disk.as_ref())
-        };
-        let Some(disk) = disk else {
-            self.message = t("No external conflict was observed when this draft was opened").into();
-            return;
-        };
-        let draft = editor
-            .source_buffer
-            .clone()
-            .unwrap_or_else(|| editor.text());
-        let disk_lines: Vec<_> = disk.lines().collect();
-        let draft_lines: Vec<_> = draft.lines().collect();
-        let mut text = format!(
-            "{} · {}\n{}\n\n",
-            t("Draft conflict"),
-            editor.name,
-            t("Disk snapshot from the latest conflict check. - disk / + draft; no source file is changed.")
-        );
-        let mut emitted = 0usize;
-        let mut truncated = false;
-        let mut push_line = |prefix: &str, line: &str| {
-            if emitted < 2000 {
-                text.push_str(prefix);
-                text.push_str(line);
-                text.push('\n');
-                emitted += 1;
-            } else {
-                truncated = true;
-            }
-        };
-        if disk_lines.len() <= 600 && draft_lines.len() <= 600 {
-            let n = disk_lines.len();
-            let m = draft_lines.len();
-            let stride = m + 1;
-            let mut dp = vec![0u32; (n + 1) * stride];
-            for i in (0..n).rev() {
-                for j in (0..m).rev() {
-                    dp[i * stride + j] = if disk_lines[i] == draft_lines[j] {
-                        dp[(i + 1) * stride + (j + 1)] + 1
-                    } else {
-                        dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
-                    };
-                }
-            }
-            let (mut i, mut j) = (0, 0);
-            while i < n || j < m {
-                if i < n && j < m && disk_lines[i] == draft_lines[j] {
-                    push_line("  ", disk_lines[i]);
-                    i += 1;
-                    j += 1;
-                } else if i < n && (j == m || dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)])
-                {
-                    push_line("- ", disk_lines[i]);
-                    i += 1;
-                } else {
-                    push_line("+ ", draft_lines[j]);
-                    j += 1;
-                }
-            }
-        } else {
-            let count = disk_lines.len().max(draft_lines.len());
-            for index in 0..count {
-                match (disk_lines.get(index), draft_lines.get(index)) {
-                    (Some(a), Some(b)) if a == b => push_line("  ", a),
-                    (a, b) => {
-                        if let Some(a) = a {
-                            push_line("- ", a);
-                        }
-                        if let Some(b) = b {
-                            push_line("+ ", b);
-                        }
-                    }
-                }
-            }
-        }
-        if truncated {
-            text.push_str(
-                "\nPreview limited to 2000 lines; use the external editor for the complete file.\n",
-            );
-        }
-        self.overlays.help_override = Some(
-            text.chars()
-                .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
-                .collect(),
-        );
-        self.overlays.help_open = true;
-        self.overlays.scroll_reset_epoch = self.overlays.scroll_reset_epoch.wrapping_add(1);
-    }
     pub fn active_core(&self) -> Option<&Row> {
         if let Some(name) = &self.active_profile {
             self.rows
                 .iter()
                 .find(|r| r.instance.kind == Kind::Core && &r.instance.name == name)
         } else {
-            self.rows
-                .iter()
-                .filter(|r| r.instance.kind == Kind::Core)
-                .nth(self.selections[0])
+            self.rows.iter().find(|r| r.instance.kind == Kind::Core)
         }
     }
     pub fn apply_pending_search(&mut self) {
@@ -1051,6 +838,13 @@ impl Client {
 }
 
 impl Client {
+    fn restart_target(&self) -> Option<&Row> {
+        if self.page == crate::client::navigation::PROFILES {
+            self.selected()
+        } else {
+            self.active_core().or_else(|| self.selected())
+        }
+    }
     pub fn command_available(&self, id: Id) -> Option<&'static str> {
         let scope = SPECS
             .iter()
@@ -1059,7 +853,14 @@ impl Client {
         if scope == Scope::Editor && self.active_editor().is_none() {
             return Some("Open a configuration first");
         }
-        if scope == Scope::Live && !matches!(self.page, 0 | 2 | 4 | crate::client::navigation::DNS)
+        if scope == Scope::Live
+            && !matches!(
+                self.page,
+                crate::client::navigation::OVERVIEW
+                    | crate::client::navigation::CONNECTIONS
+                    | crate::client::navigation::LOGS
+                    | crate::client::navigation::DNS
+            )
         {
             return Some("Open connections or logs first");
         }
@@ -1068,6 +869,7 @@ impl Client {
                 Some("Finish or cancel the current prompt first")
             }
             Id::CopyTerminal if self.terminal_export_profile().is_none() => Some("No profile yet"),
+            Id::Restart if self.restart_target().is_none() => Some("No profile yet"),
             Id::ReadExternal | Id::Import
                 if self
                     .active_editor()
@@ -1092,15 +894,14 @@ impl Client {
             {
                 Some("No external conflict on current draft")
             }
-            Id::Profiles if self.prompt.is_some() => {
-                Some("Finish or cancel the current prompt first")
-            }
             _ => None,
         }
     }
     pub fn terminal_export_profile(&self) -> Option<&Row> {
-        if self.page == 5 && self.kind == Kind::Core {
+        if self.page == crate::client::navigation::PROFILES {
             self.selected()
+                .filter(|r| r.instance.kind == Kind::Core)
+                .or_else(|| self.active_core())
         } else {
             self.active_core()
         }
@@ -1159,7 +960,7 @@ impl Client {
             .find(|row| row.instance.name == name)
             .and_then(|row| row.instance.config.parent())
             .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| self.working_dir.clone());
+            .unwrap_or_else(working_dir);
         Ok((draft, directory))
     }
     pub fn read_external(&mut self) -> Result<()> {
@@ -1190,32 +991,66 @@ impl Client {
         );
         Ok(())
     }
-    pub fn prompt(&mut self, prompt: Prompt) {
-        self.overlays.confirmation_accept = false;
-        if matches!(prompt, Prompt::ExportNode { .. }) {
-            match astra_platform::platform::documents_dir() {
-                Ok(directory) => self.working_dir = directory,
-                Err(error) => {
-                    self.fail(
-                        format!("Locate Documents directory: {error}"),
-                        Resume::Editor,
-                    );
-                    return;
+    pub fn prepare_overwrite_save(&mut self, routing: bool) -> Result<Action> {
+        let editor = if routing {
+            self.rule_editor
+                .as_ref()
+                .context(t("Open a configuration first"))?
+        } else {
+            self.editor
+                .as_ref()
+                .context(t("Open a configuration first"))?
+        };
+        let name = editor.name.clone();
+        if routing {
+            let (key, _) = self.routing_draft_key(&name);
+            if let Some(observed_disk) = self
+                .routing_drafts
+                .get_mut(&key)
+                .and_then(|draft| draft.observed_disk.take())
+            {
+                if let Some(draft) = self.routing_drafts.get_mut(&key) {
+                    draft.conflict = false;
+                    draft.editor.original = observed_disk.clone();
+                }
+                if let Some(editor) = self.rule_editor.as_mut() {
+                    editor.original = observed_disk;
                 }
             }
-        } else if matches!(
-            prompt,
-            Prompt::AddName
-                | Prompt::Config(_)
-                | Prompt::Clone(_)
-                | Prompt::ImportNode(_)
-                | Prompt::ImportRule(_)
-                | Prompt::ExportConfig { .. }
-                | Prompt::ExportRule { .. }
-                | Prompt::ExportTerminal { .. }
-        ) {
-            self.working_dir = launch_directory();
+            let editor = self.rule_editor.as_mut().context(t("Open a configuration first"))?;
+            let text = editor.prepare_save()?;
+            Ok(Action::SaveRouting {
+                name: editor.name.clone(),
+                original: editor.original.clone(),
+                text,
+            })
+        } else {
+            let (key, _) = self.draft_key(&name);
+            if let Some(observed_disk) = self
+                .drafts
+                .get_mut(&key)
+                .and_then(|draft| draft.observed_disk.take())
+            {
+                if let Some(draft) = self.drafts.get_mut(&key) {
+                    draft.conflict = false;
+                    draft.editor.original = observed_disk.clone();
+                }
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.original = observed_disk;
+                }
+            }
+            let editor = self.editor.as_mut().context(t("Open a configuration first"))?;
+            let text = editor.prepare_save()?;
+            Ok(Action::Save {
+                name: editor.name.clone(),
+                original: editor.original.clone(),
+                text,
+            })
         }
+    }
+    pub fn prompt(&mut self, prompt: Prompt) {
+        self.overlays.confirmation_accept = false;
+        self.prompt_error = None;
         self.input = match &prompt {
             Prompt::Config(name) => self
                 .rows
@@ -1240,11 +1075,13 @@ impl Client {
                     target.to_string_lossy().into_owned()
                 })
                 .unwrap_or_default(),
-            Prompt::ExportNode { share, .. } => self
-                .working_dir
-                .join(if *share { "nodes.txt" } else { "nodes.toml" })
-                .to_string_lossy()
-                .into_owned(),
+            Prompt::ExportNode { share, .. } => {
+                let dir = astra_platform::platform::documents_dir().unwrap_or_else(|_| working_dir());
+                self.working_dir = dir.clone();
+                dir.join(if *share { "nodes.txt" } else { "nodes.toml" })
+                    .to_string_lossy()
+                    .into_owned()
+            }
             Prompt::ExportConfig { .. }
             | Prompt::ExportRule { .. }
             | Prompt::ExportTerminal { .. } => String::new(),
@@ -1264,6 +1101,7 @@ impl Client {
             self.input_cursor = 0;
             self.overlays.prefilled_input = false;
         }
+        self.prompt_error = None;
         let multiline = matches!(self.prompt, Some(Prompt::ImportNode(_)))
             || matches!(self.prompt, Some(Prompt::Import)) && astra_convert::share::is_share(text);
         let inserted: String = text
@@ -1301,6 +1139,7 @@ impl Client {
         }
         match id {
             Id::Save => {
+                self.clear_editor_error();
                 let routing = self.editor.is_none() && self.editing_routing();
                 let editor = self
                     .active_editor_mut()
@@ -1323,7 +1162,8 @@ impl Client {
                         None,
                     ),
                     Err(error) => {
-                        self.fail(format!("{error:#}"), Resume::Editor);
+                        self.pending_connect = None;
+                        self.notify_error(format!("{error:#}"));
                         Input::Idle
                     }
                 }
@@ -1331,7 +1171,7 @@ impl Client {
             Id::Undo | Id::Redo => {
                 if let Some(editor) = self.active_editor_mut().filter(|editor| editor.browsing()) {
                     if let Err(error) = editor.restore(id == Id::Redo) {
-                        self.fail(format!("{error:#}"), Resume::Editor);
+                        self.notify_error(format!("{error:#}"));
                     }
                 }
                 Input::Idle
@@ -1339,6 +1179,21 @@ impl Client {
             Id::Quit => {
                 self.remember_draft();
                 Input::Quit
+            }
+            Id::Restart => {
+                if self.page == crate::client::navigation::PROFILES {
+                    self.operation(Operation::Restart)
+                } else {
+                    self.active_operation(Operation::Restart)
+                }
+            }
+            Id::CreateCore => {
+                self.prompt(Prompt::AddName(Kind::Core));
+                Input::Idle
+            }
+            Id::CreateServer => {
+                self.prompt(Prompt::AddName(Kind::Server));
+                Input::Idle
             }
             Id::Shutdown => {
                 self.prompt(Prompt::Shutdown);
@@ -1352,54 +1207,20 @@ impl Client {
                 self.prompt(Prompt::Discard);
                 Input::Idle
             }
-            Id::CompareDraft => {
-                self.compare_draft();
-                Input::Idle
-            }
             Id::OverwriteConflict => {
                 let routing = self.editor.is_none() && self.editing_routing();
-                let name = self
-                    .active_editor()
-                    .expect("availability checks active editor")
-                    .name
-                    .clone();
-                if routing {
-                    let (key, _) = self.routing_draft_key(&name);
-                    if let Some(observed_disk) = self
-                        .routing_drafts
-                        .get_mut(&key)
-                        .and_then(|draft| draft.observed_disk.take())
-                    {
-                        if let Some(draft) = self.routing_drafts.get_mut(&key) {
-                            draft.conflict = false;
-                            draft.editor.original = observed_disk.clone();
-                        }
-                        if let Some(editor) = self.rule_editor.as_mut() {
-                            editor.original = observed_disk;
-                        }
-                    }
-                } else {
-                    let (key, _) = self.draft_key(&name);
-                    if let Some(observed_disk) = self
-                        .drafts
-                        .get_mut(&key)
-                        .and_then(|draft| draft.observed_disk.take())
-                    {
-                        if let Some(draft) = self.drafts.get_mut(&key) {
-                            draft.conflict = false;
-                            draft.editor.original = observed_disk.clone();
-                        }
-                        if let Some(editor) = self.editor.as_mut() {
-                            editor.original = observed_disk;
-                        }
+                match self.prepare_overwrite_save(routing) {
+                    Ok(action) => Input::Run(action, None),
+                    Err(error) => {
+                        self.notify_error(format!("{error:#}"));
+                        Input::Idle
                     }
                 }
-                self.run_command(Id::Save)
             }
             Id::ExternalEditor => Input::ExternalEditor,
             Id::ReadExternal => {
                 if let Err(error) = self.read_external() {
-                    self.fail(format!("{error:#}"), Resume::Editor);
+                    self.notify_error(format!("{error:#}"));
                 }
                 Input::Idle
             }
@@ -1418,17 +1239,6 @@ impl Client {
                     self.toggle_live_pause()
                 }
             }
-            Id::VimKeys => {
-                if self.change_preferences(|p| p.vim_keys = !p.vim_keys) {
-                    self.message = if self.vim_keys {
-                        "Vim aliases enabled"
-                    } else {
-                        "Vim aliases disabled"
-                    }
-                    .into();
-                }
-                Input::Idle
-            }
             Id::MotionFull | Id::MotionReduced | Id::MotionOff => {
                 let mode = match id {
                     Id::MotionFull => crate::client::preferences::MotionMode::Normal,
@@ -1439,9 +1249,7 @@ impl Client {
                 Input::Idle
             }
             Id::Settings => self.navigate(crate::client::navigation::SETTINGS),
-            Id::Palette | Id::Help | Id::Profiles | Id::Tasks | Id::Logs | Id::Monitor => {
-                Input::Frontend(id)
-            }
+            Id::Palette | Id::Help | Id::Tasks | Id::Logs | Id::Monitor => Input::Frontend(id),
         }
     }
 }

@@ -99,29 +99,29 @@ features = [
 version = "0.2"
 
 [target.'cfg(target_os = "android")'.dependencies.socket2]
-version = "0.5"
+version = "0.6"
 features = ["all"]
 
 [target.'cfg(target_os = "linux")'.dependencies.libc]
 version = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies.socket2]
-version = "0.5"
+version = "0.6"
 features = ["all"]
 
 [target.'cfg(target_os = "macos")'.dependencies.libc]
 version = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies.socket2]
-version = "0.5"
+version = "0.6"
 features = ["all"]
 
 [target.'cfg(target_os = "windows")'.dependencies.socket2]
-version = "0.5"
+version = "0.6"
 features = ["all"]
 
 [target.'cfg(target_os = "windows")'.dependencies.windows-sys]
-version = "0.60"
+version = "0.61"
 features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
@@ -135,7 +135,7 @@ version = "0.2"
 version = "0.2"
 
 [target."cfg(unix)".dev-dependencies.socket2]
-version = "0.5"
+version = "0.6"
 features = ["all"]
 
 [lints.clippy]

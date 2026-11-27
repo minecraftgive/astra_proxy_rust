@@ -7,7 +7,7 @@ fn key(code: KeyCode) -> event::KeyEvent {
 }
 
 fn ui() -> Ui {
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.page = PROFILES;
     let mut editor = Editor::new("proxy".into(), NODES.into()).with_kind(Kind::Core);
     for _ in 0..100 {
@@ -87,14 +87,11 @@ fn node_transfer_clipboard_uses_selected_share_links_and_reports_failure() {
     ui.key(key(KeyCode::Tab));
     ui.message.clear();
     ui.key_node_transfer_with(key(KeyCode::Enter), |_| anyhow::bail!("clipboard busy"));
+    assert!(ui.message.contains("clipboard busy"));
     assert!(ui
-        .recovery
-        .as_ref()
-        .unwrap()
-        .message
-        .contains("clipboard busy"));
-    assert!(ui.message.is_empty());
-    ui.recover_key(KeyCode::Char('c'));
+        .prompt_error
+        .as_deref()
+        .is_some_and(|e| e.contains("clipboard busy")));
     assert!(matches!(
         ui.prompt,
         Some(Prompt::ExportNodeDestination {
@@ -132,14 +129,14 @@ fn node_transfer_multiline_import_reviews_selection_and_keeps_cancel_and_undo() 
         .unwrap();
     ui.key(key(KeyCode::Enter));
     assert!(
-        ui.recovery.is_some(),
+        ui.prompt_error.is_some() || !ui.message.is_empty(),
         "conflicting selected tag must be rejected"
     );
+    assert!(matches!(ui.prompt, Some(Prompt::ImportNodeSelection { .. })));
     assert_eq!(ui.editor.as_ref().unwrap().text(), before);
-    ui.recover_key(KeyCode::Char('c'));
     ui.key(key(KeyCode::Char(' ')));
     ui.key(key(KeyCode::Enter));
-    assert!(ui.recovery.is_none());
+    assert!(ui.prompt.is_none());
     let doc: toml::Value = toml::from_str(&ui.editor.as_ref().unwrap().text()).unwrap();
     assert_eq!(doc["outbounds"].as_array().unwrap().len(), 2);
     assert_eq!(doc["outbounds"][0]["kind"].as_str(), Some("direct"));
@@ -185,14 +182,13 @@ fn quoted_reality_batch_pastes_and_imports_selected_nodes_from_both_shortcuts() 
             "Ctrl-{shortcut} must preserve all line breaks"
         );
         ui.key(key(KeyCode::Enter));
-        assert!(ui.recovery.is_none(), "Ctrl-{shortcut}: {}", ui.message);
         let Some(Prompt::ImportNodeSelection {
             candidates,
             selected,
             ..
         }) = &ui.prompt
         else {
-            panic!("Ctrl-{shortcut} did not open the node selection dialog");
+            panic!("Ctrl-{shortcut} did not open the node selection dialog: {}", ui.message);
         };
         assert_eq!(candidates.tags, ["🌏 香港", "🚀 日本", "🌟 新加坡"]);
         assert_eq!(selected, &[0, 1, 2]);
@@ -215,11 +211,7 @@ fn quoted_reality_batch_pastes_and_imports_selected_nodes_from_both_shortcuts() 
         ui.key(key(KeyCode::Down));
         ui.key(key(KeyCode::Char(' ')));
         ui.key(key(KeyCode::Enter));
-        assert!(
-            ui.prompt.is_none() && ui.recovery.is_none(),
-            "{}",
-            ui.message
-        );
+        assert!(ui.prompt.is_none(), "{}", ui.message);
         let document: toml::Value = toml::from_str(&ui.editor.as_ref().unwrap().text()).unwrap();
         let nodes = document["outbounds"].as_array().unwrap();
         assert_eq!(nodes.len(), 4);
