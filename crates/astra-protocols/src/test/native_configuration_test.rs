@@ -15,7 +15,6 @@ fn auto_selects_peer_compatible_xhttp_mode() {
 #[test]
 fn pin_and_encryption_validation_fail_early() {
     let source = r#"
-rule_socket = "/tmp/astra-test-config.sock"
 socks5_listen = "127.0.0.1:1080"
 [[outbounds]]
 kind = "native"

@@ -260,10 +260,7 @@ fn convert_clash_with(
     mapping.insert(Y::String("proxies".into()), Y::Sequence(nodes));
     mapping.insert(Y::String("proxy-groups".into()), Y::Sequence(groups));
     let mut result = convert(&serde_yaml::to_string(&root)?, options)?;
-    result.warnings.insert(
-        0,
-        "已展开 proxy-providers；下列行号对应展开后的 YAML".into(),
-    );
+    result.warnings.insert(0, "已展开 proxy-providers".into());
     Ok(result)
 }
 /// Subscription imports deliberately ignore DNS, inbound and routing configuration.
@@ -425,12 +422,13 @@ pub fn merge(current: &str, converted: &str, ownership: &mut Subscription) -> Re
                 .and_then(|v| v.get("selected"))
                 .and_then(|v| v.as_str())
             {
-                if group
-                    .get("members")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|m| m.iter().any(|m| m.as_str() == Some(selected)))
-                    || (group.get("include_all").and_then(|v| v.as_bool()) == Some(true)
-                        && tags.contains(selected))
+                if group.get("mode").and_then(|v| v.as_str()) != Some("relay")
+                    && (group
+                        .get("members")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|m| m.iter().any(|m| m.as_str() == Some(selected)))
+                        || (group.get("include_all").and_then(|v| v.as_bool()) == Some(true)
+                            && tags.contains(selected)))
                 {
                     group
                         .as_table_mut()
@@ -449,14 +447,11 @@ pub fn merge(current: &str, converted: &str, ownership: &mut Subscription) -> Re
 
 /// Materialize a stable group per subscription. Local group settings are retained.
 pub fn prepare_groups(document: &mut toml::Table) -> Result<()> {
-    let mut sources = document
+    let sources = document
         .get("subscriptions")
         .and_then(|v| v.as_table())
         .cloned()
         .unwrap_or_default();
-    if let Some(legacy) = document.get("subscription") {
-        sources.insert("__legacy__".into(), legacy.clone());
-    }
     let nodes: HashSet<String> = document
         .get("outbounds")
         .and_then(|v| v.as_array())
@@ -484,11 +479,6 @@ pub fn prepare_groups(document: &mut toml::Table) -> Result<()> {
                     (*len <= 42).then_some(c)
                 })
                 .collect();
-            let stem = if source == "__legacy__" {
-                "subscription".to_owned()
-            } else {
-                stem
-            };
             let mut name = stem.clone();
             let mut index = 1;
             while name == "PROXY"
@@ -536,17 +526,13 @@ pub fn merge_named(
 ) -> Result<String> {
     let text = merge(current, converted, ownership)?;
     let mut document: toml::Table = toml::from_str(&text)?;
-    let settings = if source == "__legacy__" {
-        document.get_mut("subscription")
-    } else {
-        document
-            .get_mut("subscriptions")
-            .and_then(|v| v.as_table_mut())
-            .and_then(|s| s.get_mut(source))
-    }
-    .context("subscription source missing")?
-    .as_table_mut()
-    .context("invalid subscription")?;
+    let settings = document
+        .get_mut("subscriptions")
+        .and_then(|v| v.as_table_mut())
+        .and_then(|s| s.get_mut(source))
+        .context("subscription source missing")?
+        .as_table_mut()
+        .context("invalid subscription")?;
     settings.insert(
         "managed_nodes".into(),
         ownership

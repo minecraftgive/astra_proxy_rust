@@ -17,18 +17,17 @@ class Role:
     binaries: tuple[str, ...]
     example: str | None = None
     windows_binaries: tuple[str, ...] = ()
+    extra_examples: tuple[str, ...] = ()
 
 
 ROLES = {
-    'client': Role(('astra-rule', 'astra-proxy', 'astra-tui', 'astra-host', 'astra-manager', 'astra-convert'),
-                   'client.example.toml', ('astra-service',)),
-    'server': Role(('astra-server-core', 'astra-server-tui', 'astra-manager', 'astra-host'),
+    'client': Role(('astra-core', 'astra-tui', 'astra-convert'),
+                   'client.example.toml', ('astra-service',),
+                   ('client.example.routing.toml',)),
+    'server': Role(('astra-server-core', 'astra-server-tui'),
                    'server.example.toml'),
-    'controller': Role(('astra-manager',)),
-    'web': Role(('astra-web',)),
 }
 COMPONENT_PACKAGES = {
-    'astra-host': 'astra-manager',
     'astra-server-tui': 'astra-tui',
     'astra-service': 'astra-manager',
 }
@@ -82,7 +81,7 @@ def write_release_manifest(directory, label, target, versions, *, role='client',
                           sort_keys=True, separators=(',', ':')).encode()
     digest = hashlib.sha256(identity).hexdigest()[:16]
     manifest = {'schema_version': 1, 'role': role, 'release_id': f'{label[:64]}-{target}-{digest}',
-                'target': target, 'host_protocol': {'min': 1, 'max': 1},
+                'target': target,
                 'components': components, 'files': files, **build}
     (directory / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
     return manifest
@@ -96,6 +95,8 @@ def stage(role, bin_dir, destination, *, target, versions, label, profile=None):
         shutil.copy2(Path(bin_dir) / executable(binary), destination / executable(binary))
     if ROLES[role].example:
         shutil.copy2(ROOT / 'configs' / ROLES[role].example, destination / ROLES[role].example)
+    for extra in ROLES[role].extra_examples:
+        shutil.copy2(ROOT / 'configs' / extra, destination / extra)
     if role == 'client' and os.name == 'nt' and (Path(bin_dir) / 'wintun.dll').is_file():
         shutil.copy2(Path(bin_dir) / 'wintun.dll', destination / 'wintun.dll')
     write_release_manifest(destination, label, target, versions, role=role, profile=profile)

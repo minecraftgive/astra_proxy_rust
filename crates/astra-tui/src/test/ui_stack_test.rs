@@ -2,7 +2,7 @@
 //! Test harness threads normally have more stack than the 1 MiB Windows main
 //! thread and previously hid a stack overflow in both Connect and Logs.
 use super::*;
-use astra_management::v2 as v;
+use astra_ipc::management::v2 as v;
 
 const CHILD: &str = "ui::stack_tests::background_stack_child";
 const CASE_ENV: &str = "ASTRA_TUI_STACK_TEST_CASE";
@@ -84,14 +84,18 @@ async fn exercise(case: String) {
         );
     }
     astra_platform::platform::set_private(&fixture.0, 0o700).unwrap();
+    let log_dir = fixture.0.join("logs").join("isolated");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::write(
+        log_dir.join("20260101T000000.000Z.log"),
+        "INFO stack regression\n",
+    )
+    .unwrap();
     let socket = fixture.0.join("management.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
     let server = tokio::spawn(async move {
-        let prepared = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut peers = tokio::task::JoinSet::new();
         loop {
-            // Execute and its progress query use separate connections; serve
-            // both concurrently, as the real management service does.
             let (mut stream, _) = tokio::select! {
                 peer = listener.accept() => peer.unwrap(),
                 completed = peers.join_next(), if !peers.is_empty() => {
@@ -99,57 +103,19 @@ async fn exercise(case: String) {
                     continue;
                 }
             };
-            let prepared = prepared.clone();
             peers.spawn(async move {
-                let request: v::Request = astra_management::client::receive(&mut stream)
+                let request: v::Request = astra_ipc::management::client::receive(&mut stream)
                     .await
                     .unwrap();
                 let response = match &request.body {
                     v::RequestBody::Execute {
-                        command: v::Command::PrepareConfig { .. },
-                        ..
-                    } => {
-                        prepared.store(true, std::sync::atomic::Ordering::SeqCst);
-                        v::ResponseBody::Done {
-                            message: String::new(),
-                        }
-                    }
-                    v::RequestBody::Execute {
                         command: v::Command::Start { .. },
                         ..
-                    } => {
-                        assert!(
-                            prepared.load(std::sync::atomic::Ordering::SeqCst),
-                            "Connect must check configuration before starting"
-                        );
-                        v::ResponseBody::Done {
-                            message: "Started isolated instance".into(),
-                        }
-                    }
-                    v::RequestBody::Query(v::Query::Events { .. }) => {
-                        v::ResponseBody::Events(v::EventBatch {
-                            events: vec![],
-                            cursor: "0".into(),
-                            resync_required: false,
-                        })
-                    }
+                    } => v::ResponseBody::StartOutcome(v::StartOutcome::Started {
+                        message: "Started isolated instance".into(),
+                    }),
                     v::RequestBody::Query(v::Query::LogLevel { .. }) => {
                         v::ResponseBody::LogLevel(LogLevel::Debug)
-                    }
-                    v::RequestBody::Query(v::Query::LogChunk { cursor: None, .. }) => {
-                        v::ResponseBody::LogChunk(v::LogChunk::Data {
-                            bytes: b"INFO stack regression\n".to_vec(),
-                            cursor: v::LogCursor {
-                                device: "1".into(),
-                                inode: "2".into(),
-                                offset: "22".into(),
-                            },
-                            reset: true,
-                            skip_prefix: false,
-                        })
-                    }
-                    v::RequestBody::Query(v::Query::LogChunk { .. }) => {
-                        v::ResponseBody::LogChunk(v::LogChunk::Waiting)
                     }
                     other => panic!("Unexpected management request: {other:?}"),
                 };
@@ -157,8 +123,9 @@ async fn exercise(case: String) {
             });
         }
     });
-    let mut ui = Ui::new(Session::default());
-    let mut jobs = background::Jobs::new(&socket);
+    let mut ui = Ui::new(Kind::Core);
+    ui.client.state_dir = fixture.0.clone();
+    let mut jobs = background::Jobs::new(&socket, ui.notify.clone());
     let action = match case.as_str() {
         "connect" => Action::Start("isolated".into()),
         "logs" => Action::Logs("isolated".into()),
@@ -171,7 +138,6 @@ async fn exercise(case: String) {
             jobs.poll(&mut ui).await;
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        assert!(ui.recovery.is_none(), "{}", ui.message);
         if case == "connect" {
             assert_eq!(ui.message, "Started isolated instance");
         } else {
@@ -179,11 +145,14 @@ async fn exercise(case: String) {
             assert_eq!(viewer.capture_level, LogLevel::Debug);
             loop {
                 assert!(viewer.poll().is_none());
-                if let Some(cursor) = &viewer.cursor {
-                    assert_eq!((cursor.device, cursor.inode, cursor.offset), (1, 2, 22));
+                if viewer
+                    .records
+                    .iter()
+                    .any(|r| r.text.contains("INFO stack regression"))
+                {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
             viewer.stop();
         }

@@ -1,4 +1,4 @@
-# SERVER ONLY：完整服务端示例；不能交给 astra-proxy。
+# SERVER ONLY：完整服务端示例；不能交给 astra-core。
 # 删除不用的监听整段，替换所有占位凭据、域名和证书后部署。
 # 校验：astra-server-core --config server.example.toml --check
 # 运行：astra-server-core --config server.example.toml

@@ -3,7 +3,7 @@ import os
 import subprocess
 
 def stop_children(children, commands, controls, *, windows=None):
-    """Drain proxy before rule, but never let one failed stop skip another child."""
+    """Stop managed core processes gracefully without letting one failure skip another."""
     windows = os.name == 'nt' if windows is None else windows
     errors = []
     for child, command, control in reversed(list(zip(children, commands, controls))):

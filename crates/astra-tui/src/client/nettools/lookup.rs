@@ -1,0 +1,108 @@
+use super::*;
+use astra_ipc::management::v2 as v;
+use std::{net::IpAddr, time::Duration};
+
+pub(super) fn addresses(input: &str) -> Result<Vec<String>, String> {
+    let values = input
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<IpAddr>().map(|ip| ip.to_string()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "请输入 IP 地址；不接受域名或地址段".to_owned())?;
+    if values.is_empty() || values.len() > 64 {
+        return Err("请输入 1–64 个 IP 地址，使用空格或逗号分隔".into());
+    }
+    Ok(values)
+}
+
+impl View {
+    pub(super) fn start_fake_ip(&mut self) {
+        let addresses = match addresses(&self.target) {
+            Ok(addresses) => addresses,
+            Err(message) => {
+                self.error = Some(message);
+                return;
+            }
+        };
+        self.details.clear();
+        self.attempts.clear();
+        self.summary = None;
+        self.error = None;
+        self.operation_id = None;
+        self.report_state = None;
+        self.path_stale = false;
+        self.captured_runtime = self.context.runtime.clone();
+        self.captured_core = self.context.core.clone();
+        self.note = Some("读取运行核心已有映射；未命中不按地址段推断 Fake-IP".into());
+        let client = self.client.clone();
+        let instance = self.name.clone();
+        let notify = self.notify.clone();
+        let (sender, receiver) = mpsc::channel(4);
+        let (cancel, mut control) = tokio::sync::watch::channel(false);
+        self.task = Some(tokio::spawn(async move {
+            let result = tokio::select! {
+                result = tokio::time::timeout(Duration::from_secs(8), lookup(&client, instance, addresses)) => result.unwrap_or_else(|_| Err(anyhow::anyhow!("通信失败：映射读取超时"))),
+                _ = async { let _ = control.wait_for(|stop| *stop).await; } => {
+                    let _ = sender.send(jobs::Update::Notice("已停止读取核心映射".into())).await;
+                    let _ = sender.send(jobs::Update::Finished).await;
+                    notify.notify_one();
+                    return;
+                }
+            };
+            let update = match result {
+                Ok(reply) => jobs::Update::FakeIp(reply),
+                Err(error) => jobs::Update::Error(format!("{error:#}")),
+            };
+            let _ = sender.send(update).await;
+            let _ = sender.send(jobs::Update::Finished).await;
+            notify.notify_one();
+        }));
+        self.cancel = Some(cancel);
+        self.updates = Some(receiver);
+    }
+}
+
+async fn lookup(
+    client: &crate::client::network_diagnostics::Client,
+    instance: String,
+    addresses: Vec<String>,
+) -> anyhow::Result<crate::client::core_link::FakeIpLookupReply> {
+    let v::ResponseBody::Hello(hello) = client
+        .request(v::RequestBody::Query(v::Query::Hello))
+        .await?
+    else {
+        anyhow::bail!("协议错误：Agent 身份响应类型不匹配");
+    };
+    crate::client::protocol::check_hello(&hello)?;
+    anyhow::ensure!(hello.role == "agent", "协议错误：目标不是受支持的 Agent");
+    let v::ResponseBody::NetworkCore(core) = client
+        .request(v::RequestBody::Query(v::Query::NetworkCore {
+            instance: instance.clone(),
+        }))
+        .await?
+    else {
+        anyhow::bail!("协议错误：核心身份响应类型不匹配");
+    };
+    anyhow::ensure!(
+        core.instance == instance && core.schema_version == 1,
+        "协议错误：核心身份来源不匹配"
+    );
+    anyhow::ensure!(
+        core.status == v::CoreQueryStatus::Ok,
+        "核心查询 {:?}：{}",
+        core.status,
+        core.message.as_deref().unwrap_or("无法读取核心身份")
+    );
+    let identity = core
+        .identity
+        .ok_or_else(|| anyhow::anyhow!("协议错误：核心身份缺失"))?;
+    let (_pid, control_socket, _boot) =
+        crate::client::core_link::instance_control(client, &instance).await?;
+    crate::client::core_link::fake_ip_lookup(
+        &control_socket,
+        &instance,
+        Some(&identity.boot_id),
+        addresses,
+    )
+    .await
+}

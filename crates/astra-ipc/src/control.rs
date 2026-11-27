@@ -1,6 +1,8 @@
 //! Separate, owner-only management socket. Routing IPC remains unchanged.
+mod fake_ip;
 mod server;
 use astra_platform::platform::LocalListener as UnixListener;
+pub use fake_ip::{fake_ip_lookup, FakeIpLookupError, FakeIpLookupErrorKind};
 use serde::Serialize;
 use std::{io, path::PathBuf, time::Instant};
 use tokio::time::{timeout, Duration};
@@ -21,23 +23,74 @@ pub fn config_digest(text: &str) -> u64 {
     text.hash(&mut hasher);
     hasher.finish()
 }
-pub fn applied(path: &std::path::Path, text: &str) {
-    publish_applied(applied_state(), path, text);
+pub fn combined_config_digest(core_text: &str, routing_text: Option<&str>) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(core_text.as_bytes());
+    hasher.write_u8(0xff);
+    hasher.write(routing_text.unwrap_or("").as_bytes());
+    hasher.finish()
 }
-fn publish_applied(state: &arc_swap::ArcSwapOption<Applied>, path: &std::path::Path, text: &str) {
+pub fn applied(path: &std::path::Path, text: &str) {
+    applied_with_routing(path, text, None);
+}
+pub fn applied_with_routing(path: &std::path::Path, text: &str, routing_text: Option<&str>) {
+    publish_applied(applied_state(), path, text, routing_text);
+}
+fn publish_applied(
+    state: &arc_swap::ArcSwapOption<Applied>,
+    path: &std::path::Path,
+    text: &str,
+    routing_text: Option<&str>,
+) {
     state.store(Some(std::sync::Arc::new(Applied {
         path: path.to_owned(),
-        digest: config_digest(text),
+        digest: combined_config_digest(text, routing_text),
     })));
 }
 
+type FakeLookup = std::sync::Arc<
+    dyn Fn(
+            Vec<std::net::IpAddr>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<FakeIpMapping>, String>> + Send>,
+        > + Send
+        + Sync,
+>;
 pub struct Control {
     candidate: astra_platform::lifecycle::Candidate,
     listener: Option<UnixListener>,
     started: Instant,
+    fake_lookup: Option<FakeLookup>,
+    telemetry: Option<
+        std::sync::Arc<
+            dyn Fn() -> std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Result<String, String>> + Send>,
+                > + Send
+                + Sync,
+        >,
+    >,
 }
 
 impl Control {
+    pub fn with_runtime_telemetry<F, Fut>(mut self, sample: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
+    {
+        self.telemetry = Some(std::sync::Arc::new(move || Box::pin(sample())));
+        self
+    }
+    pub fn with_fake_ip_lookup<F, Fut>(mut self, lookup: F) -> Self
+    where
+        F: Fn(Vec<std::net::IpAddr>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Vec<FakeIpMapping>, String>> + Send + 'static,
+    {
+        self.fake_lookup = Some(std::sync::Arc::new(move |addresses| {
+            Box::pin(lookup(addresses))
+        }));
+        self
+    }
     /// Opt-in so existing standalone commands retain their behavior.
     pub fn from_env() -> io::Result<Self> {
         Self::bind(std::env::var_os("ASTRA_CONTROL_SOCKET").map(PathBuf::from))
@@ -60,6 +113,8 @@ impl Control {
             candidate,
             listener,
             started: Instant::now(),
+            fake_lookup: None,
+            telemetry: None,
         })
     }
 
@@ -108,7 +163,7 @@ impl Control {
         Fut: std::future::Future<Output = Result<(), String>> + Send,
         G: FnMut() -> SnapshotFuture,
         SnapshotFuture: std::future::Future<Output = Result<ConfigSnapshot, String>> + Send,
-        H: FnMut(crate::RouteRequest) -> ExplainFuture,
+        H: FnMut(astra_model::RouteRequest) -> ExplainFuture,
         ExplainFuture: std::future::Future<Output = Result<RouteExplanation, String>> + Send,
     {
         self.run_with_updates(reload, snapshot, explain, || async {
@@ -128,7 +183,7 @@ impl Control {
         Fut: std::future::Future<Output = Result<(), String>> + Send,
         G: FnMut() -> SnapshotFuture,
         SnapshotFuture: std::future::Future<Output = Result<ConfigSnapshot, String>> + Send,
-        H: FnMut(crate::RouteRequest) -> ExplainFuture,
+        H: FnMut(astra_model::RouteRequest) -> ExplainFuture,
         ExplainFuture: std::future::Future<Output = Result<RouteExplanation, String>> + Send,
         U: FnMut() -> UpdateFuture,
         UpdateFuture: std::future::Future<Output = Result<(), String>> + Send,
@@ -162,7 +217,7 @@ impl Control {
         Fut: std::future::Future<Output = Result<(), String>> + Send,
         G: FnMut() -> SnapshotFuture,
         SnapshotFuture: std::future::Future<Output = Result<ConfigSnapshot, String>> + Send,
-        H: FnMut(crate::RouteRequest) -> ExplainFuture,
+        H: FnMut(astra_model::RouteRequest) -> ExplainFuture,
         ExplainFuture: std::future::Future<Output = Result<RouteExplanation, String>> + Send,
         U: FnMut() -> UpdateFuture,
         UpdateFuture: std::future::Future<Output = Result<(), String>> + Send,
@@ -193,7 +248,9 @@ fn peer_pool(pool: &std::sync::Mutex<ControlPeers>) -> std::sync::MutexGuard<'_,
 }
 async fn rpc(path: &std::path::Path, command: Command, seconds: u64) -> io::Result<Response> {
     let lane = match &command {
-        Command::Monitor
+        Command::FakeIpLookup { .. }
+        | Command::RuntimeTelemetry { .. }
+        | Command::Monitor
         | Command::Status
         | Command::Runtime(astra_model::runtime::Command::Snapshot) => 0,
         Command::GetConfig | Command::ExplainRoute(_) => 2,
@@ -247,22 +304,25 @@ pub async fn identity(path: &std::path::Path) -> io::Result<Identity> {
             },
         )
         .await?;
-        let identity: Identity = crate::receive_management(&mut stream).await.map_err(|error|io::Error::new(error.kind(),format!("Invalid lifecycle response; incompatible core protocol (expected {}): {error}",crate::API_VERSION)))?;
+        let identity: Identity = crate::receive_bounded(&mut stream, 16 * 1024).await?;
         if identity.version != 1 || identity.process.pid != peer {
-            return Err(io::Error::other(
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
                 "lifecycle identity does not match IPC peer",
             ));
         }
         Ok(identity)
     })
     .await
-    .map_err(io::Error::other)?
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "core identity timed out"))?
 }
 
 pub async fn request(path: &std::path::Path, command: Command) -> io::Result<Status> {
     if matches!(
         command,
-        Command::Identity
+        Command::FakeIpLookup { .. }
+            | Command::RuntimeTelemetry { .. }
+            | Command::Identity
             | Command::GetConfig
             | Command::ExplainRoute(_)
             | Command::Runtime(_)
@@ -297,6 +357,35 @@ pub async fn request(path: &std::path::Path, command: Command) -> io::Result<Sta
         _ => Err(io::Error::other("unexpected core response")),
     }
 }
+
+pub async fn runtime_telemetry(path: &std::path::Path) -> io::Result<serde_json::Value> {
+    let identity = identity(path).await?;
+    let response = rpc(
+        path,
+        Command::RuntimeTelemetry {
+            expected_boot_id: identity.boot_id.clone(),
+        },
+        3,
+    )
+    .await?;
+    let Response::RuntimeTelemetry(result) = response else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unexpected runtime telemetry response",
+        ));
+    };
+    let value: serde_json::Value = serde_json::from_str(&result.map_err(io::Error::other)?)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if value["pid"].as_u64() != Some(u64::from(identity.process.pid))
+        || value["telemetry"]["host_boot_id"].as_str() != Some(&identity.boot_id)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Runtime telemetry identity changed",
+        ));
+    }
+    Ok(value)
+}
 /// Read process-local instrumentation without changing core state.
 pub async fn monitor(path: &std::path::Path) -> io::Result<astra_model::monitor::InternalSnapshot> {
     match rpc(path, Command::Monitor, 4).await? {
@@ -314,7 +403,7 @@ pub async fn config_snapshot(path: &std::path::Path) -> io::Result<ConfigSnapsho
 }
 pub async fn explain_route(
     path: &std::path::Path,
-    request: crate::RouteRequest,
+    request: astra_model::RouteRequest,
 ) -> io::Result<RouteExplanation> {
     match rpc(path, Command::ExplainRoute(request), 4).await? {
         Response::Explanation(reply) => reply.map_err(io::Error::other),

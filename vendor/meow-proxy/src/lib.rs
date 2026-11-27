@@ -1,65 +1,24 @@
-//! Outbound proxy protocol implementations and groups for the meow-rs kernel.
+//! Outbound proxy protocol implementations for the meow-rs kernel.
 //!
-//! Adapters for Shadowsocks, Trojan, VLESS, VMess, Hysteria2, Snell, AnyTLS,
-//! HTTP, SOCKS5, Direct, and Reject, plus Selector, URLTest, Fallback,
-//! LoadBalance, and Relay groups.
+//! Adapters for Shadowsocks, Trojan, VLESS, VMess, Hysteria2, and SOCKS5.
 
-/// BoringSSL record-layer AEAD shared by Snell, VMess and VLESS encryption.
-#[cfg(any(feature = "snell", feature = "vmess", feature = "vless-encryption"))]
+/// BoringSSL record-layer AEAD shared by VMess and VLESS encryption.
+#[cfg(any(feature = "vmess", feature = "vless-encryption"))]
 mod aead;
 pub mod dialer;
-pub mod direct;
-pub mod group;
-pub mod health;
-pub mod http_adapter;
 #[cfg(feature = "mux")]
 pub mod mux;
-pub mod reject;
 pub mod socks5_adapter;
 pub mod stream_conn;
 #[cfg(any(feature = "vmess", feature = "vless-encryption"))]
 pub(crate) mod tasked_duplex;
 pub mod transport_chain;
-#[cfg(feature = "trusttunnel")]
-pub mod trusttunnel;
-pub mod unavailable;
 
-#[cfg(feature = "ech-tls-tunnel")]
-pub mod ech_tls_tunnel;
-#[cfg(feature = "ss")]
-pub mod gost_plugin;
-#[cfg(feature = "ss")]
-pub mod jls_plugin;
-#[cfg(feature = "kcptun")]
-pub mod kcptun_plugin;
-#[cfg(feature = "ss")]
-mod plugin_util;
-#[cfg(feature = "ss")]
-pub mod restls_plugin;
-#[cfg(feature = "ss")]
-pub mod shadow_tls_plugin;
-#[cfg(feature = "ss")]
+#[cfg(feature = "ss-core")]
 pub mod shadowsocks_adapter;
-#[cfg(feature = "ss")]
-pub mod v2ray_plugin;
-
-/// `uot.AddrParser` per-packet address headers — shared by the anytls and
-/// kcptun UDP-over-TCP relays.
-#[cfg(any(feature = "anytls", feature = "kcptun"))]
-mod uot;
 
 #[cfg(feature = "trojan")]
 pub mod trojan;
-
-#[cfg(feature = "snell")]
-pub mod snell;
-#[cfg(feature = "snell")]
-pub use snell::{SnellAdapter, SnellObfs, SnellV6Mode, SnellVersion};
-
-#[cfg(feature = "anytls")]
-pub mod anytls_adapter;
-#[cfg(feature = "anytls")]
-pub use anytls_adapter::AnytlsAdapter;
 
 #[cfg(feature = "hysteria2")]
 mod hysteria2;
@@ -76,24 +35,13 @@ pub mod vless_adapter;
 #[cfg(feature = "vmess")]
 pub mod vmess;
 
-pub use direct::DirectAdapter;
-pub use group::dialer_proxy::DialerProxyAdapter;
-pub use group::fallback::FallbackGroup;
-pub use group::load_balance::{LbStrategy, LoadBalanceGroup};
-pub use group::relay::RelayGroup;
-pub use group::selector::SelectorGroup;
-pub use group::selector_store::SelectorStore;
-pub use group::urltest::UrlTestGroup;
-pub use http_adapter::HttpAdapter;
-pub use reject::RejectAdapter;
-#[cfg(feature = "ss")]
+#[cfg(feature = "ss-core")]
 pub use shadowsocks_adapter::ShadowsocksAdapter;
 pub use socks5_adapter::Socks5Adapter;
 pub use stream_conn::StreamConn;
 pub use transport_chain::TransportChain;
 #[cfg(feature = "trojan")]
 pub use trojan::TrojanAdapter;
-pub use unavailable::UnavailableAdapter;
 
 #[cfg(feature = "vless")]
 pub use vless_adapter::{VlessAdapter, VlessFlow};
@@ -105,35 +53,20 @@ pub use vmess::VmessAdapter;
 
 // ─── Stream-desync poison ────────────────────────────────────────────────────
 
-/// Drop guard shared by stream-framed UDP packet conns (trojan, vless,
-/// anytls-uot, kcptun-uot, snell).
+/// Drop guard shared by stream-framed UDP packet conns (trojan, vless).
 /// Unless `complete` is set, dropping the guard — via an early `?` return
 /// OR the future being cancelled mid-frame — marks the conn desynced:
 /// consumed read bytes cannot be un-read and a partially written frame
 /// leaves the peer parsing garbage, so either way the only safe recovery
 /// is to fail fast and let the tunnel tear the session down and re-dial
 /// (issue #514).
-#[cfg(any(
-    feature = "trojan",
-    feature = "vless",
-    feature = "anytls",
-    feature = "kcptun",
-    feature = "snell",
-    feature = "vmess"
-))]
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 pub(crate) struct PoisonOnIncomplete<'a> {
     flag: &'a std::sync::atomic::AtomicBool,
     pub(crate) complete: bool,
 }
 
-#[cfg(any(
-    feature = "trojan",
-    feature = "vless",
-    feature = "anytls",
-    feature = "kcptun",
-    feature = "snell",
-    feature = "vmess"
-))]
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 impl<'a> PoisonOnIncomplete<'a> {
     pub(crate) fn new(flag: &'a std::sync::atomic::AtomicBool) -> Self {
         Self {
@@ -143,14 +76,7 @@ impl<'a> PoisonOnIncomplete<'a> {
     }
 }
 
-#[cfg(any(
-    feature = "trojan",
-    feature = "vless",
-    feature = "anytls",
-    feature = "kcptun",
-    feature = "snell",
-    feature = "vmess"
-))]
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 impl Drop for PoisonOnIncomplete<'_> {
     fn drop(&mut self) {
         if !self.complete {
@@ -163,16 +89,9 @@ impl Drop for PoisonOnIncomplete<'_> {
 /// calls it at `read_packet`/`write_packet` entry; consumers whose parked
 /// operations could otherwise miss the poison re-check after acquiring the
 /// direction lock. Consumers that cannot tear their direction's framing
-/// skip the re-check deliberately (e.g. snell/vless reads — the codec keeps
+/// skip the re-check deliberately (e.g. vless reads — the codec keeps
 /// mid-frame state internally; see call sites).
-#[cfg(any(
-    feature = "trojan",
-    feature = "vless",
-    feature = "anytls",
-    feature = "kcptun",
-    feature = "snell",
-    feature = "vmess"
-))]
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 pub(crate) fn check_not_desynced(
     flag: &std::sync::atomic::AtomicBool,
 ) -> Result<(), meow_common::MeowError> {

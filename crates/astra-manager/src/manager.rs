@@ -1,19 +1,152 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod elevation;
+mod nettool_environment;
+mod network;
+
+async fn read_bounded(reader: impl tokio::io::AsyncRead + Unpin, limit: usize) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    reader
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await?;
+    anyhow::ensure!(
+        bytes.len() <= limit,
+        "Diagnostic process output exceeded limit"
+    );
+    Ok(bytes)
+}
+
+async fn write_stdin(stdin: Option<tokio::process::ChildStdin>, payload: Vec<u8>) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    if let Some(mut stdin) = stdin {
+        if let Err(error) = stdin.write_all(&payload).await {
+            if error.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(error.into());
+            }
+        }
+        let _ = stdin.shutdown().await;
+    }
+    Ok(())
+}
+
+async fn collect(
+    child: &mut tokio::process::Child,
+    payload: Vec<u8>,
+) -> Result<std::process::Output> {
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().context("Missing diagnostic stdout")?;
+    let stderr = child.stderr.take();
+    let io_result = async {
+        tokio::try_join!(
+            write_stdin(stdin, payload),
+            read_bounded(stdout, 1024 * 1024),
+            async {
+                match stderr {
+                    Some(stderr) => read_bounded(stderr, 64 * 1024).await,
+                    None => Ok(Vec::new()),
+                }
+            },
+        )
+    }
+    .await;
+    let (_, stdout, stderr) = match io_result {
+        Ok(parts) => parts,
+        Err(error) => {
+            let _ = network::terminate(child).await;
+            return Err(error);
+        }
+    };
+    let status = child.wait().await?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+async fn pipe_events<E: serde::de::DeserializeOwned>(
+    (executable, runtime_dir): (PathBuf, PathBuf),
+    flag: &str,
+    config_path: PathBuf,
+    payload: Vec<u8>,
+    output: tokio::sync::mpsc::Sender<E>,
+    incompatible: &str,
+    mut inspect: impl FnMut(&mut E) -> bool,
+) -> Result<()> {
+    use tokio::io::AsyncBufReadExt;
+    let mut child = core_process(executable, &runtime_dir)
+        .arg(flag)
+        .arg(config_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().context("Missing diagnostic stdout")?;
+    let stderr = child.stderr.take().context("Missing diagnostic stderr")?;
+    let write_task = tokio::spawn(write_stdin(stdin, payload));
+    let stderr_task = tokio::spawn(read_bounded(stderr, 16 * 1024));
+    let mut lines = tokio::io::BufReader::new(stdout).lines();
+    let mut done = false;
+    let stream_result: Result<()> = async {
+        while let Some(line) = lines.next_line().await? {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let mut event: E = serde_json::from_str(&line).context(incompatible.to_owned())?;
+            done = inspect(&mut event);
+            if output.send(event).await.is_err() {
+                anyhow::bail!("Diagnostic receiver closed");
+            }
+            if done {
+                break;
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = stream_result {
+        let _ = network::terminate(&mut child).await;
+        let _ = write_task.await;
+        let _ = stderr_task.await;
+        return Err(error);
+    }
+    let _ = write_task.await;
+    let status = child.wait().await?;
+    let stderr_bytes = stderr_task
+        .await
+        .unwrap_or_else(|_| Ok(Vec::new()))
+        .unwrap_or_default();
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr_bytes);
+        let detail = detail.trim();
+        if detail.is_empty() {
+            anyhow::bail!("{incompatible}: diagnostic process exited with {status}");
+        }
+        anyhow::bail!("{incompatible}: {detail}");
+    }
+    anyhow::ensure!(done, "{incompatible}");
+    Ok(())
+}
+mod probes;
 mod recovery;
 mod server;
-mod updates;
-use crate::protocol::*;
 use anyhow::{bail, Context, Result};
 use astra_ipc::control;
-use astra_model::control::Command;
+use astra_ipc::management::v2::{Document, InstanceDetails, LogLevel, SaveOutcome, StartOutcome};
+use astra_model::{control::Command, CoreKind};
 use astra_platform::platform::set_private;
 use astra_platform::platform::DirBuilderExt;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use astra_platform::platform::LocalListener as UnixListener;
+#[cfg(all(test, windows))]
 use astra_platform::platform::LocalListener as UnixListener;
 use astra_platform::platform::OpenOptionsExt;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -25,26 +158,160 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SupervisedInstance {
+    pub name: String,
+    pub kind: CoreKind,
+    pub config: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SupervisedRow {
+    pub instance: SupervisedInstance,
+    pub pid: Option<u32>,
+    pub state: String,
+    pub uptime: u64,
+    pub changed: bool,
+    pub details: InstanceDetails,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum SupervisorCommand {
+    Create {
+        name: String,
+        kind: CoreKind,
+    },
+    Add(SupervisedInstance),
+    Remove(String),
+    Start(String),
+    StartSilent(String),
+    ForceStart(String),
+    Stop(String),
+    Restart(String),
+    Reload(String),
+    Validate(String),
+    SetConfig {
+        name: String,
+        path: PathBuf,
+    },
+    CloneConfig {
+        name: String,
+        destination: PathBuf,
+    },
+    SetLogLevel {
+        name: String,
+        level: LogLevel,
+    },
+    UpdateSubscriptions(String),
+    Runtime {
+        name: String,
+        command: astra_model::runtime::Command,
+        expected_pid: Option<u32>,
+    },
+    PrepareElevation {
+        name: String,
+        expected_pid: Option<u32>,
+    },
+    CancelElevation {
+        name: String,
+        ticket: String,
+    },
+    Save {
+        name: String,
+        original: String,
+        text: String,
+    },
+    SaveRouting {
+        name: String,
+        original: String,
+        text: String,
+    },
+    Reap,
+    Shutdown,
+}
+
+impl SupervisorCommand {
+    pub(crate) fn description(&self) -> String {
+        match self {
+            Self::Create { name, .. } => format!("Create {name}"),
+            Self::Add(i) => format!("Add {}", i.name),
+            Self::Remove(name) => format!("Remove {name}"),
+            Self::Start(name) => format!("Start {name}"),
+            Self::StartSilent(name) => format!("Start {name}"),
+            Self::ForceStart(name) => format!("Force start {name}"),
+            Self::Stop(name) => format!("Stop {name}"),
+            Self::Restart(name) => format!("Restart {name}"),
+            Self::Reload(name) => format!("Reload {name}"),
+            Self::Validate(name) => format!("Validate {name}"),
+            Self::SetConfig { name, .. } => format!("Set config for {name}"),
+            Self::CloneConfig { name, .. } => format!("Clone config for {name}"),
+            Self::SetLogLevel { name, level } => {
+                format!("Set log level for {name} to {}", level.as_str())
+            }
+            Self::UpdateSubscriptions(name) => format!("Update subscriptions for {name}"),
+            Self::Runtime { name, .. } => format!("Update runtime for {name}"),
+            Self::PrepareElevation { name, .. } => format!("Prepare elevation for {name}"),
+            Self::CancelElevation { name, .. } => format!("Cancel elevation for {name}"),
+            Self::Save { name, .. } => format!("Save configuration for {name}"),
+            Self::SaveRouting { name, .. } => format!("Save routing configuration for {name}"),
+            Self::Reap => "Reap exited cores".into(),
+            Self::Shutdown => "Shutdown manager".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum SupervisorResult {
+    Done(String),
+    Start(StartOutcome),
+    Runtime(astra_model::runtime::Snapshot),
+    Save(SaveOutcome),
+    ElevationOffer(serde_json::Value),
+}
+
+#[derive(Debug)]
+struct StaleSessionError(anyhow::Error);
+impl std::fmt::Display for StaleSessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+impl std::error::Error for StaleSessionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+#[cfg(windows)]
+fn report_windows_elevation_warning(
+    log: &Path,
+    name: &str,
+    progress: Option<&astra_ipc::progress::Sender>,
+    warning: &str,
+) {
+    astra_platform::program_trust::append_warning(log, warning);
+    if let Some(progress) = progress {
+        progress.send_replace(Some(astra_ipc::progress::Progress::new(
+            "Waiting for administrator approval",
+            format!("{name} · WARN {warning} · approve the Windows UAC prompt for network routing"),
+        )));
+    }
+}
+
+#[derive(Clone, Default)]
 struct Registry {
-    #[serde(default)]
-    instances: Vec<Instance>,
-    #[serde(default, skip_serializing)]
-    log_levels: HashMap<String, LogLevel>,
-    #[serde(default)]
-    start_bindings: HashMap<String, Vec<String>>,
+    instances: Vec<SupervisedInstance>,
 }
-#[derive(Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default)]
 struct RuntimeState {
-    #[serde(default)]
     log_levels: HashMap<String, LogLevel>,
 }
-struct Running {
+pub(super) struct Running {
     child: ManagedChild,
     config: String,
+    routing_config: Option<String>,
     config_path: PathBuf,
+    boot_id: Option<String>,
 }
 struct OwnedChild {
     child: Child,
@@ -136,8 +403,8 @@ impl ManagedChild {
     }
 }
 pub struct Manager {
-    updates: updates::Updates,
     publisher: Option<std::sync::Arc<server::Hub>>,
+    state: crate::registry::Registry,
     home: PathBuf,
     config_home: PathBuf,
     runtime_dir: PathBuf,
@@ -173,7 +440,7 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
             && !name.eq_ignore_ascii_case("management")
             && !name.to_ascii_lowercase().starts_with("server-")
             && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
-        "instance name must contain 1..24 ASCII letters, digits, dash or underscore; manager, management and server-* are reserved"
+        crate::error::message(astra_ipc::management::v2::ErrorCode::InvalidRequest, "instance name must contain 1..24 ASCII letters, digits, dash or underscore; manager, management and server-* are reserved")
     );
     Ok(())
 }
@@ -181,20 +448,6 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
 #[cfg(test)]
 #[path = "test/manager_runtime_directory_test.rs"]
 mod runtime_directory_tests;
-
-/// Core logs are appended across restarts; once one passes this size it is
-/// moved to `<name>.log.1` (replacing the previous one) when the core starts.
-const LOG_ROTATE_BYTES: u64 = 32 * 1024 * 1024;
-fn rotate_log(path: &Path) {
-    if fs::metadata(path).is_ok_and(|metadata| metadata.len() > LOG_ROTATE_BYTES) {
-        let mut old = path.as_os_str().to_owned();
-        old.push(".1");
-        let _ = fs::remove_file(&old);
-        if let Err(error) = fs::rename(path, &old) {
-            eprintln!("Log rotation skipped for {}: {error}", path.display());
-        }
-    }
-}
 
 /// The last bytes of a core log, for startup errors shown in the UI.
 fn log_tail(path: &Path, limit: u64) -> String {
@@ -218,8 +471,12 @@ async fn prepare_control_endpoint(socket: &Path) -> Result<()> {
                 if let Ok(status) = control::request(socket, Command::Status).await {
                     bail!("Control endpoint {} belongs to running core PID {}; it is not owned by this manager", socket.display(), status.pid);
                 }
-                return Err(error).with_context(|| format!(
-                    "Control endpoint could not be safely recovered: {}; it may be active or inaccessible; the marker was retained. Use Force start to replace the previous session", socket.display()));
+                return Err(anyhow::Error::new(StaleSessionError(
+                    anyhow::Error::new(error).context(format!(
+                        "Control endpoint could not be safely recovered: {}; it may be active or inaccessible; the marker was retained. Use Force start to replace the previous session",
+                        socket.display()
+                    )),
+                )));
             }
         }
     }
@@ -235,10 +492,25 @@ struct DiagnosticPlan {
     runtime_dir: PathBuf,
     log_path: PathBuf,
     executable: PathBuf,
+    diagnostic_executable: PathBuf,
     config_path: PathBuf,
     text: String,
     running: bool,
     control: Option<(PathBuf, Option<u32>)>,
+}
+pub(super) fn default_diagnostic_executable(bin: &std::path::Path) -> Result<PathBuf> {
+    #[cfg(test)]
+    {
+        let candidate = bin.join(astra_platform::platform::executable(
+            "astra-diagnostic-fixture",
+        ));
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    #[cfg(not(test))]
+    let _ = bin;
+    std::env::current_exe().context("locate current executable")
 }
 impl DiagnosticPlan {
     async fn refresh(&mut self) -> Result<()> {
@@ -262,7 +534,7 @@ impl DiagnosticPlan {
     async fn stream(
         mut self,
         targets: Vec<String>,
-        output: &mut (impl tokio::io::AsyncWrite + Unpin),
+        output: tokio::sync::mpsc::Sender<astra_model::diagnostics::Event>,
     ) -> Result<()> {
         use astra_model::diagnostics::Event;
         self.refresh().await?;
@@ -288,165 +560,109 @@ impl DiagnosticPlan {
         )
         .await
     }
-    async fn nettool(
-        mut self,
-        mut request: astra_model::nettool::Request,
-        output: &mut (impl tokio::io::AsyncWrite + Unpin),
-    ) -> Result<()> {
-        use astra_model::nettool::Event;
-        self.refresh().await?;
-        request.config = self.text;
-        let payload = serde_json::to_vec(&request)?;
+    async fn run_diagnostics(
+        self,
+        targets: Option<Vec<String>>,
+    ) -> Result<astra_model::diagnostics::Report> {
         let running = self.running;
-        pipe_events(
-            (self.executable, self.runtime_dir),
-            "--nettool-stream",
-            self.config_path,
-            payload,
-            output,
-            "Update proxy core to use network tools",
-            |event: &mut Event| {
-                if let Event::Started { running_config, .. } = event {
-                    *running_config = running;
-                }
-                matches!(event, Event::Done)
-            },
-        )
-        .await
+        let output = self.run_job(targets, false, false).await?;
+        let mut report: astra_model::diagnostics::Report =
+            serde_json::from_slice(&output).context("Update the proxy core to use diagnostics")?;
+        report.running_config = running;
+        Ok(report)
     }
-    async fn run(self) -> Result<Reply> {
-        self.run_selection(None, false).await
+    async fn run_targets(self) -> Result<Vec<String>> {
+        let output = self.run_job(None, true, false).await?;
+        Ok(serde_json::from_slice(&output)?)
     }
-    async fn run_selection(self, targets: Option<Vec<String>>, list: bool) -> Result<Reply> {
-        self.run_job(targets, list, false).await
-    }
-    async fn run_refresh(self) -> Result<Reply> {
-        self.run_job(None, false, true).await
+    async fn run_refresh(self) -> Result<String> {
+        let output = self.run_job(None, false, true).await?;
+        Ok(String::from_utf8(output)?)
     }
     async fn run_job(
         mut self,
         targets: Option<Vec<String>>,
         list: bool,
         refresh: bool,
-    ) -> Result<Reply> {
-        use tokio::io::AsyncWriteExt;
-        timeout(Duration::from_secs(70), async {
+    ) -> Result<Vec<u8>> {
+        {
             if let Some((socket, pid)) = &self.control {
-                let snapshot = control::config_snapshot(socket).await
+                let snapshot = timeout(Duration::from_secs(5), control::config_snapshot(socket)).await.context("Active configuration timed out")?
                     .context("Read active configuration; update/restart the proxy core if snapshots are unavailable")?;
-                anyhow::ensure!(Some(snapshot.pid) == *pid, "Core PID changed; retry diagnostics");
-                anyhow::ensure!(snapshot.text.len() <= CONFIG_LIMIT, "Configuration exceeds 480 KiB");
+                anyhow::ensure!(
+                    Some(snapshot.pid) == *pid,
+                    "Core PID changed; retry diagnostics"
+                );
+                anyhow::ensure!(
+                    snapshot.text.len() <= CONFIG_LIMIT,
+                    "Configuration exceeds 480 KiB"
+                );
                 self.config_path = snapshot.path;
                 self.text = snapshot.text;
             }
             let selected = targets.is_some() || list;
             let payload = if selected {
-                serde_json::to_vec(&astra_model::diagnostics::Request { config: self.text, targets, list_targets: list })?
-            } else { self.text.into_bytes() };
+                serde_json::to_vec(&astra_model::diagnostics::Request {
+                    config: self.text,
+                    targets,
+                    list_targets: list,
+                })?
+            } else {
+                self.text.into_bytes()
+            };
             // A stopped core has no inherited instance log. Redirect stderr
             // directly so progress remains visible even if the job times out.
             let refresh_log = if refresh {
-                match OpenOptions::new().create(true).append(true).mode(0o600).open(&self.log_path) {
+                match OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .mode(0o600)
+                    .open(&self.log_path)
+                {
                     Ok(log) => Some(log),
                     Err(error) => {
                         eprintln!("Subscription refresh log could not be opened: {error}");
                         None
                     }
                 }
-            } else { None };
+            } else {
+                None
+            };
             let redirected = refresh_log.is_some();
             let mut child = core_process(self.executable, &self.runtime_dir)
-                .arg(if refresh { "--refresh-subscriptions-stdin" } else if selected { "--diagnose-request" } else { "--diagnose-stdin" }).arg(self.config_path)
-                .stdin(Stdio::piped()).stdout(Stdio::piped())
+                .arg(if refresh {
+                    "--refresh-subscriptions-stdin"
+                } else if selected {
+                    "--diagnose-request"
+                } else {
+                    "--diagnose-stdin"
+                })
+                .arg(self.config_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
                 .stderr(refresh_log.map(Stdio::from).unwrap_or_else(Stdio::piped))
-                .kill_on_drop(true).spawn()?;
-            let mut input = child.stdin.take().context("Missing diagnostic input")?;
-            input.write_all(&payload).await?;
-            drop(input);
-            let output = child.wait_with_output().await?;
+                .kill_on_drop(true)
+                .spawn()?;
+            let output = collect(&mut child, payload).await?;
             anyhow::ensure!(
                 output.status.success(),
                 "Diagnostic core failed: {}",
-                if redirected { log_tail(&self.log_path, 4096) } else {
-                    String::from_utf8_lossy(&output.stderr[output.stderr.len().saturating_sub(4096)..]).into_owned()
+                if redirected {
+                    log_tail(&self.log_path, 4096)
+                } else {
+                    String::from_utf8_lossy(
+                        &output.stderr[output.stderr.len().saturating_sub(4096)..],
+                    )
+                    .into_owned()
                 }
             );
             anyhow::ensure!(
                 output.stdout.len() < 900 * 1024,
                 "Diagnostic report exceeds limit"
             );
-            if refresh { return Ok(Reply::text(String::from_utf8(output.stdout)?)); }
-            if list {
-                let targets: Vec<String> = serde_json::from_slice(&output.stdout)?;
-                return Ok(Reply::text(serde_json::to_string(&targets)?));
-            }
-            let mut report: astra_model::diagnostics::Report = serde_json::from_slice(&output.stdout)
-                .context("Update the proxy core to use diagnostics")?;
-            report.running_config = self.running;
-            Ok(Reply::text(serde_json::to_string(&report)?))
-        })
-        .await
-        .context("Diagnostic core timed out")?
-    }
-}
-
-/// Relay one JSON event per line from a short-lived core; `done` marks the final event.
-async fn pipe_events<E: serde::de::DeserializeOwned + Serialize>(
-    (executable, runtime_dir): (PathBuf, PathBuf),
-    flag: &str,
-    config_path: PathBuf,
-    payload: Vec<u8>,
-    output: &mut (impl tokio::io::AsyncWrite + Unpin),
-    outdated: &'static str,
-    mut done: impl FnMut(&mut E) -> bool,
-) -> Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    let mut child = core_process(executable, &runtime_dir)
-        .arg(flag)
-        .arg(config_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut input = child.stdin.take().context("Missing diagnostic input")?;
-    input.write_all(&payload).await?;
-    drop(input);
-    let stderr = child.stderr.take().context("Missing diagnostic errors")?;
-    let errors = tokio::spawn(async move {
-        let mut bytes = Vec::new();
-        let _ = stderr.take(4096).read_to_end(&mut bytes).await;
-        bytes
-    });
-    let mut reader = BufReader::new(child.stdout.take().context("Missing diagnostic output")?);
-    let mut last = None;
-    for _ in 0..20000 {
-        let mut line = String::new();
-        if (&mut reader).take(1024 * 1024).read_line(&mut line).await? == 0 {
-            break;
+            Ok(output.stdout)
         }
-        anyhow::ensure!(line.ends_with('\n'), "Diagnostic event exceeds limit");
-        let mut event: E = serde_json::from_str(&line).context(outdated)?;
-        if done(&mut event) {
-            last = Some(event);
-            break;
-        }
-        timeout(
-            Duration::from_secs(2),
-            astra_ipc::send_management(output, &Reply::text(serde_json::to_string(&event)?)),
-        )
-        .await??;
     }
-    let status = child.wait().await?;
-    let errors = String::from_utf8_lossy(&errors.await?).into_owned();
-    anyhow::ensure!(
-        status.success(),
-        "Diagnostic core failed: {}",
-        errors.trim()
-    );
-    let last = last.context("Diagnostic stream ended before completion")?;
-    astra_ipc::send_management(output, &Reply::text(serde_json::to_string(&last)?)).await?;
-    Ok(())
 }
 
 fn core_process(path: PathBuf, runtime_dir: &Path) -> Process {
@@ -479,9 +695,9 @@ pub(crate) fn read_config_auto_start(path: &Path) -> Result<bool> {
 }
 
 /// Only NotFound creates a template; permission errors and existing files are preserved.
-fn ensure_config(kind: Kind, path: &Path) -> Result<bool> {
+fn ensure_config(kind: CoreKind, path: &Path) -> Result<bool> {
     anyhow::ensure!(
-        kind != Kind::Server,
+        kind != CoreKind::Server,
         "Server instances require the v2 server adapter"
     );
     match fs::symlink_metadata(path) {
@@ -517,11 +733,7 @@ fn ensure_config(kind: Kind, path: &Path) -> Result<bool> {
         set_private(parent, 0o700)?;
     }
     set_private(path, 0o600)?;
-    let template = match kind {
-        Kind::Proxy => include_str!("../../../configs/proxy.toml"),
-        Kind::Rule => include_str!("../../../configs/rule.toml"),
-        Kind::Server => unreachable!("server kind rejected before opening a file"),
-    };
+    let template = astra_model::config::template(kind);
     if let Err(error) = file
         .write_all(template.as_bytes())
         .and_then(|()| file.sync_all())
@@ -529,7 +741,126 @@ fn ensure_config(kind: Kind, path: &Path) -> Result<bool> {
         let _ = fs::remove_file(path);
         return Err(error).context("Write default configuration");
     }
+    if kind == CoreKind::Core {
+        if let Err(error) = ensure_routing_config(path) {
+            let _ = fs::remove_file(path);
+            return Err(error);
+        }
+    }
     Ok(true)
+}
+
+pub(crate) fn ensure_routing_config(core_path: &Path) -> Result<PathBuf> {
+    let routing_path = astra_model::config::routing::routing_path_for(core_path);
+    match fs::symlink_metadata(&routing_path) {
+        Ok(_) => return Ok(routing_path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("Inspect routing configuration {}", routing_path.display())
+            })
+        }
+    }
+    let parent = routing_path
+        .parent()
+        .context("Routing configuration needs a parent directory")?;
+    let parent_existed = parent.exists();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .with_context(|| format!("Create configuration directory {}", parent.display()))?;
+    let mut file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&routing_path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(routing_path),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Create default routing configuration {}",
+                    routing_path.display()
+                )
+            })
+        }
+    };
+    if !parent_existed {
+        set_private(parent, 0o700)?;
+    }
+    set_private(&routing_path, 0o600)?;
+    let template = match read_config(core_path) {
+        Ok(core_text) => astra_model::config::routing_template_for(&core_text),
+        Err(_) => astra_model::config::routing_template(),
+    };
+    if let Err(error) = file
+        .write_all(template.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = fs::remove_file(&routing_path);
+        return Err(error).context("Write default routing configuration");
+    }
+    Ok(routing_path)
+}
+
+pub(crate) fn read_routing_text_if_needed(
+    core_path: &Path,
+    core_text: &str,
+) -> Result<Option<String>> {
+    let config: astra_model::config::proxy::ProxyConfig = toml::from_str(core_text)?;
+    if config.needs_routing() {
+        Ok(Some(read_config(
+            &astra_model::config::routing::routing_path_for(core_path),
+        )?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn combined_digest_for_core(core_path: &Path, core_text: &str) -> Result<u64> {
+    let routing = read_routing_text_if_needed(core_path, core_text)?;
+    Ok(control::combined_config_digest(
+        core_text,
+        routing.as_deref(),
+    ))
+}
+
+pub(crate) fn best_effort_digest_for_core(core_path: &Path, core_text: &str) -> u64 {
+    combined_digest_for_core(core_path, core_text)
+        .unwrap_or_else(|_| control::config_digest(core_text))
+}
+
+pub(super) fn instance_changed(
+    instance: &SupervisedInstance,
+    running: &Running,
+    applied: Option<&astra_model::control::Applied>,
+) -> bool {
+    if instance.config != running.config_path {
+        return true;
+    }
+    let Ok(core_text) = read_config(&instance.config) else {
+        return true;
+    };
+    let routing_text = match instance.kind {
+        CoreKind::Core => match read_routing_text_if_needed(&instance.config, &core_text) {
+            Ok(routing) => routing,
+            Err(_) => return true,
+        },
+        CoreKind::Server => None,
+    };
+    if let Some(applied) = applied {
+        let canonical =
+            fs::canonicalize(&instance.config).unwrap_or_else(|_| instance.config.clone());
+        let digest = match instance.kind {
+            CoreKind::Core => control::combined_config_digest(&core_text, routing_text.as_deref()),
+            CoreKind::Server => control::config_digest(&core_text),
+        };
+        applied.path != canonical || applied.digest != digest
+    } else {
+        core_text != running.config || routing_text != running.routing_config
+    }
 }
 
 impl Manager {
@@ -540,20 +871,11 @@ impl Manager {
     }
     fn node_tags(&self, name: &str) -> Result<Vec<String>> {
         let instance = self.instance(name)?;
-        let bindings = if instance.kind == Kind::Rule {
-            self.bound_proxies(name)
-        } else {
-            vec![name.to_owned()]
-        };
+        anyhow::ensure!(instance.kind == CoreKind::Core, "Select a core instance");
         let mut tags = std::collections::BTreeSet::new();
-        for proxy in self.registry.instances.iter().filter(|i| {
-            i.kind == Kind::Proxy && (bindings.is_empty() || bindings.contains(&i.name))
-        }) {
-            let Ok(config) = read_config(&proxy.config)
-                .and_then(|text| Ok(toml::from_str::<toml::Value>(&text)?))
-            else {
-                continue;
-            };
+        if let Ok(config) =
+            read_config(&instance.config).and_then(|text| Ok(toml::from_str::<toml::Value>(&text)?))
+        {
             if let Some(nodes) = config.get("outbounds").and_then(toml::Value::as_array) {
                 tags.extend(
                     nodes
@@ -578,14 +900,15 @@ impl Manager {
     fn diagnostic_plan(&self, name: &str) -> Result<DiagnosticPlan> {
         let instance = self.instance(name)?;
         anyhow::ensure!(
-            instance.kind == Kind::Proxy,
-            "Select a proxy instance for diagnostics"
+            instance.kind == CoreKind::Core,
+            "Select a core instance for diagnostics"
         );
         let running = self.running.get(name);
         Ok(DiagnosticPlan {
             runtime_dir: self.runtime_dir.clone(),
-            log_path: self.log(name),
-            executable: self.bin.join(Kind::Proxy.binary()),
+            log_path: self.log(name)?,
+            executable: self.bin.join(CoreKind::Core.binary()),
+            diagnostic_executable: default_diagnostic_executable(&self.bin)?,
             config_path: running
                 .map(|r| r.config_path.clone())
                 .unwrap_or_else(|| instance.config.clone()),
@@ -598,58 +921,58 @@ impl Manager {
         })
     }
     #[cfg(test)]
-    fn load(home: PathBuf, bin: PathBuf) -> Result<Self> {
-        Self::load_with_config(home.clone(), home.join("config"), bin)
+    async fn load(home: PathBuf, bin: PathBuf) -> Result<Self> {
+        Self::load_with_config(home.clone(), home.join("config"), bin).await
     }
-    fn load_with_config(home: PathBuf, config_home: PathBuf, bin: PathBuf) -> Result<Self> {
-        Self::load_with_runtime(home, config_home, bin, None)
+    #[cfg(test)]
+    async fn load_with_config(home: PathBuf, config_home: PathBuf, bin: PathBuf) -> Result<Self> {
+        Self::load_with_runtime(home, config_home, bin, None).await
     }
-    fn load_with_runtime(
+    #[cfg(test)]
+    async fn load_with_runtime(
         home: PathBuf,
         config_home: PathBuf,
         bin: PathBuf,
         runtime_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        private_dir(&home)?;
+        let state = crate::registry::Registry::open(&home, 2048)?;
+        Self::load_with_registry(home, config_home, bin, runtime_dir, state)
+    }
+    fn load_with_registry(
+        home: PathBuf,
+        config_home: PathBuf,
+        bin: PathBuf,
+        runtime_dir: Option<PathBuf>,
+        state: crate::registry::Registry,
     ) -> Result<Self> {
         let runtime_dir = runtime_dir.map_or_else(astra_platform::storage::runtime_root, Ok)?;
         private_dir(&runtime_dir)?;
         let runtime_dir = fs::canonicalize(runtime_dir)?;
         private_dir(&config_home)?;
         private_dir(&config_home.join("configs"))?;
-        let path = config_home.join("instances.toml");
-        let legacy = home.join("instances.toml");
-        let registry_path = if path.exists() { &path } else { &legacy };
-        let mut registry: Registry = if registry_path.exists() {
-            toml::from_str(&fs::read_to_string(registry_path)?)?
-        } else {
-            Registry::default()
-        };
-        anyhow::ensure!(registry.instances.len() <= 64, "Maximum 64 instances");
-        let mut names = HashSet::new();
-        for instance in &registry.instances {
-            validate_name(&instance.name).with_context(|| {
-                format!(
-                    "Invalid registry entry in {}; original file is retained",
-                    registry_path.display()
-                )
-            })?;
-            anyhow::ensure!(instance.kind != Kind::Server, "Server entries cannot be loaded from {}; register them through the server adapter; original file is retained", registry_path.display());
-            anyhow::ensure!(
-                names.insert(instance.name.to_ascii_lowercase()),
-                "Duplicate instance name in {}; original file is retained",
-                registry_path.display()
-            );
-        }
-        let runtime_path = home.join("runtime.json");
-        let runtime = if runtime_path.exists() {
-            serde_json::from_slice(&fs::read(runtime_path)?)?
-        } else {
-            RuntimeState {
-                log_levels: std::mem::take(&mut registry.log_levels),
+        // Manager state opened without legacy registry migration.
+        let stored = state.instances()?;
+        let mut instances = Vec::new();
+        let mut log_levels = HashMap::new();
+        for item in stored {
+            if item.kind == CoreKind::Server {
+                continue;
             }
-        };
-        let manager = Self {
-            updates: updates::Updates::load(&home, &bin)?,
+            validate_name(&item.name)?;
+            instances.push(SupervisedInstance {
+                name: item.name.clone(),
+                kind: item.kind,
+                config: item.config,
+            });
+            log_levels.insert(item.name, item.log_level);
+        }
+        anyhow::ensure!(instances.len() <= 64, "Maximum 64 instances");
+        let registry = Registry { instances };
+        let runtime = RuntimeState { log_levels };
+        Ok(Self {
             publisher: None,
+            state,
             home,
             config_home,
             runtime,
@@ -662,53 +985,66 @@ impl Manager {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             elevations: HashMap::new(),
             elevation_events: None,
-        };
-        // Copy legacy metadata once; never move a file still referenced by a core.
-        if !path.exists() {
-            manager.persist()?;
-        }
-        manager.persist_runtime()?;
-        Ok(manager)
+        })
     }
-    fn persist_runtime(&self) -> Result<()> {
-        Ok(atomic_write(
-            &self.home.join("runtime.json"),
-            &serde_json::to_vec(&self.runtime)?,
-        )?)
+    #[cfg(test)]
+    async fn insert_test_instance(&mut self, instance: SupervisedInstance) -> Result<()> {
+        self.state.add_instance(crate::registry::StoredInstance {
+            name: instance.name.clone(),
+            kind: instance.kind,
+            config: instance.config.clone(),
+            log_level: self.level(&instance.name),
+        })?;
+        self.registry.instances.push(instance);
+        Ok(())
     }
-    fn persist(&self) -> Result<()> {
-        Ok(atomic_write(
-            &self.config_home.join("instances.toml"),
-            toml::to_string_pretty(&self.registry)?.as_bytes(),
-        )?)
-    }
-    fn instance(&self, name: &str) -> Result<Instance> {
+    fn instance(&self, name: &str) -> Result<SupervisedInstance> {
         if let Some(reason) = self.blocked.get(name) {
             bail!("Instance {name} awaits identity verification: {reason}; its process and record were retained. Use Force start to replace the previous session");
         }
         self.registered_instance(name)
     }
-    fn registered_instance(&self, name: &str) -> Result<Instance> {
+    fn registered_instance(&self, name: &str) -> Result<SupervisedInstance> {
         self.registry
             .instances
             .iter()
             .find(|i| i.name == name)
             .cloned()
-            .context("Unknown instance")
+            .ok_or_else(|| {
+                crate::error::message(
+                    astra_ipc::management::v2::ErrorCode::NotFound,
+                    "Unknown instance",
+                )
+            })
     }
     fn socket(&self, name: &str) -> PathBuf {
         self.home.join(format!("{name}.sock"))
     }
-    fn log(&self, name: &str) -> PathBuf {
-        self.home.join(format!("{name}.log"))
+    /// The newest session file of an instance, where writers append; created
+    /// when the instance has none yet.
+    fn log(&self, name: &str) -> Result<PathBuf> {
+        Ok(astra_platform::log_sessions::latest_or_new(
+            &self.home, name,
+        )?)
     }
-    fn reap(&mut self) -> Result<()> {
+    /// Begin a log session for a core process about to start.
+    pub(crate) fn new_log(&self, name: &str) -> Result<PathBuf> {
+        Ok(astra_platform::log_sessions::new_session(&self.home, name)?)
+    }
+    /// The end of the current session, for startup errors.
+    fn tail(&self, name: &str, limit: u64) -> String {
+        astra_platform::log_sessions::current(&self.home, name)
+            .map(|path| log_tail(&path, limit))
+            .unwrap_or_default()
+    }
+    fn reap(&mut self) -> Result<bool> {
         let mut exited = vec![];
         for (name, run) in &mut self.running {
             if let Some(status) = run.child.try_wait()? {
                 exited.push((name.clone(), status));
             }
         }
+        let reaped = !exited.is_empty();
         for (name, status) in exited {
             self.running.remove(&name);
             self.forget_process(&name)?;
@@ -716,35 +1052,32 @@ impl Manager {
             // This socket belongs to the child we just reaped, never to an arbitrary PID.
             let _ = astra_platform::platform::recover_stale_endpoint(&self.socket(&name));
         }
-        Ok(())
+        Ok(reaped)
     }
-    async fn validate(&self, kind: Kind, path: &Path) -> Result<()> {
+    async fn validate(&self, kind: CoreKind, path: &Path) -> Result<()> {
         self.validate_text(kind, path, &read_config(path)?).await
     }
-    async fn validate_text(&self, kind: Kind, path: &Path, text: &str) -> Result<()> {
+    async fn validate_text(&self, kind: CoreKind, path: &Path, text: &str) -> Result<()> {
         astra_ipc::progress::report("Validate configuration", path.display().to_string());
         use tokio::io::AsyncWriteExt;
-        let output = timeout(
-            Duration::from_secs(if kind == Kind::Rule { 90 } else { 20 }),
-            async {
-                let mut child = core_process(self.bin.join(kind.binary()), &self.runtime_dir)
-                    .arg("--check-stdin")
-                    .arg(path)
-                    .env_remove("ASTRA_CONTROL_SOCKET")
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .kill_on_drop(true)
-                    .spawn()?;
-                let mut stdin = child.stdin.take().context("Missing validation input")?;
-                stdin.write_all(text.as_bytes()).await?;
-                drop(stdin);
-                child
-                    .wait_with_output()
-                    .await
-                    .context("Configuration check failed")
-            },
-        )
+        let output = timeout(Duration::from_secs(20), async {
+            let mut child = core_process(self.bin.join(kind.binary()), &self.runtime_dir)
+                .arg("--check-stdin")
+                .arg(path)
+                .env_remove("ASTRA_CONTROL_SOCKET")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            let mut stdin = child.stdin.take().context("Missing validation input")?;
+            stdin.write_all(text.as_bytes()).await?;
+            drop(stdin);
+            child
+                .wait_with_output()
+                .await
+                .context("Configuration check failed")
+        })
         .await
         .context("Configuration check timed out")??;
         anyhow::ensure!(
@@ -755,143 +1088,38 @@ impl Manager {
         );
         Ok(())
     }
-    fn start_plan(&self, name: &str) -> Result<Vec<String>> {
-        self.start_plan_with(name, false)
-    }
-    fn start_plan_with(&self, name: &str, force: bool) -> Result<Vec<String>> {
-        fn visit(
-            manager: &Manager,
-            name: &str,
-            force: bool,
-            active: &mut HashSet<String>,
-            done: &mut HashSet<String>,
-            plan: &mut Vec<String>,
-        ) -> Result<()> {
-            let instance = if force {
-                manager.registered_instance(name)?
-            } else {
-                manager.instance(name)?
-            };
-            if done.contains(name) {
-                return Ok(());
-            }
-            anyhow::ensure!(
-                active.insert(name.to_owned()),
-                "Startup binding cycle: {name}"
-            );
-            if let Some(targets) = manager.registry.start_bindings.get(name) {
-                for target in targets {
-                    visit(manager, target, force, active, done, plan)?;
-                }
-            } else if let Some(rule) = manager.inferred_rule(&instance) {
-                // No explicit binding: start the Rule Core this proxy uses.
-                visit(manager, &rule, force, active, done, plan)?;
-            }
-            active.remove(name);
-            done.insert(name.to_owned());
-            plan.push(name.to_owned());
-            Ok(())
-        }
-        let mut plan = Vec::new();
-        let mut active = HashSet::new();
-        let mut done = HashSet::new();
-        visit(self, name, force, &mut active, &mut done, &mut plan)?;
-        // Reverse links are expanded only for an explicitly started rule.
-        // Starting one proxy never starts its sibling proxies.
-        if self.registered_instance(name)?.kind == Kind::Rule {
-            for proxy in self.bound_proxies(name) {
-                visit(self, &proxy, force, &mut active, &mut done, &mut plan)?;
-            }
-        }
-        Ok(plan)
-    }
-    /// A dual-core proxy without an explicit start binding depends on the
-    /// registered Rule Core whose socket its configuration names, so starting
-    /// the proxy alone is enough; `b` remains available to override this.
-    fn inferred_rule(&self, proxy: &Instance) -> Option<String> {
-        if proxy.kind != Kind::Proxy {
-            return None;
-        }
-        let table = |path: &Path| {
-            read_config(path)
-                .ok()
-                .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
-        };
-        let config = table(&proxy.config)?;
-        if config.get("standalone").and_then(toml::Value::as_bool) == Some(true) {
-            return None;
-        }
-        let wanted = astra_platform::platform::endpoint_path(config.get("rule_socket")?.as_str()?);
-        self.registry
-            .instances
-            .iter()
-            .filter(|rule| rule.kind == Kind::Rule)
-            .find(|rule| {
-                table(&rule.config)
-                    .and_then(|rule| {
-                        rule.get("socket")
-                            .and_then(toml::Value::as_str)
-                            .map(astra_platform::platform::endpoint_path)
-                    })
-                    .is_some_and(|socket| socket == wanted)
-            })
-            .map(|rule| rule.name.clone())
-    }
-    fn bound_proxies(&self, rule: &str) -> Vec<String> {
-        self.registry
-            .instances
-            .iter()
-            .filter(|instance| {
-                instance.kind == Kind::Proxy
-                    && self
-                        .registry
-                        .start_bindings
-                        .get(&instance.name)
-                        .is_some_and(|targets| targets.iter().any(|target| target == rule))
-            })
-            .map(|instance| instance.name.clone())
-            .collect()
-    }
-    fn bind_start(&mut self, name: &str, targets: Vec<String>) -> Result<()> {
-        let instance = self.instance(name)?;
-        let mut unique = HashSet::new();
-        let targets: Vec<_> = targets
-            .into_iter()
-            .filter(|target| unique.insert(target.clone()))
-            .collect();
-        let kind = instance.kind;
-        for target in &targets {
-            anyhow::ensure!(
-                self.instance(target)?.kind != kind,
-                "Bind proxies to a rule instance"
-            );
-        }
-        if kind == Kind::Proxy {
-            anyhow::ensure!(targets.len() <= 1, "Select one rule instance");
-        }
-        let previous = self.registry.start_bindings.clone();
-        if kind == Kind::Rule {
-            // Store one canonical proxy -> rule relation for both editing directions.
-            for proxy in self.bound_proxies(name) {
-                self.registry.start_bindings.remove(&proxy);
-            }
-            self.registry.start_bindings.remove(name);
-            for proxy in targets {
-                self.registry
-                    .start_bindings
-                    .insert(proxy, vec![name.to_owned()]);
-            }
-        } else if targets.is_empty() {
-            self.registry.start_bindings.remove(name);
-        } else {
-            self.registry
-                .start_bindings
-                .insert(name.to_owned(), targets);
-        }
-        if let Err(error) = self.start_plan(name).and_then(|_| self.persist()) {
-            self.registry.start_bindings = previous;
-            return Err(error);
-        }
+    async fn validate_routing_text(&self, core_path: &Path, text: &str) -> Result<()> {
+        astra_ipc::progress::report(
+            "Validate routing configuration",
+            core_path.display().to_string(),
+        );
+        use tokio::io::AsyncWriteExt;
+        let output = timeout(Duration::from_secs(20), async {
+            let mut child = core_process(self.bin.join(CoreKind::Core.binary()), &self.runtime_dir)
+                .arg("--check-routing-stdin")
+                .arg(core_path)
+                .env_remove("ASTRA_CONTROL_SOCKET")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            let mut stdin = child.stdin.take().context("Missing validation input")?;
+            stdin.write_all(text.as_bytes()).await?;
+            drop(stdin);
+            child
+                .wait_with_output()
+                .await
+                .context("Routing configuration check failed")
+        })
+        .await
+        .context("Routing configuration check timed out")??;
+        anyhow::ensure!(
+            output.status.success(),
+            "Routing configuration invalid:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(())
     }
     async fn start(&mut self, name: &str) -> Result<()> {
@@ -902,88 +1130,43 @@ impl Manager {
     }
     async fn start_with_policy(&mut self, name: &str, force: bool, allow_uac: bool) -> Result<()> {
         self.reap()?;
-        let plan = self.start_plan_with(name, force)?;
-        // Validate the group before starting its first new process. Checks run
-        // concurrently; a Rule Core is not pre-checked because its own start
-        // compiles the same index (a failed start reports its log and rolls back).
-        let mut checks = Vec::new();
-        for item in &plan {
-            if let Some(running) = self.running.get(item) {
-                let status = control::request(&self.socket(item), Command::Status)
-                    .await
-                    .with_context(|| format!("Bound instance is unavailable: {item}"))?;
-                anyhow::ensure!(
-                    Some(status.pid) == running.child.id(),
-                    "Core PID mismatch: {item}"
-                );
-            } else {
-                let instance = if force {
-                    self.registered_instance(item)?
-                } else {
-                    self.instance(item)?
-                };
-                // Check the whole dependency plan before starting any process.
-                // Recheck at spawn as well so silent starts can never reach UAC.
-                anyhow::ensure!(
-                    allow_uac || !self.needs_elevation(&instance)? || Self::elevation_service_installed()?,
-                    "Silent startup requires manual action: {item} needs administrator permission for TUN; register the Windows privilege service or start it in the TUI"
-                );
-                if instance.kind != Kind::Rule {
-                    checks.push((instance.kind, instance.config));
-                }
-            }
+        if let Some(running) = self.running.get(name) {
+            let status = control::request(&self.socket(name), Command::Status)
+                .await
+                .with_context(|| format!("Instance is unavailable: {name}"))?;
+            anyhow::ensure!(
+                Some(status.pid) == running.child.id(),
+                "Core PID mismatch: {name}"
+            );
+            return Ok(());
         }
-        for result in futures_util::future::join_all(
-            checks
-                .iter()
-                .map(|(kind, config)| self.validate(*kind, config)),
-        )
-        .await
-        {
-            result?;
-        }
-        let total = plan.len() as u64;
-        let mut started: Vec<String> = Vec::new();
-        for (index, item) in plan.into_iter().enumerate() {
-            astra_ipc::progress::counted("Start dependency", item.clone(), index as u64, total);
-            if self.running.contains_key(&item) {
-                continue;
-            }
-            let result = self.start_with_options(&item, None, force, allow_uac).await;
-            if let Err(error) = result {
-                // Only processes created by this attempt are rolled back.
-                let mut rollback_errors = Vec::new();
-                if self.running.contains_key(&item) {
-                    if let Err(error) = self.stop(&item).await {
-                        rollback_errors.push(format!("{item}: {error:#}"));
-                    }
-                }
-                for started in started.iter().rev() {
-                    if let Err(error) = self.stop(started).await {
-                        rollback_errors.push(format!("{started}: {error:#}"));
-                    }
-                }
-                if !rollback_errors.is_empty() {
-                    return Err(error).with_context(|| {
-                        format!(
-                            "Start {item} failed; rollback incomplete: {}",
-                            rollback_errors.join("; ")
-                        )
-                    });
-                }
-                return Err(error).with_context(|| format!("Start bound instance {item}"));
-            }
-            astra_ipc::progress::counted("Dependency ready", item.clone(), index as u64 + 1, total);
-            started.push(item);
-        }
+        let instance = if force {
+            self.registered_instance(name)?
+        } else {
+            self.instance(name)?
+        };
+        // Recheck at spawn as well so silent starts can never reach UAC.
+        anyhow::ensure!(
+            allow_uac || !self.needs_elevation(&instance)? || Self::elevation_service_installed()?,
+            "Silent startup requires manual action: {name} needs administrator permission for TUN or application routing; register the Windows privilege service or start it in the TUI"
+        );
+        self.validate(instance.kind, &instance.config).await?;
+        astra_ipc::progress::counted("Start instance", name.to_owned(), 0, 1);
+        self.start_with_options(name, None, force, allow_uac)
+            .await?;
+        astra_ipc::progress::counted("Instance ready", name.to_owned(), 1, 1);
         Ok(())
     }
-    fn needs_elevation(&self, instance: &Instance) -> Result<bool> {
+    fn needs_elevation(&self, instance: &SupervisedInstance) -> Result<bool> {
         #[cfg(windows)]
-        return Ok(instance.kind == Kind::Proxy
-            && astra_platform::runtime::load_overrides_in(&self.runtime_dir, &instance.config)?
+        return Ok(instance.kind == CoreKind::Core
+            && (astra_platform::runtime::load_overrides_in(&self.runtime_dir, &instance.config)?
                 .tun
                 == Some(true)
+                || toml::from_str::<toml::Table>(&read_config(&instance.config)?)?
+                    .get("process_bindings")
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|bindings| !bindings.is_empty()))
             && !astra_platform::elevation::is_elevated()?);
         #[cfg(not(windows))]
         {
@@ -1012,10 +1195,14 @@ impl Manager {
     ) -> Result<ManagedChild> {
         let instance = self.instance(name)?;
         let exe = self.bin.join(instance.kind.binary());
+        // A replacement is a new process: give it its own session, which is
+        // dropped again if authorization is refused before it writes.
+        let session = replaces.map(|_| self.new_log(name)).transpose()?;
+        let log = self.log(name)?;
         let mut args = astra_platform::elevation::core_arguments_in(
             &fs::canonicalize(&instance.config)?,
             Some(&self.socket(name)),
-            &self.log(name),
+            &log,
             self.level(name).as_str(),
             replaces,
             &self.runtime_dir,
@@ -1029,15 +1216,25 @@ impl Manager {
         } else {
             astra_ipc::progress::report(
                 "Waiting for administrator approval",
-                format!("{name} · approve the Windows UAC prompt to run TUN"),
+                format!("{name} · approve the Windows UAC prompt for network routing"),
             );
         }
-        Ok(ManagedChild::Elevated(
-            tokio::task::spawn_blocking(move || method.spawn(&exe, &args)).await??,
-        ))
-    }
-    async fn start_one(&mut self, name: &str) -> Result<()> {
-        self.start_with(name, None).await
+        let progress = astra_ipc::progress::sender();
+        let name = name.to_owned();
+        let spawned = tokio::task::spawn_blocking(move || {
+            method.spawn_with_warning(&exe, &args, |warning| {
+                report_windows_elevation_warning(&log, &name, progress.as_ref(), warning);
+            })
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result.map_err(anyhow::Error::from));
+        if spawned.is_err() {
+            if let Some(session) = &session {
+                astra_platform::log_sessions::discard_if_empty(session);
+            }
+        }
+        Ok(ManagedChild::Elevated(spawned?))
     }
     /// Start a core, or adopt `prepared`: a replacement authorized through the
     /// service or UAC that binds the endpoint once its predecessor exits.
@@ -1071,21 +1268,22 @@ impl Manager {
             } else {
                 prepare_control_endpoint(&socket).await?;
             }
-            // An adopted replacement already has the log open; never move it.
-            rotate_log(&self.log(name));
+            // Each fresh start is a new session; an adopted replacement
+            // already writes to the session it was given.
+            self.new_log(name)?;
         }
         let log = OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
-            .open(self.log(name))?;
+            .open(self.log(name)?)?;
         #[cfg(windows)]
         let elevate = adopted || self.needs_elevation(&instance)?;
         #[cfg(not(windows))]
         let elevate = false;
         anyhow::ensure!(
             !elevate || adopted || allow_uac || Self::elevation_service_installed()?,
-            "Silent startup requires manual action: {name} needs administrator permission for TUN; register the Windows privilege service or start it in the TUI"
+            "Silent startup requires manual action: {name} needs administrator permission for TUN or application routing; register the Windows privilege service or start it in the TUI"
         );
         #[cfg(windows)]
         let elevated = match prepared {
@@ -1119,26 +1317,29 @@ impl Manager {
                     .spawn()?,
             )))
         };
+        let routing_config = if instance.kind == CoreKind::Core {
+            read_routing_text_if_needed(&instance.config, &config)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         self.running.insert(
             name.to_owned(),
             Running {
                 child,
                 config,
+                routing_config,
                 config_path: instance.config.clone(),
+                boot_id: None,
             },
         );
         self.exits.remove(name);
         self.notify();
         let ready_started = tokio::time::Instant::now();
         let mut last_progress = tokio::time::Instant::now() - Duration::from_secs(1);
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_secs(if instance.kind == Kind::Rule {
-                60
-            } else if elevate {
-                30
-            } else {
-                10
-            });
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(if elevate { 30 } else { 10 });
         while tokio::time::Instant::now() < deadline {
             if last_progress.elapsed() >= Duration::from_millis(300) {
                 astra_ipc::progress::report(
@@ -1149,10 +1350,7 @@ impl Manager {
             }
             self.reap()?;
             let Some(run) = self.running.get(name) else {
-                bail!(
-                    "Core exited during startup:\n{}",
-                    log_tail(&self.log(name), 2048)
-                );
+                bail!("Core exited during startup:\n{}", self.tail(name, 2048));
             };
             if let Ok(status) = control::request(&socket, Command::Status).await {
                 anyhow::ensure!(Some(status.pid) == run.child.id(), "Core PID mismatch");
@@ -1162,15 +1360,13 @@ impl Manager {
                         "Core readiness could not be committed; candidate cleanup: {cleanup:?}"
                     ));
                 }
+                self.notify();
                 return Ok(());
             }
             sleep(Duration::from_millis(50)).await;
         }
         self.stop(name).await?;
-        bail!(
-            "Core did not become ready:\n{}",
-            log_tail(&self.log(name), 2048)
-        )
+        bail!("Core did not become ready:\n{}", self.tail(name, 2048))
     }
     async fn reload(&mut self, name: &str, path: &Path) -> Result<()> {
         astra_ipc::progress::report("Reload core", name.to_owned());
@@ -1183,12 +1379,19 @@ impl Manager {
             },
         )
         .await?;
+        let core_text = read_config(path)?;
+        let routing_config = if i.kind == CoreKind::Core {
+            read_routing_text_if_needed(path, &core_text).ok().flatten()
+        } else {
+            None
+        };
         let run = self
             .running
             .get_mut(name)
             .context("Instance is not running")?;
         anyhow::ensure!(run.child.id() == Some(status.pid), "Core PID mismatch");
-        run.config = read_config(path)?;
+        run.config = core_text;
+        run.routing_config = routing_config;
         run.config_path = path.to_owned();
         self.commit_process(name).await?;
         Ok(())
@@ -1238,16 +1441,28 @@ impl Manager {
         Ok(())
     }
     #[cfg(windows)]
-    async fn elevate_runtime_tun(&mut self, name: &str, allow_uac: bool) -> Result<Reply> {
+    async fn elevate_runtime_tun(
+        &mut self,
+        name: &str,
+        allow_uac: bool,
+    ) -> Result<astra_model::runtime::Snapshot> {
         let previous_pid = self
             .running
             .get(name)
             .and_then(|running| running.child.id());
         let instance = self.instance(name)?;
-        let active = control::config_snapshot(&self.socket(name)).await?;
+        let socket = self.socket(name);
+        let active = control::config_snapshot(&socket).await?;
+        let identity = control::identity(&socket).await?;
+        let core_text = read_config(&instance.config)?;
+        let expected_digest = combined_digest_for_core(&instance.config, &core_text)?;
         anyhow::ensure!(
             active.path == fs::canonicalize(&instance.config)?
-                && active.text == read_config(&instance.config)?,
+                && active.text == core_text
+                && identity
+                    .applied
+                    .as_ref()
+                    .is_some_and(|applied| applied.digest == expected_digest),
             "Configuration changed on disk; reload it before requesting an elevated TUN restart"
         );
         let previous =
@@ -1271,7 +1486,7 @@ impl Manager {
         );
         // The replacement reads the switches only after the old core exits.
         astra_platform::storage::write_json(&path, &next)?;
-        let result: Result<Reply> = async {
+        let result: Result<astra_model::runtime::Snapshot> = async {
             // An early return drops (and so terminates) the replacement.
             self.stop_core(name, false).await?;
             self.start_with_options(name, Some(replacement), false, allow_uac)
@@ -1283,7 +1498,7 @@ impl Manager {
                 self.running.get(name).and_then(|r| r.child.id()) == Some(snapshot.pid),
                 "Core PID changed during elevated restart"
             );
-            Ok(Reply::text(serde_json::to_string(&snapshot)?))
+            Ok(snapshot)
         }
         .await;
         if let Err(error) = result {
@@ -1333,14 +1548,10 @@ impl Manager {
         let Some(previous_pid) = self.running.get(name).and_then(|r| r.child.id()) else {
             return Ok(false);
         };
-        if instance.kind != Kind::Proxy
-            || astra_platform::runtime::load_overrides_in(&self.runtime_dir,&instance.config)?.tun != Some(true)
+        if instance.kind != CoreKind::Core
+            || astra_platform::runtime::load_overrides_in(&self.runtime_dir, &instance.config)?.tun
+                != Some(true)
             || astra_platform::elevation::is_elevated()?
-            // Missing dependencies need start()'s ordered startup and rollback.
-            || self
-                .start_plan(name)?
-                .iter()
-                .any(|item| item != name && !self.running.contains_key(item))
         {
             return Ok(false);
         }
@@ -1358,7 +1569,7 @@ impl Manager {
         if let Err(error) = result {
             self.recover_handover(name, Some(previous_pid), true)
                 .await
-                .context("Restore proxy core after failed restart")?;
+                .context("Restore core after failed restart")?;
             return Err(error);
         }
         Ok(true)
@@ -1374,66 +1585,61 @@ impl Manager {
         if let Err(error) = self.reap() {
             failures.push(format!("observe cores: {error:#}"));
         }
-        for kind in [Kind::Proxy, Kind::Rule] {
-            let names: Vec<_> = self
-                .registry
-                .instances
-                .iter()
-                .filter(|i| i.kind == kind && self.running.contains_key(&i.name))
-                .map(|i| i.name.clone())
-                .collect();
-            let endpoints: Vec<_> = names
-                .iter()
-                .map(|name| (self.socket(name), self.running[name].child.stop_command()))
-                .collect();
-            let responses =
-                futures_util::future::join_all(endpoints.into_iter().map(
-                    |(socket, command)| async move { control::request(&socket, command).await },
-                ))
+        let names: Vec<_> = self
+            .registry
+            .instances
+            .iter()
+            .filter(|i| i.kind == CoreKind::Core && self.running.contains_key(&i.name))
+            .map(|i| i.name.clone())
+            .collect();
+        let endpoints: Vec<_> = names
+            .iter()
+            .map(|name| (self.socket(name), self.running[name].child.stop_command()))
+            .collect();
+        let responses = futures_util::future::join_all(
+            endpoints
+                .into_iter()
+                .map(|(socket, command)| async move { control::request(&socket, command).await }),
+        )
+        .await;
+        let mut waits = Vec::new();
+        for (name, response) in names.into_iter().zip(responses) {
+            let Some(mut run) = self.running.remove(&name) else {
+                continue;
+            };
+            waits.push(async move {
+                let outcome = async {
+                    if response.is_err() {
+                        run.child.kill().await?;
+                    }
+                    match timeout(Duration::from_secs(30), run.child.wait()).await {
+                        Ok(result) => {
+                            result?;
+                        }
+                        Err(_) => run.child.kill().await?,
+                    }
+                    Ok::<(), std::io::Error>(())
+                }
                 .await;
-            let mut waits = Vec::new();
-            for (name, response) in names.into_iter().zip(responses) {
-                let Some(mut run) = self.running.remove(&name) else {
-                    continue;
-                };
-                waits.push(async move {
-                    let outcome = async {
-                        if response.is_err() {
-                            run.child.kill().await?;
-                        }
-                        match timeout(Duration::from_secs(30), run.child.wait()).await {
-                            Ok(result) => {
-                                result?;
-                            }
-                            Err(_) => run.child.kill().await?,
-                        }
-                        Ok::<(), std::io::Error>(())
+                (name, run, outcome)
+            });
+        }
+        for (name, run, outcome) in futures_util::future::join_all(waits).await {
+            match outcome {
+                Ok(()) => {
+                    let _ = astra_platform::platform::recover_stale_endpoint(&self.socket(&name));
+                    if let Err(error) = self.forget_process(&name) {
+                        failures.push(format!("{name} identity cleanup: {error:#}"));
                     }
-                    .await;
-                    (name, run, outcome)
-                });
-            }
-            for (name, run, outcome) in futures_util::future::join_all(waits).await {
-                match outcome {
-                    Ok(()) => {
-                        let _ =
-                            astra_platform::platform::recover_stale_endpoint(&self.socket(&name));
-                        if let Err(error) = self.forget_process(&name) {
-                            failures.push(format!("{name} identity cleanup: {error:#}"));
-                        }
-                        self.exits.insert(name, "Stopped".into());
-                    }
-                    Err(error) => {
-                        failures.push(format!("{name}: {error:#}"));
-                        self.running.insert(name, run);
-                    }
+                    self.exits.insert(name, "Stopped".into());
+                }
+                Err(error) => {
+                    failures.push(format!("{name}: {error:#}"));
+                    self.running.insert(name, run);
                 }
             }
-            self.notify();
         }
-        if let Err(error) = self.stop_rule_generations().await {
-            failures.push(format!("rule generations: {error:#}"));
-        }
+        self.notify();
         anyhow::ensure!(
             failures.is_empty(),
             "Shutdown incomplete: {}",
@@ -1461,84 +1667,71 @@ impl Manager {
         anyhow::ensure!(self.registry.instances.len() < 64, "Maximum 64 instances");
         Ok(())
     }
-    async fn add(&mut self, mut i: Instance) -> Result<Reply> {
+    async fn add(&mut self, mut i: SupervisedInstance) -> Result<String> {
         anyhow::ensure!(
-            i.kind != Kind::Server,
+            i.kind != CoreKind::Server,
             "Server instances require the v2 server adapter"
         );
         self.check_name(&i.name)?;
         ensure_config(i.kind, &i.config)?;
         i.config = fs::canonicalize(&i.config)?;
         self.validate(i.kind, &i.config).await?;
+        let stored = crate::registry::StoredInstance {
+            name: i.name.clone(),
+            kind: i.kind,
+            config: i.config.clone(),
+            log_level: self.level(&i.name),
+        };
         self.registry.instances.push(i);
-        if let Err(e) = self.persist() {
+        if let Err(e) = self.state.add_instance(stored) {
             self.registry.instances.pop();
             return Err(e);
         }
-        Ok(Reply::text("Instance added"))
+        self.notify();
+        Ok("Instance added".into())
     }
-    async fn create(&mut self, name: String, kind: Kind) -> Result<Reply> {
+    async fn create(&mut self, name: String, kind: CoreKind) -> Result<String> {
         anyhow::ensure!(
-            kind != Kind::Server,
+            kind != CoreKind::Server,
             "Server instances require the v2 server adapter"
         );
         self.check_name(&name)?;
         let directory = self.config_home.join("configs");
         private_dir(&directory)?;
         let config = directory.join(format!("{name}.toml"));
-        if ensure_config(kind, &config)? {
-            let mut document: toml_edit::DocumentMut = read_config(&config)?.parse()?;
-            let socket = if kind == Kind::Rule {
-                if self.registry.instances.iter().any(|i| i.kind == Kind::Rule) {
-                    self.home.join(format!("{name}.r"))
-                } else {
-                    self.home.join("rule.r")
-                }
-            } else {
-                self.registry
-                    .instances
-                    .iter()
-                    .filter(|i| i.kind == Kind::Rule)
-                    .find_map(|i| {
-                        read_config(&i.config)
-                            .ok()
-                            .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
-                            .and_then(|v| {
-                                v.get("socket")
-                                    .and_then(toml::Value::as_str)
-                                    .map(PathBuf::from)
-                            })
-                    })
-                    .unwrap_or_else(|| self.home.join("rule.r"))
-            };
-            document[if kind == Kind::Rule {
-                "socket"
-            } else {
-                "rule_socket"
-            }] = toml_edit::value(socket.to_str().context("Socket path is not UTF-8")?);
-            atomic_write(&config, document.to_string().as_bytes())?;
-        }
-        self.add(Instance { name, kind, config }).await
+        ensure_config(kind, &config)?;
+        self.add(SupervisedInstance { name, kind, config }).await
     }
     async fn save_typed(
         &mut self,
         name: String,
         original: String,
         text: String,
-    ) -> Result<astra_management::v2::SaveOutcome> {
-        use crate::save::{failed, outcome};
-        use astra_management::v2::SaveState;
-        anyhow::ensure!(text.len() <= CONFIG_LIMIT, "Configuration exceeds 480 KiB");
+    ) -> Result<astra_ipc::management::v2::SaveOutcome> {
+        anyhow::ensure!(
+            text.len() <= CONFIG_LIMIT,
+            crate::error::message(
+                astra_ipc::management::v2::ErrorCode::InvalidRequest,
+                "Configuration exceeds 480 KiB"
+            )
+        );
         let instance = self.instance(&name)?;
         anyhow::ensure!(
             read_config(&instance.config)? == original,
-            "Conflict: file changed on disk; reopen before editing"
+            crate::error::message(
+                astra_ipc::management::v2::ErrorCode::Conflict,
+                "Conflict: file changed on disk; reopen before editing"
+            )
         );
+        astra_model::config::validate_core_text(instance.kind, &text)?;
         self.validate_text(instance.kind, &instance.config, &text)
             .await?;
         anyhow::ensure!(
             read_config(&instance.config)? == original,
-            "Conflict: file changed during validation; reopen before editing"
+            crate::error::message(
+                astra_ipc::management::v2::ErrorCode::Conflict,
+                "Conflict: file changed during validation; reopen before editing"
+            )
         );
         astra_ipc::progress::report(
             "Save configuration",
@@ -1551,24 +1744,96 @@ impl Manager {
             original.as_bytes(),
         )?;
         atomic_write(&instance.config, text.as_bytes())?;
-        let running = self.running.contains_key(&name);
+        self.reload_or_rollback(&name, &instance.config, &instance.config, &original)
+            .await
+    }
+    async fn save_routing(
+        &mut self,
+        name: String,
+        original: String,
+        text: String,
+    ) -> Result<astra_ipc::management::v2::SaveOutcome> {
+        anyhow::ensure!(
+            text.len() <= CONFIG_LIMIT,
+            crate::error::message(
+                astra_ipc::management::v2::ErrorCode::InvalidRequest,
+                "Configuration exceeds 480 KiB"
+            )
+        );
+        let instance = self.instance(&name)?;
+        anyhow::ensure!(
+            instance.kind == CoreKind::Core,
+            crate::error::message(
+                astra_ipc::management::v2::ErrorCode::Unsupported,
+                "Server instances do not have routing configuration"
+            )
+        );
+        let routing_path = astra_model::config::routing::routing_path_for(&instance.config);
+        anyhow::ensure!(
+            read_config(&routing_path)? == original,
+            crate::error::message(
+                astra_ipc::management::v2::ErrorCode::Conflict,
+                "Conflict: file changed on disk; reopen before editing"
+            )
+        );
+        astra_model::config::validate_routing_text(&text)?;
+        self.validate_routing_text(&instance.config, &text).await?;
+        anyhow::ensure!(
+            read_config(&routing_path)? == original,
+            crate::error::message(
+                astra_ipc::management::v2::ErrorCode::Conflict,
+                "Conflict: file changed during validation; reopen before editing"
+            )
+        );
+        astra_ipc::progress::report(
+            "Save routing configuration",
+            "Validation passed; writing private backup and atomic replacement",
+        );
+        let backups = self.home.join("backups");
+        private_dir(&backups)?;
+        atomic_write(
+            &backups.join(format!("{name}.routing.toml.bak")),
+            original.as_bytes(),
+        )?;
+        atomic_write(&routing_path, text.as_bytes())?;
+        self.reload_or_rollback(&name, &instance.config, &routing_path, &original)
+            .await
+    }
+    async fn reload_or_rollback(
+        &mut self,
+        name: &str,
+        core_path: &Path,
+        write_path: &Path,
+        original: &str,
+    ) -> Result<astra_ipc::management::v2::SaveOutcome> {
+        use crate::save::{failed, outcome};
+        use astra_ipc::management::v2::SaveState;
+        let running = self.running.contains_key(name);
         if running {
-            if let Err(error) = self.reload(&name, &instance.config).await {
-                if let Err(restore) = atomic_write(&instance.config, original.as_bytes()) {
-                    return Err(failed(SaveState::RecoveryFailed,None,None,format!("Reload failed: {error:#}; source restoration failed: {restore:#}. Draft and backup retained")));
+            if let Err(error) = self.reload(name, core_path).await {
+                if let Err(restore) = atomic_write(write_path, original.as_bytes()) {
+                    return Err(failed(SaveState::RecoveryFailed,None,None,format!("Reload failed: {error:#}; source restoration failed: {restore:#}. Backup retained")));
                 }
-                if let Err(restore) = self.reload(&name, &instance.config).await {
-                    return Err(failed(SaveState::OutcomeUnknown,Some(false),None,format!("Reload failed: {error:#}; original file restored, but runtime restoration could not be confirmed: {restore:#}. Draft retained")));
+                if let Err(restore) = self.reload(name, core_path).await {
+                    return Err(failed(SaveState::OutcomeUnknown,Some(false),None,format!("Reload failed: {error:#}; original file restored, but runtime restoration could not be confirmed: {restore:#}. Backup retained")));
                 }
-                let mut failure=outcome(SaveState::Restored,Some(false),Some(false),format!("Reload failed: {error:#}; original file and runtime restored; draft retained"));
+                let mut failure = outcome(
+                    SaveState::Restored,
+                    Some(false),
+                    Some(false),
+                    format!("Reload failed: {error:#}; original file and runtime restored"),
+                );
                 failure.recovery = Some("Previous source and runtime confirmed".into());
-                return Err(crate::save::SaveFailure { outcome: failure }.into());
+                return Err(crate::save::SaveFailure {
+                    outcome: failure,
+                    source: None,
+                }
+                .into());
             }
         }
+        self.notify();
         let message = if !running {
             "Validated and saved; instance stopped; configuration applies on next start. Previous file: state directory backups/"
-        } else if instance.kind == Kind::Rule {
-            "Validated and saved; rule source loaded. F6 shows synchronization for new connections. Previous file: state directory backups/"
         } else {
             "Validated and saved; new connections use the reloaded configuration. Previous file: state directory backups/"
         };
@@ -1583,122 +1848,109 @@ impl Manager {
             message,
         ))
     }
-    async fn action(&mut self, action: Action) -> Result<Reply> {
+    pub(super) async fn execute(&mut self, command: SupervisorCommand) -> Result<SupervisorResult> {
         self.reap()?;
-        match action {
-            Action::Monitor { name } => self.action_monitor(name).await,
-            Action::UpdateTransaction { request } => self.update_transaction(request).await,
-            Action::RecoverUpdate { operation_id } => self.recover_update(&operation_id).await,
-            Action::WatchUpdates => bail!("Update subscriptions require a dedicated connection"),
-            Action::UpdatePackage(path) => self.update_package(path).await,
-            Action::UpdateStatus => self.update_status().await,
-            Action::UpdateOperationStatus { operation_id } => Self::lookup_update_operation(
-                &self.home,
-                self.cached_update_status(),
-                &operation_id,
-            ),
-            Action::Rollback => self.rollback_update().await,
-            Action::StoragePaths => Ok(Reply::text(serde_json::to_string(&StoragePaths {
-                config: self.config_home.clone(),
-                state: self.home.clone(),
-            })?)),
-            Action::Runtime {
+        match command {
+            SupervisorCommand::Reap => Ok(SupervisorResult::Done(String::new())),
+            SupervisorCommand::Runtime {
                 name,
                 command,
                 expected_pid,
-            } => self.action_runtime(name, command, expected_pid).await,
-            Action::PrepareElevation { name, expected_pid } => {
-                self.action_prepare_elevation(name, expected_pid).await
+            } => Ok(SupervisorResult::Runtime(
+                self.execute_runtime(name, command, expected_pid).await?,
+            )),
+            SupervisorCommand::PrepareElevation { name, expected_pid } => {
+                Ok(SupervisorResult::ElevationOffer(
+                    self.execute_prepare_elevation(name, expected_pid).await?,
+                ))
             }
-            Action::CancelElevation { name, ticket } => {
-                self.action_cancel_elevation(name, ticket).await
+            SupervisorCommand::CancelElevation { name, ticket } => Ok(SupervisorResult::Done(
+                self.execute_cancel_elevation(name, ticket).await?,
+            )),
+            SupervisorCommand::Add(i) => Ok(SupervisorResult::Done(self.add(i).await?)),
+            SupervisorCommand::Create { name, kind } => {
+                Ok(SupervisorResult::Done(self.create(name, kind).await?))
             }
-            Action::WaitElevation { .. } => {
-                bail!("Elevation status is served outside the mutation actor")
+            SupervisorCommand::SetLogLevel { name, level } => Ok(SupervisorResult::Done(
+                self.execute_set_log_level(name, level).await?,
+            )),
+            SupervisorCommand::Remove(name) => {
+                Ok(SupervisorResult::Done(self.execute_remove(name).await?))
             }
-            Action::List => self.action_list().await,
-            Action::Add(i) => self.add(i).await,
-            Action::Create { name, kind } => self.create(name, kind).await,
-            Action::FollowLogs { .. } => bail!("Log subscriptions require a dedicated connection"),
-            Action::Diagnostics(_)
-            | Action::DiagnosticTargets(_)
-            | Action::DiagnosticsSelected { .. } => {
-                bail!("Diagnostics require a dedicated connection")
+            SupervisorCommand::Start(name) => {
+                Ok(SupervisorResult::Start(self.execute_start(name).await?))
             }
-            Action::DiagnosticsStream { .. } | Action::NetTool { .. } => {
-                bail!("Diagnostics require a dedicated connection")
-            }
-            Action::Session | Action::WatchList | Action::WatchRuntime { .. } => {
-                bail!("Transport action requires a dedicated connection")
-            }
-            Action::NodeTags(name) => self.action_node_tags(name).await,
-            Action::SubscriptionNodes(name) => self.action_subscription_nodes(name).await,
-            Action::ExplainRoute { name, request } => {
-                self.action_explain_route(name, request).await
-            }
-            Action::GetLogLevel(name) => self.action_get_log_level(name).await,
-            Action::SetLogLevel { name, level } => self.action_set_log_level(name, level).await,
-            Action::BindStart { name, targets } => self.action_bind_start(name, targets).await,
-            Action::Remove(name) => self.action_remove(name).await,
-            Action::Start(name) => self.action_start(name).await,
-            Action::StartSilent(name) => {
+            SupervisorCommand::StartSilent(name) => {
                 self.start_with_policy(&name, false, false).await?;
-                Ok(Reply::text("Started"))
+                Ok(SupervisorResult::Done("Started".into()))
             }
-            Action::ForceStart(name) => self.action_force_start(name).await,
-            Action::Stop(name) => self.action_stop(name).await,
-            Action::UpdateSubscriptions(name) => self.action_update_subscriptions(name).await,
-            Action::Reload(name) => self.action_reload(name).await,
-            Action::Restart(name) => self.action_restart(name).await,
-            Action::SetConfig(name, path) => self.action_set_config(name, path).await,
-            Action::Read(name) => self.action_read(name).await,
-            Action::PrepareConfig(name) => self.action_prepare_config(name).await,
-            Action::Save {
+            SupervisorCommand::ForceStart(name) => Ok(SupervisorResult::Done(
+                self.execute_force_start(name).await?,
+            )),
+            SupervisorCommand::Stop(name) => {
+                Ok(SupervisorResult::Done(self.execute_stop(name).await?))
+            }
+            SupervisorCommand::UpdateSubscriptions(name) => Ok(SupervisorResult::Done(
+                self.execute_update_subscriptions(name).await?,
+            )),
+            SupervisorCommand::Reload(name) => {
+                Ok(SupervisorResult::Done(self.execute_reload(name).await?))
+            }
+            SupervisorCommand::Restart(name) => {
+                Ok(SupervisorResult::Done(self.execute_restart(name).await?))
+            }
+            SupervisorCommand::SetConfig { name, path } => Ok(SupervisorResult::Done(
+                self.execute_set_config(name, path).await?,
+            )),
+            SupervisorCommand::Save {
                 name,
                 original,
                 text,
-            } => Ok(Reply::text(
-                self.save_typed(name, original, text).await?.message,
+            } => Ok(SupervisorResult::Save(
+                self.save_typed(name, original, text).await?,
             )),
-            Action::CloneConfig(name, destination) => {
-                self.action_clone_config(name, destination).await
+            SupervisorCommand::SaveRouting {
+                name,
+                original,
+                text,
+            } => Ok(SupervisorResult::Save(
+                self.save_routing(name, original, text).await?,
+            )),
+            SupervisorCommand::CloneConfig { name, destination } => Ok(SupervisorResult::Done(
+                self.execute_clone_config(name, destination).await?,
+            )),
+            SupervisorCommand::Validate(name) => {
+                Ok(SupervisorResult::Done(self.execute_validate(name).await?))
             }
-            Action::Validate(name) => self.action_validate(name).await,
-            Action::Logs(name) => self.action_logs(name).await,
-            Action::Shutdown => self.action_shutdown().await,
+            SupervisorCommand::Shutdown => {
+                Ok(SupervisorResult::Done(self.execute_shutdown().await?))
+            }
         }
     }
 
-    async fn action_monitor(&mut self, name: String) -> Result<Reply> {
-        let kind = self.instance(&name)?.kind;
-        let pid = self.running.get(&name).and_then(|r| r.child.id());
-        let snapshot = crate::monitor::core(&name, kind, pid, &self.socket(&name)).await?;
-        Ok(Reply::text(serde_json::to_string(&snapshot)?))
-    }
-
-    async fn action_runtime(
+    async fn execute_runtime(
         &mut self,
         name: String,
         command: astra_model::runtime::Command,
         expected_pid: Option<u32>,
-    ) -> Result<Reply> {
-        self.action_runtime_with_policy(name, command, expected_pid, true)
+    ) -> Result<astra_model::runtime::Snapshot> {
+        self.execute_runtime_with_policy(name, command, expected_pid, true)
             .await
     }
 
-    async fn action_runtime_with_policy(
+    async fn execute_runtime_with_policy(
         &mut self,
         name: String,
         command: astra_model::runtime::Command,
         expected_pid: Option<u32>,
         allow_uac: bool,
-    ) -> Result<Reply> {
+    ) -> Result<astra_model::runtime::Snapshot> {
         #[cfg(not(windows))]
         let _ = allow_uac;
         let instance = self.instance(&name)?;
         anyhow::ensure!(
-            instance.kind == Kind::Proxy,
-            "Runtime controls require a proxy instance"
+            instance.kind == CoreKind::Core,
+            "Runtime controls require a core instance"
         );
         let running = self.running.get(&name).context("Instance is not running")?;
         let expected = running.child.id();
@@ -1720,14 +1972,14 @@ impl Manager {
             Some(snapshot.pid) == expected,
             "Core PID changed; retry the operation"
         );
-        Ok(Reply::text(serde_json::to_string(&snapshot)?))
+        Ok(snapshot)
     }
 
-    async fn action_prepare_elevation(
+    async fn execute_prepare_elevation(
         &mut self,
         name: String,
         expected_pid: Option<u32>,
-    ) -> Result<Reply> {
+    ) -> Result<serde_json::Value> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             elevation::prepare(self, name, expected_pid).await
@@ -1739,7 +1991,7 @@ impl Manager {
         }
     }
 
-    async fn action_cancel_elevation(&mut self, name: String, ticket: String) -> Result<Reply> {
+    async fn execute_cancel_elevation(&mut self, name: String, ticket: String) -> Result<String> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             elevation::cancel(self, &name, &ticket)
@@ -1747,15 +1999,15 @@ impl Manager {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (name, ticket);
-            Ok(Reply::text("Elevation cancelled"))
+            Ok("Elevation cancelled".into())
         }
     }
 
-    async fn action_list(&mut self) -> Result<Reply> {
-        let mut reply = Reply::text("");
-        let mut details = HashMap::new();
+    #[cfg(test)]
+    async fn list(&mut self) -> Result<Vec<SupervisedRow>> {
+        let mut rows = Vec::new();
         for i in &self.registry.instances {
-            details.insert(i.name.clone(), self.details(i));
+            let details = self.details(i);
             let status = if self.running.contains_key(&i.name) {
                 control::request(&self.socket(&i.name), Command::Status)
                     .await
@@ -1764,7 +2016,7 @@ impl Manager {
                 None
             };
             let run = self.running.get(&i.name);
-            reply.rows.push(Row {
+            rows.push(SupervisedRow {
                 instance: i.clone(),
                 pid: run.and_then(|r| r.child.id()),
                 state: if run.is_some() {
@@ -1778,78 +2030,20 @@ impl Manager {
                     self.exits.get(&i.name).cloned().unwrap_or("Stopped".into())
                 },
                 uptime: status.as_ref().map(|s| s.uptime_secs).unwrap_or(0),
-                changed: run
-                    .map(|r| {
-                        read_config(&i.config)
-                            .map(|text| {
-                                if let Some(applied) =
-                                    status.as_ref().and_then(|s| s.applied.as_ref())
-                                {
-                                    applied.path
-                                        != fs::canonicalize(&i.config)
-                                            .unwrap_or_else(|_| i.config.clone())
-                                        || applied.digest != control::config_digest(&text)
-                                } else {
-                                    text != r.config || i.config != r.config_path
-                                }
-                            })
-                            .unwrap_or(true)
-                    })
-                    .unwrap_or(false),
+                changed: run.is_some_and(|r| {
+                    instance_changed(i, r, status.as_ref().and_then(|s| s.applied.as_ref()))
+                }),
+                details,
             });
         }
-        reply.text = serde_json::to_string(&details)?;
-        Ok(reply)
+        Ok(rows)
     }
 
-    async fn action_node_tags(&mut self, name: String) -> Result<Reply> {
-        let json = serde_json::to_string(&self.node_tags(&name)?)?;
-        anyhow::ensure!(
-            json.len() < 900 * 1024,
-            "Node suggestions exceed response limit"
-        );
-        Ok(Reply::text(json))
-    }
-
-    async fn action_subscription_nodes(&mut self, name: String) -> Result<Reply> {
-        let instance = self.instance(&name)?;
-        anyhow::ensure!(instance.kind == Kind::Proxy, "Select a proxy instance");
-        Ok(Reply::text(serde_json::to_string(
-            &crate::subscription_view::read_in(&self.runtime_dir, &instance.config)?,
-        )?))
-    }
-
-    async fn action_explain_route(
-        &mut self,
-        name: String,
-        request: astra_model::RouteRequest,
-    ) -> Result<Reply> {
-        anyhow::ensure!(
-            self.instance(&name)?.kind == Kind::Rule,
-            "Select a rule instance"
-        );
-        let running = self
-            .running
-            .get(&name)
-            .context("Start the rule instance before querying a route")?;
-        let explanation = control::explain_route(&self.socket(&name), request).await?;
-        anyhow::ensure!(
-            Some(explanation.pid) == running.child.id(),
-            "Core PID mismatch"
-        );
-        Ok(Reply::text(serde_json::to_string(&explanation)?))
-    }
-
-    async fn action_get_log_level(&mut self, name: String) -> Result<Reply> {
-        self.instance(&name)?;
-        Ok(Reply::text(self.level(&name).as_str()))
-    }
-
-    async fn action_set_log_level(
+    async fn execute_set_log_level(
         &mut self,
         name: String,
         level: astra_model::logging::LogLevel,
-    ) -> Result<Reply> {
+    ) -> Result<String> {
         self.instance(&name)?;
         let previous = self.level(&name);
         if self.running.contains_key(&name) {
@@ -1858,22 +2052,18 @@ impl Manager {
                 .context("Update core log level")?;
         }
         self.runtime.log_levels.insert(name.clone(), level);
-        if let Err(error) = self.persist_runtime() {
+        if let Err(error) = self.state.set_instance_log_level(&name, level) {
             self.runtime.log_levels.insert(name.clone(), previous);
             if self.running.contains_key(&name) {
                 let _ = control::request(&self.socket(&name), Command::SetLogLevel(previous)).await;
             }
             return Err(error);
         }
-        Ok(Reply::text(level.as_str()))
+        self.notify();
+        Ok(level.as_str().into())
     }
 
-    async fn action_bind_start(&mut self, name: String, targets: Vec<String>) -> Result<Reply> {
-        self.bind_start(&name, targets)?;
-        Ok(Reply::text("Startup bindings saved"))
-    }
-
-    async fn action_remove(&mut self, name: String) -> Result<Reply> {
+    async fn execute_remove(&mut self, name: String) -> Result<String> {
         anyhow::ensure!(
             !self.running.contains_key(&name),
             "Stop the instance before removing it"
@@ -1882,72 +2072,99 @@ impl Manager {
         let old = self.registry.clone();
         self.registry.instances.retain(|i| i.name != name);
         let previous_level = self.runtime.log_levels.remove(&name);
-        self.registry.start_bindings.remove(&name);
-        for targets in self.registry.start_bindings.values_mut() {
-            targets.retain(|target| target != &name);
-        }
-        if let Err(e) = self.persist() {
+        if let Err(e) = self.state.remove_instance(&name) {
             self.registry = old;
             if let Some(level) = previous_level {
                 self.runtime.log_levels.insert(name.clone(), level);
             }
             return Err(e);
         }
-        self.persist_runtime()?;
-        Ok(Reply::text("Instance removed; configuration retained"))
+        self.notify();
+        Ok("Instance removed; configuration retained".into())
     }
 
-    async fn action_start(&mut self, name: String) -> Result<Reply> {
-        self.start(&name).await?;
-        Ok(Reply::text("Started"))
+    async fn execute_start(&mut self, name: String) -> Result<StartOutcome> {
+        let instance = self.registered_instance(&name)?;
+        if self.running.contains_key(&name) {
+            self.start(&name).await?;
+            return Ok(StartOutcome::Started {
+                message: "Started".into(),
+            });
+        }
+        if let Some(reason) = self.blocked.get(&name) {
+            return Ok(StartOutcome::StaleSession {
+                message: format!(
+                    "Instance {name} awaits identity verification: {reason}; its process and record were retained. Use Force start to replace the previous session"
+                ),
+            });
+        }
+        if ensure_config(instance.kind, &instance.config)? {
+            let path = fs::canonicalize(&instance.config)?;
+            let text = read_config(&path)?;
+            let revision = crate::registry::revision(&text);
+            return Ok(StartOutcome::ConfigRegenerated(Document {
+                instance: self.state.identity(&name)?,
+                path,
+                text,
+                revision,
+                kind: instance.kind,
+            }));
+        }
+        match self.start(&name).await {
+            Ok(()) => Ok(StartOutcome::Started {
+                message: "Started".into(),
+            }),
+            Err(error) if error.chain().any(|cause| cause.is::<StaleSessionError>()) => {
+                Ok(StartOutcome::StaleSession {
+                    message: format!("{error:#}"),
+                })
+            }
+            Err(error) => Err(error),
+        }
     }
 
-    async fn action_force_start(&mut self, name: String) -> Result<Reply> {
+    async fn execute_force_start(&mut self, name: String) -> Result<String> {
         self.start_with_recovery(&name, true).await?;
-        Ok(Reply::text("Started after replacing previous session"))
+        Ok("Started after replacing previous session".into())
     }
 
-    async fn action_stop(&mut self, name: String) -> Result<Reply> {
+    async fn execute_stop(&mut self, name: String) -> Result<String> {
         self.stop(&name).await?;
-        Ok(Reply::text("Stopped"))
+        Ok("Stopped".into())
     }
 
-    async fn action_update_subscriptions(&mut self, name: String) -> Result<Reply> {
+    async fn execute_update_subscriptions(&mut self, name: String) -> Result<String> {
         anyhow::ensure!(
-            self.instance(&name)?.kind == Kind::Proxy,
-            "Select a proxy instance"
+            self.instance(&name)?.kind == CoreKind::Core,
+            "Select a core instance"
         );
         if !self.running.contains_key(&name) {
             return self.diagnostic_plan(&name)?.run_refresh().await;
         }
         astra_ipc::control::request(&self.socket(&name), Command::UpdateSubscriptions).await?;
-        Ok(Reply::text("Subscription update scheduled"))
+        Ok("Subscription update scheduled".into())
     }
 
-    async fn action_reload(&mut self, name: String) -> Result<Reply> {
+    async fn execute_reload(&mut self, name: String) -> Result<String> {
         let i = self.instance(&name)?;
         self.reload(&name, &i.config).await?;
-        Ok(Reply::text(
-            "Configuration hot reloaded; existing sessions retained",
-        ))
+        Ok("Configuration hot reloaded; existing sessions retained".into())
     }
 
-    async fn action_restart(&mut self, name: String) -> Result<Reply> {
+    async fn execute_restart(&mut self, name: String) -> Result<String> {
         let i = self.instance(&name)?;
-        // Validate before stopping so a bad file never causes downtime;
-        // start() checks the not-yet-running dependencies itself.
+        // Validate before stopping so a bad file never causes downtime.
         self.validate(i.kind, &i.config).await?;
-        self.start_plan(&name)?;
         #[cfg(windows)]
         if self.restart_elevated(&name).await? {
-            return Ok(Reply::text("Restarted with current configuration"));
+            return Ok("Restarted with current configuration".into());
         }
         self.stop(&name).await?;
         self.start(&name).await?;
-        Ok(Reply::text("Restarted with current configuration"))
+        Ok("Restarted with current configuration".into())
     }
 
-    async fn action_set_config(&mut self, name: String, path: PathBuf) -> Result<Reply> {
+    async fn execute_set_config(&mut self, name: String, path: PathBuf) -> Result<String> {
         let i = self.instance(&name)?;
         ensure_config(i.kind, &path)?;
         let path = fs::canonicalize(path)?;
@@ -1959,40 +2176,25 @@ impl Manager {
             .position(|i| i.name == name)
             .unwrap();
         self.registry.instances[index].config = path.clone();
-        if let Err(e) = self.persist() {
+        if let Err(e) = self.state.set_instance_config(&name, path.clone()) {
             self.registry.instances[index] = i;
             return Err(e);
         }
         if self.running.contains_key(&name) {
             if let Err(error) = self.reload(&name, &path).await {
+                let old_path = i.config.clone();
                 self.registry.instances[index] = i;
-                self.persist()
+                self.state
+                    .set_instance_config(&name, old_path)
                     .context("restore previous configuration selection")?;
                 return Err(error);
             }
         }
-        Ok(Reply::text(
-            "Configuration selected and hot applied when running",
-        ))
+        self.notify();
+        Ok("Configuration selected and hot applied when running".into())
     }
 
-    async fn action_read(&mut self, name: String) -> Result<Reply> {
-        let i = self.instance(&name)?;
-        ensure_config(i.kind, &i.config)?;
-        Ok(Reply::text(read_config(&i.config)?))
-    }
-
-    async fn action_prepare_config(&mut self, name: String) -> Result<Reply> {
-        let i = self.instance(&name)?;
-        let created = ensure_config(i.kind, &i.config)?;
-        Ok(Reply::text(if created {
-            read_config(&i.config)?
-        } else {
-            String::new()
-        }))
-    }
-
-    async fn action_clone_config(&mut self, name: String, destination: PathBuf) -> Result<Reply> {
+    async fn execute_clone_config(&mut self, name: String, destination: PathBuf) -> Result<String> {
         let i = self.instance(&name)?;
         // A clone in another directory could silently change relative asset paths.
         let parent = fs::canonicalize(
@@ -2000,45 +2202,66 @@ impl Manager {
                 .parent()
                 .context("Missing destination directory")?,
         )?;
+        let source_parent =
+            fs::canonicalize(i.config.parent().context("Missing source directory")?)?;
         anyhow::ensure!(
-            Some(parent.as_path()) == i.config.parent(),
+            parent == source_parent,
             "Clone into the same directory to preserve relative asset paths"
         );
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
-            .open(destination)?;
+            .open(&destination)?;
         file.write_all(read_config(&i.config)?.as_bytes())?;
         file.sync_all()?;
-        Ok(Reply::text("Configuration copied; use c to select it"))
+        if i.kind == CoreKind::Core {
+            let src_routing = astra_model::config::routing::routing_path_for(&i.config);
+            match fs::symlink_metadata(&src_routing) {
+                Ok(_) => {
+                    let dst_routing = astra_model::config::routing::routing_path_for(&destination);
+                    let mut routing_file = OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(&dst_routing)?;
+                    routing_file.write_all(read_config(&src_routing)?.as_bytes())?;
+                    routing_file.sync_all()?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok("Configuration copied; use c to select it".into())
     }
 
-    async fn action_validate(&mut self, name: String) -> Result<Reply> {
+    async fn execute_validate(&mut self, name: String) -> Result<String> {
         let i = self.instance(&name)?;
         self.validate(i.kind, &i.config).await?;
-        Ok(Reply::text("Configuration valid"))
+        Ok("Configuration valid".into())
     }
 
-    async fn action_logs(&mut self, name: String) -> Result<Reply> {
-        self.instance(&name)?;
-        let mut file =
-            fs::File::open(self.log(&name)).context("No log yet; start this instance first")?;
+    #[cfg(test)]
+    fn read_logs(&self, name: &str) -> Result<String> {
+        self.instance(name)?;
+        let path = astra_platform::log_sessions::current(&self.home, name)
+            .context("No log yet; start this instance first")?;
+        let mut file = fs::File::open(path).context("No log yet; start this instance first")?;
         let size = file.metadata()?.len();
         file.seek(SeekFrom::Start(size.saturating_sub(24 * 1024)))?;
         let mut bytes = vec![];
         file.take(24 * 1024).read_to_end(&mut bytes)?;
-        Ok(Reply::text(String::from_utf8_lossy(&bytes)))
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    async fn action_shutdown(&mut self) -> Result<Reply> {
+    async fn execute_shutdown(&mut self) -> Result<String> {
         self.stop_all().await?;
-        Ok(Reply::text("Manager and all instances stopped"))
+        Ok("Manager and all instances stopped".into())
     }
 }
 
 impl Manager {
-    fn details(&self, instance: &Instance) -> InstanceDetails {
+    fn details(&self, instance: &SupervisedInstance) -> InstanceDetails {
         fn preview(value: &str, limit: usize) -> String {
             let mut text: String = value.chars().take(limit).collect();
             if value.chars().count() > limit {
@@ -2047,7 +2270,7 @@ impl Manager {
             text
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let elevation_supported = instance.kind == Kind::Proxy
+        let elevation_supported = instance.kind == CoreKind::Core
             && elevation::supported()
             && self
                 .running
@@ -2074,128 +2297,105 @@ impl Manager {
             runtime_supported: true,
             elevation_supported,
             explanation_supported: true,
-            bindings: if instance.kind == Kind::Rule {
-                self.bound_proxies(&instance.name)
-            } else {
-                self.registry
-                    .start_bindings
-                    .get(&instance.name)
-                    .cloned()
-                    .unwrap_or_default()
-            },
             log_level: self.level(&instance.name),
+            control_socket: Some(self.socket(&instance.name)),
+            boot_id: self
+                .running
+                .get(&instance.name)
+                .and_then(|run| run.boot_id.clone()),
             ..InstanceDetails::default()
         };
-        let Ok(config) = read_config(&instance.config)
-            .and_then(|text| Ok(toml::from_str::<toml::Value>(&text)?))
-        else {
+        let Ok(config_text) = read_config(&instance.config) else {
+            details.config_unavailable = true;
+            return details;
+        };
+        let Ok(config) = toml::from_str::<toml::Value>(&config_text) else {
             details.config_unavailable = true;
             return details;
         };
         details.auto_start = config_auto_start(&config);
-        if instance.kind == Kind::Rule {
-            details.modes.push("Rules".into());
-            details.rules = config
-                .get("rules")
-                .and_then(toml::Value::as_array)
-                .map_or(0, Vec::len);
-            if let Some(socket) = config.get("socket").and_then(toml::Value::as_str) {
+        let self_routed = toml::from_str::<astra_model::config::proxy::ProxyConfig>(&config_text)
+            .is_ok_and(|parsed| parsed.self_routed_inbounds());
+        details
+            .modes
+            .push(if self_routed { "Self-routed" } else { "Rules" }.into());
+        if !self_routed {
+            let routing_path = astra_model::config::routing::routing_path_for(&instance.config);
+            if let Ok(routing) = read_config(&routing_path)
+                .and_then(|text| Ok(toml::from_str::<toml::Value>(&text)?))
+            {
+                details.rules = routing
+                    .get("rules")
+                    .and_then(toml::Value::as_array)
+                    .map_or(0, Vec::len);
+            }
+        }
+        for (key, label) in [
+            ("socks5_listen", "SOCKS5"),
+            ("http_listen", "HTTP"),
+            ("mixed_listen", "Mixed"),
+        ] {
+            if let Some(address) = config.get(key).and_then(toml::Value::as_str) {
                 details
                     .listeners
-                    .push(format!("IPC {}", preview(socket, 128)));
+                    .push(format!("{label} {}", preview(address, 128)));
             }
-        } else {
-            details.modes.push(
-                if config
-                    .get("standalone")
-                    .and_then(toml::Value::as_bool)
-                    .unwrap_or(false)
-                {
-                    "Standalone"
-                } else {
-                    "Rules"
-                }
-                .into(),
-            );
-            for (key, label) in [
-                ("socks5_listen", "SOCKS5"),
-                ("http_listen", "HTTP"),
-                ("mixed_listen", "Mixed"),
-            ] {
-                if let Some(address) = config.get(key).and_then(toml::Value::as_str) {
-                    details
-                        .listeners
-                        .push(format!("{label} {}", preview(address, 128)));
-                }
+        }
+        for (key, mode) in [("tproxy", "TPROXY"), ("redirect", "REDIRECT")] {
+            if config.get(key).is_some() {
+                details.modes.push(mode.into());
             }
-            for (key, mode) in [("tproxy", "TPROXY"), ("redirect", "REDIRECT")] {
-                if config.get(key).is_some() {
-                    details.modes.push(mode.into());
-                }
-            }
-            if let Some(outbounds) = config.get("outbounds").and_then(toml::Value::as_array) {
-                details.outbound_count = outbounds.len();
-                details.outbounds = outbounds
-                    .iter()
-                    .filter_map(|outbound| {
-                        outbound
-                            .get("tag")
-                            .and_then(toml::Value::as_str)
-                            .map(|tag| preview(tag, 96))
-                    })
-                    .take(4)
-                    .collect();
-            }
-            if let Some(groups) = config.get("proxy_groups").and_then(toml::Value::as_table) {
-                details.outbound_count += groups.len();
-                details
-                    .outbounds
-                    .extend(groups.iter().take(4).map(|(name, group)| {
-                        let mode = group
-                            .get("mode")
-                            .and_then(toml::Value::as_str)
-                            .unwrap_or("select");
-                        format!("{} [{}]", preview(name, 64), mode)
-                    }));
-            }
-            if !config
-                .get("proxy_groups")
-                .and_then(toml::Value::as_table)
-                .is_some_and(|g| g.contains_key("PROXY"))
-            {
-                details.outbound_count += 1;
-                details.outbounds.push("PROXY [select]".into());
-            }
+        }
+        if let Some(outbounds) = config.get("outbounds").and_then(toml::Value::as_array) {
+            details.outbound_count = outbounds.len();
+            details.outbounds = outbounds
+                .iter()
+                .filter_map(|outbound| {
+                    outbound
+                        .get("tag")
+                        .and_then(toml::Value::as_str)
+                        .map(|tag| preview(tag, 96))
+                })
+                .take(4)
+                .collect();
+        }
+        if let Some(groups) = config.get("proxy_groups").and_then(toml::Value::as_table) {
+            details.outbound_count += groups.len();
+            details
+                .outbounds
+                .extend(groups.iter().take(4).map(|(name, group)| {
+                    let mode = group
+                        .get("mode")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or("select");
+                    format!("{} [{}]", preview(name, 64), mode)
+                }));
+        }
+        if !config
+            .get("proxy_groups")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|g| g.contains_key("PROXY"))
+        {
+            details.outbound_count += 1;
+            details.outbounds.push("PROXY [select]".into());
         }
         details
     }
 }
 
-pub async fn serve(home: PathBuf, bin: PathBuf) -> Result<()> {
-    serve_with_config(home.clone(), home.join("config"), bin).await
-}
-pub async fn serve_with_config(home: PathBuf, config_home: PathBuf, bin: PathBuf) -> Result<()> {
-    private_dir(&home)?;
-    let socket = home.join("manager.sock");
-    let listener = astra_platform::platform::bind_listener(&socket)
-        .context("Manager endpoint is active or inaccessible")?;
-    set_private(&socket, 0o600)?;
-    let mut manager = Manager::load_with_config(home, config_home, bin)?;
-    manager.recover_processes().await?;
-    server::run(manager, Some(listener), None).await
-}
-pub(crate) use server::NativeClient;
+pub(crate) use server::InstanceSupervisor;
 pub(crate) async fn start_native(
     home: PathBuf,
     config_home: PathBuf,
     bin: PathBuf,
     runtime_dir: Option<PathBuf>,
-) -> Result<(NativeClient, tokio::task::JoinHandle<Result<()>>)> {
-    let mut manager = Manager::load_with_runtime(home, config_home, bin, runtime_dir)?;
+    state: crate::registry::Registry,
+) -> Result<(InstanceSupervisor, tokio::task::JoinHandle<Result<()>>)> {
+    let mut manager = Manager::load_with_registry(home, config_home, bin, runtime_dir, state)?;
     manager.recover_processes().await?;
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
-        let result = server::run(manager, None, Some(sender)).await;
+        let result = server::run(manager, Some(sender)).await;
         tokio::time::sleep(Duration::from_millis(250)).await;
         result
     });

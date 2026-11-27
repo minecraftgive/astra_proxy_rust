@@ -1,0 +1,177 @@
+//! Unified confirmation prompt keys and popup rendering.
+use super::layers::Handled;
+use super::*;
+
+impl Ui {
+    /// Handles 1-keystroke confirmations; `Enter` always performs safe cancel.
+    pub(super) fn key_confirm(&mut self, key: event::KeyEvent) -> Handled {
+        let Some(prompt) = self.prompt.clone() else {
+            return Handled::Pass;
+        };
+        if !prompt.confirmation() {
+            return Handled::Pass;
+        }
+        match prompt {
+            Prompt::QuitUnsaved => self.key_quit_unsaved(key),
+            Prompt::OverwriteConflict { .. } => self.key_overwrite_conflict(key),
+            _ => self.key_standard_confirm(key),
+        }
+    }
+
+    fn key_quit_unsaved(&mut self, key: event::KeyEvent) -> Handled {
+        if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') {
+            self.prompt = None;
+            self.quit_confirmed = true;
+            return Handled::Consumed(Input::Quit);
+        }
+        if !key.modifiers.is_empty() && key.modifiers != KeyModifiers::SHIFT {
+            return Handled::Consumed(Input::Idle);
+        }
+        let input = match key.code {
+            KeyCode::Esc | KeyCode::Enter => {
+                self.prompt = None;
+                Input::Idle
+            }
+            KeyCode::Char('d' | 'D' | 'n' | 'N') => {
+                self.prompt = None;
+                self.quit_confirmed = true;
+                Input::Quit
+            }
+            KeyCode::Char('y' | 'Y') => {
+                self.prompt = None;
+                self.save_and_quit()
+            }
+            _ => Input::Idle,
+        };
+        Handled::Consumed(input)
+    }
+
+    fn key_overwrite_conflict(&mut self, key: event::KeyEvent) -> Handled {
+        if !key.modifiers.is_empty() && key.modifiers != KeyModifiers::SHIFT {
+            return Handled::Consumed(Input::Idle);
+        }
+        let input = match key.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n' | 'N') => {
+                self.prompt = None;
+                Input::Idle
+            }
+            KeyCode::Char('o' | 'O') => self.submit_prompt("yes".into()),
+            KeyCode::Char('l' | 'L') => self.submit_prompt("reload".into()),
+            _ => Input::Idle,
+        };
+        Handled::Consumed(input)
+    }
+
+    fn key_standard_confirm(&mut self, key: event::KeyEvent) -> Handled {
+        if !key.modifiers.is_empty() && key.modifiers != KeyModifiers::SHIFT {
+            return Handled::Consumed(Input::Idle);
+        }
+        let input = match key.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n' | 'N') => {
+                self.prompt = None;
+                Input::Idle
+            }
+            KeyCode::Char('y' | 'Y') => self.submit_prompt("yes".into()),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.scroll = self.scroll.saturating_sub(1);
+                Input::Idle
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.scroll = self.scroll.saturating_add(1);
+                Input::Idle
+            }
+            _ => Input::Idle,
+        };
+        Handled::Consumed(input)
+    }
+
+    pub(super) fn save_next_dirty_draft(&mut self) -> Result<Option<Action>> {
+        self.client.remember_draft();
+        if let Some(draft) = self.drafts.values_mut().find(|d| d.editor.is_dirty()) {
+            let text = draft.editor.prepare_save()?;
+            return Ok(Some(Action::Save {
+                name: draft.editor.name.clone(),
+                original: draft.editor.original.clone(),
+                text,
+            }));
+        }
+        if let Some(draft) = self
+            .routing_drafts
+            .values_mut()
+            .find(|d| d.editor.is_dirty())
+        {
+            let text = draft.editor.prepare_save()?;
+            return Ok(Some(Action::SaveRouting {
+                name: draft.editor.name.clone(),
+                original: draft.editor.original.clone(),
+                text,
+            }));
+        }
+        Ok(None)
+    }
+
+    fn save_and_quit(&mut self) -> Input {
+        match self.save_next_dirty_draft() {
+            Ok(Some(action)) => {
+                self.quit_after_save = true;
+                Input::Run(action, None)
+            }
+            Ok(None) => {
+                self.quit_after_save = false;
+                self.quit_confirmed = true;
+                Input::Quit
+            }
+            Err(error) => {
+                self.quit_after_save = false;
+                self.notify_error(format!("{error:#}"));
+                Input::Idle
+            }
+        }
+    }
+
+    pub(super) fn confirm_footer(prompt: &Prompt) -> &'static str {
+        match prompt {
+            Prompt::OverwriteConflict { .. } => t("o overwrite · l reload · n / Esc cancel"),
+            Prompt::QuitUnsaved => t("y save & quit · d / n discard & quit · Esc cancel"),
+            _ => t("y confirm · n / Esc cancel"),
+        }
+    }
+
+    pub(super) fn render_confirm_popup(&self, f: &mut Frame<'_>) {
+        let Some(prompt) = &self.prompt else {
+            return;
+        };
+        let (title, body) = match prompt {
+            Prompt::ImportConfirm { notices, .. } => (t("Replace editor draft?"), notices.clone()),
+            Prompt::ForceStart(_) => (
+                t("Force start and replace previous sessions?"),
+                prompt.body().unwrap_or_default(),
+            ),
+            Prompt::OverwriteConflict { .. } => (
+                t("File changed on disk"),
+                t("The configuration changed on disk since this draft was opened.\no overwrite disk with draft · l reload from disk · n / Esc cancel").into(),
+            ),
+            Prompt::QuitUnsaved => (
+                t("Unsaved changes"),
+                t("You have unsaved configuration drafts.\ny save and quit · d / n discard and quit · Esc cancel").into(),
+            ),
+            _ => return,
+        };
+        let bottom = Self::confirm_footer(prompt);
+        let measure = format!("{title}\n{body}\n{bottom}");
+        let popup = crate::help::popup(f.area(), &measure);
+        f.render_widget(Clear, popup);
+        f.render_widget(
+            Paragraph::new(body)
+                .wrap(Wrap { trim: false })
+                .scroll((self.scroll, 0))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(title)
+                        .title_bottom(bottom),
+                ),
+            popup,
+        );
+    }
+}

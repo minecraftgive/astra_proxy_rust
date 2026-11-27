@@ -1,5 +1,6 @@
-use crate::{accept::Protocol, wire};
+use crate::wire;
 use anyhow::{ensure, Context, Result};
+use astra_model::config::server::Protocol;
 use astra_model::Target;
 use std::{
     collections::HashMap,

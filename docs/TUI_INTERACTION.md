@@ -1,35 +1,28 @@
-# TUI interaction and resident-host status
+# TUI interaction and status
 
-The six main pages share a region focus model. `Tab` / `Shift-Tab` change regions;
-arrows select within the region and `Enter` activates the focused item. The active
-configuration is independent of the row being browsed in Profiles.
+The eight main pages share a region focus model (`Main`, `Secondary`, `Controls`, `Tasks`). `Tab` / `Shift-Tab` change focus regions within the page; arrows select within the region and `Enter` activates the focused item. **7 Profiles** presents a unified list of Core (`[C]`) and Server (`[S]`) profiles; browsing rows in Profiles does not change the active configuration until `Enter` activates a profile.
 
 | Key | Action |
 | --- | --- |
-| Ctrl-K / F2 | Command palette |
-| F1 | Keyboard help |
-| Ctrl-P | Choose the current configuration |
-| 1–6 | Change pages outside text input |
-| Ctrl-F, F3 / Shift-F3 | Search, next / previous match |
+| Ctrl-K / F2 / : | Command palette (`:` outside text inputs) |
+| F1 / ? | Keyboard help |
+| 1–8 | Change pages directly outside text input |
+| ↑↓ / hjkl, gg / G, Ctrl-D / Ctrl-U | Navigate lists, fold/expand (`h`/`l`), jump to top/bottom, and scroll; editor also supports `zc`/`zo`/`zM`/`zR` folds |
+| /, F3 / Shift-F3 | Find / search, next / previous match |
+| c | Connect or disconnect (start / stop) the active or selected profile from any page, including editor browse mode |
+| r / R | Hot reload / restart |
+| 6 | Switch to Logs (also available via `1–8`; `L` is not used on Overview/Profiles) |
 | Ctrl-S, Ctrl-Z / Ctrl-Y | Save and apply, undo / redo |
 | Space | Pause the connection/log display, or toggle a focused control |
-| F6, F7, F8 | Tasks and update status, TUI log, new window |
-| Esc | Leave one layer, retaining configuration drafts |
-| Ctrl-C, q in browse mode | Save the session and close this interface |
+| F6, F7 | Tasks status, TUI log |
+| Esc | Single `Esc` exits editor browse mode (retaining in-session draft) or closes an overlay/palette |
+| Ctrl-C, q in browse mode | Close this interface (prompts `y` save / `n` discard / `Esc` cancel if unsaved drafts exist; cores keep running) |
 
-Inside the Ctrl-P configuration chooser, Tab cycles through search, configuration
-type, and results. Arrows on the type control choose Proxy or Rules; Enter moves
-to the results, where Enter selects a configuration. Choosing a rule core opens
-that object in Profiles without changing the active proxy profile. Page Up / Down
-in either palette moves by the visible result count.
+In **7 Profiles**, `[C]` and `[S]` badges distinguish Core and Server instances in one unified list: `Enter` activates the selected profile, `e` edits its configuration, `o` changes/binds its config path, `c` starts/stops it, `r` reloads, `R` restarts, `n` creates a new profile, and `d` deletes its registration (preserving the config file). There is no separate `Ctrl-P`/`p` configuration chooser, no Core/Server tab switcher, and no action menu popup on `Enter`. Low-frequency operations (such as copying configs, force-starting, or changing capture log level) live in the `Ctrl-K` / `F2` command palette.
 
-Restart, stop all, external editing, import/export, and explicit draft discard are
-named commands. Destructive confirmations start on Cancel. Legacy `Q`, `R` and
-`0` no longer execute destructive actions. A migrated session retains its draft
-and shows a dismissible keyboard notice. Source files still use optimistic
-concurrency checks: an external edit is never silently overwritten.
+Confirmation dialogs use single-key `y` (confirm) and `n` / `Esc` (cancel), with `Enter` safely defaulting to Cancel. Legacy `Ctrl-PgUp`/`Ctrl-PgDn` and `Tabs` page-cycling, `Ctrl-F`, and `Q`/`0` hints have been removed; common and iconic Vim bindings (`hjkl`, `gg`/`G`, `Ctrl-D`/`Ctrl-U`, `:`, `zc`/`zo`/`zM`/`zR`) remain always active outside text inputs without requiring a settings toggle. Cross-launch `ui-session.json` persistence and the full-screen `Paused` error recovery screen have also been removed: unsaved drafts live in memory for the current TUI session (with quit confirmation on unsaved drafts), field validation errors render inline inside the editor input, and save errors render in an editor error banner. Source files use optimistic concurrency checks via single-RPC `SaveConfig` (and `SaveRouting` for companion `.routing.toml` files): an external edit is never silently overwritten (conflicts prompt `o` overwrite / `l` reload).
 
-In the node editor, `v` selects the current node and `V` selects all or clears
+In the **7 Profiles** (`core.toml`) node editor, `v` selects the current node and `V` selects all or clears
 the selection. `Ctrl-E` exports selected nodes as TOML; `Ctrl-Shift-E` exports
 share links. Both offer **File or folder** and **Clipboard**, also available in
 the F2 command palette. Node file exports default to the current user's Documents
@@ -38,48 +31,33 @@ Relative export paths are resolved from that folder. File exports create missing
 existing files intact. A directory (or a path without a filename extension) uses
 `nodes.toml` or `nodes.txt`; supply a full filename to choose another name.
 
-`Ctrl-I` accepts node files, pasted TOML/YAML, or multiple share links. Multiple
+`Ctrl-I` accepts node files, pasted TOML/YAML, or multiple share links (in **5 Rules**, the interactive rule editor `Client::rule_editor` backed by `<name>.routing.toml` edits routing rules, rule sets, and GeoIP/GeoSite independently of `core.toml`: `n` add, `Enter` edit, `d` delete, `K`/`J` and `v`/`V`/`m` reorder, `e` toggle rule set, `r` rename rule set, `/` search, `t`/`Ctrl-T` test route, `Ctrl-O`/`Ctrl-I`/`Ctrl-E` import/export rules or `.routing.toml`/Mihomo YAML, and `Ctrl-S` saves `<name>.routing.toml` & hot-reloads `astra-core` without touching `core.toml`). Multiple
 file paths can be pasted together, quoting paths that contain spaces. Review the
 node list before importing: Space selects a row, `a` selects all or clears, Enter
 imports, and Esc cancels. Only selected nodes are appended to the draft; save
 with `Ctrl-S`. Imports remain undoable, and export selection clears after edits
 so it cannot silently point at changed nodes.
 
-For a stopped Proxy or Rules profile whose previous session cannot be recovered,
-choose **Force start** from its operations and confirm the replacement. This
-discards old session markers and identity records for the profile and stopped
-startup dependencies; managed running dependencies remain running. Normal Start
-retains its safety checks. Force start never kills a PID from an unverified
-record, and an active or inaccessible OS endpoint may still prevent replacement.
+Starting a profile uses `Command::Start` returning **`StartOutcome`** (merging `PrepareConfig`, `Start`, and `StaleSession`). If a stopped Core or Server profile has an unrecoverable previous session (`StartOutcome::StaleSession`), the TUI immediately prompts `Force start? (y/n)` (`Enter` safely cancels). Confirming discards old session markers and identity records for the profile and starts a replacement; normal Start retains its safety checks, never kills a PID from an unverified record, and an active or inaccessible OS endpoint may still prevent replacement.
 
-Pause freezes a view, not the collectors. Logs continue to receive and apply
-rotation; runtime health and update outcomes continue to arrive. Resume shows the
+Pause freezes a view, not the collectors. Logs tail local session files under `<state_dir>/logs/<instance>/` directly; runtime health outcomes and core state are queried directly via `astra-core` control IPC (`astra-ipc::control`). Resume shows the
 latest state without replaying intermediate frames. A missing connection remains
 an unavailable selection instead of selecting its neighbor. The bounded runtime
 list is a sample, not a complete list of active connections.
 
-## Updates and data freshness
+## Runtime freshness and version matching
 
-Import validates and stages a local release. Online activation is a separate
-experimental action, available only when the resident host and release satisfy
-the existing gates. The confirmation fixes its target before submission.
+F6 shows active and recent bounded background task records in the current
+`astra-tui --manager` (or `astra-server-tui --manager`) daemon session (there is no separate `astra-manager` executable). Each mutating request has an operation ID; repeating
+that ID observes the same bounded in-memory outcome instead of starting a
+duplicate execution. After an unknown or partial result, refresh status before
+retrying. Runtime queries go directly to `astra-core` control IPC (`astra-ipc::control`), remaining responsive while mutations
+proceed.
 
-F6 distinguishes the staged release, new-flow release, draining generations,
-persisted next-launch selection, and resident host versions. Worker activation
-does not replace a resident host or migrate existing connections. Host maintenance
-requires a restart and does not guarantee FakeIP mapping persistence.
-
-Each new update request has a durable operation ID. Repeating that ID observes
-the same operation. After an unknown or partial result, refresh status and recover
-that operation; recovery repairs recorded remaining steps without activating a
-second generation. Status subscription is read-only and remains available while
-the mutation actor works.
-
-Enhanced runtime data carries the network host's boot identity, active generation,
-sample sequence and source time. Repeated cached samples do not add zero-speed
-points. Partial or old data is explicitly marked; a worker generation switch
-does not reset totals. Older hosts remain usable with source freshness marked as
-unverified.
+Runtime data carries the core's boot identity, sample sequence, and source time.
+Repeated cached samples do not add zero-speed points. Partial or stale samples
+are explicitly marked; management connections require matching `v2::VERSION == 6`
+and `build_id`.
 
 ## Settings information
 

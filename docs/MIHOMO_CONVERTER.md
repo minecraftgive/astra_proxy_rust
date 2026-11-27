@@ -1,6 +1,6 @@
 # Mihomo 配置转换工具
 
-`astra-convert` 是独立的原生 Rust 命令行工具和 Rust library。CLI 对本地 mihomo YAML、stdin、订阅 URL 和分享链接默认只提取节点并生成 `proxy.toml`；显式添加 `--include-config` 才采用来源的代理组、规则、DNS 和监听配置，并额外生成 `rule.toml`。运行时不需要 Python、mihomo 或代理核心；URL 输入和 HTTP proxy-provider 会在转换时下载，规则集由规则 core 启动后加载并按 interval 更新，转换不会连接节点。只编译此工具也不需要代理协议库、CMake 或 libclang。
+`astra-convert` 是独立的原生 Rust 命令行工具和 Rust library。CLI 对本地 mihomo YAML、stdin、订阅 URL 和分享链接默认只提取节点并生成单份 `core.toml`（仅节点模式，不生成规则文件）；显式添加 `--include-config` 才采用来源的代理组、规则、DNS 和监听配置，并将代理/DNS/监听写入 `core.toml`（不含 `[routing]`），将规则与规则集写入伴随的 `core.routing.toml`。运行时不需要 Python、mihomo 或代理核心；URL 输入和 HTTP proxy-provider 会在转换时下载，规则集由 `astra-core` 启动后加载并按 interval 更新，转换不会连接节点。只编译此工具也不需要代理协议库、CMake 或 libclang。
 
 ```sh
 cargo build --release -p astra-convert
@@ -11,18 +11,17 @@ target/<本机 Rust target>/release/astra-convert your-mihomo.yaml --include-con
 target/<本机 Rust target>/release/astra-convert your-mihomo.yaml --check
 # 标准输入：
 cat your-mihomo.yaml | target/<本机 Rust target>/release/astra-convert - -o converted-stdin
+# 合并旧双核配置为 converted/core.toml 与伴随 converted/core.routing.toml：
+target/<本机 Rust target>/release/astra-convert merge-legacy <legacy-proxy.toml> <legacy-rule.toml> -o converted/core.toml
 ```
 
-未指定 `-o/--output-dir` 时，输出文件写到输入 YAML 所在目录；输入为 `-`（stdin）或 URL 时写到当前工作目录。默认只写 `proxy.toml`，已有 `rule.toml` 不受影响。`--base-dir` 仅影响资源路径解析，不改变输出位置。已有输出文件不会覆盖，Unix 下新文件权限为 `0600`。完整转换的两份配置默认共用 `/tmp/astra-rule.sock`，可用 `--rule-socket /path/to/rule.sock` 修改。多实例应使用不同的 socket 和监听端口。
+未指定 `-o/--output-dir` 时，输出文件写到输入 YAML 所在目录；输入为 `-`（stdin）或 URL 时写到当前工作目录。`--base-dir` 仅影响资源路径解析，不改变输出位置。已有输出文件不会覆盖，Unix 下新文件权限为 `0600`。
 
-使用 `--include-config` 完整转换后，用核心检查实际协议参数，再启动：
+使用 `--include-config` 完整转换后，用 `astra-core` 检查实际协议参数，再启动：
 
 ```sh
-target/<本机 Rust target>/release/astra-rule --check converted/rule.toml
-target/<本机 Rust target>/release/astra-proxy --check converted/proxy.toml
-# 两个终端分别运行：
-target/<本机 Rust target>/release/astra-rule converted/rule.toml
-target/<本机 Rust target>/release/astra-proxy converted/proxy.toml
+target/<本机 Rust target>/release/astra-core --check converted/core.toml
+target/<本机 Rust target>/release/astra-core converted/core.toml
 ```
 
 转换器的 `--check` 只检查解析和映射，并输出跳过摘要；核心的 `--check` 进一步验证协议和加密参数。这些检查均不能证明节点在线、凭据有效或服务端互通。
@@ -35,8 +34,8 @@ target/<本机 Rust target>/release/astra-proxy converted/proxy.toml
 |---|---|
 | `socks-port` | `socks5_listen` |
 | `port` | `http_listen`，仅 HTTP CONNECT |
-| `mixed-port` | 没有 `socks-port` 时作为 SOCKS5 端口；不生成混合监听器 |
-| `allow-lan`、`bind-address` | IPv4/IPv6 监听地址；默认 loopback |
+| `mixed-port` | `mixed_listen`（自动识别 SOCKS5 / HTTP） |
+| `allow-lan`、`bind-address` | 决定 `socks5_listen` / `http_listen` / `mixed_listen` 的绑定 IP（默认 loopback，`allow-lan: true` 时按 `bind-address` 绑定 `0.0.0.0` 或指定 IP，不生成单独开关） |
 | `ss` | native shadowsocks；SS plugin 不支持，跳过该节点 |
 | `vmess` | native vmess；仅 alterId 0，支持 auto/aes-128-gcm/chacha20-poly1305 |
 | `vless` | native vless；UUID、flow、encryption |
@@ -65,7 +64,7 @@ target/<本机 Rust target>/release/astra-proxy converted/proxy.toml
 
 支持 YAML anchors 和合并键。数字形式的端口、密码和 short-id 按解析后的标量转换；带前导零的 short-id 等必须在源 YAML 中加引号。
 
-`skip-cert-verify` 忽略且输出提示，Astra 仍验证证书。不转换 CA、客户端证书、ECH、自定义 ALPN 等未映射 TLS 项；这些节点可能需要手工调整。`authentication` 保留为用户名:密码列表，作用于 SOCKS5、HTTP CONNECT 和普通 HTTP 转发；`mixed-port` 对应原生混合端口。`allow-lan`、允许/拒绝来源网段和 `skip-auth-prefixes` 也会保留。
+`skip-cert-verify` 忽略且输出提示，Astra 仍验证证书。不转换 CA、客户端证书、ECH、自定义 ALPN 等未映射 TLS 项；这些节点可能需要手工调整。`authentication` 保留为用户名:密码列表，作用于 SOCKS5、HTTP CONNECT 和普通 HTTP 转发；`mixed-port` 对应原生混合端口（`mixed_listen`）。`allow-lan` 与 `bind-address` 共同决定监听绑定的 IP（不生成单独的静态开关），允许/拒绝来源网段与 `skip-auth-prefixes` 也会保留。
 
 ## 代理组和跳过策略
 
@@ -75,7 +74,7 @@ target/<本机 Rust target>/release/astra-proxy converted/proxy.toml
 
 `mode: rule` 按源顺序转换规则；未知策略、不支持的规则、引用被跳过节点的规则会跳过。没有可用 `MATCH` 时默认 `block`。`mode: direct` 使用默认直连并忽略规则；`mode: global` 使用源配置中显式声明的 `GLOBAL` 组，无可用组时默认 `block`。
 
-显式使用 `--include-config` 时，DNS/Fake-IP 常用字段可转换，支持范围见 [DNS](DNS.md)。没有对应实现的字段忽略，包括 sniffer、面板及控制 API。TUN、重定向、透明代理及自定义 listeners 也不自动映射：双方的路由和系统设置语义不同。没有可转换监听器时补充 `127.0.0.1:1080` SOCKS5 并提示。代理 provider 在转换阶段展开为节点；规则 provider 由规则 core 在运行时加载。
+显式使用 `--include-config` 时，DNS/Fake-IP 常用字段可转换，支持范围见 [DNS](DNS.md)。没有对应实现的字段忽略，包括 sniffer、面板及控制 API。TUN、重定向、透明代理及自定义 listeners 也不自动映射：双方的路由和系统设置语义不同。没有可转换监听器时补充 `127.0.0.1:1080` SOCKS5 并提示。代理 provider 在转换阶段展开为节点；规则 provider 由 `astra-core` 在运行时加载。
 
 跳过信息输出到标准错误；摘要不保证枚举每个未映射字段，首条提示说明其他字段被忽略。语法错误、顶层数组格式错误、重复名称、端口冲突、错误的 `--select` 会失败；单个节点缺少必要字段会跳过该节点。转换结果是功能子集，忽略规则及字段会改变源配置的路由行为，应检查摘要及输出后再使用。
 
@@ -97,7 +96,7 @@ astra-convert mihomo.yaml --include-config -o converted --geoip-db /path/to/Coun
 
 `GEOIP` 支持 MMDB 和标准 V2Ray `geoip.dat`，按文件内容识别格式。MMDB 支持 GeoIP2/GeoLite2 国家记录、分类字符串和分类列表；`geoip.dat` 支持 CN、telegram 等命名分类、IPv4/IPv6 CIDR 和数据库的 inverse_match。分类不区分大小写，必须存在于所用数据库；DAT 缺少引用分类会拒绝加载，并在更新时保留有效缓存和当前规则。
 
-`--geoip-db` 指定本地数据库并禁用源配置的 GeoIP 下载地址。未指定时，`geodata-mode: true` 使用 `geox-url.geoip`（DAT），否则使用 `geox-url.mmdb`；缓存放在输出目录中的 `geoip/`。没有提供下载地址的自定义分类规则会优先读取源 YAML 旁的 `geoip.dat`，缺少文件时使用 MetaCubeX 默认 DAT 下载源；普通国家规则继续使用源 YAML 旁的 `Country.mmdb`。转换离线进行，数据库在规则核心校验或启动时加载。MRS 规则集暂不支持。
+`--geoip-db` 指定本地数据库并禁用源配置的 GeoIP 下载地址。未指定时，`geodata-mode: true` 使用 `geox-url.geoip`（DAT），否则使用 `geox-url.mmdb`；缓存放在输出目录中的 `geoip/`。没有提供下载地址的自定义分类规则会优先读取源 YAML 旁的 `geoip.dat`，缺少文件时使用 MetaCubeX 默认 DAT 下载源；普通国家规则继续使用源 YAML 旁的 `Country.mmdb`。转换离线进行，数据库在核心校验或启动时加载。MRS 规则集暂不支持。
 
 支持 `rule-providers` 的 `inline`、`file`、`http`；`behavior` 为 `classical`、`domain`、`ipcidr`，`format` 为 `yaml`、`text`。本地文件路径按输入 YAML 的目录解析并输出绝对路径；HTTP 缓存放在输出规则文件旁的 `rule-cache/`，保留 URL 和更新间隔。stdin 可用 `--base-dir DIR` 指定本地资源目录。规则集文件不会在转换时下载或复制；迁移设备时需同时迁移本地文件和数据库并调整路径。
 
@@ -118,9 +117,9 @@ astra-convert mihomo.yaml --include-config -o converted --geoip-db /path/to/Coun
 可用 `--geosite-db /path/geosite.dat` 指定本地数据（优先于源 URL）；否则保留源 `geox-url.geosite`，或使用输入目录的现有 geosite.dat，再无本地数据时预设 MetaCubeX 下载地址。远程缓存路径为输出目录下的 `geosite/geosite.dat`。原生配置使用 `geosite_database`、`geosite_url`、`geosite_interval`，默认模板已提供下载地址；首次使用 GEOSITE 时加载，后续更新保留有效缓存与当前规则。
 
 
-## Proxy Core 管理 Clash 订阅
+## `astra-core` 管理 Clash 订阅
 
-订阅链接保存在代理实例自己的 `proxy.toml`。Proxy Core 负责获取、定时更新以及持久化上次成功的节点列表，无需 converter 常驻。TUI 的代理配置「订阅」中可填写链接、更新间隔和 User-Agent。
+订阅链接保存在核心实例自己的 `core.toml`。`astra-core` 负责获取、定时更新以及持久化上次成功的节点列表，无需 converter 常驻。TUI 的核心配置「订阅」中可填写链接、更新间隔和 User-Agent。
 
 ```toml
 [subscription]
@@ -140,15 +139,15 @@ converter 也能生成包含订阅链接的代理配置：
 astra-convert "https://example.com/clash?token=YOUR_TOKEN" -o configs/subscribed --interval 3600
 ```
 
-订阅默认只生成 `proxy.toml`，导入节点和订阅信息；不生成 `rule.toml`，不采用订阅的组、规则、DNS/Fake IP、代理监听或 TUN 设置。默认 PROXY 仍是本地动态节点组。普通本地 YAML、stdin 和使用 `--subscribe URL` 绑定订阅的转换也默认仅节点；所有输入都需要显式 `--include-config` 才采用来源的其他配置。
+订阅默认只生成 `core.toml`（仅含节点与订阅信息），不采用订阅的组、规则、DNS/Fake IP、代理监听或 TUN 设置。默认 `PROXY` 仍是本地动态节点组。普通本地 YAML、stdin 和使用 `--subscribe URL` 绑定订阅的转换也默认仅节点；所有输入都需要显式 `--include-config` 才采用来源的其他配置。
 
-需要首次转换时额外采用源配置的组、规则、DNS 和监听配置，可显式使用 `--include-config`。这会生成两份配置；绑定订阅时还会设置 `import_groups = true`，后续核心更新节点及订阅管理的组。定时更新始终不会改变 Rule Core 的规则、本地 DNS 和入站设置。只有设置 `import_groups = true` 时，订阅里的组定义才参与周期转换与校验；默认节点模式会忽略无效或不支持的远程规则、组、DNS 和监听设置。
+需要首次转换时额外采用源配置的组、规则、DNS 和监听配置，可显式使用 `--include-config`；绑定订阅时还会设置 `import_groups = true`，后续核心更新节点及订阅管理的组。定时更新始终不会覆盖本地已有 `.routing.toml` 规则、本地 DNS 和入站设置。只有设置 `import_groups = true` 时，订阅里的组定义才参与周期转换与校验；默认节点模式会忽略无效或不支持的远程规则、组、DNS 和监听设置。
 
 `--user-agent` 控制下载请求的 User-Agent，默认 `mihomo/1.19.0`，可按服务商要求覆盖；生成的订阅配置会保存该值，后续更新继续使用。URL 输入未指定输出目录时使用当前目录；本地 YAML 仍默认写到输入文件旁。已有输出文件不会覆盖，`--check` 不写配置。
 
 支持完整 Clash/Mihomo YAML 中的节点、仅含 `proxies` 的节点订阅、YAML 锚点/合并键，以及 HTTP、file、inline 类型的 `proxy-providers`。provider 的 `filter`、`exclude-filter`、`exclude-type` 会过滤节点；暂不支持 provider `override`，遇到时明确失败。本地输入的 file 路径相对于输入目录或 `--base-dir`；远程订阅不允许读取本地 file provider。完整文件转换保留原始行号；provider 展开或节点提取后的诊断使用展开后的内容行号。
 
-更新周期允许 60–604800 秒，默认 3600 秒。Proxy Core 启动后检查一次，之后定时重试。无需启用 `watch_config`。空节点列表、名称冲突、无效节点配置或下载失败，均保留上次成功的运行状态。订阅只替换自身管理的节点；与手动节点同名时拒绝更新，避免覆盖手动配置。converter 自动填写的 `managed_nodes`/`managed_groups` 用于兼容初始导出的条目，TUI 不要求用户编辑这些内部列表。
+更新周期允许 60–604800 秒，默认 3600 秒。`astra-core` 启动后检查一次，之后定时重试。无需启用 `watch_config`。空节点列表、名称冲突、无效节点配置或下载失败，均保留上次成功的运行状态。订阅只替换自身管理的节点；与手动节点同名时拒绝更新，避免覆盖手动配置。converter 自动填写的 `managed_nodes`/`managed_groups` 用于兼容初始导出的条目，TUI 不要求用户编辑这些内部列表。
 
 默认保留全部本地代理组，包括断开连接策略和选择。若更新移除了本地静态组正在引用的节点，此次更新会被拒绝；推荐使用动态成员筛选。开启导入订阅组后，本地同名组优先，订阅组会保留仍有效的手动选择及断开连接策略，连接切换遵守 `disconnect_on_*`。
 
@@ -156,7 +155,7 @@ astra-convert "https://example.com/clash?token=YOUR_TOKEN" -o configs/subscribed
 
 每份 YAML/响应上限为 8 MiB，最多展开 32 个 providers、4096 个节点；核心仍校验自身节点与组的容量限制。订阅和 HTTP proxy-provider 请求默认使用 `User-Agent: mihomo/1.19.0`、`Accept: */*` 和 `Accept-Encoding: gzip, deflate`，支持未压缩、gzip（包括多个成员）和 zlib 封装的 deflate 响应；压缩体与解压后内容分别限制为 8 MiB。
 
-每次下载最多跟随 10 次 HTTP 301/302/303/307/308 重定向，包括相对地址；所有跳转共享 30 秒下载预算，provider 的每次下载分别计时。每一跳都会校验 URL，禁止 URL 账号密码及 HTTPS 降级为 HTTP，并保持 TLS 证书校验。Proxy Core 的超时覆盖 DNS/出口连接、TLS、响应头和响应体；独立 converter 的系统 DNS 解析仍受操作系统解析超时约束，可能超出该预算。更新日志不输出订阅链接路径或凭据；CLI 下载进度写入 stderr，默认 `info`，可用 `RUST_LOG` 调整。订阅的 interval 统一控制其中 providers 的检查周期。
+每次下载最多跟随 10 次 HTTP 301/302/303/307/308 重定向，包括相对地址；所有跳转共享 30 秒下载预算，provider 的每次下载分别计时。每一跳都会校验 URL，禁止 URL 账号密码及 HTTPS 降级为 HTTP，并保持 TLS 证书校验。`astra-core` 的超时覆盖 DNS/出口连接、TLS、响应头和响应体；独立 converter 的系统 DNS 解析仍受操作系统解析超时约束，可能超出该预算。更新日志不输出订阅链接路径或凭据；CLI 下载进度写入 stderr，默认 `info`，可用 `RUST_LOG` 调整。订阅的 interval 统一控制其中 providers 的检查周期。
 
 
 ## 多订阅与手动刷新
@@ -175,12 +174,12 @@ interval = 7200
 
 旧的 `[subscription]` 继续兼容，也可以与具名订阅同时使用；`__legacy__` 为内部保留名称。默认仍仅导入节点。本地节点、其他订阅的节点与新节点重名时，本次来源更新被拒绝，不覆盖已有条目。各来源按自己的周期检查，单个来源失败时保留其成功列表并继续更新其他来源。
 
-TUI 编辑代理配置中的「订阅列表」，选中后按 `n` 输入订阅名称，再填写 URL；选中订阅后按 `d` 可删除，Ctrl+S 保存。保存运行中实例会热重载，并触发新增或修改链接的首次检查；停止的实例在下次启动时检查。外部直接修改文件时，启用 `watch_config = true` 可自动检测，否则手动热重载。
+TUI 编辑核心配置中的「订阅列表」，选中后按 `n` 输入订阅名称，再填写 URL；选中订阅后按 `d` 可删除，Ctrl+S 保存。保存运行中实例会热重载，并触发新增或修改链接的首次检查；停止的实例在下次启动时检查。外部直接修改文件时，启用 `watch_config = true` 可自动检测，否则手动热重载。
 
-运行中代理实例的操作菜单提供「立即更新订阅」，后台排队检查全部来源，无需重新启动核心，也不会重载本地监听。命令行可调用：
+在 **2 代理** 页按 `U` 或在命令面板选择「立即更新订阅」，可直接触发核心后台排队检查全部订阅来源，无需重新启动核心，也不会重载本地监听。命令行可调用：
 
 ```powershell
-astra-proxy --update-subscriptions "实例的管理 socket 路径"
+astra-core --update-subscriptions "实例的管理 socket 路径"
 ```
 
 触发成功表示已排队，实际下载/校验结果见核心日志。刷新期间核心管理接口保持可响应；重复触发合并为待处理轮次，各来源不同时执行重叠更新。保存配置后当前实现会重新检查全部来源，而不只检查改变的链接。
@@ -188,9 +187,9 @@ astra-proxy --update-subscriptions "实例的管理 socket 路径"
 
 ## VLESS 分享链接导入
 
-代理配置编辑页按 Ctrl+I 或 Ctrl+O 后粘贴 `vless://...`，也可在浏览配置时直接粘贴链接。支持每行一个节点的链接列表，可整段粘贴；兼容整段或逐行的配对引号、UTF-8 BOM、Windows 换行和空行。预览列表中按空格勾选、`a` 全选或清空、Enter 导入选中节点。节点追加到当前草稿，现有节点、组、订阅和监听设置保留；Ctrl+S 校验并保存。名称冲突会报错，不覆盖原节点。规则核心不接受节点链接。
+核心配置编辑页按 Ctrl+I 或 Ctrl+O 后粘贴 `vless://...`，也可在浏览配置时直接粘贴链接。支持每行一个节点的链接列表，可整段粘贴；兼容整段或逐行的配对引号、UTF-8 BOM、Windows 换行和空行。预览列表中按空格勾选、`a` 全选或清空、Enter 导入选中节点。节点追加到当前草稿，现有节点、组、订阅、路由与监听设置保留；Ctrl+S 校验并保存。名称冲突会报错，不覆盖原节点。
 
-converter 支持直接将链接作为输入（包含 `&` 时须加引号），也可通过标准输入读取，每行一个链接。Proxy Core 的节点订阅同样支持返回 VLESS 链接列表。
+converter 支持直接将链接作为输入（包含 `&` 时须加引号），也可通过标准输入读取，每行一个链接。`astra-core` 的节点订阅同样支持返回 VLESS 链接列表。
 
 ```powershell
 astra-convert "vless://UUID@server.example:443?security=tls&sni=server.example&type=xhttp&path=%2Fproxy&mode=auto#my-node" -o imported
@@ -203,7 +202,7 @@ astra-convert "vless://UUID@server.example:443?security=tls&sni=server.example&t
 
 ## 更多协议分享链接
 
-导入入口现支持 `vmess://`、`trojan://`、`ss://`、`tuic://`、`hysteria2://`/`hy2://`、`socks://`/`socks5://`，以及已有的 `vless://`。在代理配置编辑页 Ctrl+O 粘贴，或直接粘贴到浏览状态，追加到草稿；也可导入包含每行一个链接的文本文件。converter 支持直接输入、文件和 stdin；Proxy Core 节点订阅使用相同解析器。支持标准和 URL-safe Base64（有/无 padding）的混合协议订阅列表。
+导入入口现支持 `vmess://`、`trojan://`、`ss://`、`tuic://`、`hysteria2://`/`hy2://`、`socks://`/`socks5://`，以及已有的 `vless://`。在核心配置编辑页 Ctrl+O 粘贴，或直接粘贴到浏览状态，追加到草稿；也可导入包含每行一个链接的文本文件。converter 支持直接输入、文件和 stdin；`astra-core` 节点订阅使用相同解析器。支持标准和 URL-safe Base64（有/无 padding）的混合协议订阅列表。
 
 | 协议 | 支持格式与主要参数 |
 | --- | --- |

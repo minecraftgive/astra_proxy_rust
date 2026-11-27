@@ -201,7 +201,7 @@ async fn serve(owner: &str) -> io::Result<()> {
         .ok_or_else(|| invalid("Missing service directory"))?
         .to_owned();
     let _service = super::security::pin_protected(&executable)?;
-    let _proxy = super::security::pin_protected(&installation.join("astra-proxy.exe"))?;
+    let _proxy = super::security::pin_protected(&installation.join("astra-core.exe"))?;
     let _driver = super::security::pin_protected(&installation.join("wintun.dll"))?;
     let mut current = listener(owner, true)?;
     report(SERVICE_RUNNING, 0);
@@ -605,7 +605,7 @@ fn spawn(
     owner: &str,
     installation: &Path,
 ) -> io::Result<Spawned> {
-    let proxy = super::security::pin_protected(&installation.join("astra-proxy.exe"))?;
+    let proxy = super::security::pin_protected(&installation.join("astra-core.exe"))?;
     let _driver = super::security::pin_protected(&installation.join("wintun.dll"))?;
     let args = validated_args(request.args, owner, installation, &peer.identity)?;
     let executable = wide(proxy.path().as_os_str())?;

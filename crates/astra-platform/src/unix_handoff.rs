@@ -13,7 +13,6 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-// v2 explicitly carries resident-host mode across sudo's environment cleanup.
 pub const PROTOCOL_VERSION: u16 = 3;
 const MAX_FRAME_BYTES: u32 = 64 * 1024;
 
@@ -47,8 +46,6 @@ pub struct Handoff {
     pub digest: u64,
     pub uid: u32,
     pub gid: u32,
-    #[serde(default)]
-    pub hosted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,17 +83,52 @@ pub fn lifecycle_frame(command: LifelineCommand) -> io::Result<Vec<u8>> {
     frame(&command)
 }
 
-/// A program sudo runs as root must not be replaceable by the invoking user
-/// (or anything running as them) between this check and the exec: the file
-/// and every directory above it must be owned by root and writable only by
-/// root. Group write is tolerated only for gid 0.
+/// Resolve an Astra program and report installation ownership or permissions
+/// as an advisory. Invalid executable paths still prevent elevation.
+pub fn inspect_program(path: &std::path::Path) -> io::Result<crate::program_trust::ProgramTrust> {
+    let path = std::fs::canonicalize(path)?;
+    let metadata = std::fs::metadata(&path)?;
+    if !metadata.is_file() {
+        return Err(invalid("the elevated program is not a regular file"));
+    }
+    let warning = program_warning(&path, Ok(metadata)).or_else(|| {
+        path.ancestors()
+            .skip(1)
+            .find_map(|ancestor| program_warning(ancestor, std::fs::metadata(ancestor)))
+    });
+    Ok(crate::program_trust::ProgramTrust { path, warning })
+}
+
+fn root_controlled(uid: u32, gid: u32, mode: u32) -> bool {
+    uid == 0 && mode & 0o002 == 0 && (mode & 0o020 == 0 || gid == 0)
+}
+
+fn program_warning(
+    path: &std::path::Path,
+    metadata: io::Result<std::fs::Metadata>,
+) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    match metadata {
+        Ok(metadata) if root_controlled(metadata.uid(), metadata.gid(), metadata.mode()) => None,
+        Ok(_) => Some(format!(
+            "{} can be changed by a non-root user; consider installing the core in a root-owned directory writable only by root (for example /usr/local/bin); continuing TUN elevation",
+            path.display()
+        )),
+        Err(error) => Some(format!(
+            "Cannot inspect installation ownership and permissions for {}: {error}; consider installing the core in a root-owned directory writable only by root (for example /usr/local/bin); continuing TUN elevation",
+            path.display()
+        )),
+    }
+}
+
+/// Validate the system elevation helper. Unlike the Astra installation,
+/// sudo and every directory above it must remain root-controlled. Group
+/// write is tolerated only for gid 0.
 pub fn ensure_root_controlled(path: &std::path::Path) -> io::Result<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let path = std::fs::canonicalize(path)?;
     let check = |path: &std::path::Path, metadata: &std::fs::Metadata| {
-        let foreign_write =
-            metadata.mode() & 0o002 != 0 || (metadata.mode() & 0o020 != 0 && metadata.gid() != 0);
-        if metadata.uid() != 0 || foreign_write {
+        if !root_controlled(metadata.uid(), metadata.gid(), metadata.mode()) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
@@ -118,24 +150,33 @@ pub fn ensure_root_controlled(path: &std::path::Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+fn checked_frame_len(length: usize) -> io::Result<u32> {
+    if length == 0 || length > MAX_FRAME_BYTES as usize {
+        return Err(invalid("invalid hand-off frame length"));
+    }
+    Ok(length as u32)
+}
+
+fn frame_buffer(length: u32) -> io::Result<Vec<u8>> {
+    let len = checked_frame_len(length as usize)? as usize;
+    Ok(vec![0u8; len])
 }
 
 fn frame<T: Serialize>(message: &T) -> io::Result<Vec<u8>> {
-    let body = bincode::serialize(message)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    if body.is_empty() || body.len() > MAX_FRAME_BYTES as usize {
-        return Err(invalid("invalid hand-off frame length"));
-    }
+    let body = bincode::serialize(message).map_err(invalid)?;
+    let length = checked_frame_len(body.len())?;
     let mut frame = Vec::with_capacity(4 + body.len());
-    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&length.to_be_bytes());
     frame.extend_from_slice(&body);
     Ok(frame)
 }
 
 fn decode<T: DeserializeOwned>(body: &[u8]) -> io::Result<T> {
-    bincode::deserialize(body).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    bincode::deserialize(body).map_err(invalid)
 }
 
 pub fn send_sync<T: Serialize>(
@@ -150,11 +191,7 @@ pub fn receive_sync<T: DeserializeOwned>(
 ) -> io::Result<T> {
     let mut length = [0u8; 4];
     stream.read_exact(&mut length)?;
-    let length = u32::from_be_bytes(length);
-    if length == 0 || length > MAX_FRAME_BYTES {
-        return Err(invalid("invalid hand-off frame length"));
-    }
-    let mut body = vec![0u8; length as usize];
+    let mut body = frame_buffer(u32::from_be_bytes(length))?;
     stream.read_exact(&mut body)?;
     decode(&body)
 }
@@ -169,11 +206,7 @@ pub async fn send_async<T: Serialize>(
 pub async fn receive_async<T: DeserializeOwned>(
     stream: &mut tokio::net::UnixStream,
 ) -> io::Result<T> {
-    let length = stream.read_u32().await?;
-    if length == 0 || length > MAX_FRAME_BYTES {
-        return Err(invalid("invalid hand-off frame length"));
-    }
-    let mut body = vec![0u8; length as usize];
+    let mut body = frame_buffer(stream.read_u32().await?)?;
     stream.read_exact(&mut body).await?;
     decode(&body)
 }

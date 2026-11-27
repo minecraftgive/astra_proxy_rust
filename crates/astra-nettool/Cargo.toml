@@ -1,0 +1,26 @@
+[package]
+name = "astra-nettool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+astra-model = { path = "../astra-model" }
+astra-platform = { path = "../astra-platform" }
+astra-dns = { path = "../astra-dns" }
+astra-protocols = { path = "../astra-protocols", default-features = false, features = ["client"] }
+anyhow.workspace = true
+tokio.workspace = true
+hickory-proto = { version = "0.26.3", default-features = false, features = ["std"] }
+hyper = { version = "1", features = ["http1", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+http = "1"
+bytes = "1"
+serde_json = "1"
+url = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "aws-lc-rs"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }

@@ -1,5 +1,7 @@
 //! VMess client construction and reusable authenticated server implementation.
+#[cfg(feature = "server")]
 pub use meow_proxy::vmess::server::{Accepted, Server};
+#[cfg(feature = "client")]
 mod adapter {
     use crate::native::*;
     use anyhow::{bail, Result};
@@ -9,7 +11,7 @@ mod adapter {
         tag: &str,
         cfg: &NodeConfig,
         base: &Path,
-        dialer: Arc<meow_proxy::dialer::DirectDialer>,
+        dialer: Arc<dyn meow_proxy::dialer::TcpDialer>,
         mux: Option<meow_proxy::mux::MuxOptions>,
     ) -> Result<Arc<dyn ProxyAdapter>> {
         let id = uuid::Uuid::parse_str(required(&cfg.uuid, "uuid")?)?;
@@ -35,4 +37,5 @@ mod adapter {
         Ok(Arc::new(adapter))
     }
 }
+#[cfg(feature = "client")]
 pub(crate) use adapter::build;

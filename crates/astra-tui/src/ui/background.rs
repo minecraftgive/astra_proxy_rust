@@ -2,241 +2,125 @@
 use super::*;
 use astra_ipc::progress;
 use astra_ipc::progress::Progress;
-use tokio::{sync::watch, task::JoinHandle};
 
-/// Cached local and selected-manager metadata. Read-only requests never enter
-/// the operation queue, and failures retain the last known manager data.
-pub(super) struct ProgramInformation {
-    pub(super) local: Option<astra_management::v2::ProgramInfo>,
-    pub(super) data: Option<astra_management::v2::ProgramInfo>,
-    pub(super) loading: bool,
-    pub(super) error: Option<String>,
-    pub(super) local_error: Option<String>,
-    refresh: bool,
-}
-impl Default for ProgramInformation {
-    fn default() -> Self {
-        Self {
-            local: None,
-            data: None,
-            loading: false,
-            error: None,
-            local_error: None,
-            refresh: true,
-        }
-    }
-}
-
+use crate::client::tasks::Record;
 #[derive(Default)]
-pub(super) struct Tasks {
-    records: std::collections::VecDeque<Record>,
-    details: Option<u16>,
-    notice: Option<(String, u64)>,
-    /// How the last background task ended, keyed by the message it left behind.
-    verdict: Option<(String, bool)>,
-    update_error: Option<String>,
-    viewport_height: std::cell::Cell<u16>,
-    content_height: std::cell::Cell<u16>,
+pub(super) struct TaskView {
+    pub(super) viewport_height: std::cell::Cell<u16>,
+    pub(super) content_height: std::cell::Cell<u16>,
 }
-struct Record {
-    id: u64,
-    title: String,
-    started: Instant,
-    finished: Option<Instant>,
-    events: std::collections::VecDeque<String>,
-}
-impl Tasks {
-    pub(super) fn running(&self) -> bool {
-        self.records.iter().any(|r| r.finished.is_none())
-    }
-    pub(super) fn notice_is_old(&self) -> bool {
-        self.notice
-            .as_ref()
-            .is_some_and(|(_, ms)| progress::now_ms().saturating_sub(*ms) > 6000)
-    }
-    pub(super) fn showing_details(&self) -> bool {
-        self.details.is_some()
-    }
-    pub(super) fn notice_message(&mut self, message: &str) {
-        self.notice = Some((message.into(), progress::now_ms()));
-    }
-    pub(super) fn notice_result(&mut self, message: &str, failed: bool) {
-        self.notice_message(message);
-        self.verdict = Some((message.into(), failed));
-    }
-    fn event(&mut self, id: u64, event: Progress) {
-        if let Some(record) = self.records.iter_mut().find(|r| r.id == id) {
-            let count = match (event.current, event.total) {
-                (Some(c), Some(t)) => format!(" [{c}/{t}]"),
-                _ => String::new(),
-            };
-            let detail: String = event
-                .detail
-                .replace(['\n', '\r'], " ")
-                .chars()
-                .take(4096)
-                .collect();
-            record.events.push_back(format!(
-                "{} {}{count} · {detail}",
-                crate::tui_log::stamp(event.timestamp_ms),
-                t(&event.phase)
-            ));
-            if record.events.len() > 128 {
-                record.events.pop_front();
-            }
-        }
+pub(super) struct Jobs(crate::client::jobs::Jobs);
+impl std::ops::Deref for Jobs {
+    type Target = crate::client::jobs::Jobs;
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
-struct Job {
-    id: u64,
-    action: Action,
-    selected: Option<String>,
-    progress: watch::Receiver<Option<Progress>>,
-    handle: JoinHandle<operations::JobResult>,
-    progress_wake: JoinHandle<()>,
-    view_context: (usize, Kind, Option<String>),
-    overlay_epoch: u64,
-}
-pub(super) struct Jobs {
-    socket: PathBuf,
-    next: u64,
-    jobs: Vec<Job>,
-    changed: bool,
-    log: Option<std::sync::Arc<crate::tui_log::Log>>,
+impl std::ops::DerefMut for Jobs {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 impl Jobs {
-    pub(super) fn new(socket: &std::path::Path) -> Self {
-        Self {
-            socket: socket.into(),
-            next: 0,
-            jobs: vec![],
-            changed: false,
-            log: socket
-                .parent()
-                .and_then(|p| crate::tui_log::Log::open(&p.join("tui.log")).ok())
-                .map(std::sync::Arc::new),
-        }
-    }
-    pub(super) fn take_changed(&mut self) -> bool {
-        std::mem::take(&mut self.changed)
+    pub(super) fn new(
+        socket: &std::path::Path,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self(crate::client::jobs::Jobs::new(socket, notify))
     }
     pub(super) fn start(&mut self, ui: &mut Ui, action: Action, origin: Option<(Prompt, String)>) {
-        if self.jobs.len() >= 8 {
-            ui.message = "任务队列已满，请等待现有任务完成".into();
+        if let Err(error) = self.0.check(&action) {
+            ui.message = error.to_string();
             return;
         }
-        if let Action::Save { name, .. } = &action {
-            if self
-                .jobs
-                .iter()
-                .any(|j| matches!(&j.action,Action::Save{name:other,..} if other==name))
-            {
-                ui.message = "此配置正在保存；可继续编辑，完成后再保存".into();
-                return;
-            }
-        }
-        self.next += 1;
         if matches!(&action,Action::Logs(name) if name=="@tui") && ui.tui_viewer.is_none() {
-            let mut viewer = logs::Viewer::new(
+            let viewer = logs::Viewer::new(
                 "@tui".into(),
                 ui.log_settings.get("@tui").cloned().unwrap_or_default(),
             );
-            viewer.set_vim_navigation(ui.vim_keys);
             ui.tui_viewer = Some(viewer);
         }
-        let id = self.next;
+        let id = self.next + 1;
         let title = action_description(&action);
         if let Some(log) = &self.log {
             log.write("UI task", &format!("#{id} started {title}"));
         }
-        if ui.tasks.records.len() >= 32 {
-            if let Some(index) = ui.tasks.records.iter().position(|r| r.finished.is_some()) {
-                ui.tasks.records.remove(index);
+        if ui.client.tasks.records.len() >= 32 {
+            if let Some(index) = ui
+                .client
+                .tasks
+                .records
+                .iter()
+                .position(|r| r.finished.is_some())
+            {
+                ui.client.tasks.records.remove(index);
             }
         }
-        ui.tasks.records.push_back(Record {
+        ui.client.tasks.records.push_back(Record {
             id,
             title,
             started: Instant::now(),
             finished: None,
             events: Default::default(),
         });
-        ui.tasks
+        ui.client
+            .tasks
             .event(id, Progress::new("Queued", "等待执行；界面可继续操作"));
-        let (sender, receiver) = watch::channel(None);
-        let mut signals = receiver.clone();
-        let progress_wake = tokio::spawn(async move {
-            while signals.changed().await.is_ok() {
-                super::wake();
-            }
-        });
-        let input = operations::OperationInput::capture(ui);
-        let selected = ui.selected().map(|r| r.instance.name.clone());
-        let socket = self.socket.clone();
-        let request = action.clone();
-        let handle = tokio::task::spawn_local(async move {
-            let result =
-                progress::scope(sender, operations::perform(&socket, input, request, origin)).await;
-            super::wake();
-            result
-        });
-        self.jobs.push(Job {
-            id,
-            action,
-            selected,
-            progress: receiver,
-            handle,
-            progress_wake,
+        let origin_context = crate::client::jobs::Origin {
+            selected: ui.selected().map(|r| r.instance.name.clone()),
             view_context: (
                 ui.page,
                 ui.kind,
-                ui.active_proxy().map(|row| row.instance.name.clone()),
+                ui.active_core().map(|row| row.instance.name.clone()),
             ),
-            overlay_epoch: ui.overlay_epoch,
-        });
+            overlay_epoch: ui.overlays.overlay_epoch,
+        };
+        let input = operations::OperationInput::capture(ui);
+        if let Err(error) = self.0.start(input, action, origin, origin_context) {
+            ui.message = error.to_string();
+        }
     }
+
     pub(super) async fn poll(&mut self, ui: &mut Ui) -> bool {
+        let queue = &mut self.0;
         if ui
             .tasks
             .notice
             .as_ref()
             .is_none_or(|(message, _)| message != &ui.message)
         {
-            ui.tasks.notice = Some((ui.message.clone(), progress::now_ms()));
-            self.changed = true;
+            ui.client.tasks.notice = Some((ui.message.clone(), progress::now_ms()));
+            queue.changed = true;
         }
         let mut quit = false;
         let mut index = 0;
-        while index < self.jobs.len() {
-            let job = &mut self.jobs[index];
+        while index < queue.jobs.len() {
+            let job = &mut queue.jobs[index];
             if job.progress.has_changed().unwrap_or(false) {
                 if let Some(event) = job.progress.borrow_and_update().clone() {
-                    self.changed = true;
-                    if let Some(log) = &self.log {
+                    queue.changed = true;
+                    if let Some(log) = &queue.log {
                         log.write("UI progress", &format!("#{} {}", job.id, event.phase));
                     }
-                    ui.tasks.event(job.id, event);
+                    ui.client.tasks.event(job.id, event);
                 }
             }
             if !job.handle.is_finished() {
                 index += 1;
                 continue;
             }
-            let job = self.jobs.remove(index);
+            let job = queue.jobs.remove(index);
             job.progress_wake.abort();
-            self.changed = true;
+            queue.changed = true;
             match job.handle.await {
                 Ok(result) => {
                     let failed = result.failed();
                     let message = result.message();
-                    if matches!(&result, operations::JobResult::Update(_)) {
-                        ui.tasks.details = Some(0);
-                    }
-                    ui.tasks.event(
+                    ui.client.tasks.event(
                         job.id,
                         Progress::new(if failed { "Failed" } else { "Completed" }, message.clone()),
                     );
-                    if let Some(log) = &self.log {
+                    if let Some(log) = &queue.log {
                         log.write(
                             "UI task",
                             &format!(
@@ -250,47 +134,45 @@ impl Jobs {
                             ),
                         );
                     }
-                    if let Some(record) = ui.tasks.records.iter_mut().find(|r| r.id == job.id) {
+                    if let Some(record) =
+                        ui.client.tasks.records.iter_mut().find(|r| r.id == job.id)
+                    {
                         record.finished = Some(Instant::now());
                     }
-                    ui.tasks.verdict = Some((message, failed));
+                    ui.client.tasks.verdict = Some((message, failed));
                     let selected = ui.selected().map(|r| r.instance.name.clone());
                     let context = (
                         ui.page,
                         ui.kind,
-                        ui.active_proxy().map(|row| row.instance.name.clone()),
+                        ui.active_core().map(|row| row.instance.name.clone()),
                     );
-                    let same = job.selected == selected && job.view_context == context
-                        || match &job.action {
-                            Action::Create { name, .. } => selected.as_ref() == Some(name),
-                            Action::Add(instance) => selected.as_ref() == Some(&instance.name),
-                            _ => false,
-                        };
-                    let tui_log = matches!(&job.action,Action::Logs(name) if name=="@tui");
-                    let log_target_current = !tui_log
-                        || (job.overlay_epoch == ui.overlay_epoch && ui.tui_viewer.is_some());
-                    quit |= ui.apply_operation(
-                        result,
-                        &job.action,
-                        operations::ApplyContext {
-                            same,
-                            log_target_current,
-                            background: true,
-                        },
-                    );
+                    let origin = crate::client::jobs::Origin {
+                        selected: job.selected,
+                        view_context: job.view_context,
+                        overlay_epoch: job.overlay_epoch,
+                    };
+                    let current = crate::client::jobs::Origin {
+                        selected,
+                        view_context: context,
+                        overlay_epoch: ui.overlays.overlay_epoch,
+                    };
+                    let apply =
+                        origin.apply_context(&job.action, &current, ui.tui_viewer.is_some());
+                    quit |= ui.apply_operation(result, &job.action, apply);
                 }
                 Err(error) => {
                     if matches!(&job.action,Action::Logs(name) if name=="@tui")
-                        && job.overlay_epoch == ui.overlay_epoch
+                        && job.overlay_epoch == ui.overlays.overlay_epoch
                         && ui.tui_viewer.is_some()
                     {
                         ui.tui_viewer = None;
                         ui.message = error.to_string();
                     }
-                    ui.tasks.verdict = Some((error.to_string(), true));
-                    ui.tasks
+                    ui.client.tasks.verdict = Some((error.to_string(), true));
+                    ui.client
+                        .tasks
                         .event(job.id, Progress::new("Failed", error.to_string()));
-                    if let Some(r) = ui.tasks.records.iter_mut().find(|r| r.id == job.id) {
+                    if let Some(r) = ui.client.tasks.records.iter_mut().find(|r| r.id == job.id) {
                         r.finished = Some(Instant::now());
                     }
                 }
@@ -307,33 +189,11 @@ impl Ui {
     pub(super) fn notice_host_restart(&mut self) {
         self.message =
             t("Host restarted; previous connection targets and paused data were cleared").into();
-        self.tasks.notice_message(&self.message);
-    }
-
-    /// Remote update outcomes stay visible even when this interface did not start
-    /// the operation, or its connection/log data is explicitly paused.
-    fn update_alert(&self) -> Option<String> {
-        use crate::protocol::updates::UpdatePhase;
-        if let Some(error) = &self.tasks.update_error {
-            return Some(tr!("Update status unavailable: {}", error));
-        }
-        let operation = self.update_status.as_ref()?.operation.as_ref()?;
-        if !matches!(
-            operation.phase,
-            UpdatePhase::Failed | UpdatePhase::NeedsRecovery | UpdatePhase::Uncertain
-        ) {
-            return None;
-        }
-        Some(tr!(
-            "Update {} · {} · {}",
-            operation.request.operation_id,
-            t(operation.phase.label()),
-            operation.error.as_deref().unwrap_or("")
-        ))
+        self.client.tasks.notice_message(&self.client.message);
     }
 
     pub(super) fn background_paste(&mut self, text: &str) -> bool {
-        if self.tasks.details.is_some() {
+        if self.client.tasks.details.is_some() {
             return true;
         }
         if let Some(viewer) = &mut self.tui_viewer {
@@ -343,46 +203,38 @@ impl Ui {
         false
     }
     pub(super) fn background_key(&mut self, key: event::KeyEvent) -> Option<Input> {
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
             return Some(Input::Quit);
         }
-        if key.code == KeyCode::F(6) {
-            self.tasks.details = if self.tasks.details.is_some() {
+        if key.code == KeyCode::F(6) && key.modifiers.is_empty() {
+            self.client.tasks.details = if self.client.tasks.details.is_some() {
                 None
             } else {
                 Some(0)
             };
             return Some(Input::Idle);
         }
-        if key.code == KeyCode::F(7) {
-            self.tasks.details = None;
+        if key.code == KeyCode::F(7) && key.modifiers.is_empty() {
+            self.client.tasks.details = None;
             return Some(if self.tui_viewer.take().is_some() {
                 Input::Idle
             } else {
                 Input::Run(Action::Logs("@tui".into()), None)
             });
         }
-        if let Some(scroll) = &mut self.tasks.details {
-            let max_scroll = self
-                .tasks
-                .content_height
-                .get()
-                .saturating_sub(self.tasks.viewport_height.get());
+        let viewport = self.task_view.viewport_height.get();
+        let max_scroll = self.task_view.content_height.get().saturating_sub(viewport);
+        if let Some(scroll) = &mut self.client.tasks.details {
             match key.code {
-                KeyCode::Esc => self.tasks.details = None,
+                KeyCode::Esc => self.client.tasks.details = None,
                 KeyCode::Up => *scroll = scroll.saturating_sub(1),
                 KeyCode::Down => *scroll = scroll.saturating_add(1).min(max_scroll),
-                KeyCode::PageUp => {
-                    *scroll = scroll.saturating_sub(self.tasks.viewport_height.get().max(1))
-                }
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(viewport.max(1)),
                 KeyCode::PageDown => {
-                    *scroll = scroll
-                        .saturating_add(self.tasks.viewport_height.get().max(1))
-                        .min(max_scroll)
+                    *scroll = scroll.saturating_add(viewport.max(1)).min(max_scroll)
                 }
                 KeyCode::Home => *scroll = 0,
                 KeyCode::End => *scroll = max_scroll,
-                KeyCode::F(5) => return Some(Input::Run(Action::UpdateStatus, None)),
                 _ => {}
             }
             return Some(Input::Idle);
@@ -393,6 +245,9 @@ impl Ui {
                 logs::Command::Reconnect => {
                     return Some(Input::Run(Action::Logs("@tui".into()), None))
                 }
+                command @ logs::Command::Session(_) => {
+                    return Some(self.client.frontend_log_command(command))
+                }
                 _ => {}
             }
             return Some(Input::Idle);
@@ -402,27 +257,22 @@ impl Ui {
     pub(super) fn render_background(&self, f: &mut Frame<'_>) {
         let area = f.area();
         if let Some(viewer) = &self.tui_viewer {
-            viewer.render(f, area);
+            // The task status owns the final row. Keep it outside the log
+            // viewport so it cannot erase the log shortcuts and bottom border.
+            let log_area = ratatui::layout::Rect {
+                height: area.height.saturating_sub(1),
+                ..area
+            };
+            f.render_widget(Clear, log_area);
+            crate::logs::render(viewer, f, log_area);
             self.hits.borrow_mut().clear();
         }
-        if let Some(scroll) = self.tasks.details {
-            let before = f.buffer_mut().clone();
-            let mut lines = if let Some(status) = &self.update_status {
-                update::View::new(status.clone()).lines()
-            } else {
-                vec![Line::from(t("Update status unavailable; F5 refresh"))]
-            };
-            if let Some(error) = &self.tasks.update_error {
-                lines.push(Line::styled(
-                    error.clone(),
-                    Style::default().fg(Color::Yellow),
-                ));
-            }
-            lines.push(Line::from(""));
-            self.tasks
+        if let Some(scroll) = self.client.tasks.details {
+            let mut lines = Vec::new();
+            self.task_view
                 .viewport_height
                 .set(area.height.saturating_sub(2));
-            for record in self.tasks.records.iter().rev() {
+            for record in self.client.tasks.records.iter().rev() {
                 lines.push(
                     Line::from(format!(
                         "#{} {} · {}",
@@ -444,9 +294,9 @@ impl Ui {
             let content_height = content
                 .line_count(area.width.saturating_sub(2).max(1))
                 .min(u16::MAX as usize) as u16;
-            self.tasks.content_height.set(content_height);
+            self.task_view.content_height.set(content_height);
             let scroll =
-                scroll.min(content_height.saturating_sub(self.tasks.viewport_height.get()));
+                scroll.min(content_height.saturating_sub(self.task_view.viewport_height.get()));
             f.render_widget(
                 content.scroll((scroll, 0)).block(
                     Block::default()
@@ -460,12 +310,10 @@ impl Ui {
                 ratatui::layout::Rect::new(area.x, area.y, area.width, 1),
                 dashboard::Target::Back,
             );
-            self.animations
-                .surface(f, animation::Kind::Drawer, area, &before);
         } else if area.height > 0 {
             let status =
                 ratatui::layout::Rect::new(area.x, area.y + area.height - 1, area.width, 1);
-            if self.menu.is_none() && self.binding_picker.is_none() && self.prompt.is_none() {
+            if self.prompt.is_none() {
                 self.hit(status, dashboard::Target::TaskDetails);
             }
             f.render_widget(Paragraph::new(self.status_line(status.width)), status);
@@ -484,14 +332,12 @@ impl Ui {
             .iter()
             .rev()
             .find(|r| r.finished.is_none());
-        let (icon, text, color, stamp) = if let Some(alert) = self.update_alert() {
-            ("✗", alert.replace(['\n', '\r'], " "), Color::Red, None)
-        } else if let Some(record) = running {
+        let (icon, text, color, stamp) = if let Some(record) = running {
             // Events read "HH:MM:SS.mmm phase · detail"; the clock is shown on the right.
             let event = record.events.back().map(String::as_str).unwrap_or_default();
             let event = event.split_once(' ').map_or(event, |(_, rest)| rest);
             (
-                self.animations.spinner(),
+                self.spinner(),
                 format!(
                     "{} · {} · {:.1}s",
                     record.title,
@@ -509,7 +355,7 @@ impl Ui {
                 .as_ref()
                 .filter(|(m, _)| t(m) == message || m == &message);
             let age = notice.map(|(_, ms)| progress::now_ms().saturating_sub(*ms));
-            let failed = match &self.tasks.verdict {
+            let failed = match &self.client.tasks.verdict {
                 Some((verdict, failed)) if verdict == &message || t(verdict) == message => {
                     Some(*failed)
                 }
@@ -527,12 +373,8 @@ impl Ui {
                 _ => "•",
             };
             // Results older than a few seconds recede so a new one draws the eye.
-            // A new result appears at full color at once; only the recession is a
-            // slow one-way fade, so the line never dims and returns.
             let color = if age.is_some_and(|age| age > 6000) && color != Color::Red {
-                self.animations
-                    .progress(animation::Kind::Recede)
-                    .map_or(MUTED, |p| animation::blend(color, MUTED, p))
+                MUTED
             } else {
                 color
             };
@@ -569,11 +411,6 @@ impl Ui {
             left = cut + "…";
         }
         let pad = room.saturating_sub(Line::from(left.as_str()).width());
-        let color = if self.animations.marquee().status {
-            animation::STATUS_MARK
-        } else {
-            color
-        };
         let mut spans = vec![
             Span::styled(left, Style::default().fg(color)),
             Span::raw(" ".repeat(pad)),
@@ -585,382 +422,50 @@ impl Ui {
     }
 }
 
-struct Feed {
-    receiver: watch::Receiver<Option<Result<Reply, String>>>,
-    handle: JoinHandle<()>,
-}
-fn feed_signature(reply: &Reply, action: &Action) -> Result<String> {
-    if matches!(action, Action::WatchUpdates) {
-        let mut value: serde_json::Value = serde_json::from_str(&reply.text)?;
-        // Observing unchanged hosts is a heartbeat, not a visual change.
-        if let Some(object) = value.as_object_mut() {
-            object.remove("observed_at_ms");
-        }
-        return Ok(serde_json::to_string(&value)?);
-    }
-    Ok(serde_json::to_string(reply)?)
-}
-impl Drop for Feed {
-    fn drop(&mut self) {
-        self.handle.abort();
-    }
-}
+#[cfg(test)]
+struct Feed(crate::client::feeds::Feed<RowsSnapshot>);
+#[cfg(test)]
 impl Feed {
-    fn start(socket: PathBuf, action: Action) -> Self {
-        let (sender, receiver) = watch::channel(None);
-        let handle = tokio::spawn(async move {
-            let mut delay = 250;
-            let mut previous = String::new();
-            let log = socket
-                .parent()
-                .and_then(|p| crate::tui_log::Log::open(&p.join("tui.log")).ok());
-            let label = if matches!(&action, Action::WatchList) {
-                "instance state"
-            } else {
-                "core runtime"
-            };
-            let mut online = false;
-            if let Some(log) = &log {
-                log.write("connection", &format!("connecting {label}"));
-            }
-            loop {
-                let result: Result<()> = async {
-                    let mut stream = tokio::time::timeout(
-                        Duration::from_secs(3),
-                        crate::protocol::subscribe(&socket, action.clone()),
-                    )
-                    .await??;
-                    loop {
-                        let reply: Reply = tokio::time::timeout(
-                            Duration::from_secs(7),
-                            astra_ipc::receive_management(&mut stream),
-                        )
-                        .await??;
-                        anyhow::ensure!(
-                            reply.version == astra_ipc::API_VERSION,
-                            "通信版本不匹配，请重启管理器和核心"
-                        );
-                        if let Some(error) = &reply.error {
-                            anyhow::bail!(error.clone());
-                        }
-                        if !online {
-                            if let Some(log) = &log {
-                                log.write("connection", &format!("connected {label}"));
-                            }
-                            online = true;
-                        }
-                        let encoded = feed_signature(&reply, &action)?;
-                        if encoded != previous {
-                            previous = encoded;
-                            sender.send_replace(Some(Ok(reply)));
-                            super::wake();
-                        }
-                        delay = 250;
-                    }
-                }
-                .await;
-                if let Err(error) = result {
-                    previous.clear();
-                    if online {
-                        if let Some(log) = &log {
-                            log.write("connection", &format!("disconnected {label}; reconnecting"));
-                        }
-                        online = false;
-                    }
-                    sender.send_replace(Some(Err(format!("连接中断，自动重连：{error:#}"))));
-                    super::wake();
-                }
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-                delay = (delay * 2).min(5000);
-            }
-        });
-        Self { receiver, handle }
+    fn instances(socket: PathBuf) -> Self {
+        Self(crate::client::feeds::Feed::instances(
+            socket,
+            Default::default(),
+        ))
     }
-    fn take(&mut self) -> Option<Result<Reply, String>> {
-        if self.receiver.has_changed().unwrap_or(false) {
-            self.receiver.borrow_and_update().clone()
-        } else {
-            None
-        }
+    fn take(&mut self) -> Option<Result<RowsSnapshot, String>> {
+        self.0.take()
     }
 }
-pub(super) struct Feeds {
-    pub(super) ready: bool,
-    socket: PathBuf,
-    list: Feed,
-    runtime: Option<((String, u32), Feed)>,
-    metadata: Option<(String, JoinHandle<operations::Metadata>)>,
-    metadata_time: Instant,
-    updates: Option<Feed>,
-    update_probe: Option<JoinHandle<Option<crate::protocol::updates::UpdateStatus>>>,
-    program_info: Option<JoinHandle<Result<astra_management::v2::ProgramInfo, String>>>,
-    local_info: Option<JoinHandle<Result<astra_management::v2::ProgramInfo, String>>>,
-    list_online: bool,
-}
-impl Drop for Feeds {
-    fn drop(&mut self) {
-        if let Some((_, task)) = &self.metadata {
-            task.abort();
-        }
-        if let Some(task) = &self.update_probe {
-            task.abort();
-        }
-        if let Some(task) = &self.program_info {
-            task.abort();
-        }
-        if let Some(task) = &self.local_info {
-            task.abort();
-        }
+pub(super) struct Feeds(crate::client::feeds::Feeds);
+impl std::ops::Deref for Feeds {
+    type Target = crate::client::feeds::Feeds;
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 impl Feeds {
-    pub(super) fn new(socket: &std::path::Path) -> Self {
-        let probe_socket = socket.to_owned();
-        let update_probe = tokio::spawn(async move {
-            let status = async {
-                let reply = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    call(&probe_socket, Action::UpdateStatus),
-                )
-                .await
-                .ok()?
-                .ok()?;
-                let value: serde_json::Value = serde_json::from_str(&reply.text).ok()?;
-                if value.get("schema_version").and_then(|v| v.as_u64()) != Some(1) {
-                    return None;
-                }
-                serde_json::from_value(value).ok()
-            }
-            .await;
-            super::wake();
-            status
-        });
-        Self {
-            socket: socket.into(),
-            list: Feed::start(socket.into(), Action::WatchList),
-            ready: false,
-            runtime: None,
-            metadata: None,
-            metadata_time: Instant::now() - Duration::from_secs(3),
-            updates: None,
-            update_probe: Some(update_probe),
-            program_info: None,
-            local_info: None,
-            list_online: false,
-        }
+    pub(super) fn new(
+        socket: &std::path::Path,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self(
+            crate::client::feeds::Feeds::new(socket, notify)
+                .with_local_build_info(astra_platform::build_info!()),
+        )
     }
     pub(super) async fn poll(&mut self, ui: &mut Ui) -> bool {
-        let mut changed = false;
-        if self
-            .update_probe
-            .as_ref()
-            .is_some_and(|task| task.is_finished())
-        {
-            if let Ok(Some(status)) = self.update_probe.take().unwrap().await {
-                ui.update_status = Some(status);
-                self.updates = Some(Feed::start(self.socket.clone(), Action::WatchUpdates));
-                changed = true;
-            }
+        let group = ui.overview_group_cursor();
+        let update = self.0.poll(&mut ui.client).await;
+        if update.host_restarted {
+            ui.notice_host_restart();
         }
-        if let Some(feed) = &mut self.updates {
-            if let Some(result) = feed.take() {
-                changed = true;
-                match result
-                    .and_then(|reply| serde_json::from_str(&reply.text).map_err(|e| e.to_string()))
-                {
-                    Ok(status) => {
-                        ui.update_status = Some(status);
-                        ui.tasks.update_error = None;
-                    }
-                    Err(error) => ui.tasks.update_error = Some(error),
-                }
-            }
+        if update.live_reset {
+            ui.live_view = Default::default();
+            ui.overview_cursor = 0;
+        } else if update.runtime_updated {
+            ui.sync_overview_cursor(group);
         }
-        if let Some(result) = self.list.take() {
-            changed = true;
-            match result {
-                Ok(reply) => {
-                    self.ready = true;
-                    if !self.list_online {
-                        ui.refresh_program_info();
-                    }
-                    self.list_online = true;
-                    ui.update_rows(reply)
-                }
-                Err(error) => {
-                    self.list_online = false;
-                    // Cached platform information must not imply the manager
-                    // is still reachable after its state subscription fails.
-                    if ui.program_info.data.is_some() {
-                        ui.program_info.error = Some(error.clone());
-                    }
-                    ui.runtime_error = error;
-                }
-            }
-        }
-        changed |= self.poll_program_info(ui).await;
-        // Runtime data always follows the active profile, whatever Profiles shows.
-        let key = ui
-            .active_proxy()
-            .and_then(|r| r.pid.map(|pid| (r.instance.name.clone(), pid)));
-        if key.as_ref() != self.runtime.as_ref().map(|(key, _)| key) {
-            if self.runtime.as_ref().zip(key.as_ref()).is_some_and(
-                |(((old_name, old_pid), _), (new_name, new_pid))| {
-                    old_name == new_name && old_pid != new_pid
-                },
-            ) {
-                ui.notice_host_restart();
-            }
-            self.runtime = key.map(|(name, pid)| {
-                let feed = Feed::start(
-                    self.socket.clone(),
-                    Action::WatchRuntime {
-                        name: name.clone(),
-                        expected_pid: pid,
-                        interval_ms: crate::UI_REFRESH_INTERVAL.as_millis() as u64,
-                    },
-                );
-                ((name, pid), feed)
-            });
-            // This is a profile/host PID transition, not a reconnect of the same Feed.
-            // Clear identity before the old Snapshot is lost, including legacy peers.
-            ui.reset_live_identity();
-        }
-        if let Some(((name, pid), feed)) = &mut self.runtime {
-            if let Some(result) = feed.take() {
-                changed = true;
-                match result.and_then(|reply| {
-                    serde_json::from_str::<astra_model::runtime::RuntimeView>(&reply.text)
-                        .map_err(|e| e.to_string())
-                }) {
-                    Ok(view) if view.snapshot.pid == *pid => {
-                        ui.accept_runtime_view(name.clone(), view)
-                    }
-                    Ok(_) => ui.runtime_disconnected(t("Runtime identity changed").into()),
-                    Err(error) => {
-                        ui.runtime_disconnected(error);
-                    }
-                }
-            }
-        }
-        if self
-            .metadata
-            .as_ref()
-            .is_some_and(|(_, task)| task.is_finished())
-        {
-            let (name, task) = self.metadata.take().unwrap();
-            changed = true;
-            if let Ok(metadata) = task.await {
-                if ui.editor.as_ref().is_some_and(|e| e.name == name) {
-                    metadata.apply(ui);
-                }
-            }
-        }
-        if self.metadata.is_none() && self.metadata_time.elapsed() > Duration::from_secs(2) {
-            if let Some(target) = operations::metadata_target(ui) {
-                let name = ui.editor.as_ref().unwrap().name.clone();
-                let socket = self.socket.clone();
-                self.metadata = Some((
-                    name,
-                    tokio::task::spawn_local(async move {
-                        let result = operations::metadata(&socket, target).await;
-                        super::wake();
-                        result
-                    }),
-                ));
-                self.metadata_time = Instant::now();
-            }
-        }
-        changed
-    }
-
-    async fn poll_program_info(&mut self, ui: &mut Ui) -> bool {
-        let mut changed = false;
-        if self
-            .local_info
-            .as_ref()
-            .is_some_and(|task| task.is_finished())
-        {
-            let result = self.local_info.take().unwrap().await;
-            match result {
-                Ok(Ok(info)) => {
-                    ui.program_info.local = Some(info);
-                    ui.program_info.local_error = None;
-                }
-                Ok(Err(error)) => ui.program_info.local_error = Some(error),
-                Err(error) => ui.program_info.local_error = Some(error.to_string()),
-            }
-            changed = true;
-        }
-        if self
-            .program_info
-            .as_ref()
-            .is_some_and(|task| task.is_finished())
-        {
-            let result = self.program_info.take().unwrap().await;
-            ui.program_info.loading = false;
-            match result {
-                Ok(Ok(info)) => {
-                    ui.program_info.data = Some(info);
-                    ui.program_info.error = None;
-                }
-                Ok(Err(error)) => ui.program_info.error = Some(error),
-                Err(error) => ui.program_info.error = Some(error.to_string()),
-            }
-            changed = true;
-        }
-        if ui.page != shell::SETTINGS {
-            return changed;
-        }
-        if self.local_info.is_none()
-            && ui.program_info.local.is_none()
-            && (ui.program_info.local_error.is_none() || ui.program_info.refresh)
-        {
-            ui.program_info.local_error = None;
-            self.local_info = Some(tokio::spawn(async {
-                let result = tokio::task::spawn_blocking(|| {
-                    astra_management::v2::ProgramInfo::collect(
-                        astra_platform::build_info!(),
-                        vec![],
-                    )
-                })
-                .await
-                .map_err(|error| error.to_string());
-                super::wake();
-                result
-            }));
-            changed = true;
-        }
-        if ui.program_info.refresh {
-            ui.program_info.refresh = false;
-            ui.program_info.loading = true;
-            ui.program_info.error = None;
-            if let Some(task) = self.program_info.take() {
-                task.abort();
-            }
-            let socket = self.socket.clone();
-            self.program_info = Some(tokio::spawn(async move {
-                use astra_management::v2::{Query, RequestBody, ResponseBody};
-                let result = async {
-                    let response = tokio::time::timeout(
-                        Duration::from_secs(3),
-                        crate::protocol::request(&socket, RequestBody::Query(Query::ProgramInfo)),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .map_err(|error| format!("{error:#}"))?;
-                    match response {
-                        ResponseBody::ProgramInfo(info) => Ok(info),
-                        _ => Err("Manager did not return program information".to_owned()),
-                    }
-                }
-                .await;
-                super::wake();
-                result
-            }));
-            changed = true;
-        }
-        changed
+        update.changed
     }
 }
 

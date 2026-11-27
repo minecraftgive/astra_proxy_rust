@@ -1,14 +1,12 @@
 [package]
 name = "astra-dns"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 astra-model = { path = "../astra-model" }
-astra-observe = { path = "../astra-observe" }
 anyhow.workspace = true
-serde.workspace = true
 tokio.workspace = true
 hickory-proto = { version = "0.26.3", default-features = false, features = ["std"] }
 ipnet = "2"

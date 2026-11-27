@@ -1,9 +1,13 @@
 //! Native TUIC v5 over QUIC. Wire specification: tuic-protocol/tuic SPEC.md.
+#[cfg(feature = "client")]
 use crate::{native::NodeConfig, outbound::Stream};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
+#[cfg(any(feature = "client", feature = "server"))]
+use anyhow::{ensure, Context};
 use astra_model::Target;
+use std::io;
+#[cfg(feature = "client")]
 use std::{
-    io,
     net::{IpAddr, SocketAddr},
     path::Path,
     pin::Pin,
@@ -14,13 +18,16 @@ use std::{
     task::{Context as TaskContext, Poll},
     time::Duration,
 };
+#[cfg(feature = "client")]
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::Mutex,
     task::JoinHandle,
 };
+#[cfg(feature = "client")]
 use tokio_rustls::rustls;
 
+#[cfg(feature = "client")]
 pub struct Client {
     server: String,
     port: u16,
@@ -33,6 +40,7 @@ pub struct Client {
     session: Mutex<Option<Arc<Session>>>,
 }
 
+#[cfg(feature = "client")]
 struct Session {
     connection: quinn::Connection,
     _endpoint: quinn::Endpoint,
@@ -42,12 +50,15 @@ struct Session {
     udp_budget: Arc<tokio::sync::Semaphore>,
     tasks: std::sync::OnceLock<[JoinHandle<()>; 2]>,
 }
+#[cfg(feature = "client")]
 type AssociationMap = std::collections::HashMap<u16, tokio::sync::mpsc::Sender<QueuedPacket>>;
+#[cfg(feature = "client")]
 #[derive(Default)]
 struct Associations {
     entries: std::sync::Mutex<AssociationMap>,
     failed: std::sync::atomic::AtomicBool,
 }
+#[cfg(feature = "client")]
 impl Associations {
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, AssociationMap>> {
         ensure!(
@@ -75,6 +86,7 @@ impl Associations {
         }
     }
 }
+#[cfg(feature = "client")]
 impl Session {
     fn associations(&self) -> Result<std::sync::MutexGuard<'_, AssociationMap>> {
         self.udp.lock().inspect_err(|_| {
@@ -83,6 +95,7 @@ impl Session {
         })
     }
 }
+#[cfg(feature = "client")]
 impl Drop for Session {
     fn drop(&mut self) {
         self.connection.close(0u32.into(), b"client closed");
@@ -94,6 +107,7 @@ impl Drop for Session {
     }
 }
 
+#[cfg(feature = "client")]
 impl Client {
     pub fn new(cfg: &NodeConfig, base: &Path) -> Result<Self> {
         let tls = cfg.tls.as_ref().context("TUIC requires TLS settings")?;
@@ -199,9 +213,8 @@ impl Client {
         {
             return Ok(session.clone());
         }
-        let addresses: Vec<_> = tokio::net::lookup_host((self.server.as_str(), self.port))
-            .await?
-            .collect();
+        // Resolver hook: the proxy core's encrypted DNS, not getaddrinfo.
+        let addresses = meow_common::resolve_host_all(&self.server, self.port).await?;
         let mut last_error = None;
         for address in addresses {
             let bind: SocketAddr = if address.ip().is_loopback() {
@@ -308,6 +321,7 @@ impl Client {
     }
 }
 
+#[cfg(feature = "client")]
 fn encode_address(bytes: &mut Vec<u8>, target: &Target) -> Result<()> {
     if target.port == 0 {
         bail!("TUIC target port is zero");
@@ -316,16 +330,19 @@ fn encode_address(bytes: &mut Vec<u8>, target: &Target) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "client")]
 struct Tunnel {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
     session: Arc<Session>,
 }
+#[cfg(feature = "client")]
 impl Drop for Tunnel {
     fn drop(&mut self) {
         self.session.active.fetch_sub(1, Ordering::Relaxed);
     }
 }
+#[cfg(feature = "client")]
 impl AsyncRead for Tunnel {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -335,6 +352,7 @@ impl AsyncRead for Tunnel {
         Pin::new(&mut self.recv).poll_read(cx, buf)
     }
 }
+#[cfg(feature = "client")]
 impl AsyncWrite for Tunnel {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -352,8 +370,10 @@ impl AsyncWrite for Tunnel {
 }
 
 const MAX_UDP: usize = 65507;
+#[cfg(feature = "client")]
 const MAX_WIRE: usize = MAX_UDP + 270;
 
+#[cfg(feature = "client")]
 impl Client {
     pub async fn connect_udp(
         &self,
@@ -390,6 +410,7 @@ impl Client {
     }
 }
 
+#[cfg(feature = "client")]
 fn deliver(weak: &std::sync::Weak<Session>, packet: bytes::Bytes) {
     if packet.len() < 4 || packet.len() > MAX_WIRE || packet[..2] != [5, 2] {
         return;
@@ -414,6 +435,7 @@ fn deliver(weak: &std::sync::Weak<Session>, packet: bytes::Bytes) {
     }
 }
 
+#[cfg(feature = "client")]
 async fn dispatch(connection: quinn::Connection, session: std::sync::Weak<Session>) {
     let mut streams = tokio::task::JoinSet::new();
     loop {
@@ -448,6 +470,7 @@ async fn dispatch(connection: quinn::Connection, session: std::sync::Weak<Sessio
     }
 }
 
+#[cfg(feature = "client")]
 struct PacketConnection {
     session: Arc<Session>,
     id: u16,
@@ -457,6 +480,7 @@ struct PacketConnection {
     closed: std::sync::atomic::AtomicBool,
     reader: Mutex<PacketReader>,
 }
+#[cfg(feature = "client")]
 impl PacketConnection {
     fn shutdown(&self) {
         if self.closed.swap(true, Ordering::Relaxed) {
@@ -483,15 +507,18 @@ impl PacketConnection {
         }
     }
 }
+#[cfg(feature = "client")]
 impl Drop for PacketConnection {
     fn drop(&mut self) {
         self.shutdown();
     }
 }
+#[cfg(feature = "client")]
 fn proxy_error(error: impl std::fmt::Display) -> meow_common::MeowError {
     meow_common::MeowError::Proxy(format!("TUIC: {error}"))
 }
 
+#[cfg(feature = "client")]
 #[async_trait::async_trait]
 impl meow_common::ProxyPacketConn for PacketConnection {
     async fn write_packet(&self, data: &[u8], _address: &SocketAddr) -> meow_common::Result<usize> {
@@ -519,7 +546,7 @@ impl meow_common::ProxyPacketConn for PacketConnection {
             packet_id,
             &self.target,
             data,
-            crate::accept::Protocol::Tuic,
+            astra_model::config::server::Protocol::Tuic,
             capacity + 10 + address.len(),
         )
         .map_err(proxy_error)?;
@@ -592,21 +619,25 @@ struct Fragment {
     target: Option<Target>,
     payload: Vec<u8>,
 }
+#[cfg(feature = "client")]
 struct Assembly {
     created: std::time::Instant,
     target: Option<Target>,
     parts: Vec<Option<Vec<u8>>>,
     bytes: usize,
 }
+#[cfg(feature = "client")]
 struct QueuedPacket {
     bytes: bytes::Bytes,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
+#[cfg(feature = "client")]
 struct PacketReader {
     receive: tokio::sync::mpsc::Receiver<QueuedPacket>,
     fragments: std::collections::HashMap<u16, Assembly>,
 }
+#[cfg(feature = "client")]
 impl PacketReader {
     fn expire(&mut self) {
         self.fragments
@@ -726,9 +757,11 @@ fn decode_packet(packet: &[u8]) -> Result<Fragment> {
     })
 }
 
+#[cfg(feature = "server")]
 use crate::accept::secret;
-use anyhow::ensure;
+#[cfg(feature = "server")]
 use tokio::io::AsyncReadExt;
+#[cfg(feature = "server")]
 pub async fn authenticate(conn: &quinn::Connection, users: &[crate::accept::User]) -> Result<()> {
     let mut stream = conn.accept_uni().await?;
     ensure!(
@@ -754,6 +787,7 @@ pub async fn authenticate(conn: &quinn::Connection, users: &[crate::accept::User
     Ok(())
 }
 
+#[cfg(feature = "server")]
 pub async fn accept_tcp<R: tokio::io::AsyncRead + Unpin>(recv: &mut R) -> Result<Target> {
     use crate::wire;
 
@@ -783,6 +817,6 @@ pub(crate) async fn decode_datagram(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "client"))]
 #[path = "test/tuic_test.rs"]
 mod tests;

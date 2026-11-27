@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Local release baseline: SOCKS setup + 1 KiB echo, cold and warm route cache."""
-from astra_tools.workspace import resolve_binary_dir
 import argparse
 import asyncio
 import contextlib
@@ -13,11 +12,11 @@ import platform
 import statistics
 import tempfile
 import time
-from astra_tools.workspace import ROOT
+
 from astra_tools.net import free_port
 from astra_tools.platform import executable
 from astra_tools.processes import process, wait_port
-from astra_tools.processes import wait_socket
+from astra_tools.workspace import ROOT, resolve_binary_dir
 
 
 def digest(path):
@@ -30,9 +29,12 @@ def percentile(values, percent):
 
 async def echo(reader, writer):
     try:
-        while data := await reader.read(65536):
-            writer.write(data)
-            await writer.drain()
+        # Each benchmark connection carries one 1 KiB message. Let the server
+        # close first so high sample counts do not consume every ephemeral port
+        # in client-side TIME_WAIT on macOS.
+        data = await reader.readexactly(1024)
+        writer.write(data)
+        await writer.drain()
     finally:
         writer.close()
         await writer.wait_closed()
@@ -56,6 +58,8 @@ async def query(proxy_port, target_port):
         await writer.drain()
         assert await reader.readexactly(len(data)) == data
         ended = time.perf_counter()
+        if await reader.read(1) != b'':
+            raise RuntimeError('echo server sent unexpected data after the payload')
         return (connected - start) * 1000, (ended - start) * 1000
     finally:
         writer.close()
@@ -64,9 +68,11 @@ async def query(proxy_port, target_port):
 
 async def samples(port, target, count, concurrency):
     gate = asyncio.Semaphore(concurrency)
+
     async def one():
         async with gate:
             return await asyncio.wait_for(query(port, target), 10)
+
     start = time.perf_counter()
     tasks = [asyncio.create_task(one()) for _ in range(count)]
     try:
@@ -79,8 +85,9 @@ async def samples(port, target, count, concurrency):
     return result, time.perf_counter() - start
 
 
-def rules_text(count, sock):
-    rows = [f'socket={json.dumps(str(sock), ensure_ascii=False)}\ndefault_action="direct"\n']
+def rules_text(count):
+    # Make the fallback explicit for loopback targets so requests enter the embedded rule engine.
+    rows = ['default_action="direct"\ndirect_local=false\n']
     for index in range(count):
         kind, value = [
             ('domain_exact', f'host{index}.example.invalid'),
@@ -97,29 +104,30 @@ async def run(args):
     report = {
         'platform': platform.platform(), 'machine': platform.machine(),
         'logical_cpus': os.cpu_count(), 'python': platform.python_version(),
-        'binary_sha256': {name: digest(binaries / executable(name)) for name in ('astra-proxy', 'astra-rule')},
+        'binary_sha256': {name: digest(binaries / executable(name)) for name in ('astra-core',)},
         'connections_per_round': args.connections, 'rounds': args.rounds,
-        'scope': 'Local IPv4 direct SOCKS5 setup plus 1024-byte echo; includes Python client/server overhead. Not encrypted throughput or production capacity. Queue wait before admission to the client concurrency gate is excluded from latency.',
+        'route_path': 'direct_local=false; loopback requests enter the embedded rule engine unless the decision cache hits',
+        'scope': 'Local IPv4 direct SOCKS5 setup plus 1024-byte echo; includes Python client/server overhead. Not encrypted throughput or production capacity. Queue wait before admission to the client concurrency gate is excluded from latency. The destination closes after its single echo; latency stops at received payload, while completed connections/second also includes waiting for remote EOF before client close to avoid ephemeral-port exhaustion.',
         'results': [],
     }
     server = await asyncio.start_server(echo, '127.0.0.1', 0, backlog=256)
     target = server.sockets[0].getsockname()[1]
     async with server:
         for count in args.rules:
-            with tempfile.TemporaryDirectory(prefix='astra-bench-') as td, contextlib.ExitStack() as stack:
+            with tempfile.TemporaryDirectory(prefix='astra-bench-') as td:
                 directory = pathlib.Path(td)
                 environment = {'ASTRA_RUNTIME_DIR': str(directory / 'runtime')}
-                sock = directory / 'rules.sock'
-                rule_path = directory / 'rules.toml'
-                rule_path.write_text(rules_text(count, sock), encoding='utf-8')
-                rule, log = stack.enter_context(process([str(binaries/executable('astra-rule')), str(rule_path)], directory, 'rule', env=environment))
-                wait_socket(sock, rule, log, timeout=20)
+                routing = rules_text(count)
                 for ttl in (0, 60):
                     port = free_port()
-                    proxy_path = directory / 'proxy.toml'
-                    proxy_path.write_text(f'rule_socket={json.dumps(str(sock), ensure_ascii=False)}\nsocks5_listen="127.0.0.1:{port}"\ndecision_cache_ttl_secs={ttl}\nmax_connections=4096\nshutdown_timeout_secs=1\n', encoding='utf-8')
-                    with process([str(binaries/executable('astra-proxy')), str(proxy_path)], directory, f'proxy-{ttl}', env=environment) as (proxy, proxy_log):
-                        wait_port(port, proxy, proxy_log)
+                    core_path = directory / f'core-{ttl}.toml'
+                    core_path.write_text(
+                        f'socks5_listen="127.0.0.1:{port}"\ndecision_cache_ttl_secs={ttl}\nmax_connections=4096\nshutdown_timeout_secs=1\n',
+                        encoding='utf-8',
+                    )
+                    (directory / f'core-{ttl}.routing.toml').write_text(routing, encoding='utf-8')
+                    with process([str(binaries / executable('astra-core')), str(core_path)], directory, f'core-{ttl}', env=environment) as (core, core_log):
+                        wait_port(port, core, core_log)
                         for concurrency in args.concurrency:
                             await samples(port, target, 32, min(32, concurrency))
                             latencies, rates = [], []
@@ -147,8 +155,9 @@ def main():
     parser.add_argument('--concurrency', nargs='+', type=int, default=[1, 32])
     parser.add_argument('--connections', type=int, default=300)
     parser.add_argument('--rounds', type=int, default=3)
-    parser.add_argument('--output', type=pathlib.Path, default=ROOT/'docs/performance-baseline.json')
-    args = parser.parse_args(); args.bin_dir = resolve_binary_dir(args.bin_dir, profile='release')
+    parser.add_argument('--output', type=pathlib.Path, default=ROOT / '.test-tools/performance-baseline.json')
+    args = parser.parse_args()
+    args.bin_dir = resolve_binary_dir(args.bin_dir, profile='release')
     if min(args.rules + args.concurrency + [args.connections, args.rounds]) <= 0:
         parser.error('counts must be positive')
     asyncio.run(run(args))

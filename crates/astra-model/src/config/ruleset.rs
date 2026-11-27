@@ -84,41 +84,6 @@ impl RuleSet {
         }
         Ok(())
     }
-    pub fn parse(&self, data: &[u8]) -> Result<Vec<MatchSpec>> {
-        let text = std::str::from_utf8(data)
-            .context("rule-set must be UTF-8")?
-            .trim_start_matches('\u{feff}');
-        let entries: Vec<String> =
-            match self.format.as_str() {
-                "yaml" => {
-                    #[derive(Deserialize)]
-                    #[serde(deny_unknown_fields)]
-                    struct Payload {
-                        payload: Vec<String>,
-                    }
-                    serde_yaml::from_str::<Payload>(text)
-                        .context("expected YAML payload list")?
-                        .payload
-                }
-                "text" => {
-                    let mut output = Vec::new();
-                    for (line, entry) in text.lines().enumerate() {
-                        let entry = entry.trim();
-                        if entry.is_empty() || entry.starts_with('#') || entry.starts_with("//") {
-                            continue;
-                        }
-                        ensure!(output.len() < 500_000, "rule-set exceeds 500000 entries");
-                        let index = output.len() + 1;
-                        output.push(self.parse_entry(entry).with_context(|| {
-                            format!("rule-set entry {index} (line {})", line + 1)
-                        })?);
-                    }
-                    return Ok(output);
-                }
-                _ => bail!("unsupported rule-set format"),
-            };
-        self.parse_entries(&entries)
-    }
     pub fn parse_entries(&self, entries: &[String]) -> Result<Vec<MatchSpec>> {
         ensure!(entries.len() <= 500_000, "rule-set exceeds 500000 entries");
         entries
@@ -130,7 +95,7 @@ impl RuleSet {
             })
             .collect()
     }
-    fn parse_entry(&self, entry: &str) -> Result<MatchSpec> {
+    pub fn parse_entry(&self, entry: &str) -> Result<MatchSpec> {
         match self.behavior.as_str() {
             "classical" => {
                 let matcher = parse_classical(entry)?;

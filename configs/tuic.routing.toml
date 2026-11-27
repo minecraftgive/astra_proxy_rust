@@ -1,0 +1,3 @@
+default_action = "proxy:edge"
+direct_local = true
+rules = []

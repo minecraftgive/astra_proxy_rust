@@ -83,6 +83,16 @@ pub trait HostResolver: Send + Sync {
         let _ = host;
         None
     }
+
+    /// Async lookup for a re-entered hook, tried after
+    /// [`Self::resolve_all_local`]. Implementations that must never reach the
+    /// system resolver (e.g. encrypted-only DNS) answer here using a path
+    /// that cannot re-enter, or return `Some(Err(..))` to fail closed. `None`
+    /// (the default) keeps the historical system-resolver fallback.
+    async fn resolve_all_nested(&self, host: &str) -> Option<io::Result<Vec<IpAddr>>> {
+        let _ = host;
+        None
+    }
 }
 
 static RESOLVER: RwLock<Option<Arc<dyn HostResolver>>> = RwLock::new(None);
@@ -319,6 +329,16 @@ pub async fn connect_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
             return connect_tcp_iface_bound(addr).await;
         }
     }
+    #[cfg(windows)]
+    if WINDOWS_TCP_SETUP.try_with(|_| ()).is_ok() {
+        let socket = if addr.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()?
+        } else {
+            tokio::net::TcpSocket::new_v6()?
+        };
+        apply_windows_tcp_setup(&socket)?;
+        return socket.connect(addr).await;
+    }
     TcpStream::connect(addr).await
 }
 
@@ -337,6 +357,8 @@ pub(crate) async fn connect_tcp_iface_bound(addr: SocketAddr) -> io::Result<TcpS
     crate::outbound_iface::apply_outbound_interface(&socket, domain)?;
     socket.set_nonblocking(true)?;
     let tokio_socket = tokio::net::TcpSocket::from_std_stream(socket.into());
+    #[cfg(windows)]
+    apply_windows_tcp_setup(&tokio_socket)?;
     tokio_socket.connect(addr).await
 }
 
@@ -377,6 +399,19 @@ async fn resolve_addrs(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
                         .map(|ip| SocketAddr::new(ip, port))
                         .collect());
                 }
+            }
+            if let Some(result) = r.resolve_all_nested(host).await {
+                let ips = result?;
+                if ips.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("resolve: no address for {host}:{port}"),
+                    ));
+                }
+                return Ok(ips
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect());
             }
             tracing::debug!(
                 host,
@@ -488,6 +523,26 @@ pub async fn resolve_host_all(host: &str, port: u16) -> io::Result<Vec<SocketAdd
     resolve_addrs(host, port).await
 }
 
+/// Open a connected UDP socket for a known physical peer. A local relay
+/// uses the loopback route even when the TUN has selected a physical uplink.
+pub async fn connect_udp(peer: SocketAddr) -> io::Result<UdpSocket> {
+    let local: SocketAddr = if peer.is_ipv4() {
+        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let socket = if crate::outbound_iface::binds_peer(peer.ip()) {
+        bind_udp(local).await?
+    } else {
+        UdpSocket::bind(local).await?
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let socket = bind_udp(local).await?;
+    socket.connect(peer).await?;
+    Ok(socket)
+}
+
 /// Bind an outbound UDP socket. On Android, applies the installed
 /// `SocketProtector` (if any) to the socket fd before `bind()`. On every
 /// other target this is equivalent to [`UdpSocket::bind`].
@@ -545,3 +600,15 @@ pub(crate) fn bind_udp_iface_bound(local: SocketAddr) -> io::Result<UdpSocket> {
 #[cfg(all(test, unix))]
 #[path = "test/socket_protect_test.rs"]
 mod tests;
+
+#[cfg(windows)]
+tokio::task_local! {
+    /// Socket setup for the physical TCP leg of one redirected connection.
+    pub static WINDOWS_TCP_SETUP: Box<dyn Fn(&tokio::net::TcpSocket) -> io::Result<()> + Send + Sync>;
+}
+#[cfg(windows)]
+pub fn apply_windows_tcp_setup(socket: &tokio::net::TcpSocket) -> io::Result<()> {
+    WINDOWS_TCP_SETUP
+        .try_with(|setup| setup(socket))
+        .unwrap_or(Ok(()))
+}

@@ -13,11 +13,18 @@ pub fn output(command: &mut Command) -> io::Result<Output> {
     output_with_timeout(command, SYSTEM_COMMAND_TIMEOUT)
 }
 fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+    output_with_input(command, timeout, Stdio::null())
+}
+#[cfg(windows)]
+pub fn output_holding_marker(command: &mut Command, marker: &std::fs::File) -> io::Result<Output> {
+    output_with_input(command, SYSTEM_COMMAND_TIMEOUT, marker.try_clone()?.into())
+}
+fn output_with_input(command: &mut Command, timeout: Duration, input: Stdio) -> io::Result<Output> {
     use io::{Read, Seek};
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
     command
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?);
     #[cfg(windows)]

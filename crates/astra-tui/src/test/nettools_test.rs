@@ -1,5 +1,12 @@
 use super::*;
+use crate::i18n::t;
+use crate::protocol::{self, Action};
+use astra_model::nettool::{Attempt, Egress, Summary};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{backend::TestBackend, Terminal};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use tokio::sync::mpsc;
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::from(code)
 }
@@ -17,135 +24,68 @@ fn view() -> View {
     ];
     view
 }
-#[tokio::test]
-async fn form_builds_requests_for_each_probe_and_egress() {
-    let mut view = view();
-    // Type-ahead jumps to the matching outbound.
-    for c in "hk".chars() {
-        view.key(key(KeyCode::Char(c)));
-    }
-    assert_eq!(view.egresses[view.egress], Egress::Outbound("HK 01".into()));
-    view.key(key(KeyCode::Right));
-    assert_eq!(view.egress, 0, "←→ wraps around");
-    view.key(key(KeyCode::Left));
-    view.key(key(KeyCode::Left));
-    assert_eq!(
-        view.egresses[view.egress],
-        Egress::Outbound("DIRECT".into())
-    );
-    let request = view.request().unwrap();
-    assert_eq!(
-        request.probe,
-        Probe::Tcp {
-            host: "www.gstatic.com".into(),
-            port: 443
-        }
-    );
-    view.key(key(KeyCode::Down));
-    view.key(key(KeyCode::Char('d')));
-    assert_eq!(view.kind, Kind::Dns);
-    assert_eq!(view.target, "www.gstatic.com");
-    assert_eq!(view.fields().len(), 6);
-    view.key(key(KeyCode::Down));
-    view.key(key(KeyCode::Down));
-    view.key(key(KeyCode::Right));
-    let request = view.request().unwrap();
-    assert!(
-        matches!(&request.probe, Probe::Dns { record, server, .. } if record == "AAAA" && server == "1.1.1.1")
-    );
-    assert_eq!(request.count, 1);
-    view.field = Field::Kind;
-    view.key(key(KeyCode::Char('i')));
-    assert_eq!(view.fields().len(), 4);
-    view.field = Field::Count;
-    for c in "120".chars() {
-        view.key(key(KeyCode::Char(c)));
-    }
-    assert!(view.count <= MAX_COUNT);
-    view.field = Field::Target;
-    view.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-    assert!(view.request().is_err());
-    view.key(key(KeyCode::Enter));
-    assert!(view.error.is_some() && !view.running());
-    assert!(
-        !view.key(key(KeyCode::Esc)),
-        "Esc while idle leaves the page"
-    );
-}
-#[tokio::test]
-async fn streamed_results_render_and_stop_keeps_partial_summary() {
-    let mut view = view();
-    let (sender, receiver) = mpsc::channel(8);
-    view.receiver = Some(receiver);
-    for event in [
-        Event::Started {
-            egress: "iface:Wi-Fi".into(),
-            probe: "TCP host:443".into(),
-            note: "adapter Wi-Fi (index 7, 192.0.2.10)".into(),
-            running_config: true,
-        },
-        Event::Attempt(Attempt {
-            seq: 1,
-            rtt_ms: Some(12.5),
-            detail: "connected to 192.0.2.1:443".into(),
-            error: None,
-        }),
-        Event::Attempt(Attempt {
-            seq: 2,
-            rtt_ms: None,
-            detail: String::new(),
-            error: Some("timed out after 3000 ms".into()),
-        }),
-    ] {
-        sender.send(Ok(event)).await.unwrap();
-    }
-    view.poll();
-    assert!(view.running());
-    let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
-    terminal.draw(|f| view.render(f, f.area())).unwrap();
-    let screen: String = terminal
+fn screen(view: &View, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|f| render(view, f, f.area())).unwrap();
+    terminal
         .backend()
         .buffer()
         .content
         .iter()
         .map(|c| c.symbol())
-        .collect();
-    assert!(
-        screen.contains("12.50 ms")
-            && screen.contains("192.0.2.10")
-            && screen.contains("timed out"),
-        "{screen}"
-    );
-    assert!(view.key(key(KeyCode::Esc)), "Esc while running only stops");
-    assert!(!view.running());
-    let summary = view.summary.clone().unwrap();
-    assert_eq!((summary.sent, summary.received), (2, 1));
+        .filter(|symbol| !symbol.trim().is_empty())
+        .collect()
+}
+
+#[tokio::test]
+async fn chain_results_render_in_one_column() {
+    let mut view = view();
+    view.egress = 3;
+    view.context.runtime = Some(json!({
+        "mode": "rule", "tun": false, "system_proxy": false,
+        "groups": [{"name": "HK 01", "mode": "select", "selected": "hk-node"}]
+    }));
+    view.attempts = vec![
+        Attempt {
+            seq: 1,
+            rtt_ms: Some(12.5),
+            detail: "connected to 192.0.2.1:443".into(),
+            error: None,
+        },
+        Attempt {
+            seq: 2,
+            rtt_ms: None,
+            detail: String::new(),
+            error: Some("timed out after 3000 ms".into()),
+        },
+    ];
+    view.summary = Some(Summary::from_attempts(&view.attempts));
+    let text = screen(&view, 120, 40);
+    for expected in ["链路", "HK01→hk-node", "12.50ms", "timedout", "丢失50%"] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    assert!(!view.key(key(KeyCode::Esc)), "Esc while idle leaves");
     for (width, height) in [(40, 10), (5, 3)] {
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|f| view.render(f, f.area())).unwrap();
+        screen(&view, width, height);
     }
 }
-#[tokio::test]
-async fn late_outbounds_keep_the_selected_egress() {
-    let mut view = view();
-    view.egress = 1;
-    view.set_outbounds(&["DIRECT".into(), "JP".into()]);
-    assert_eq!(
-        view.egresses[view.egress],
-        Egress::Interface("Wi-Fi".into())
-    );
-    assert_eq!(view.egresses.last(), Some(&Egress::Outbound("JP".into())));
-    view.egress = view.egresses.len() - 1;
-    view.set_outbounds(&[]);
-    assert_eq!(view.egresses[view.egress], Egress::System);
-}
+
 #[test]
-fn host_part_strips_ports_but_not_ipv6() {
-    assert_eq!(host_part("example.com:443"), "example.com");
-    assert_eq!(host_part("[2001:db8::1]:443"), "2001:db8::1");
-    assert_eq!(host_part("2001:db8::1"), "2001:db8::1");
-    assert_eq!(host_part("1.1.1.1"), "1.1.1.1");
+fn probe_path_rows_come_from_backend_topology() {
+    let mut view = view();
+    view.details = vec![
+        json!({"event": "analysis", "findings": [], "notes": [], "topology": [{
+        "path_id": "path-a", "truncated": false,
+        "nodes": [{"id": "agent", "label": "Agent", "role": "agent"},
+                  {"id": "t", "label": "example.com", "role": "target"}],
+        "edges": [{"from": "agent", "to": "t", "section": "connection", "level": "measured",
+                   "description": "", "evidence": []}],
+        "attachments": []}]}),
+    ];
+    let text = screen(&view, 100, 30);
+    assert!(text.contains("[连接]Agent─›example.com"), "{text}");
 }
+
 struct Home(PathBuf);
 impl Drop for Home {
     fn drop(&mut self) {
@@ -188,7 +128,12 @@ async fn live_network_tools_probe_through_manager_and_profile_outbound() {
     let socket = state.join("management.sock");
     let config = home.0.join("proxy.toml");
     std::fs::create_dir_all(&home.0).unwrap();
-    std::fs::write(&config, format!("standalone=true\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='edge'\nserver='{server}'\n")).unwrap();
+    std::fs::write(&config, format!("socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='edge'\nserver='{server}'\n")).unwrap();
+    std::fs::write(
+        astra_model::config::routing::routing_path_for(&config),
+        "default_action='proxy:edge'\n",
+    )
+    .unwrap();
     let bin = crate::manager::test_binaries();
     let manager = tokio::spawn(crate::manager::serve(state, bin));
     for _ in 0..100 {
@@ -197,11 +142,11 @@ async fn live_network_tools_probe_through_manager_and_profile_outbound() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    protocol::call(
+    protocol::run_cli(
         &socket,
         Action::Add(protocol::Instance {
             name: "proxy".into(),
-            kind: protocol::Kind::Proxy,
+            kind: protocol::Kind::Core,
             config,
         }),
     )
@@ -214,6 +159,7 @@ async fn live_network_tools_probe_through_manager_and_profile_outbound() {
         .iter()
         .position(|egress| *egress == Egress::Outbound("edge".into()))
         .unwrap();
+    view.set_kind(Kind::Tcp);
     view.target = "nettool.example:443".into();
     view.count = 2;
     view.key(key(KeyCode::Enter));
@@ -226,13 +172,17 @@ async fn live_network_tools_probe_through_manager_and_profile_outbound() {
     .await
     .expect("the probe stream must finish");
     assert!(view.error.is_none(), "{:?}", view.error);
-    assert!(
-        view.note
-            .as_deref()
-            .is_some_and(|note| note.contains("outbound edge")),
-        "{:?}",
-        view.note
-    );
+    assert!(view
+        .details
+        .iter()
+        .any(|item| item["event"] == "context" && item["actual_egress"]["name"] == "edge"));
+    assert!(view
+        .details
+        .iter()
+        .any(|item| item["event"] == "context" && item["config_used"] == true));
+    assert!(view.details.iter().any(|item| item["event"] == "resolution"
+        && item["purpose"] == "business_target"
+        && item["method"] == "remote_proxy"));
     assert!(
         view.attempts.len() == 2
             && view
@@ -251,6 +201,94 @@ async fn live_network_tools_probe_through_manager_and_profile_outbound() {
         );
     }
     stub.abort();
-    protocol::call(&socket, Action::Shutdown).await.unwrap();
+    protocol::run_cli(&socket, Action::Shutdown).await.unwrap();
     manager.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn narrow_terminal_scroll_keeps_wide_character_tail_reachable_in_all_sections() {
+    let mut view = view();
+    view.note = Some(format!("{}12345Z", "中".repeat(26)));
+    let mut reached_tail = false;
+    for scroll in 0..8 {
+        view.scroll = scroll;
+        let mut terminal = Terminal::new(TestBackend::new(20, 12)).unwrap();
+        terminal
+            .draw(|frame| render(&view, frame, frame.area()))
+            .unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        reached_tail |= screen.contains('Z');
+    }
+    assert!(
+        reached_tail,
+        "Physical row scrolling must reach the end of a wrapped CJK result"
+    );
+    for (width, height) in [(20, 12), (40, 10), (5, 3)] {
+        screen(&view, width, height);
+    }
+}
+
+#[test]
+fn all_tools_and_fields_render_in_narrow_windows() {
+    let mut view = view();
+    for kind in Kind::ALL {
+        view.set_kind(kind);
+        for field in view.fields() {
+            view.field = field;
+            for (width, height) in [(44, 14), (22, 10), (5, 3)] {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| render(&view, frame, frame.area()))
+                    .unwrap();
+                if (width, height) == (44, 14) {
+                    let screen = terminal
+                        .backend()
+                        .buffer()
+                        .content
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .collect::<String>();
+                    assert!(
+                        screen
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect::<String>()
+                            .contains(
+                                &t(field.label())
+                                    .chars()
+                                    .filter(|c| !c.is_whitespace())
+                                    .collect::<String>()
+                            ),
+                        "{kind:?}/{field:?}: {screen}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn wrapped_results_keep_semantic_colors_when_scrolled() {
+    let mut view = view();
+    view.error = Some(format!("{}END", "错误".repeat(40)));
+    let mut reached_tail = false;
+    for scroll in 0..12 {
+        view.scroll = scroll;
+        let mut terminal = Terminal::new(TestBackend::new(24, 14)).unwrap();
+        terminal.draw(|f| render(&view, f, f.area())).unwrap();
+        let content = &terminal.backend().buffer().content;
+        for cell in content.iter().filter(|cell| cell.symbol() == "错") {
+            assert_eq!(cell.fg, Color::Red);
+        }
+        reached_tail |= content
+            .iter()
+            .any(|cell| cell.symbol() == "E" && cell.fg == Color::Red);
+    }
+    assert!(reached_tail, "wrapped colored text must remain reachable");
 }

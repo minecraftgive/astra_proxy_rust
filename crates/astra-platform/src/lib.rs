@@ -1,10 +1,14 @@
 //! Local operating-system services shared by all Astra applications.
+pub mod client_os;
+pub mod egress_os;
 #[cfg(windows)]
 pub mod elevation;
 pub mod lifecycle;
+pub mod log_sessions;
 pub mod logging;
 pub mod platform;
 pub mod program_info;
+pub mod program_trust;
 pub mod storage;
 #[cfg(unix)]
 pub mod unix_handoff;
@@ -12,7 +16,10 @@ pub mod unix_handoff;
 pub mod windows_service;
 
 pub mod command;
+pub mod diagnostic_path;
 pub mod monitor;
+pub mod network_snapshot;
+pub mod process_routing;
 pub mod recovery;
 pub mod runtime;
 pub mod supervision;

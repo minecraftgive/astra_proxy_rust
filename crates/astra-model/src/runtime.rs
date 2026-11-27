@@ -36,13 +36,21 @@ impl Default for Overrides {
 pub enum Command {
     Snapshot,
     SetMode(Mode),
-    Select { group: String, member: String },
+    Select {
+        group: String,
+        member: String,
+    },
     TestGroup(String),
     Disconnect(Option<u64>),
     SystemProxy(bool),
     Tun(bool),
     Reset,
     AllowLan(bool),
+    /// Ordered runtime relay. None restores the group's configured behavior.
+    SetChain {
+        group: String,
+        members: Option<Vec<String>>,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -130,6 +138,121 @@ pub struct RuntimeTelemetry {
     pub coverage: Coverage,
     pub generations: Vec<GenerationTelemetry>,
     pub connection_generations: std::collections::BTreeMap<u64, u64>,
+    /// Keep optional history off the stack of frontend event/operation futures.
+    pub traffic: Option<Box<TrafficTelemetry>>,
+    /// Bounded, JSON-only query history; absent on older cores.
+    pub dns: Option<Box<DnsQueryLog>>,
+    /// Effective resolver configuration of the active worker, not a saved draft.
+    pub dns_resolver: Option<Box<DnsResolverStatus>>,
+    /// Actual captured paths and side-effect-free group previews. JSON-only.
+    pub chains: Option<Box<ChainTelemetry>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsResolverStatus {
+    pub enabled: bool,
+    pub fake_ip: bool,
+    pub ipv6: bool,
+    pub respect_rules: bool,
+    pub listen: Vec<std::net::SocketAddr>,
+    pub proxy_nameserver: Vec<DnsServer>,
+    pub fallback: Vec<DnsServer>,
+    pub direct_nameserver: Vec<DnsServer>,
+    pub policy_count: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsServer {
+    pub address: String,
+    pub transport: String,
+}
+
+impl DnsResolverStatus {
+    pub fn from_config(config: Option<&crate::config::dns::Config>) -> Self {
+        let Some(config) = config else {
+            return Self::default();
+        };
+        let servers = |values: &[String]| {
+            values
+                .iter()
+                .map(|address| {
+                    let transport = crate::config::dns::Upstream::parse(address)
+                        .map(|server| match server.scheme.as_str() {
+                            "udp" => "UDP",
+                            "tcp" => "TCP",
+                            "tls" => "DoT",
+                            "https" => "DoH",
+                            _ => "Unknown",
+                        })
+                        .unwrap_or("Unknown");
+                    DnsServer {
+                        address: address.clone(),
+                        transport: transport.into(),
+                    }
+                })
+                .collect()
+        };
+        Self {
+            enabled: config.enable,
+            fake_ip: config.fake_ip,
+            ipv6: config.ipv6,
+            respect_rules: config.respect_rules,
+            listen: config.listen.clone(),
+            proxy_nameserver: servers(&config.proxy_nameserver),
+            fallback: servers(&config.fallback),
+            direct_nameserver: servers(&config.direct_nameserver),
+            policy_count: config.nameserver_policy.len(),
+        }
+    }
+}
+
+pub const DNS_QUERY_LIMIT: usize = 128;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsQueryLog {
+    /// Most recently completed queries first.
+    pub records: Vec<DnsQuery>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsQuery {
+    /// Resolver lifetime plus sequence: remains unambiguous across reloads.
+    pub resolver: String,
+    pub id: u64,
+    pub timestamp_ms: u64,
+    pub domain: String,
+    pub query_type: String,
+    pub source: String,
+    pub upstream: Option<String>,
+    pub status: String,
+    pub answers: Vec<String>,
+    pub answers_truncated: bool,
+    pub duration_us: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrafficTelemetry {
+    /// Per resolved outbound, including closed flows. JSON-only extension.
+    pub nodes: Option<BTreeMap<String, NodeTraffic>>,
+    pub history_error: Option<String>,
+    pub selected_node: Option<String>,
+}
+
+/// Upload + download bytes. Rolling windows use minute buckets; one month is 30 days.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeTraffic {
+    pub session: u64,
+    pub hour: u64,
+    pub day: u64,
+    pub week: u64,
+    pub month: u64,
+    pub persist: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -137,4 +260,25 @@ pub struct GenerationTelemetry {
     pub generation: u64,
     pub sample_age_ms: Option<u64>,
     pub healthy: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChainTelemetry {
+    pub connections: BTreeMap<u64, ChainPath>,
+    pub previews: BTreeMap<String, ChainPath>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChainPath {
+    pub hops: Vec<ChainHop>,
+    pub groups: Vec<String>,
+    pub status: String,
+    pub issue: Option<String>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChainHop {
+    pub name: String,
+    pub protocol: String,
 }

@@ -1,19 +1,27 @@
-use crate::manager::validate_name;
-use crate::{
-    protocol as old,
-    store::{self},
+use crate::manager::{
+    validate_name, InstanceSupervisor, SupervisedInstance, SupervisorCommand, SupervisorResult,
 };
+use crate::registry;
 use anyhow::{Context, Result};
-use astra_management::{config::ManagerConfig, v2::*};
+use astra_ipc::management::{config::ManagerConfig, v2::*};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
 };
 use tokio::{io::AsyncWriteExt, sync::Mutex as AsyncMutex};
+mod core_network;
+mod network_batch;
 #[cfg(test)]
 #[path = "test/agent_test.rs"]
 mod tests;
+
+#[derive(Debug, Clone)]
+pub struct AgentIdentity {
+    pub id: String,
+    pub name: String,
+    pub boot_id: String,
+}
 
 fn program_info() -> ProgramInfo {
     use astra_platform::program_info::FeatureSupport as Feature;
@@ -24,13 +32,13 @@ fn program_info() -> ProgramInfo {
                 "instances",
                 "Instance management",
                 true,
-                "Manage proxy, rule and server instances; core binaries are installed separately.",
+                "Manage core and server instances; core binaries are installed separately.",
             ),
             Feature::new(
                 "documents",
                 "Configuration editor",
                 true,
-                "Typed configuration schemas, drafts and validation.",
+                "Typed configuration schemas, editing and validation.",
             ),
             Feature::new(
                 "monitor",
@@ -50,34 +58,32 @@ fn program_info() -> ProgramInfo {
                 true,
                 "Subscription and rule data management.",
             ),
-            Feature::new(
-                "updates",
-                "Update management",
-                true,
-                "Update planning and status; execution depends on update policy and installation.",
-            ),
-            Feature::new(
-                "remote_management",
-                "Remote management",
-                true,
-                "Controller/agent transport; requires configured credentials and connectivity.",
-            ),
         ],
     )
 }
 
 pub struct AgentService {
     pub config: ManagerConfig,
-    pub identity: Agent,
-    store: crate::database::Database,
+    pub identity: AgentIdentity,
+    pub(crate) registry: crate::registry::Registry,
     mutation: AsyncMutex<()>,
+    diagnostics: Arc<crate::network::Scheduler>,
+    network_state: astra_platform::network_snapshot::Sampler,
     capacity: tokio::sync::Semaphore,
-    native: std::sync::OnceLock<crate::manager::NativeClient>,
+    native: std::sync::OnceLock<InstanceSupervisor>,
     uncertain: std::sync::Mutex<std::collections::HashMap<String, Task>>,
 }
 // A started server remains a transaction-owned candidate until readiness is
 // committed. Cancellation must not leave it alive while this manager survives.
 struct ServerCandidate(Option<std::process::Child>);
+impl ServerCandidate {
+    fn kill_and_wait(mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 impl std::ops::Deref for ServerCandidate {
     type Target = std::process::Child;
     fn deref(&self) -> &Self::Target {
@@ -100,40 +106,119 @@ impl Drop for ServerCandidate {
     }
 }
 
+/// Process lifecycle endpoints and bookkeeping files for one registered `astra-server-core`.
+struct ServerSlot {
+    endpoint: PathBuf,
+    record: PathBuf,
+    exit_record: PathBuf,
+}
+
+impl ServerSlot {
+    async fn call(
+        &self,
+        action: astra_ipc::management::server::Action,
+    ) -> Result<astra_ipc::management::server::Reply> {
+        astra_ipc::management::server::call(&self.endpoint, action).await
+    }
+
+    fn read_record(&self) -> Result<Option<astra_model::control::Identity>> {
+        match astra_platform::storage::read_bounded(&self.record, 64 * 1024) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn write_record(&self, identity: &astra_model::control::Identity) -> Result<()> {
+        astra_platform::storage::write_json(&self.record, identity).map_err(Into::into)
+    }
+
+    fn remove_record(&self) -> Result<()> {
+        match std::fs::remove_file(&self.record) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn recover_stale_endpoint(&self) -> Result<bool> {
+        if self.endpoint.exists() {
+            return astra_platform::platform::recover_stale_endpoint(&self.endpoint)
+                .map_err(Into::into);
+        }
+        Ok(false)
+    }
+
+    fn snapshot_from_reply(reply: &astra_ipc::management::server::Reply) -> ServerSnapshot {
+        ServerSnapshot {
+            pid: reply.pid,
+            uptime_secs: reply.uptime_secs.to_string(),
+            active: reply.active.to_string(),
+            accepted: reply.accepted.to_string(),
+            rejected: reply.rejected.to_string(),
+            upload: reply.upload.to_string(),
+            download: reply.download.to_string(),
+            listeners: reply.listeners.clone(),
+        }
+    }
+
+    async fn wait_exit(
+        process: &astra_model::control::ProcessIdentity,
+        limit: std::time::Duration,
+    ) -> std::result::Result<std::io::Result<()>, tokio::time::error::Elapsed> {
+        tokio::time::timeout(limit, async {
+            while astra_platform::lifecycle::matches_live(process)? {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    fn spawn_exit_reaper(self, mut child: std::process::Child, boot_id: String) {
+        std::thread::spawn(move || {
+            let result = child.wait();
+            let _ = astra_platform::storage::write_json(
+                &self.exit_record,
+                &serde_json::json!({
+                    "boot_id": boot_id,
+                    "exit": result.map(|status| status.to_string()).unwrap_or_else(|e| e.to_string()),
+                    "timestamp_ms": registry::now()
+                }),
+            );
+        });
+    }
+}
+
 impl AgentService {
-    pub(crate) async fn database_closed(&self) -> anyhow::Error {
-        self.store.closed().await
+    pub(crate) async fn retain_network(&self) -> Result<()> {
+        loop {
+            self.registry.prune_network()?;
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    }
+    pub(crate) async fn stop_network(&self) -> Result<crate::network::Pause> {
+        self.diagnostics.pause().await
     }
     pub fn new(config: ManagerConfig) -> Result<Arc<Self>> {
         crate::private_dir(&config.state_dir)?;
         crate::private_dir(&config.config_dir)?;
-        let identity = Agent {
+        let identity = AgentIdentity {
             id: config.agent.id.clone(),
             name: config.agent.name.clone(),
             boot_id: uuid::Uuid::new_v4().to_string(),
-            online: true,
-            last_seen_ms: store::now(),
         };
-        let db = config.state_dir.join("management.sqlite");
-        let marker = config.state_dir.join("management-state-v2");
-        if marker.exists() {
-            anyhow::ensure!(
-                astra_platform::storage::read_bounded(&marker, 64)? == b"2\n",
-                "Unsupported management state marker; retain state for recovery"
-            );
-            anyhow::ensure!(db.is_file(),"Management identity database is missing; restore management.sqlite and its WAL before restarting. Stable instance identities are never silently rebuilt.");
-        }
-        let store = crate::database::Database::open(db.clone(), config.limits.event_buffer)?;
-        astra_platform::platform::set_private(&db, 0o600)?;
-        if !marker.exists() {
-            crate::atomic_write(&marker, b"2\n")?;
-        }
+        let registry =
+            crate::registry::Registry::open(&config.state_dir, config.limits.event_buffer)?;
         let capacity = tokio::sync::Semaphore::new(config.limits.concurrent_tasks.max(1));
+        let diagnostics = crate::network::Scheduler::new(registry.clone());
         Ok(Arc::new(Self {
             config,
             identity,
-            store,
+            registry,
             mutation: AsyncMutex::new(()),
+            diagnostics,
+            network_state: Default::default(),
             capacity,
             native: std::sync::OnceLock::new(),
             uncertain: Default::default(),
@@ -151,27 +236,24 @@ impl AgentService {
             self.config.config_dir.clone(),
             self.config.bin_dir.clone(),
             self.config.runtime_dir.clone(),
+            self.registry.clone(),
         )
         .await?;
+        client.attach_network_scheduler(self.diagnostics.clone())?;
         self.native
             .set(client)
             .map_err(|_| anyhow::anyhow!("Native actor already started"))?;
         Ok(task)
     }
-    async fn call(&self, action: old::Action) -> Result<old::Reply> {
-        self.native
-            .get()
-            .context("Native actor not initialized")?
-            .call(action)
-            .await
+    pub(crate) fn supervisor(&self) -> Result<&InstanceSupervisor> {
+        self.native.get().context("Native actor not initialized")
     }
-    async fn servers(&self) -> Result<Vec<(String, PathBuf)>> {
-        self.store.servers().await
+    fn servers(&self) -> Result<Vec<(String, PathBuf)>> {
+        self.registry.servers()
     }
-    async fn server_path(&self, name: &str) -> Result<Option<PathBuf>> {
+    fn server_path(&self, name: &str) -> Result<Option<PathBuf>> {
         Ok(self
-            .servers()
-            .await?
+            .servers()?
             .into_iter()
             .find(|(n, _)| n == name)
             .map(|(_, p)| p))
@@ -179,22 +261,59 @@ impl AgentService {
     fn server_endpoint(&self, name: &str) -> PathBuf {
         self.config.state_dir.join(format!("server-{name}.sock"))
     }
+    fn server_record(&self, name: &str) -> PathBuf {
+        self.config
+            .state_dir
+            .join(format!("server-{name}.process.json"))
+    }
+    fn server_slot(&self, name: &str) -> ServerSlot {
+        ServerSlot {
+            endpoint: self.server_endpoint(name),
+            record: self.server_record(name),
+            exit_record: self
+                .config
+                .state_dir
+                .join(format!("server-{name}.exit.json")),
+        }
+    }
     fn server_binary(&self) -> PathBuf {
         self.config
             .bin_dir
             .join(astra_platform::platform::executable("astra-server-core"))
     }
+    fn server_command_builder(&self) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(self.server_binary());
+        command.envs(
+            self.config
+                .runtime_dir
+                .as_ref()
+                .map(|path| ("ASTRA_RUNTIME_DIR", path)),
+        );
+        command
+    }
+    fn server_std_command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(self.server_binary());
+        command.envs(
+            self.config
+                .runtime_dir
+                .as_ref()
+                .map(|path| ("ASTRA_RUNTIME_DIR", path)),
+        );
+        command
+    }
     pub async fn handle(&self, request: Request) -> Response {
+        // Keep the dispatch state out of callers such as the reconnect handshake.
+        // Windows' 1 MiB main stack otherwise overflows when nested futures poll.
+        Box::pin(self.handle_inner(request)).await
+    }
+    async fn handle_inner(&self, request: Request) -> Response {
         let id = request.id.clone();
         if request.version != VERSION {
-            return Response::error(id, ErrorCode::VersionMismatch, "Management v2 is required");
-        }
-        if request
-            .agent_id
-            .as_ref()
-            .is_some_and(|v| v != &self.identity.id)
-        {
-            return Response::error(id, ErrorCode::NotFound, "Request targets another agent");
+            return Response::error(
+                id,
+                ErrorCode::VersionMismatch,
+                format!("management protocol v{VERSION} required"),
+            );
         }
         let result = match request.body {
             RequestBody::Local(command) => self.local(command).await,
@@ -203,386 +322,181 @@ impl AgentService {
                 operation_id,
                 command,
             } => {
+                if matches!(
+                    command,
+                    Command::NetworkDiagnostics { .. } | Command::NetworkDiagnosticsBatch { .. }
+                ) {
+                    return match self.submit_network(operation_id, command).await {
+                        Ok(task) => Response::success(id, ResponseBody::Task(task)),
+                        Err(error) => crate::error::response(id, error),
+                    };
+                }
                 if matches!(command, Command::CancelTask { .. }) {
                     return match self.execute(operation_id, command).await {
                         Ok(value) => Response::success(id, value),
-                        Err(error) => {
-                            Response::error(id, ErrorCode::InvalidRequest, error.to_string())
-                        }
+                        Err(error) => crate::error::response(id, error),
                     };
                 }
-                let _capacity = self
-                    .capacity
-                    .acquire()
-                    .await
-                    .expect("agent capacity never closed");
+                let _capacity = match self.capacity.acquire().await {
+                    Ok(permit) => permit,
+                    Err(error) => return crate::error::response(id, error.into()),
+                };
                 let _serial = self.mutation.lock().await;
                 self.execute(operation_id, command).await
-            }
-            RequestBody::Drafts(command) => {
-                let _serial = if matches!(
-                    command,
-                    DraftCommand::Read { .. } | DraftCommand::Schema { .. }
-                ) {
-                    None
-                } else {
-                    Some(self.mutation.lock().await)
-                };
-                self.draft(command).await
-            }
-            RequestBody::Artifacts(command) => {
-                let _serial = self.mutation.lock().await;
-                let root = self.config.state_dir.join("artifacts");
-                let limit = self.config.limits.upload_bytes;
-                match tokio::task::spawn_blocking(move || {
-                    crate::artifacts::handle(&root, limit, command)
-                })
-                .await
-                {
-                    Ok(result) => result,
-                    Err(error) => Err(error.into()),
-                }
             }
         };
         match result {
             Ok(value) => Response::success(id, value),
-            Err(error) => {
-                let message = format!("{error:#}");
-                let code = if message.starts_with("Conflict:") {
-                    ErrorCode::Conflict
-                } else if message.starts_with("RequiresLocalAction:") {
-                    ErrorCode::RequiresLocalAction
-                } else if message.starts_with("Unsupported:") {
-                    ErrorCode::Unsupported
-                } else if message.contains("outcome unknown") || message.contains("not replayed") {
-                    ErrorCode::OutcomeUnknown
-                } else if message.contains("not found") {
-                    ErrorCode::NotFound
-                } else {
-                    ErrorCode::Internal
-                };
-                let details = error
-                    .downcast_ref::<crate::save::SaveFailure>()
-                    .map(|failure| failure.outcome.clone());
-                let mut response = Response::error(id, code, message);
-                if let Err(error) = &mut response.result {
-                    error.details = details;
-                }
-                response
-            }
+            Err(error) => crate::error::response(id, error),
         }
-    }
-    pub async fn handle_remote(&self, request: Request) -> Response {
-        if matches!(request.body, RequestBody::Local(_)) {
-            return Response::error(
-                request.id,
-                ErrorCode::RequiresLocalAction,
-                "Interactive elevation is available only through the target host's private IPC",
-            );
-        }
-        self.handle(request).await
     }
     async fn local(&self, command: LocalCommand) -> Result<ResponseBody> {
-        let action = match command {
+        let _serial = self.mutation.lock().await;
+        let command = match command {
+            LocalCommand::WaitElevation { instance, ticket } => {
+                let name = self.registry.resolve(&instance)?;
+                let snapshot = self.supervisor()?.wait_elevation(&name, &ticket).await?;
+                return Ok(ResponseBody::Local(serde_json::to_value(snapshot)?));
+            }
             LocalCommand::PrepareElevation {
                 instance,
                 expected_pid,
-            } => old::Action::PrepareElevation {
-                name: self.store.resolve(&instance).await?,
+            } => SupervisorCommand::PrepareElevation {
+                name: self.registry.resolve(&instance)?,
                 expected_pid,
             },
-            LocalCommand::WaitElevation { instance, ticket } => old::Action::WaitElevation {
-                name: self.store.resolve(&instance).await?,
-                ticket,
-            },
-            LocalCommand::CancelElevation { instance, ticket } => old::Action::CancelElevation {
-                name: self.store.resolve(&instance).await?,
-                ticket,
-            },
+            LocalCommand::CancelElevation { instance, ticket } => {
+                SupervisorCommand::CancelElevation {
+                    name: self.registry.resolve(&instance)?,
+                    ticket,
+                }
+            }
             LocalCommand::EnableTun {
                 instance,
                 expected_pid,
-            } => old::Action::Runtime {
-                name: self.store.resolve(&instance).await?,
+            } => SupervisorCommand::Runtime {
+                name: self.registry.resolve(&instance)?,
                 command: astra_model::runtime::Command::Tun(true),
                 expected_pid,
             },
         };
-        let reply = self.call(action).await?;
-        Ok(ResponseBody::Local(
-            serde_json::from_str(&reply.text).unwrap_or(serde_json::Value::String(reply.text)),
-        ))
+        let value = match self.supervisor()?.execute(command).await? {
+            SupervisorResult::ElevationOffer(value) => value,
+            SupervisorResult::Runtime(snapshot) => serde_json::to_value(snapshot)?,
+            SupervisorResult::Done(message) => serde_json::Value::String(message),
+            _ => anyhow::bail!("Unexpected local supervisor response"),
+        };
+        Ok(ResponseBody::Local(value))
     }
     async fn query(&self, mut query: Query) -> Result<ResponseBody> {
         match &mut query {
-            Query::Runtime { instance }
-            | Query::Monitor { instance }
+            Query::NetworkCore { instance }
             | Query::Document { instance }
-            | Query::Capabilities { instance }
+            | Query::RoutingDocument { instance }
             | Query::NodeTags { instance }
             | Query::SubscriptionNodes { instance }
             | Query::DiagnosticTargets { instance }
-            | Query::LogLevel { instance }
-            | Query::Logs { instance }
-            | Query::LogChunk { instance, .. } => {
-                *instance = self.store.resolve(instance).await?;
+            | Query::ExitProbe { instance, .. }
+            | Query::LogLevel { instance } => {
+                *instance = self.registry.resolve(instance)?;
             }
             _ => {}
         }
         Ok(match query {
+            Query::NetworkCore { instance } => {
+                ResponseBody::NetworkCore(self.network_core(instance).await?)
+            }
+            Query::NetworkState => {
+                ResponseBody::NetworkState(self.network_state.sample(&self.identity.id).await)
+            }
+            Query::NetworkReport {
+                operation_id,
+                cursor,
+            } => {
+                if let Some(error) = self.diagnostics.outcome_failure(&operation_id) {
+                    anyhow::bail!(crate::error::message(
+                        astra_ipc::management::v2::ErrorCode::OutcomeUnknown,
+                        format!(
+                            "outcome unknown: diagnostic outcome could not be persisted: {error}"
+                        )
+                    ));
+                }
+                ResponseBody::NetworkReport(
+                    self.registry
+                        .network_report(&operation_id, cursor.as_deref())?,
+                )
+            }
             Query::Hello => ResponseBody::Hello(Hello {
                 version: VERSION,
                 role: "agent".into(),
                 epoch: self.identity.boot_id.clone(),
                 build_id: env!("CARGO_PKG_VERSION").into(),
-                capabilities: vec![
-                    "instances".into(),
-                    "client".into(),
-                    "server".into(),
-                    "documents".into(),
-                    "artifacts".into(),
-                    "tasks".into(),
-                    "monitor".into(),
-                    "program_info".into(),
-                ],
             }),
             Query::ProgramInfo => ResponseBody::ProgramInfo(program_info()),
-            Query::Agents => ResponseBody::Agents(vec![Agent {
-                last_seen_ms: store::now(),
-                ..self.identity.clone()
-            }]),
             Query::Instances => ResponseBody::Instances(self.instances().await?),
-            Query::Monitor { instance } => {
-                let mut sample: MonitorSnapshot = if self.server_path(&instance).await?.is_some() {
-                    crate::monitor::server(&instance, &self.server_endpoint(&instance)).await?
-                } else {
-                    serde_json::from_str(
-                        &self
-                            .call(old::Action::Monitor {
-                                name: instance.clone(),
-                            })
-                            .await?
-                            .text,
-                    )?
-                };
-                // Legacy management addresses instances by name. The v2 DTO
-                // must use the same durable identity returned by Instances.
-                sample.instance = self.store.identity(&instance).await?;
-                ResponseBody::Monitor(sample)
-            }
             Query::Document { instance } => ResponseBody::Document(self.document(&instance).await?),
-            Query::Schema { kind, path } => {
-                let kind = model_kind(kind);
-                let document =
-                    astra_app::Document::parse(kind, &astra_app::Document::template(kind))?;
-                let path = path.unwrap_or_default();
-                ResponseBody::Schema(
-                    document.schema(&path, astra_model::document::Platform::current())?,
-                )
+            Query::RoutingDocument { instance } => {
+                ResponseBody::Document(self.routing_document(&instance).await?)
             }
-            Query::Capabilities { instance } => ResponseBody::Capabilities(
-                self.instances()
-                    .await?
-                    .into_iter()
-                    .find(|i| i.name == instance || i.id == instance)
-                    .context("instance not found")?
-                    .capabilities,
+            Query::NodeTags { instance } => {
+                ResponseBody::NodeTags(self.supervisor()?.node_tags(&instance).await?)
+            }
+            Query::SubscriptionNodes { instance } => ResponseBody::SubscriptionNodes(
+                self.supervisor()?.subscription_nodes(&instance).await?,
             ),
-            Query::NodeTags { instance } => ResponseBody::NodeTags(serde_json::from_str(
-                &self.call(old::Action::NodeTags(instance)).await?.text,
-            )?),
-            Query::SubscriptionNodes { instance } => {
-                ResponseBody::SubscriptionNodes(serde_json::from_str(
-                    &self
-                        .call(old::Action::SubscriptionNodes(instance))
-                        .await?
-                        .text,
-                )?)
-            }
-            Query::DiagnosticTargets { instance } => {
-                ResponseBody::DiagnosticTargets(browser_numbers(serde_json::from_str(
-                    &self
-                        .call(old::Action::DiagnosticTargets(instance))
-                        .await?
-                        .text,
-                )?))
+            Query::DiagnosticTargets { instance } => ResponseBody::DiagnosticTargets(
+                serde_json::to_value(self.supervisor()?.diagnostic_targets(&instance).await?)?,
+            ),
+            Query::ExitProbe {
+                instance,
+                outbound,
+                ip,
+                keep_alive_secs,
+            } => {
+                let probe = self
+                    .supervisor()?
+                    .exit_probe(
+                        &instance,
+                        astra_model::diagnostics::ProbeRequest { outbound, ip },
+                        keep_alive_secs.map(|secs| std::time::Duration::from_secs(secs.into())),
+                    )
+                    .await?;
+                ResponseBody::ExitProbe(serde_json::to_value(probe)?)
             }
             Query::LogLevel { instance } => {
                 anyhow::ensure!(
-                    self.server_path(&instance).await?.is_none(),
-                    "Unsupported: server cores do not expose a configurable log capture level"
+                    self.server_path(&instance)?.is_none(),
+                    crate::error::message(
+                        astra_ipc::management::v2::ErrorCode::Unsupported,
+                        "Unsupported: server cores do not expose a configurable log capture level"
+                    )
                 );
-                ResponseBody::LogLevel(
-                    self.call(old::Action::GetLogLevel(instance))
-                        .await?
-                        .text
-                        .parse()?,
-                )
+                ResponseBody::LogLevel(self.supervisor()?.log_level(&instance).await?)
             }
-            Query::StoragePaths => ResponseBody::StoragePaths(old::StoragePaths {
+            Query::StoragePaths => ResponseBody::StoragePaths(StoragePaths {
                 config: self.config.config_dir.clone(),
                 state: self.config.state_dir.clone(),
             }),
-            Query::Runtime { instance } => {
-                if self.server_path(&instance).await?.is_some() {
-                    let r = astra_management::server::call(
-                        &self.server_endpoint(&instance),
-                        astra_management::server::Action::Status,
-                    )
-                    .await?;
-                    ResponseBody::Runtime(RuntimeSnapshot::Server(ServerSnapshot {
-                        pid: r.pid,
-                        uptime_secs: r.uptime_secs.to_string(),
-                        active: r.active.to_string(),
-                        accepted: r.accepted.to_string(),
-                        rejected: r.rejected.to_string(),
-                        upload: r.upload.to_string(),
-                        download: r.download.to_string(),
-                        listeners: r.listeners,
-                    }))
-                } else {
-                    let row = self
-                        .call(old::Action::List)
-                        .await?
-                        .rows
-                        .into_iter()
-                        .find(|r| r.instance.name == instance)
-                        .context("instance not found")?;
-                    anyhow::ensure!(
-                        row.instance.kind == old::Kind::Proxy,
-                        "Unsupported: rule instances do not expose a proxy runtime snapshot"
-                    );
-                    ResponseBody::Runtime(RuntimeSnapshot::Client(browser_numbers(
-                        self.native
-                            .get()
-                            .context("Native actor not initialized")?
-                            .runtime_sample(&instance)
-                            .await?,
-                    )))
-                }
-            }
-            Query::Logs { instance } => {
-                let text = if self.server_path(&instance).await?.is_some() {
-                    astra_management::server::call(
-                        &self.server_endpoint(&instance),
-                        astra_management::server::Action::Logs,
-                    )
-                    .await?
-                    .logs
-                } else {
-                    self.call(old::Action::Logs(instance)).await?.text
-                };
-                ResponseBody::Logs { text }
-            }
-            Query::LogChunk { instance, cursor } => {
-                let cursor = cursor
-                    .map(|c| {
-                        Ok::<_, anyhow::Error>(old::LogCursor {
-                            device: c.device.parse()?,
-                            inode: c.inode.parse()?,
-                            offset: c.offset.parse()?,
-                        })
-                    })
-                    .transpose()?;
-                let mut stream = if self.server_path(&instance).await?.is_some() {
-                    let (reader, writer) = astra_platform::platform::stream_pair().await?;
-                    tokio::spawn(crate::log_stream::serve(
-                        writer,
-                        self.config.state_dir.join(format!("server-{instance}.log")),
-                        cursor,
-                    ));
-                    reader
-                } else {
-                    anyhow::ensure!(
-                        instance == "@tui"
-                            || self
-                                .call(old::Action::List)
-                                .await?
-                                .rows
-                                .iter()
-                                .any(|r| r.instance.name == instance),
-                        "instance not found"
-                    );
-                    let (reader, writer) = astra_platform::platform::stream_pair().await?;
-                    tokio::spawn(crate::log_stream::serve(
-                        writer,
-                        self.config.state_dir.join(if instance == "@tui" {
-                            "tui.log".into()
-                        } else {
-                            format!("{instance}.log")
-                        }),
-                        cursor,
-                    ));
-                    reader
-                };
-                let event: old::LogEvent = match tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    astra_ipc::receive_management(&mut stream),
-                )
-                .await
-                {
-                    Ok(result) => result?,
-                    Err(_) => old::LogEvent::Waiting,
-                };
-                ResponseBody::LogChunk(match event {
-                    old::LogEvent::Data {
-                        bytes,
-                        cursor,
-                        reset,
-                        skip_prefix,
-                    } => LogChunk::Data {
-                        bytes,
-                        cursor: LogCursor {
-                            device: cursor.device.to_string(),
-                            inode: cursor.inode.to_string(),
-                            offset: cursor.offset.to_string(),
-                        },
-                        reset,
-                        skip_prefix,
-                    },
-                    old::LogEvent::Waiting => LogChunk::Waiting,
-                    old::LogEvent::Error(e) => LogChunk::Error(e),
-                })
-            }
-            Query::Tasks { limit } => {
-                let mut tasks = self.store.tasks(limit.unwrap_or(32)).await?;
-                for task in self.uncertain.lock().unwrap().values() {
-                    tasks.retain(|existing| existing.id != task.id);
-                    tasks.push(task.clone());
-                }
-                ResponseBody::Tasks(tasks)
-            }
-            Query::UpdateStatus => ResponseBody::UpdateStatus(serde_json::from_str(
-                &self.call(old::Action::UpdateStatus).await?.text,
-            )?),
-            Query::UpdateOperationStatus { operation_id } => {
-                ResponseBody::UpdateStatus(serde_json::from_str(
-                    &self
-                        .call(old::Action::UpdateOperationStatus { operation_id })
-                        .await?
-                        .text,
-                )?)
-            }
             Query::Task { operation_id } => {
+                if let Some(error) = self.diagnostics.outcome_failure(&operation_id) {
+                    anyhow::bail!(crate::error::message(
+                        astra_ipc::management::v2::ErrorCode::OutcomeUnknown,
+                        format!(
+                            "outcome unknown: diagnostic outcome could not be persisted: {error}"
+                        )
+                    ));
+                }
                 let uncertain = self.uncertain.lock().unwrap().get(&operation_id).cloned();
                 ResponseBody::Task(match uncertain {
                     Some(task) => task,
-                    None => self.store.task(&operation_id).await?,
+                    None => self.registry.task(&operation_id)?,
                 })
             }
-            Query::Events { after, limit } => ResponseBody::Events(
-                self.store
-                    .events(after.as_deref(), limit.unwrap_or(128))
-                    .await?,
-            ),
         })
     }
     async fn instances(&self) -> Result<Vec<Instance>> {
-        let reply = self.call(old::Action::List).await?;
-        let details: std::collections::HashMap<String, old::InstanceDetails> =
-            serde_json::from_str(&reply.text).unwrap_or_default();
-        let mut rows: Vec<Instance> = reply
-            .rows
+        let supervised = self.supervisor()?.list().await?;
+        let mut rows: Vec<Instance> = supervised
             .into_iter()
             .map(|r| {
                 let mut capabilities = vec![
@@ -598,36 +512,27 @@ impl AgentService {
                     "set_config".into(),
                     "clone_config".into(),
                     "log_level".into(),
-                    "update".into(),
                 ];
-                if let Some(d) = details.get(&r.instance.name) {
-                    if d.runtime_supported && r.instance.kind == old::Kind::Proxy {
-                        capabilities.push("runtime".into());
-                    }
-                    if d.diagnostics_supported && r.instance.kind == old::Kind::Proxy {
-                        capabilities.push("diagnostics".into());
-                    }
-                    if r.instance.kind == old::Kind::Proxy {
-                        capabilities.extend([
-                            "subscriptions".into(),
-                            "bind_start".into(),
-                            "nettool".into(),
-                        ]);
-                    }
-                    if r.instance.kind == old::Kind::Rule && d.explanation_supported {
-                        capabilities.push("explain_route".into());
-                    }
+                if r.details.runtime_supported && r.instance.kind == astra_model::CoreKind::Core {
+                    capabilities.push("runtime".into());
+                }
+                if r.details.diagnostics_supported && r.instance.kind == astra_model::CoreKind::Core
+                {
+                    capabilities.push("diagnostics".into());
+                }
+                if r.instance.kind == astra_model::CoreKind::Core {
+                    capabilities.push("subscriptions".into());
+                }
+                if r.instance.kind == astra_model::CoreKind::Core && r.details.explanation_supported
+                {
+                    capabilities.push("explain_route".into());
                 }
                 Instance {
-                    details: details.get(&r.instance.name).cloned(),
+                    details: Some(r.details),
                     changed: r.changed,
                     id: r.instance.name.clone(),
                     name: r.instance.name,
-                    kind: if r.instance.kind == old::Kind::Proxy {
-                        InstanceKind::Proxy
-                    } else {
-                        InstanceKind::Rule
-                    },
+                    kind: r.instance.kind,
                     config: r.instance.config,
                     pid: r.pid,
                     state: r.state,
@@ -636,16 +541,15 @@ impl AgentService {
                 }
             })
             .collect();
-        for (name, config) in self.servers().await? {
-            let status = astra_management::server::call(
-                &self.server_endpoint(&name),
-                astra_management::server::Action::Status,
-            )
-            .await
-            .ok();
+        for (name, config) in self.servers()? {
+            let slot = self.server_slot(&name);
+            let status = slot
+                .call(astra_ipc::management::server::Action::Status)
+                .await
+                .ok();
             let state = if status.is_some() {
                 "Running"
-            } else if self.server_endpoint(&name).exists() {
+            } else if slot.endpoint.exists() {
                 "Unreachable"
             } else {
                 "Stopped"
@@ -657,29 +561,25 @@ impl AgentService {
             .await
             .unwrap_or_else(|error| Err(error.into()));
             rows.push(Instance {
-                details: Some(old::InstanceDetails {
+                details: Some(InstanceDetails {
                     config_unavailable: auto_start.is_err(),
                     auto_start: auto_start.unwrap_or(false),
                     listeners: status
                         .as_ref()
                         .map(|r| r.listeners.clone())
                         .unwrap_or_default(),
-                    server_status: status.as_ref().map(|r| ServerSnapshot {
-                        pid: r.pid,
-                        uptime_secs: r.uptime_secs.to_string(),
-                        active: r.active.to_string(),
-                        accepted: r.accepted.to_string(),
-                        rejected: r.rejected.to_string(),
-                        upload: r.upload.to_string(),
-                        download: r.download.to_string(),
-                        listeners: r.listeners.clone(),
-                    }),
+                    server_status: status.as_ref().map(ServerSlot::snapshot_from_reply),
+                    control_socket: Some(slot.endpoint.clone()),
+                    boot_id: status
+                        .as_ref()
+                        .and_then(|s| s.identity.as_ref())
+                        .map(|id| id.boot_id.clone()),
                     ..Default::default()
                 }),
                 changed: false,
                 id: name.clone(),
                 name,
-                kind: InstanceKind::Server,
+                kind: CoreKind::Server,
                 config,
                 pid: status.as_ref().map(|s| s.pid),
                 state: state.into(),
@@ -701,45 +601,113 @@ impl AgentService {
             });
         }
         for row in &mut rows {
-            row.id = self.store.identity(&row.name).await?;
+            row.id = self.registry.identity(&row.name)?;
         }
         Ok(rows)
     }
     async fn document(&self, name: &str) -> Result<Document> {
-        let resolved = self.store.resolve(name).await?;
+        let resolved = self.registry.resolve(name)?;
         let name = resolved.as_str();
-        let (path, kind) = if let Some(path) = self.server_path(name).await? {
-            (path, InstanceKind::Server)
+        let (path, kind) = if let Some(path) = self.server_path(name)? {
+            (path, CoreKind::Server)
         } else {
             let row = self
-                .call(old::Action::List)
+                .supervisor()?
+                .list()
                 .await?
-                .rows
                 .into_iter()
                 .find(|r| r.instance.name == name)
-                .context("instance not found")?;
-            (
-                row.instance.config,
-                if row.instance.kind == old::Kind::Proxy {
-                    InstanceKind::Proxy
-                } else {
-                    InstanceKind::Rule
-                },
-            )
+                .ok_or_else(|| crate::error::message(ErrorCode::NotFound, "instance not found"))?;
+            (row.instance.config, row.instance.kind)
         };
         let path = std::fs::canonicalize(path)?;
         let text = bounded_text(&path)?;
         Ok(Document {
-            instance: self.store.identity(name).await?,
+            instance: self.registry.identity(name)?,
             path,
-            revision: store::revision(&text),
+            revision: registry::revision(&text),
             text,
             kind,
         })
     }
+    async fn routing_document(&self, name: &str) -> Result<Document> {
+        let resolved = self.registry.resolve(name)?;
+        let name = resolved.as_str();
+        anyhow::ensure!(
+            self.server_path(name)?.is_none(),
+            crate::error::message(
+                ErrorCode::Unsupported,
+                "Server instances do not have routing configuration"
+            )
+        );
+        let row = self
+            .supervisor()?
+            .list()
+            .await?
+            .into_iter()
+            .find(|r| r.instance.name == name)
+            .ok_or_else(|| crate::error::message(ErrorCode::NotFound, "instance not found"))?;
+        anyhow::ensure!(
+            row.instance.kind == astra_model::CoreKind::Core,
+            crate::error::message(
+                ErrorCode::Unsupported,
+                "Server instances do not have routing configuration"
+            )
+        );
+        let core_path = row.instance.config;
+        let routing_path =
+            tokio::task::spawn_blocking(move || crate::manager::ensure_routing_config(&core_path))
+                .await??;
+        let path = std::fs::canonicalize(&routing_path)?;
+        let text = bounded_text(&path)?;
+        Ok(Document {
+            instance: self.registry.identity(name)?,
+            path,
+            revision: registry::revision(&text),
+            text,
+            kind: CoreKind::Core,
+        })
+    }
+    async fn submit_network(&self, id: String, command: Command) -> Result<Task> {
+        if let Some(error) = self.diagnostics.outcome_failure(&id) {
+            anyhow::bail!(crate::error::message(
+                astra_ipc::management::v2::ErrorCode::OutcomeUnknown,
+                format!("outcome unknown: {error}")
+            ));
+        }
+        let fingerprint = registry::revision(&serde_json::to_string(&command)?);
+        if let Some(task) = self.registry.network_existing(&id, &fingerprint)? {
+            return Ok(task);
+        }
+        if let Command::NetworkDiagnosticsBatch { instance, request } = command {
+            return self
+                .submit_network_batch(id, instance, request, fingerprint)
+                .await;
+        }
+        let Command::NetworkDiagnostics { instance, request } = command else {
+            unreachable!()
+        };
+        crate::network::validate(&request)?;
+        let native = self.native.get().cloned();
+        let registry = self.registry.clone();
+        let scheduler = self.diagnostics.clone();
+        self.diagnostics
+            .submit_mode(id, fingerprint, false, move |output, cancel| async move {
+                if *cancel.borrow() {
+                    return Ok(());
+                }
+                let _project = scheduler.project_permit().await?;
+                let instance = registry.resolve(&instance)?;
+                native
+                    .context("Native actor not initialized")?
+                    .network_diagnostic(&instance, request.into_core()?, output, cancel)
+                    .await
+            })
+            .await
+    }
     async fn execute(&self, id: String, command: Command) -> Result<ResponseBody> {
-        let fingerprint = store::revision(&serde_json::to_string(&command)?);
-        if let Some(result) = self.store.begin(&id, &fingerprint).await? {
+        let fingerprint = registry::revision(&serde_json::to_string(&command)?);
+        if let Some(result) = self.registry.begin(&id, &fingerprint)? {
             return Ok(self
                 .uncertain
                 .lock()
@@ -758,21 +726,39 @@ impl AgentService {
                 changed=updates.changed()=>{
                     if changed.is_ok(){
                         let event=updates.borrow_and_update().clone();
-                        if let Some(event)=event{if let Err(error)=self.store.event(Some(&id),&event.phase,&event.detail).await {eprintln!("Operation {id} progress persistence failed; execution continues: {error:#}");}}
+                        if let Some(event)=event{if let Err(error)=self.registry.event(Some(&id),&event.phase,&event.detail) {eprintln!("Operation {id} progress persistence failed; execution continues: {error:#}");}}
                     }
                 }
             }
         };
-        self.finish_operation(&id, &result).await?;
+        // Persist a final step that raced with completion so observers see it.
+        let last = updates
+            .has_changed()
+            .unwrap_or(false)
+            .then(|| updates.borrow_and_update().clone())
+            .flatten();
+        if let Some(event) = last {
+            if let Err(error) = self.registry.event(Some(&id), &event.phase, &event.detail) {
+                eprintln!("Operation {id} progress persistence failed: {error:#}");
+            }
+        }
+        self.finish_operation(&id, &result)?;
         result
     }
-    async fn finish_operation(&self, id: &str, result: &Result<ResponseBody>) -> Result<()> {
-        let error = result.as_ref().err().map(|e| format!("{e:#}"));
-        if let Err(error) = self
-            .store
-            .finish(id, result.as_ref().ok(), error.as_deref())
-            .await
-        {
+    fn finish_operation(&self, id: &str, result: &Result<ResponseBody>) -> Result<()> {
+        let outcome = result
+            .as_ref()
+            .err()
+            .map(registry::FinishOutcome::from_error)
+            .unwrap_or(registry::FinishOutcome::Complete);
+        // Cancellation receipts must not retain a second, unbudgeted copy of evidence.
+        let durable = result.as_ref().ok().map(|response| match response {
+            ResponseBody::NetworkReport(report) => {
+                ResponseBody::Cancellation(Cancellation::AlreadyFinished(report.message.clone()))
+            }
+            response => response.clone(),
+        });
+        if let Err(error) = self.registry.finish(id, durable.as_ref(), outcome) {
             let message = format!("outcome unknown for operation {id}: final result could not be persisted ({error:#}); query this operation before retrying");
             self.uncertain.lock().unwrap().insert(
                 id.into(),
@@ -780,15 +766,20 @@ impl AgentService {
                     id: id.into(),
                     state: TaskState::OutcomeUnknown,
                     message: message.clone(),
-                    started_ms: store::now(),
+                    started_ms: registry::now(),
                     finished_ms: None,
                 },
             );
-            anyhow::bail!(message);
+            return Err(crate::error::message(ErrorCode::OutcomeUnknown, message));
         }
         Ok(())
     }
     async fn command(&self, mut command: Command, operation_id: &str) -> Result<ResponseBody> {
+        let _diagnostic_pause = if matches!(&command, Command::Shutdown) {
+            Some(self.diagnostics.pause().await?)
+        } else {
+            None
+        };
         match &mut command {
             Command::Remove { instance }
             | Command::Start { instance }
@@ -798,17 +789,14 @@ impl AgentService {
             | Command::Restart { instance }
             | Command::Reload { instance }
             | Command::Validate { instance }
-            | Command::PrepareConfig { instance }
-            | Command::Runtime { instance, .. }
             | Command::UpdateSubscriptions { instance }
             | Command::Diagnostics { instance, .. }
-            | Command::ExplainRoute { instance, .. }
             | Command::SetLogLevel { instance, .. }
-            | Command::BindStart { instance, .. }
             | Command::CloneConfig { instance, .. }
             | Command::SetConfig { instance, .. }
-            | Command::NetTool { instance, .. } => {
-                *instance = self.store.resolve(instance).await?;
+            | Command::SaveConfig { instance, .. }
+            | Command::SaveRouting { instance, .. } => {
+                *instance = self.registry.resolve(instance)?;
             }
             _ => {}
         }
@@ -823,20 +811,33 @@ impl AgentService {
             | Command::Validate { instance }
             | Command::CloneConfig { instance, .. }
             | Command::SetConfig { instance, .. }
-            | Command::SetLogLevel { instance, .. }
-            | Command::PrepareConfig { instance } => Some(instance.clone()),
+            | Command::SaveConfig { instance, .. }
+            | Command::SaveRouting { instance, .. }
+            | Command::SetLogLevel { instance, .. } => Some(instance.clone()),
             _ => None,
         };
         if let Some(name) = target {
-            if let Some(path) = self.server_path(&name).await? {
-                return self.server_command(&name, &path, command).await;
+            if let Some(path) = self.server_path(&name)? {
+                return self
+                    .server_command(&name, &path, command, operation_id)
+                    .await;
             }
         }
+        let is_save_config = matches!(command, Command::SaveConfig { .. });
+        let is_save_routing = matches!(command, Command::SaveRouting { .. });
         let action = match command {
+            Command::NetworkDiagnostics { .. } | Command::NetworkDiagnosticsBatch { .. } => {
+                anyhow::bail!("Network diagnostics must use the background scheduler")
+            }
             Command::CancelTask { operation_id } => {
-                let task = self.store.task(&operation_id).await?;
+                if let Some(report) = self.diagnostics.cancel(&operation_id).await? {
+                    return Ok(ResponseBody::NetworkReport(report));
+                }
+                let task = self.registry.task(&operation_id)?;
                 return Ok(ResponseBody::Cancellation(
-                    if matches!(task.state, TaskState::Complete | TaskState::Failed) {
+                    if matches!(task.state, TaskState::Complete | TaskState::Failed)
+                        || self.registry.network_terminal(&operation_id)?
+                    {
                         Cancellation::AlreadyFinished(task.message)
                     } else {
                         Cancellation::UnsafeToCancel("This operation may already have external effects. Observe its durable task outcome; stopping observation does not stop any core.".into())
@@ -845,276 +846,165 @@ impl AgentService {
             }
             Command::Create {
                 name,
-                kind: InstanceKind::Server,
+                kind: CoreKind::Server,
             } => {
                 validate_name(&name)?;
                 self.ensure_unused(&name).await?;
                 let path = self.config.config_dir.join(format!("{name}.server.toml"));
-                let output = tokio::process::Command::new(self.server_binary())
-                    .envs(
-                        self.config
-                            .runtime_dir
-                            .as_ref()
-                            .map(|path| ("ASTRA_RUNTIME_DIR", path)),
-                    )
+                let output = self
+                    .server_command_builder()
                     .arg("--init")
                     .arg(&path)
                     .output()
                     .await?;
                 check_output(output)?;
-                self.store.add_server(&name, &path).await?;
+                self.registry.add_server(&name, &path)?;
                 return Ok(ResponseBody::Done {
                     message: "Server configuration created".into(),
                 });
             }
             Command::Add {
                 name,
-                kind: InstanceKind::Server,
+                kind: CoreKind::Server,
                 config,
             } => {
                 validate_name(&name)?;
                 self.ensure_unused(&name).await?;
                 let path = std::fs::canonicalize(config)?;
                 self.validate_server(&path, &bounded_text(&path)?).await?;
-                self.store.add_server(&name, &path).await?;
+                self.registry.add_server(&name, &path)?;
                 return Ok(ResponseBody::Done {
                     message: "Server registered".into(),
                 });
             }
             Command::Create { name, kind } => {
                 self.ensure_unused(&name).await?;
-                old::Action::Create {
-                    name,
-                    kind: old_kind(kind)?,
-                }
+                SupervisorCommand::Create { name, kind }
             }
             Command::Add { name, kind, config } => {
                 self.ensure_unused(&name).await?;
-                old::Action::Add(old::Instance {
-                    name,
-                    kind: old_kind(kind)?,
-                    config,
-                })
+                SupervisorCommand::Add(SupervisedInstance { name, kind, config })
             }
-            Command::Remove { instance } => old::Action::Remove(instance),
-            Command::Start { instance } => old::Action::Start(instance),
-            Command::StartSilent { instance } => old::Action::StartSilent(instance),
-            Command::ForceStart { instance } => old::Action::ForceStart(instance),
-            Command::Stop { instance } => old::Action::Stop(instance),
-            Command::Restart { instance } => old::Action::Restart(instance),
-            Command::Reload { instance } => old::Action::Reload(instance),
-            Command::Validate { instance } => old::Action::Validate(instance),
-            Command::PrepareConfig { instance } => old::Action::PrepareConfig(instance),
-            Command::Runtime {
-                instance,
-                command,
-                expected_pid,
-            } => {
-                let command = command.into_core()?;
-                // Execute requests may use an already-authorized local service.
-                // The actor carries a no-UAC policy through the actual spawn,
-                // including a service disappearing during the request.
-                if matches!(command, astra_model::runtime::Command::Tun(true)) {
-                    let reply = self
-                        .native
-                        .get()
-                        .context("Native actor not initialized")?
-                        .enable_tun_without_uac(instance, expected_pid)
-                        .await
-                        .map_err(|error| anyhow::anyhow!("RequiresLocalAction: target service could not enable TUN without interactive elevation: {error:#}"))?;
-                    // A successful service handover returns a new PID. The
-                    // actor verified expected_pid before replacing the core.
-                    return Ok(ResponseBody::Runtime(RuntimeSnapshot::Client(
-                        browser_numbers(serde_json::from_str(&reply.text)?),
-                    )));
-                }
-                old::Action::Runtime {
-                    name: instance,
-                    command,
-                    expected_pid,
-                }
+            Command::Remove { instance } => SupervisorCommand::Remove(instance),
+            Command::Start { instance } => SupervisorCommand::Start(instance),
+            Command::StartSilent { instance } => SupervisorCommand::StartSilent(instance),
+            Command::ForceStart { instance } => SupervisorCommand::ForceStart(instance),
+            Command::Stop { instance } => SupervisorCommand::Stop(instance),
+            Command::Restart { instance } => SupervisorCommand::Restart(instance),
+            Command::Reload { instance } => SupervisorCommand::Reload(instance),
+            Command::Validate { instance } => SupervisorCommand::Validate(instance),
+            Command::UpdateSubscriptions { instance } => {
+                SupervisorCommand::UpdateSubscriptions(instance)
             }
-            Command::UpdateSubscriptions { instance } => old::Action::UpdateSubscriptions(instance),
             Command::Diagnostics { instance, targets } => {
                 if let Some(targets) = targets {
                     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-                    let future = self
-                        .native
-                        .get()
-                        .context("Native actor not initialized")?
-                        .diagnostics(&instance, targets, tx);
+                    let future = self.supervisor()?.diagnostics(&instance, targets, tx);
                     tokio::pin!(future);
                     let report = loop {
-                        tokio::select! {result=&mut future=>break result?,Some(event)=rx.recv()=>{if let Err(error)=self.store.event(Some(operation_id),"diagnostics_event",&serde_json::to_string(&browser_numbers(serde_json::to_value(event)?))?).await {eprintln!("Diagnostic progress persistence failed; operation continues: {error:#}");}}}
+                        tokio::select! {
+                            result = &mut future => break result?,
+                            Some(event) = rx.recv() => {
+                                if let Err(error) = self.registry.event(Some(operation_id), "diagnostics_event", &serde_json::to_string(&event)?) {
+                                    eprintln!("Diagnostic progress persistence failed; operation continues: {error:#}");
+                                }
+                            }
+                        }
                     };
                     while let Ok(event) = rx.try_recv() {
-                        self.store
-                            .event(
-                                Some(operation_id),
-                                "diagnostics_event",
-                                &serde_json::to_string(&browser_numbers(serde_json::to_value(
-                                    event,
-                                )?))?,
-                            )
-                            .await?;
+                        self.registry.event(
+                            Some(operation_id),
+                            "diagnostics_event",
+                            &serde_json::to_string(&event)?,
+                        )?;
                     }
-                    return Ok(ResponseBody::Diagnostics(browser_numbers(
-                        serde_json::to_value(report)?,
-                    )));
+                    return Ok(ResponseBody::Diagnostics(serde_json::to_value(report)?));
                 }
-                let action = match targets {
-                    Some(targets) => old::Action::DiagnosticsSelected {
-                        name: instance,
-                        targets,
-                    },
-                    None => old::Action::Diagnostics(instance),
-                };
-                return Ok(ResponseBody::Diagnostics(browser_numbers(
-                    serde_json::from_str(&self.call(action).await?.text)?,
-                )));
+                let report = self.supervisor()?.diagnostics_all(&instance).await?;
+                return Ok(ResponseBody::Diagnostics(serde_json::to_value(report)?));
             }
-            Command::ExplainRoute { instance, request } => {
-                let request = astra_model::RouteRequest {
-                    api_version: astra_ipc::API_VERSION,
-                    id: 1,
-                    target: astra_model::Target {
-                        host: request.host,
-                        port: request.port,
-                    },
-                    network: request.network,
-                    inbound: request.inbound,
-                    destination_ip: request.destination_ip,
-                    process: request.process,
-                };
-                return Ok(ResponseBody::RouteExplanation(browser_numbers(
-                    serde_json::from_str(
-                        &self
-                            .call(old::Action::ExplainRoute {
-                                name: instance,
-                                request,
-                            })
-                            .await?
-                            .text,
-                    )?,
-                )));
-            }
-            Command::SetLogLevel { instance, level } => old::Action::SetLogLevel {
+            Command::SetLogLevel { instance, level } => SupervisorCommand::SetLogLevel {
                 name: instance,
                 level,
             },
-            Command::BindStart {
-                instance,
-                mut targets,
-            } => {
-                for target in &mut targets {
-                    *target = self.store.resolve(target).await?;
-                }
-                old::Action::BindStart {
-                    name: instance,
-                    targets,
-                }
-            }
             Command::CloneConfig {
                 instance,
                 destination,
-            } => old::Action::CloneConfig(instance, destination),
-            Command::SetConfig { instance, path } => old::Action::SetConfig(instance, path),
-            Command::NetTool { instance, request } => {
-                let request = request.into_core()?;
-                anyhow::ensure!(
-                    request.count <= 100
-                        && request.timeout_ms <= 30000
-                        && request.interval_ms <= 30000,
-                    "Network probe limits exceeded"
-                );
-                let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-                let future = self
-                    .native
-                    .get()
-                    .context("Native actor not initialized")?
-                    .nettool(&instance, request, tx);
-                tokio::pin!(future);
-                let events = loop {
-                    tokio::select! {result=&mut future=>break result?,Some(event)=rx.recv()=>{if let Err(error)=self.store.event(Some(operation_id),"nettool_event",&serde_json::to_string(&browser_numbers(serde_json::to_value(event)?))?).await {eprintln!("Network tool progress persistence failed; operation continues: {error:#}");}}}
-                };
-                while let Ok(event) = rx.try_recv() {
-                    self.store
-                        .event(
-                            Some(operation_id),
-                            "nettool_event",
-                            &serde_json::to_string(&browser_numbers(serde_json::to_value(event)?))?,
-                        )
-                        .await?;
-                }
-                let events = events
-                    .into_iter()
-                    .map(|event| Ok(browser_numbers(serde_json::to_value(event)?)))
-                    .collect::<Result<Vec<_>>>()?;
-                return Ok(ResponseBody::NetTool(events));
-            }
-            Command::Update { request } => old::Action::UpdateTransaction { request },
-            Command::UpdateArtifact { artifact_id } => {
-                let root = self.config.state_dir.join("artifacts");
-                let package = tokio::task::spawn_blocking(move || {
-                    crate::artifacts::package_view(&root, &artifact_id)
-                })
-                .await??;
-                let reply = self
-                    .call(old::Action::UpdateTransaction {
-                        request: old::updates::UpdateRequest::new(
-                            old::updates::UpdateIntent::Stage {
-                                package: package.path.clone(),
-                            },
-                        ),
-                    })
-                    .await?;
-                return Ok(ResponseBody::UpdateStatus(serde_json::from_str(
-                    &reply.text,
-                )?));
-            }
-            Command::RecoverUpdate { operation_id } => old::Action::RecoverUpdate { operation_id },
+            } => SupervisorCommand::CloneConfig {
+                name: instance,
+                destination,
+            },
+            Command::SetConfig { instance, path } => SupervisorCommand::SetConfig {
+                name: instance,
+                path,
+            },
+            Command::SaveConfig {
+                instance,
+                original,
+                text,
+            } => SupervisorCommand::Save {
+                name: instance,
+                original,
+                text,
+            },
+            Command::SaveRouting {
+                instance,
+                original,
+                text,
+            } => SupervisorCommand::SaveRouting {
+                name: instance,
+                original,
+                text,
+            },
             Command::Shutdown => {
                 let mut failures = Vec::new();
                 if let Err(error) = self.shutdown_servers().await {
-                    failures.push(format!("servers: {error:#}"));
+                    failures.push(error.context("servers"));
                 }
-                let native = self.call(old::Action::Shutdown).await;
+                let native = match self.supervisor() {
+                    Ok(supervisor) => supervisor.shutdown().await.map(|_| ()),
+                    Err(error) => Err(error),
+                };
                 if let Err(error) = native {
-                    failures.push(format!("native instances: {error:#}"));
+                    failures.push(error.context("native instances"));
                 }
-                anyhow::ensure!(
-                    failures.is_empty(),
-                    "Shutdown incomplete: {}",
-                    failures.join("; ")
-                );
+                if let Some(position) = failures
+                    .iter()
+                    .position(|error| {
+                        matches!(crate::error::code(error), ErrorCode::OutcomeUnknown)
+                    })
+                    .or_else(|| (!failures.is_empty()).then_some(0))
+                {
+                    let message = failures
+                        .iter()
+                        .map(|error| format!("{error:#}"))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    return Err(failures
+                        .swap_remove(position)
+                        .context(format!("Shutdown incomplete: {message}")));
+                }
                 return Ok(ResponseBody::Done {
                     message: "All instances stopped".into(),
                 });
             }
         };
-        let removed = if let old::Action::Remove(name) = &action {
-            Some(name.clone())
-        } else {
-            None
+        let response = match self.supervisor()?.execute(action).await {
+            Ok(SupervisorResult::Done(message)) => ResponseBody::Done { message },
+            Ok(SupervisorResult::Start(outcome)) => ResponseBody::StartOutcome(outcome),
+            Ok(SupervisorResult::Save(mut outcome)) => {
+                outcome.operation_id = operation_id.into();
+                ResponseBody::SaveOutcome(outcome)
+            }
+            Ok(SupervisorResult::Runtime(_) | SupervisorResult::ElevationOffer(_)) => {
+                anyhow::bail!("Unexpected supervisor command response")
+            }
+            Err(error) if is_save_config || is_save_routing => {
+                return Err(crate::save::for_operation(error, operation_id));
+            }
+            Err(error) => return Err(error),
         };
-        let update = matches!(
-            &action,
-            old::Action::UpdateTransaction { .. } | old::Action::RecoverUpdate { .. }
-        );
-        let runtime = matches!(&action, old::Action::Runtime { .. });
-        let message = self.call(action).await?.text;
-        if update {
-            return Ok(ResponseBody::UpdateStatus(serde_json::from_str(&message)?));
-        }
-        if runtime {
-            return Ok(ResponseBody::Runtime(RuntimeSnapshot::Client(
-                browser_numbers(serde_json::from_str(&message)?),
-            )));
-        }
-        if let Some(name) = removed {
-            self.store.forget_identity(&name).await?;
-        }
-        Ok(ResponseBody::Done { message })
+        Ok(response)
     }
     async fn ensure_unused(&self, name: &str) -> Result<()> {
         validate_name(name)?;
@@ -1124,7 +1014,10 @@ impl AgentService {
                 .await?
                 .iter()
                 .any(|i| i.name.eq_ignore_ascii_case(name)),
-            "Conflict: instance name already exists"
+            crate::error::message(
+                astra_ipc::management::v2::ErrorCode::Conflict,
+                "Conflict: instance name already exists"
+            )
         );
         Ok(())
     }
@@ -1133,17 +1026,20 @@ impl AgentService {
         name: &str,
         path: &Path,
         command: Command,
+        operation_id: &str,
     ) -> Result<ResponseBody> {
-        let endpoint = self.server_endpoint(name);
-        if matches!(&command, Command::Remove { .. } | Command::SetConfig { .. })
-            && endpoint.exists()
-        {
-            astra_platform::platform::recover_stale_endpoint(&endpoint)?;
+        let slot = self.server_slot(name);
+        if matches!(&command, Command::Remove { .. } | Command::SetConfig { .. }) {
+            slot.recover_stale_endpoint()?;
         }
         match command {
-            Command::Start { .. } | Command::StartSilent { .. } => {
-                self.start_server(name, path).await?
+            Command::Start { .. } => {
+                self.start_server(name, path).await?;
+                return Ok(ResponseBody::StartOutcome(StartOutcome::Started {
+                    message: "Server operation completed".into(),
+                }));
             }
+            Command::StartSilent { .. } => self.start_server(name, path).await?,
             Command::Stop { .. } => {
                 self.stop_server(name).await?;
             }
@@ -1155,28 +1051,29 @@ impl AgentService {
                 self.start_server(name, path).await?;
             }
             Command::Validate { .. } => self.validate_server(path, &bounded_text(path)?).await?,
-            Command::PrepareConfig { .. } => {
-                self.validate_server(path, &bounded_text(path)?).await?;
-                return Ok(ResponseBody::Done {
-                    // The frontend opens a nonempty prepare result as a new
-                    // document. An existing, valid profile is ready to start.
-                    message: String::new(),
-                });
-            }
             Command::SetLogLevel { .. } => {
-                anyhow::bail!(
+                anyhow::bail!(crate::error::message(
+                    astra_ipc::management::v2::ErrorCode::Unsupported,
                     "Unsupported: server cores do not expose a configurable log capture level"
-                );
+                ));
             }
             Command::SetConfig { path: new_path, .. } => {
                 let new_path = std::fs::canonicalize(new_path)?;
                 self.validate_server(&new_path, &bounded_text(&new_path)?)
                     .await?;
                 anyhow::ensure!(
-                    !endpoint.exists(),
+                    !slot.endpoint.exists(),
                     "Stop server before changing its configuration binding"
                 );
-                self.store.set_server_config(name, &new_path).await?;
+                self.registry.set_server_config(name, &new_path)?;
+            }
+            Command::SaveConfig { original, text, .. } => {
+                let mut outcome = self
+                    .save_server_config(name, path, &original, &text)
+                    .await
+                    .map_err(|error| crate::save::for_operation(error, operation_id))?;
+                outcome.operation_id = operation_id.into();
+                return Ok(ResponseBody::SaveOutcome(outcome));
             }
             Command::CloneConfig { destination, .. } => {
                 use astra_platform::platform::OpenOptionsExt;
@@ -1195,34 +1092,32 @@ impl AgentService {
             }
             Command::Remove { .. } => {
                 anyhow::ensure!(
-                    !endpoint.exists(),
+                    !slot.endpoint.exists(),
                     "Stop server before removing its registration"
                 );
-                self.store.remove_server(name).await?;
-                self.store.forget_identity(name).await?;
+                self.registry.remove_server(name)?;
             }
-            _ => anyhow::bail!("Unsupported server operation"),
+            _ => anyhow::bail!(crate::error::message(
+                ErrorCode::Unsupported,
+                "Unsupported server operation"
+            )),
         }
         Ok(ResponseBody::Done {
             message: "Server operation completed".into(),
         })
     }
     async fn start_server(&self, name: &str, path: &Path) -> Result<()> {
-        let endpoint = self.server_endpoint(name);
-        if endpoint.exists() {
-            astra_platform::platform::recover_stale_endpoint(&endpoint)?;
-        }
+        let slot = self.server_slot(name);
+        slot.recover_stale_endpoint()?;
         anyhow::ensure!(
-            !endpoint.exists(),
+            !slot.endpoint.exists(),
             "Server endpoint exists; inspect the running instance before starting"
         );
-        match astra_platform::storage::read_bounded(&self.server_record(name), 64 * 1024) {
-            Ok(bytes) => {
-                let identity: astra_model::control::Identity = serde_json::from_slice(&bytes)?;
-                anyhow::ensure!(!astra_platform::lifecycle::matches_live(&identity.process)?,"Recorded server is still alive; an unresponsive endpoint does not authorize a duplicate start");
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        if let Some(identity) = slot.read_record()? {
+            anyhow::ensure!(
+                !astra_platform::lifecycle::matches_live(&identity.process)?,
+                "Recorded server is still alive; an unresponsive endpoint does not authorize a duplicate start"
+            );
         }
         self.validate_server(path, &bounded_text(path)?).await?;
         use astra_platform::platform::OpenOptionsExt;
@@ -1230,19 +1125,16 @@ impl AgentService {
             .create(true)
             .append(true)
             .mode(0o600)
-            .open(self.config.state_dir.join(format!("server-{name}.log")))?;
-        let mut command = std::process::Command::new(self.server_binary());
-        command.envs(
-            self.config
-                .runtime_dir
-                .as_ref()
-                .map(|path| ("ASTRA_RUNTIME_DIR", path)),
-        );
+            .open(astra_platform::log_sessions::new_session(
+                &self.config.state_dir,
+                &format!("server-{name}"),
+            )?)?;
+        let mut command = self.server_std_command();
         command
             .arg("--config")
             .arg(path)
             .arg("--control")
-            .arg(&endpoint)
+            .arg(&slot.endpoint)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
@@ -1253,9 +1145,9 @@ impl AgentService {
         astra_platform::platform::background_command(&mut command, true);
         let mut child = ServerCandidate(Some(command.spawn()?));
         for _ in 0..100 {
-            if let Ok(status) =
-                astra_management::server::call(&endpoint, astra_management::server::Action::Status)
-                    .await
+            if let Ok(status) = slot
+                .call(astra_ipc::management::server::Action::Status)
+                .await
             {
                 let ready = (|| -> Result<_> {
                     let identity = status
@@ -1266,41 +1158,27 @@ impl AgentService {
                             && astra_platform::lifecycle::matches_live(&identity.process)?,
                         "Server identity changed during readiness"
                     );
-                    astra_platform::storage::write_json(&self.server_record(name), &identity)?;
+                    slot.write_record(&identity)?;
                     Ok(identity)
                 })();
                 let identity = match ready {
                     Ok(identity) => identity,
                     Err(error) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        child.kill_and_wait();
                         return Err(error);
                     }
                 };
-                if let Err(error) = astra_management::server::call(
-                    &endpoint,
-                    astra_management::server::Action::CommitService {
+                if let Err(error) = slot
+                    .call(astra_ipc::management::server::Action::CommitService {
                         boot_id: identity.boot_id.clone(),
-                    },
-                )
-                .await
+                    })
+                    .await
                 {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    child.kill_and_wait();
                     return Err(error);
                 }
-                let exited = self
-                    .config
-                    .state_dir
-                    .join(format!("server-{name}.exit.json"));
-                let mut child = child.0.take().unwrap();
-                std::thread::spawn(move || {
-                    let result = child.wait();
-                    let _ = astra_platform::storage::write_json(
-                        &exited,
-                        &serde_json::json!({"boot_id":identity.boot_id,"exit":result.map(|status|status.to_string()).unwrap_or_else(|e|e.to_string()),"timestamp_ms":store::now()}),
-                    );
-                });
+                let raw_child = child.0.take().unwrap();
+                slot.spawn_exit_reaper(raw_child, identity.boot_id);
                 return Ok(());
             }
             if let Some(status) = child.try_wait()? {
@@ -1308,48 +1186,50 @@ impl AgentService {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        child.kill_and_wait();
         anyhow::bail!(
             "Server did not confirm readiness; candidate stopped, inspect its retained log"
         )
     }
-    fn server_record(&self, name: &str) -> PathBuf {
-        self.config
-            .state_dir
-            .join(format!("server-{name}.process.json"))
-    }
     async fn reload_server(&self, name: &str) -> Result<()> {
+        let slot = self.server_slot(name);
         let previous = self.verify_server(name).await?;
-        let reply = astra_management::server::call(
-            &self.server_endpoint(name),
-            astra_management::server::Action::Reload { path: None },
-        )
-        .await?;
-        let identity = reply
-            .identity
-            .context("Reload response has no lifecycle identity")?;
+        let reply = slot
+            .call(astra_ipc::management::server::Action::Reload { path: None })
+            .await?;
+        let identity = reply.identity.ok_or_else(|| {
+            crate::error::message(
+                ErrorCode::OutcomeUnknown,
+                "Reload response has no lifecycle identity",
+            )
+        })?;
         anyhow::ensure!(
             identity.boot_id == previous.boot_id && identity.process == previous.process,
-            "Outcome unknown: server identity changed during reload"
+            crate::error::message(
+                ErrorCode::OutcomeUnknown,
+                "Outcome unknown: server identity changed during reload"
+            )
         );
-        astra_platform::storage::write_json(&self.server_record(name), &identity)
-            .context("Outcome unknown: reload completed but process record checkpoint failed")?;
+        slot.write_record(&identity).map_err(|error| {
+            crate::error::classified(
+                ErrorCode::OutcomeUnknown,
+                error.context("Reload completed but process record checkpoint failed"),
+            )
+        })?;
         Ok(())
     }
     async fn verify_server(&self, name: &str) -> Result<astra_model::control::Identity> {
-        let recorded: astra_model::control::Identity = serde_json::from_slice(
-            &astra_platform::storage::read_bounded(&self.server_record(name), 64 * 1024)?,
-        )?;
+        let slot = self.server_slot(name);
+        let recorded = slot
+            .read_record()?
+            .context("Server process record missing")?;
         anyhow::ensure!(
             astra_platform::lifecycle::matches_live(&recorded.process)?,
             "Recorded server process has exited"
         );
-        let status = astra_management::server::call(
-            &self.server_endpoint(name),
-            astra_management::server::Action::Status,
-        )
-        .await?;
+        let status = slot
+            .call(astra_ipc::management::server::Action::Status)
+            .await?;
         let actual = status
             .identity
             .context("Server lifecycle identity unavailable")?;
@@ -1358,8 +1238,7 @@ impl AgentService {
             "Server boot identity mismatch; operation rejected"
         );
         let path = self
-            .server_path(name)
-            .await?
+            .server_path(name)?
             .context("Server registration missing")?;
         anyhow::ensure!(
             actual.applied.as_ref().is_some_and(
@@ -1367,74 +1246,49 @@ impl AgentService {
             ),
             "Server configuration binding mismatch"
         );
-        astra_platform::storage::write_json(&self.server_record(name), &actual)?;
+        slot.write_record(&actual)?;
         Ok(actual)
     }
     async fn stop_server(&self, name: &str) -> Result<()> {
-        let endpoint = self.server_endpoint(name);
-        let record = self.server_record(name);
-        match astra_platform::storage::read_bounded(&record, 64 * 1024) {
-            Ok(bytes) => {
-                let identity: astra_model::control::Identity = serde_json::from_slice(&bytes)?;
+        let slot = self.server_slot(name);
+        match slot.read_record()? {
+            Some(identity) => {
                 if !astra_platform::lifecycle::matches_live(&identity.process)? {
-                    astra_platform::platform::recover_stale_endpoint(&endpoint)?;
-                    std::fs::remove_file(record)?;
+                    slot.recover_stale_endpoint()?;
+                    slot.remove_record()?;
                     return Ok(());
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !endpoint.exists() => {
-                return Ok(())
-            }
-            Err(error) => return Err(error.into()),
+            None if !slot.endpoint.exists() => return Ok(()),
+            None => {}
         }
         let identity = self.verify_server(name).await?;
-        astra_management::server::call(
-            &endpoint,
-            astra_management::server::Action::StopIdentified {
-                boot_id: identity.boot_id.clone(),
-                force: false,
-            },
-        )
+        slot.call(astra_ipc::management::server::Action::StopIdentified {
+            boot_id: identity.boot_id.clone(),
+            force: false,
+        })
         .await?;
-        let wait = async {
-            while astra_platform::lifecycle::matches_live(&identity.process)? {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-            Ok::<(), std::io::Error>(())
-        };
-        let stopped = tokio::time::timeout(std::time::Duration::from_secs(30), wait).await;
+        let stopped =
+            ServerSlot::wait_exit(&identity.process, std::time::Duration::from_secs(30)).await;
         if let Ok(result) = &stopped {
             result
                 .as_ref()
                 .map_err(|error| anyhow::anyhow!("Could not observe server exit: {error}"))?;
         }
         if stopped.is_err() {
-            astra_management::server::call(
-                &endpoint,
-                astra_management::server::Action::StopIdentified {
-                    boot_id: identity.boot_id,
-                    force: true,
-                },
-            )
-            .await?;
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while astra_platform::lifecycle::matches_live(&identity.process)? {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-                Ok::<(), std::io::Error>(())
+            slot.call(astra_ipc::management::server::Action::StopIdentified {
+                boot_id: identity.boot_id,
+                force: true,
             })
-            .await??;
+            .await?;
+            ServerSlot::wait_exit(&identity.process, std::time::Duration::from_secs(5)).await??;
         }
-        astra_platform::platform::recover_stale_endpoint(&endpoint)?;
-        match std::fs::remove_file(record) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        slot.recover_stale_endpoint()?;
+        slot.remove_record()?;
         Ok(())
     }
     pub(crate) async fn shutdown_servers(&self) -> Result<()> {
-        let names = self.servers().await?;
+        let names = self.servers()?;
         let results = futures_util::future::join_all(
             names
                 .iter()
@@ -1453,13 +1307,8 @@ impl AgentService {
         Ok(())
     }
     async fn validate_server(&self, path: &Path, text: &str) -> Result<()> {
-        let mut child = tokio::process::Command::new(self.server_binary())
-            .envs(
-                self.config
-                    .runtime_dir
-                    .as_ref()
-                    .map(|path| ("ASTRA_RUNTIME_DIR", path)),
-            )
+        let mut child = self
+            .server_command_builder()
             .arg("--check-stdin")
             .arg(path)
             .stdin(Stdio::piped())
@@ -1478,215 +1327,105 @@ impl AgentService {
                 .await??;
         check_output(output)
     }
-    async fn draft(&self, command: DraftCommand) -> Result<ResponseBody> {
-        match command {
-            DraftCommand::Schema { draft_id, path } => {
-                let draft = self.store.draft(&draft_id).await?;
-                let document = astra_app::Document::parse(model_kind(draft.kind), &draft.text)?;
-                Ok(ResponseBody::Schema(document.schema(
-                    &path,
-                    astra_model::document::Platform::current(),
-                )?))
-            }
-            DraftCommand::Apply {
-                draft_id,
-                expected_revision,
-                command,
-            } => {
-                let mut draft = self.store.draft(&draft_id).await?;
-                anyhow::ensure!(
-                    draft.revision == expected_revision,
-                    "Conflict: draft changed in another frontend"
+    async fn save_server_config(
+        &self,
+        instance: &str,
+        path: &Path,
+        original: &str,
+        text: &str,
+    ) -> Result<SaveOutcome> {
+        anyhow::ensure!(
+            text.len() <= 480 * 1024,
+            crate::error::message(ErrorCode::InvalidRequest, "Configuration exceeds 480 KiB")
+        );
+        anyhow::ensure!(
+            bounded_text(path)? == original,
+            crate::error::message(
+                ErrorCode::Conflict,
+                "Conflict: source configuration changed"
+            )
+        );
+        astra_model::config::validate_core_text(astra_model::CoreKind::Server, text)?;
+        self.validate_server(path, text).await?;
+        anyhow::ensure!(
+            bounded_text(path)? == original,
+            crate::error::message(
+                ErrorCode::Conflict,
+                "Conflict: source changed during validation"
+            )
+        );
+        let slot = self.server_slot(instance);
+        if slot.endpoint.exists() {
+            self.verify_server(instance).await?;
+        }
+        let backups = self.config.state_dir.join("backups");
+        crate::private_dir(&backups)?;
+        crate::atomic_write(
+            &backups.join(format!("{instance}.server.toml.bak")),
+            original.as_bytes(),
+        )?;
+        crate::atomic_write(path, text.as_bytes())?;
+        let running = slot.endpoint.exists();
+        if running {
+            if let Err(error) = self.reload_server(instance).await {
+                if let Err(restore) = crate::atomic_write(path, original.as_bytes()) {
+                    return Err(crate::save::failed(
+                        SaveState::RecoveryFailed,
+                        None,
+                        None,
+                        format!("Server reload failed: {error:#}; restoring source failed: {restore:#}; backup retained"),
+                    ));
+                }
+                if let Err(restore) = self.reload_server(instance).await {
+                    return Err(crate::save::failed(
+                        SaveState::OutcomeUnknown,
+                        Some(false),
+                        None,
+                        format!("Server reload failed: {error:#}; source restored but runtime could not be confirmed: {restore:#}"),
+                    ));
+                }
+                let mut failure = crate::save::outcome(
+                    SaveState::Restored,
+                    Some(false),
+                    Some(false),
+                    format!(
+                        "Server reload failed: {error:#}; previous source and runtime restored"
+                    ),
                 );
-                let mut document = astra_app::Document::parse(model_kind(draft.kind), &draft.text)?;
-                document.apply(command)?;
-                draft.text = document.text().into();
-                draft.last_save = None;
-                Ok(ResponseBody::Draft(
-                    self.store.replace_draft(draft, &expected_revision).await?,
-                ))
-            }
-            DraftCommand::Open { instance, draft_id } => {
-                let doc = self.document(&instance).await?;
-                Ok(ResponseBody::Draft(
-                    self.store.open_draft(draft_id, doc).await?,
-                ))
-            }
-            DraftCommand::Read { draft_id } => {
-                Ok(ResponseBody::Draft(self.store.draft(&draft_id).await?))
-            }
-            DraftCommand::Edit {
-                draft_id,
-                expected_revision,
-                text,
-            } => {
-                anyhow::ensure!(text.len() <= 480 * 1024, "Configuration exceeds 480 KiB");
-                let mut draft = self.store.draft(&draft_id).await?;
-                draft.text = text;
-                draft.last_save = None;
-                Ok(ResponseBody::Draft(
-                    self.store.replace_draft(draft, &expected_revision).await?,
-                ))
-            }
-            DraftCommand::Discard {
-                draft_id,
-                expected_revision,
-            } => {
-                self.store.discard(&draft_id, &expected_revision).await?;
-                Ok(ResponseBody::Done {
-                    message: "Draft discarded; source configuration unchanged".into(),
-                })
-            }
-            DraftCommand::Save {
-                draft_id,
-                expected_revision,
-                expected_source_revision,
-                operation_id,
-            } => {
-                let fingerprint = store::revision(&serde_json::to_string(&(
-                    &draft_id,
-                    &expected_revision,
-                    &expected_source_revision,
-                ))?);
-                if let Some(previous) = self.store.begin(&operation_id, &fingerprint).await? {
-                    return Ok(previous);
+                failure.recovery = Some("Previous source and runtime confirmed".into());
+                return Err(crate::save::SaveFailure {
+                    outcome: failure,
+                    source: None,
                 }
-                let mut result = self
-                    .save_draft(
-                        &draft_id,
-                        &expected_revision,
-                        &expected_source_revision,
-                        &operation_id,
-                    )
-                    .await;
-                if let Err(error) = &mut result {
-                    if let Some(failure) = error.downcast_mut::<crate::save::SaveFailure>() {
-                        failure.outcome.operation_id = operation_id.clone();
-                        if matches!(failure.outcome.state, SaveState::OutcomeUnknown) {
-                            failure.outcome.message =
-                                format!("Save outcome unknown: {}", failure.outcome.message);
-                        }
-                    } else {
-                        let mut outcome = crate::save::outcome(
-                            SaveState::Rejected,
-                            Some(false),
-                            Some(false),
-                            format!("{error:#}"),
-                        );
-                        outcome.operation_id = operation_id.clone();
-                        *error = crate::save::SaveFailure { outcome }.into();
-                    }
-                }
-                self.finish_operation(&operation_id, &result).await?;
-                result
+                .into());
             }
         }
-    }
-    async fn save_draft(
-        &self,
-        id: &str,
-        expected: &str,
-        source: &str,
-        operation_id: &str,
-    ) -> Result<ResponseBody> {
-        let mut draft = self.store.draft(id).await?;
-        let instance_name = self.store.resolve(&draft.instance).await?;
-        anyhow::ensure!(
-            draft.revision == expected && draft.source_revision == source,
-            "Conflict: draft revision changed"
-        );
-        let current = self.document(&draft.instance).await?;
-        astra_app::Document::parse(model_kind(draft.kind), &draft.text)?.validate_structure()?;
-        anyhow::ensure!(
-            current.path == draft.path && current.kind == draft.kind,
-            "Conflict: instance configuration binding changed"
-        );
-        anyhow::ensure!(
-            current.revision == source,
-            "Conflict: source configuration changed; draft retained"
-        );
-        let mut outcome = if draft.kind == InstanceKind::Server {
-            self.validate_server(&draft.path, &draft.text).await?;
-            anyhow::ensure!(
-                store::revision(&bounded_text(&draft.path)?) == source,
-                "Conflict: source changed during validation"
-            );
-            if self.server_endpoint(&instance_name).exists() {
-                self.verify_server(&instance_name).await?;
-            }
-            let backups = self.config.state_dir.join("backups");
-            crate::private_dir(&backups)?;
-            crate::atomic_write(
-                &backups.join(format!("{}.server.toml.bak", draft.instance)),
-                draft.original.as_bytes(),
-            )?;
-            crate::atomic_write(&draft.path, draft.text.as_bytes())?;
-            let endpoint = self.server_endpoint(&instance_name);
-            if endpoint.exists() {
-                if let Err(error) = self.reload_server(&instance_name).await {
-                    if let Err(restore) =
-                        crate::atomic_write(&draft.path, draft.original.as_bytes())
-                    {
-                        return Err(crate::save::failed(SaveState::RecoveryFailed,None,None,format!("Server reload failed: {error:#}; restoring source failed: {restore:#}; draft and backup retained")));
-                    }
-                    if let Err(restore) = self.reload_server(&instance_name).await {
-                        return Err(crate::save::failed(SaveState::OutcomeUnknown,Some(false),None,format!("Server reload failed: {error:#}; source restored but runtime could not be confirmed: {restore:#}; draft retained")));
-                    }
-                    return Err(crate::save::failed(SaveState::Restored,Some(false),Some(false),format!("Server reload failed: {error:#}; previous source and runtime restored; draft retained")));
-                }
-            }
-            let running = endpoint.exists();
-            crate::save::outcome(
-                if running {
-                    SaveState::Applied
-                } else {
-                    SaveState::NextStart
-                },
-                Some(true),
-                Some(running),
-                if running {
-                    "Server configuration saved and applied"
-                } else {
-                    "Server configuration saved; applies on next start"
-                },
-            )
-        } else {
-            self.native
-                .get()
-                .context("Native actor not initialized")?
-                .save(instance_name, draft.original.clone(), draft.text.clone())
-                .await?
-        };
-        outcome.operation_id = operation_id.into();
-        draft.last_save = Some(outcome.clone());
-        draft.original = draft.text.clone();
-        draft.source_revision = store::revision(&draft.text);
-        Ok(ResponseBody::Draft(
-            self.store.replace_draft(draft, expected).await.map_err(|error|{outcome.state=SaveState::OutcomeUnknown;outcome.message=format!("Configuration save completed but draft checkpoint failed: {error:#}. Read source and task before retrying");crate::save::SaveFailure{outcome}})?,
+        Ok(crate::save::outcome(
+            if running {
+                SaveState::Applied
+            } else {
+                SaveState::NextStart
+            },
+            Some(true),
+            Some(running),
+            if running {
+                "Server configuration saved and applied"
+            } else {
+                "Server configuration saved; applies on next start"
+            },
         ))
     }
 }
-fn old_kind(kind: InstanceKind) -> Result<old::Kind> {
-    match kind {
-        InstanceKind::Proxy => Ok(old::Kind::Proxy),
-        InstanceKind::Rule => Ok(old::Kind::Rule),
-        InstanceKind::Server => anyhow::bail!("server requires server adapter"),
-    }
-}
-fn model_kind(kind: InstanceKind) -> astra_model::CoreKind {
-    match kind {
-        InstanceKind::Proxy => astra_model::CoreKind::Proxy,
-        InstanceKind::Rule => astra_model::CoreKind::Rule,
-        InstanceKind::Server => astra_model::CoreKind::Server,
-    }
-}
-fn bounded_text(path: &Path) -> Result<String> {
+pub(crate) fn bounded_text(path: &Path) -> Result<String> {
     use std::io::Read;
     let mut text = String::new();
     std::fs::File::open(path)?
         .take(480 * 1024 + 1)
         .read_to_string(&mut text)?;
-    anyhow::ensure!(text.len() <= 480 * 1024, "Configuration exceeds 480 KiB");
+    anyhow::ensure!(
+        text.len() <= 480 * 1024,
+        crate::error::message(ErrorCode::InvalidRequest, "Configuration exceeds 480 KiB")
+    );
     Ok(text)
 }
 fn check_output(output: std::process::Output) -> Result<()> {
@@ -1697,3 +1436,11 @@ fn check_output(output: std::process::Output) -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "test/network_agent_test.rs"]
+mod network_tests;
+
+#[cfg(test)]
+#[path = "test/network_state_test.rs"]
+mod network_state_tests;

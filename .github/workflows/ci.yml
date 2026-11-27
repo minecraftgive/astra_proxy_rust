@@ -23,10 +23,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-checks-${{ runner.os }}-${{ runner.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libclang-dev nasm pkg-config
+      - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libclang-dev nasm pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev
       - run: rustup component add rustfmt clippy
       - run: cargo fmt --all -- --check
       - run: python scripts/build.py --role client --profile debug --non-interactive
@@ -53,11 +57,15 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: platform-checks-${{ runner.os }}-${{ runner.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libclang-dev nasm pkg-config
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libclang-dev nasm pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev
       - if: runner.os == 'Windows'
         run: choco install nasm llvm --no-progress -y
       - if: runner.os == 'Windows'
@@ -79,52 +87,31 @@ jobs:
               'ui::stack_tests::connect_and_logs_fit_background_stack_budget',
               '--', '--exact',
           ], env=build_environment(), check=True)
-  web:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/web
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: apps/web/package-lock.json
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run build
   management:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: management-checks-${{ runner.os }}-${{ runner.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: apps/web/package-lock.json
-      - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libclang-dev nasm pkg-config openssl
-      - run: cargo run --locked -p astra-management --bin export-contracts -- --check
+      - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libclang-dev nasm pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev openssl
       - run: python scripts/build.py --role all --profile debug --package --non-interactive
-      - run: npx --no-install playwright install --with-deps chromium
-        working-directory: apps/web
-      - name: Verify and boot the exact four role archives
+      - name: Verify and boot the exact two role archives (client and server)
         run: |
           artifact_dir=$(python -c "import sys; sys.path.insert(0,'scripts'); from astra_tools.artifacts import discover_index; print(discover_index().directory)")
-          python scripts/test.py package management --debug --artifact-dir "$artifact_dir" --browser --report .test-tools/management-ci.json
+          python scripts/test.py package management --debug --artifact-dir "$artifact_dir" --report .test-tools/management-ci.json
       - uses: actions/upload-artifact@v5
         if: always()
         with:
           name: management-verification
           path: |
             .test-tools/*.json
-            /tmp/astra-management-*/browser/**/*.png
           if-no-files-found: ignore
           include-hidden-files: true
   macos-acceptance:
@@ -157,14 +144,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: apps/web/package-lock.json
       - uses: actions/cache@v5
         with:
-          # Download caches are optional; no local target directory, browser,
+          # Download caches are optional; no local target directory,
           # certificate or reference-server installation is assumed.
           path: |
             ~/.cargo/registry/index
@@ -192,7 +174,7 @@ jobs:
               output.write(f'CARGO_BUILD_TARGET={target}\n')
           print(f'Native runner target: {target}')
           PY
-      - name: Build and package all four roles from the clean checkout
+      - name: Build and package both roles (client and server) from the clean checkout
         id: build
         run: python scripts/build.py --role all --profile debug --package --non-interactive 2>&1 | tee .test-tools/macos-build.log
       - name: Resolve the exact package index and stage short-path test executables
@@ -209,9 +191,9 @@ jobs:
           sources = {Path(entry['binary_dir']) for entry in index.select(profile='debug')}
           assert len(sources) == 1
           source = sources.pop()
-          # The real update regression creates sockets beside the selected bin
-          # directory. A real short directory avoids macOS sun_path limits;
-          # symlinks would be canonicalized back to the long build directory.
+          # Live tests create sockets beside the selected bin directory. A real
+          # short directory avoids macOS sun_path limits; symlinks would be
+          # canonicalized back to the long build directory.
           binaries = Path('/tmp/astra-bin')
           binaries.mkdir(mode=0o700)
           for name in {name for role in ROLES.values() for name in role.binaries}:
@@ -221,21 +203,13 @@ jobs:
               output.write(f'ASTRA_CI_BIN_DIR={binaries}\n')
           print(f'Exact artifact index: {index.directory / "artifacts.json"}')
           PY
-      - name: Install the pinned Playwright Chromium browser
-        id: browser
-        working-directory: apps/web
-        run: npx --no-install playwright install chromium
-      - name: Check the generated contract and frontend tests
-        run: |
-          cargo run --locked -p astra-management --bin export-contracts -- --check
-          npm --prefix apps/web test
       - name: Check all targets and run workspace, live TUI, client and server regressions
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: python scripts/test.py check unit live client server --debug --bin-dir "$ASTRA_CI_BIN_DIR" --keep-going --report .test-tools/macos-core.json 2>&1 | tee .test-tools/macos-core.log
-      - name: Verify extracted packages and the real browser management deployment
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.browser.outcome == 'success' }}
-        run: python scripts/test.py package management --debug --artifact-dir "$ASTRA_CI_ARTIFACT_DIR" --browser --keep-going --report .test-tools/macos-management.json 2>&1 | tee .test-tools/macos-management.log
-      - name: Upload reports, manifests and browser screenshots
+      - name: Verify extracted packages and local management deployment
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: python scripts/test.py package management --debug --artifact-dir "$ASTRA_CI_ARTIFACT_DIR" --keep-going --report .test-tools/macos-management.json 2>&1 | tee .test-tools/macos-management.log
+      - name: Upload reports and manifests
         if: always()
         uses: actions/upload-artifact@v5
         with:
@@ -243,7 +217,7 @@ jobs:
           retention-days: 14
           include-hidden-files: true
           # Select only evidence. Deployment directories contain ephemeral
-          # credentials; Playwright traces can include authenticated requests.
+          # credentials.
           path: |
             .test-tools/macos-*.json
             .test-tools/macos-*.log
@@ -252,6 +226,4 @@ jobs:
             dist/*/artifacts.json
             dist/*/debug/*/manifest.json
             /tmp/astra-management-*/report.json
-            /tmp/astra-management-*/browser/**/*.png
-            /tmp/astra-management-*/browser/runner.log
           if-no-files-found: warn

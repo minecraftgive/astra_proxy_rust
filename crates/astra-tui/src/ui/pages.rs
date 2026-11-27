@@ -1,156 +1,74 @@
 //! Rules, Logs and Profiles pages.
 use super::dashboard::{card, Target, BLUE, MUTED};
-use super::shell::duration;
 use super::*;
-use ratatui::{layout::Rect, style::Modifier};
+use ratatui::{
+    layout::{Constraint, Layout, Rect},
+    style::Modifier,
+};
 
 impl Ui {
     pub(super) fn render_rules(&self, f: &mut Frame<'_>, area: Rect) {
-        let Some(proxy) = self.active_proxy() else {
+        let Some(core) = self.active_core() else {
             f.render_widget(
-                Paragraph::new(t("No profile yet · 6 then n to create one"))
+                Paragraph::new(t("No profile yet · 7 then n to create one"))
                     .style(Style::default().fg(MUTED))
                     .block(card("Rules")),
                 area,
             );
             return;
         };
-        let bold = Style::default().add_modifier(Modifier::BOLD);
-        let mut lines = vec![];
-        match self.active_rule() {
-            Some(rule) => {
-                let details = self.details.get(&rule.instance.name);
-                let users: Vec<_> = self
-                    .rows
-                    .iter()
-                    .filter(|r| {
-                        r.instance.kind == Kind::Proxy
-                            && self
-                                .details
-                                .get(&r.instance.name)
-                                .is_some_and(|d| d.bindings.contains(&rule.instance.name))
-                    })
-                    .map(|r| r.instance.name.as_str())
-                    .collect();
-                let running = rule.pid.is_some();
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        if running { " ● " } else { " ○ " },
-                        Style::default().fg(if running { Color::Green } else { MUTED }),
-                    ),
-                    Span::styled(rule.instance.name.clone(), bold),
-                    Span::styled(
-                        format!(
-                            "  ·  {}{}",
-                            t(&rule.state),
-                            if running {
-                                format!(" {}", duration(rule.uptime))
-                            } else {
-                                String::new()
-                            }
-                        ),
-                        Style::default().fg(MUTED),
-                    ),
-                ]));
-                if let Some(d) = details {
-                    lines.push(Line::raw(format!(
-                        "   {}  ·  {} {}",
-                        tr!("{} rules", d.rules),
-                        t("Log level"),
-                        d.log_level.as_str().to_uppercase()
-                    )));
-                }
-                if users.len() > 1 {
-                    lines.push(Line::styled(
-                        tr!(
-                            "   Shared by {}; edits apply to all of them",
-                            users.join(", ")
-                        ),
-                        Style::default().fg(Color::Yellow),
-                    ));
-                }
-                if rule.changed {
-                    lines.push(Line::styled(
-                        t("   Changed on disk but not applied · reload it in Profiles"),
-                        Style::default().fg(Color::Yellow),
-                    ));
-                }
-                lines.push(Line::raw(""));
-                lines.push(Line::from(vec![
-                    Span::styled(" t ", Style::default().fg(Color::White).bg(BLUE)),
-                    Span::raw(format!(
-                        " {}",
-                        t("Test a route: host[:port] [tcp|udp] [process]")
-                    )),
-                ]));
-                lines.push(Line::styled(
-                    t("   Shows the matching rule, the expanded entry and the final action. Uses the applied rules; sends no traffic."),
-                    Style::default().fg(MUTED),
-                ));
-                if !running {
-                    lines.push(Line::styled(
-                        t("   Route tests need the rule core running · c connects the profile and its rule core"),
-                        Style::default().fg(Color::Yellow),
-                    ));
-                }
-                lines.push(Line::raw(""));
-                lines.push(Line::from(vec![
-                    Span::styled(" / ", Style::default().fg(Color::White).bg(BLUE)),
-                    Span::raw(format!(
-                        " {}",
-                        t("Search rules: opens the rule editor with search; Enter jumps to the next match")
-                    )),
-                ]));
-                lines.push(Line::from(vec![
-                    Span::styled(" e ", Style::default().fg(Color::White).bg(BLUE)),
-                    Span::raw(format!(
-                        " {}",
-                        t("Edit rules (Ctrl-T inside the editor tests a route)")
-                    )),
-                ]));
-                lines.push(Line::from(vec![
-                    Span::styled(" 5 ", Style::default().fg(Color::White).bg(BLUE)),
-                    Span::raw(format!(" {}", t("Logs · ] shows this rule core; set capture level ROUTE for each decision"))),
-                ]));
-            }
-            None => {
-                let standalone = self
-                    .details
-                    .get(&proxy.instance.name)
-                    .is_some_and(|d| d.modes.iter().any(|m| m == "Standalone"));
-                lines.push(Line::raw(if standalone {
-                    tr!("{} runs in standalone mode: every connection uses one outbound and no rule core.", proxy.instance.name)
-                } else {
-                    tr!("{} has no rule core bound.", proxy.instance.name)
-                }));
-                lines.push(Line::styled(
-                    t("Ctrl-P opens configuration selection. Tab to type, choose Proxy or Rules, then Enter to the list and Enter to select. Rule selection keeps the active proxy. In Profiles, select the proxy and press b to bind a rule core. To create a rule core: 6 → Right → Insert."),
-                    Style::default().fg(MUTED),
-                ));
-            }
+        let editor_ref = self
+            .rule_editor
+            .as_ref()
+            .filter(|e| e.name == core.instance.name);
+        let dirty = editor_ref.is_some_and(Editor::is_dirty);
+        let banner = if editor_ref.is_none() {
+            self.editor_error
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|err| (err.to_owned(), Color::Red))
+        } else if core.changed && !dirty {
+            Some((
+                t("Changed on disk but not applied · r reload").to_owned(),
+                Color::Yellow,
+            ))
+        } else {
+            None
+        };
+        let body = if let Some((warning, color)) = banner {
+            let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).split(area);
+            f.render_widget(
+                Paragraph::new(format!(" {warning}")).style(Style::default().fg(color)),
+                parts[0],
+            );
+            parts[1]
+        } else {
+            area
+        };
+        if let Some(editor) = editor_ref {
+            crate::editor::render(editor, f, body);
+        } else {
+            f.render_widget(
+                Paragraph::new(t("Loading routing rules…"))
+                    .style(Style::default().fg(MUTED))
+                    .block(card("Rules")),
+                body,
+            );
         }
-        f.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .block(card("Rules · first match wins")),
-            area,
-        );
     }
 
     pub(super) fn render_logs_page(&self, f: &mut Frame<'_>, area: Rect) {
         let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
-        let proxy = self.active_proxy().map(|r| r.instance.name.clone());
-        let rule = self.active_rule().map(|r| r.instance.name.clone());
+        let core = self.active_core().map(|r| r.instance.name.clone());
         let current = self.viewer.as_ref().map(|v| v.name.clone());
         let mut spans = vec![Span::styled(
             format!(" {} ", t("Source")),
             Style::default().fg(MUTED),
         )];
-        for (key, label, name) in [("[", "Proxy core", &proxy), ("]", "Rule core", &rule)] {
-            let Some(name) = name else { continue };
+        if let Some(name) = &core {
             let on = current.as_ref() == Some(name);
             spans.push(Span::styled(
-                format!(" {key} {} · {name} ", t(label)),
+                format!(" [ {} · {name} ", t("Core")),
                 if on {
                     Style::default().bg(BLUE).fg(Color::White)
                 } else {
@@ -159,10 +77,7 @@ impl Ui {
             ));
             spans.push(Span::raw(" "));
         }
-        if let Some(name) = current
-            .as_ref()
-            .filter(|n| Some(*n) != proxy.as_ref() && Some(*n) != rule.as_ref())
-        {
+        if let Some(name) = current.as_ref().filter(|n| Some(*n) != core.as_ref()) {
             spans.push(Span::styled(
                 format!(" {name} "),
                 Style::default().bg(BLUE).fg(Color::White),
@@ -174,13 +89,13 @@ impl Ui {
         ));
         f.render_widget(Paragraph::new(Line::from(spans)), rows[0]);
         if let Some(viewer) = &self.viewer {
-            viewer.render(f, rows[1]);
+            crate::logs::render(viewer, f, rows[1]);
         } else {
             f.render_widget(
-                Paragraph::new(if proxy.is_some() {
-                    t("Log closed · Enter or [ opens the proxy log, ] the rule core log")
+                Paragraph::new(if core.is_some() {
+                    t("Log closed · Enter or [ opens the core log")
                 } else {
-                    t("No profile yet · 6 then n to create one")
+                    t("No profile yet · 7 then n to create one")
                 })
                 .style(Style::default().fg(MUTED))
                 .block(card("Logs")),
@@ -190,7 +105,7 @@ impl Ui {
     }
 
     pub(super) fn render_profiles(&self, f: &mut Frame<'_>, area: Rect) {
-        let active = self.active_proxy().map(|r| r.instance.name.clone());
+        let active = self.active_core().map(|r| r.instance.name.clone());
         let items: Vec<ListItem> = self
             .rows()
             .iter()
@@ -207,17 +122,24 @@ impl Ui {
                             .join(" + ")
                     })
                     .unwrap_or_default();
+                let badge = match row.instance.kind {
+                    Kind::Core => "[C] ",
+                    Kind::Server => "[S] ",
+                };
                 let first = Line::from(vec![
                     Span::styled(
                         if row.pid.is_some() { "● " } else { "○ " },
                         Style::default().fg(color),
                     ),
+                    Span::styled(badge, Style::default().fg(MUTED)),
                     Span::styled(
                         format!("{}  ", row.instance.name),
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        if active.as_deref() == Some(&row.instance.name) {
+                        if row.instance.kind == Kind::Core
+                            && active.as_deref() == Some(&row.instance.name)
+                        {
                             format!("{}  ", t("active"))
                         } else {
                             String::new()
@@ -245,9 +167,6 @@ impl Ui {
                     } else {
                         details.listeners.join(" · ")
                     };
-                    if !details.bindings.is_empty() {
-                        summary.push_str(&format!("  → {}", details.bindings.join(", ")));
-                    }
                     if summary.is_empty() {
                         summary = t("No listeners").into();
                     }
@@ -266,30 +185,23 @@ impl Ui {
                 ]))
             })
             .collect();
-        let empty = items.is_empty();
+        let count = items.len();
+        let empty = count == 0;
         let mut state = ListState::default();
         if !empty {
-            state.select(Some(self.selections[self.index()]));
+            state.select(Some(self.selected_profile.min(count - 1)));
         }
         let block = self
             .focused_card("", focus::Region::Main)
-            .title(self.profiles_title());
+            .title(format!(" {} {} ", t("Profiles"), count));
         let content = block.inner(area);
-        let count = items.len();
         let list = List::new(items)
             .block(block)
             .highlight_style(crate::theme::selected())
             .highlight_symbol("› ");
-        let rows =
-            astra_tui_kit::SelectableList::render(f, list, area, content, &mut state, count, 2);
+        let rows = crate::kit::SelectableList::render(f, list, area, content, &mut state, count, 2);
         self.profile_viewport.set(rows.visible_capacity);
         self.hits.borrow_mut().bind_rows(&rows, Target::Row);
-        if area.width >= 40 {
-            self.hit(
-                Rect::new(area.x + 1, area.y, area.width.saturating_sub(2), 1),
-                Target::Core,
-            );
-        }
         if empty {
             f.render_widget(
                 Paragraph::new(t("n to add an instance")),

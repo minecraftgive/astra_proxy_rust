@@ -1,4 +1,4 @@
-#![cfg(feature = "ss")]
+#![cfg(feature = "ss-core")]
 //! Integration tests for the Shadowsocks adapter.
 //!
 //! Requires `ssserver` (from shadowsocks-rust) to be installed and in PATH.
@@ -22,27 +22,6 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 fn ssserver_available() -> bool {
     std::process::Command::new("ssserver")
         .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok()
-}
-
-fn obfs_available() -> bool {
-    std::process::Command::new("obfs-local")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok()
-        && std::process::Command::new("obfs-server")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok()
-}
-
-fn obfs_server_available() -> bool {
-    std::process::Command::new("obfs-server")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -111,35 +90,17 @@ async fn start_udp_echo_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
 
 /// Start ssserver with the given port and target echo servers configured.
 async fn start_ssserver(ss_port: u16) -> Child {
-    start_ssserver_inner(ss_port, SS_CIPHER, SS_PASSWORD, None, None).await
+    start_ssserver_inner(ss_port, SS_CIPHER, SS_PASSWORD).await
 }
 
 /// Start ssserver with an explicit cipher + key (AEAD-2022 needs a base64
 /// iPSK rather than the suite's shared password).
 async fn start_ssserver_with_cipher(ss_port: u16, cipher: &str, key: &str) -> Child {
-    start_ssserver_inner(ss_port, cipher, key, None, None).await
+    start_ssserver_inner(ss_port, cipher, key).await
 }
 
-/// Start ssserver with an optional SIP003 plugin.
-async fn start_ssserver_with_plugin(ss_port: u16, plugin: &str, plugin_opts: &str) -> Child {
-    start_ssserver_inner(
-        ss_port,
-        SS_CIPHER,
-        SS_PASSWORD,
-        Some(plugin),
-        Some(plugin_opts),
-    )
-    .await
-}
-
-async fn start_ssserver_inner(
-    ss_port: u16,
-    cipher: &str,
-    password: &str,
-    plugin: Option<&str>,
-    plugin_opts: Option<&str>,
-) -> Child {
-    let mut args = vec![
+async fn start_ssserver_inner(ss_port: u16, cipher: &str, password: &str) -> Child {
+    let args = vec![
         "-s".to_string(),
         format!("127.0.0.1:{}", ss_port),
         "-k".to_string(),
@@ -148,14 +109,6 @@ async fn start_ssserver_inner(
         cipher.to_string(),
         "-U".to_string(), // enable UDP relay
     ];
-    if let Some(p) = plugin {
-        args.push("--plugin".to_string());
-        args.push(p.to_string());
-    }
-    if let Some(opts) = plugin_opts {
-        args.push("--plugin-opts".to_string());
-        args.push(opts.to_string());
-    }
 
     // stderr is inherited on purpose: when ssserver dies on startup (e.g. a
     // port bind failure) the test otherwise fails with an opaque reset/EOF
@@ -422,229 +375,6 @@ async fn test_ss_udp_relay_2022() {
 }
 
 #[tokio::test]
-async fn test_ss_tcp_relay_with_obfs_plugin() {
-    if !ssserver_available() {
-        skip_or_fail("ssserver not found in PATH");
-        return;
-    }
-    if !obfs_available() {
-        skip_or_fail("obfs-local/obfs-server not found in PATH");
-        return;
-    }
-
-    // Start echo server and ssserver with obfs-server plugin
-    let (echo_addr, _echo_handle) = start_tcp_echo_server().await;
-    let ss_port = free_port().await;
-    let _ssserver = start_ssserver_with_plugin(ss_port, "obfs-server", "obfs=http").await;
-
-    // Create adapter with obfs-local plugin (client side)
-    let adapter = ShadowsocksAdapter::new(
-        "test-ss-obfs",
-        "127.0.0.1",
-        ss_port,
-        SS_PASSWORD,
-        SS_CIPHER,
-        false,
-        Some("obfs-local"),
-        Some("obfs=http"),
-        None,
-        Arc::new(DirectDialer),
-    )
-    .expect("failed to create adapter with obfs-local plugin");
-
-    // Build metadata pointing to the echo server
-    let metadata = Metadata {
-        network: Network::Tcp,
-        dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        dst_port: echo_addr.port(),
-        ..Default::default()
-    };
-
-    // Dial TCP through the SS proxy with obfs plugin. The plugin's bound
-    // port is internal to the adapter, so instead of a blind sleep we
-    // retry the real dial — a refused connect means the plugin subprocess
-    // is still starting on a loaded runner.
-    let mut last_err = None;
-    let mut conn = None;
-    for _ in 0..40 {
-        match timeout(TIMEOUT, adapter.dial_tcp(&metadata)).await {
-            Ok(Ok(c)) => {
-                conn = Some(c);
-                break;
-            }
-            Ok(Err(e)) => last_err = Some(format!("{e}")),
-            Err(_) => last_err = Some("dial timed out".to_string()),
-        }
-        sleep(Duration::from_millis(250)).await;
-    }
-    let mut conn = conn.unwrap_or_else(|| {
-        panic!(
-            "TCP dial through obfs plugin failed: {}",
-            last_err.as_deref().unwrap_or("unknown")
-        )
-    });
-
-    // Write and read back
-    let payload = b"hello shadowsocks obfs-http";
-    conn.write_all(payload).await.expect("TCP write failed");
-    conn.flush().await.expect("TCP flush failed");
-
-    let mut buf = vec![0u8; payload.len()];
-    conn.read_exact(&mut buf)
-        .await
-        .expect("TCP read_exact failed");
-    assert_eq!(&buf, payload, "TCP echo mismatch through obfs plugin");
-
-    // Second round
-    let payload2 = b"obfs round two";
-    conn.write_all(payload2).await.expect("TCP write2 failed");
-    conn.flush().await.expect("TCP flush2 failed");
-
-    let mut buf2 = vec![0u8; payload2.len()];
-    conn.read_exact(&mut buf2)
-        .await
-        .expect("TCP read_exact2 failed");
-    assert_eq!(
-        &buf2, payload2,
-        "TCP echo mismatch through obfs plugin round 2"
-    );
-}
-
-/// End-to-end test for the *built-in* simple-obfs HTTP client. Uses
-/// `obfs-server` on the server side (still external, since simple-obfs has no
-/// server-side native impl) and the in-process `HttpObfs` wrapper on the
-/// client side. Verifies wire compatibility with the reference Go protocol.
-#[tokio::test]
-async fn test_ss_tcp_relay_with_builtin_obfs_http() {
-    if !ssserver_available() {
-        skip_or_fail("ssserver not found in PATH");
-        return;
-    }
-    if !obfs_server_available() {
-        skip_or_fail("obfs-server not found in PATH");
-        return;
-    }
-
-    let (echo_addr, _echo_handle) = start_tcp_echo_server().await;
-    let ss_port = free_port().await;
-    let _ssserver = start_ssserver_with_plugin(ss_port, "obfs-server", "obfs=http").await;
-
-    // Client uses the *built-in* simple-obfs HTTP plugin (no external binary).
-    let adapter = ShadowsocksAdapter::new(
-        "test-ss-builtin-obfs-http",
-        "127.0.0.1",
-        ss_port,
-        SS_PASSWORD,
-        SS_CIPHER,
-        false,
-        Some("obfs"),
-        Some("mode=http;host=bing.com"),
-        None,
-        Arc::new(DirectDialer),
-    )
-    .expect("failed to create adapter with built-in obfs http");
-
-    let metadata = Metadata {
-        network: Network::Tcp,
-        dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        dst_port: echo_addr.port(),
-        ..Default::default()
-    };
-
-    let mut conn = timeout(TIMEOUT, adapter.dial_tcp(&metadata))
-        .await
-        .expect("TCP dial timed out")
-        .expect("TCP dial failed");
-
-    // Round 1
-    let payload = b"hello shadowsocks built-in obfs-http";
-    conn.write_all(payload).await.expect("TCP write failed");
-    conn.flush().await.expect("TCP flush failed");
-    let mut buf = vec![0u8; payload.len()];
-    conn.read_exact(&mut buf)
-        .await
-        .expect("TCP read_exact failed");
-    assert_eq!(&buf, payload, "TCP echo mismatch via built-in obfs-http");
-
-    // Round 2 — exercises the post-handshake passthrough path.
-    let payload2 = b"second message via builtin obfs";
-    conn.write_all(payload2).await.expect("TCP write2 failed");
-    conn.flush().await.expect("TCP flush2 failed");
-    let mut buf2 = vec![0u8; payload2.len()];
-    conn.read_exact(&mut buf2)
-        .await
-        .expect("TCP read_exact2 failed");
-    assert_eq!(
-        &buf2, payload2,
-        "TCP echo round-2 mismatch via built-in obfs-http"
-    );
-}
-
-/// Same as above, but for `mode=tls` simple-obfs.
-#[tokio::test]
-async fn test_ss_tcp_relay_with_builtin_obfs_tls() {
-    if !ssserver_available() {
-        skip_or_fail("ssserver not found in PATH");
-        return;
-    }
-    if !obfs_server_available() {
-        skip_or_fail("obfs-server not found in PATH");
-        return;
-    }
-
-    let (echo_addr, _echo_handle) = start_tcp_echo_server().await;
-    let ss_port = free_port().await;
-    let _ssserver = start_ssserver_with_plugin(ss_port, "obfs-server", "obfs=tls").await;
-
-    let adapter = ShadowsocksAdapter::new(
-        "test-ss-builtin-obfs-tls",
-        "127.0.0.1",
-        ss_port,
-        SS_PASSWORD,
-        SS_CIPHER,
-        false,
-        Some("obfs"),
-        Some("mode=tls;host=cloudflare.com"),
-        None,
-        Arc::new(DirectDialer),
-    )
-    .expect("failed to create adapter with built-in obfs tls");
-
-    let metadata = Metadata {
-        network: Network::Tcp,
-        dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        dst_port: echo_addr.port(),
-        ..Default::default()
-    };
-
-    let mut conn = timeout(TIMEOUT, adapter.dial_tcp(&metadata))
-        .await
-        .expect("TCP dial timed out")
-        .expect("TCP dial failed");
-
-    let payload = b"hello shadowsocks built-in obfs-tls";
-    conn.write_all(payload).await.expect("TCP write failed");
-    conn.flush().await.expect("TCP flush failed");
-    let mut buf = vec![0u8; payload.len()];
-    conn.read_exact(&mut buf)
-        .await
-        .expect("TCP read_exact failed");
-    assert_eq!(&buf, payload, "TCP echo mismatch via built-in obfs-tls");
-
-    // Round 2 to exercise post-handshake framing.
-    let payload2 = b"second message via builtin obfs-tls";
-    conn.write_all(payload2).await.expect("TCP write2 failed");
-    conn.flush().await.expect("TCP flush2 failed");
-    let mut buf2 = vec![0u8; payload2.len()];
-    conn.read_exact(&mut buf2)
-        .await
-        .expect("TCP read_exact2 failed");
-    assert_eq!(
-        &buf2, payload2,
-        "TCP echo round-2 mismatch via built-in obfs-tls"
-    );
-}
-
 // ─── Issue #570: relay-chain final hop (connect_over) ───────────────────────
 
 /// `connect_over` must wrap the caller-supplied stream in SS crypto framing —
@@ -699,165 +429,6 @@ async fn test_ss_connect_over_runs_ss_handshake() {
     let mut buf = vec![0u8; payload.len()];
     conn.read_exact(&mut buf).await.expect("read_exact failed");
     assert_eq!(&buf, payload, "echo mismatch through connect_over");
-}
-
-/// An external SIP003 plugin owns its own outbound connection — it cannot
-/// consume a relay-supplied stream. `connect_over` must fail loudly with
-/// `NotSupported` instead of silently dialing direct.
-#[tokio::test]
-async fn test_ss_connect_over_external_plugin_not_supported() {
-    if !obfs_available() {
-        skip_or_fail("obfs-local not found in PATH");
-        return;
-    }
-
-    // obfs-local only needs to *start*; connect_over must reject before any
-    // traffic, so point it at a throwaway listener — the plugin binds its own
-    // loopback listener regardless.
-    let dead_end = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ss_port = dead_end.local_addr().unwrap().port();
-    let adapter = ShadowsocksAdapter::new(
-        "test-ss-ext-plugin",
-        "127.0.0.1",
-        ss_port,
-        SS_PASSWORD,
-        SS_CIPHER,
-        false,
-        Some("obfs-local"),
-        Some("obfs=http"),
-        None,
-        Arc::new(DirectDialer),
-    )
-    .expect("adapter with external plugin must construct");
-
-    let metadata = Metadata {
-        network: Network::Tcp,
-        dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        dst_port: 443,
-        ..Default::default()
-    };
-    let upstream = tokio::net::TcpStream::connect(format!("127.0.0.1:{ss_port}"))
-        .await
-        .expect("upstream connect");
-
-    match adapter.connect_over(Box::new(upstream), &metadata).await {
-        Err(meow_common::MeowError::NotSupported(_)) => {}
-        Err(other) => panic!("expected NotSupported, got {other:?}"),
-        Ok(_) => panic!("external SIP003 plugin must not support connect_over"),
-    }
-}
-
-/// `connect_over` with the *built-in* simple-obfs plugin must wrap the
-/// supplied stream in HTTP obfs before SS crypto — the server-side
-/// `obfs-server` unwraps it. Same wire path as the external plugin, but the
-/// stream ownership stays in-process so connect_over works.
-#[tokio::test]
-async fn test_ss_connect_over_builtin_obfs_http() {
-    if !ssserver_available() {
-        skip_or_fail("ssserver not found in PATH");
-        return;
-    }
-    if !obfs_server_available() {
-        skip_or_fail("obfs-server not found in PATH");
-        return;
-    }
-
-    let (echo_addr, _echo_handle) = start_tcp_echo_server().await;
-    let ss_port = free_port().await;
-    let _ssserver = start_ssserver_with_plugin(ss_port, "obfs-server", "obfs=http").await;
-
-    // Dead port 1 — only the supplied stream can reach ssserver.
-    let adapter = ShadowsocksAdapter::new(
-        "test-ss-co-builtin-obfs",
-        "127.0.0.1",
-        1,
-        SS_PASSWORD,
-        SS_CIPHER,
-        false,
-        Some("obfs"),
-        Some("obfs=http"),
-        None,
-        Arc::new(DirectDialer),
-    )
-    .expect("failed to create adapter with built-in obfs");
-
-    let upstream = tokio::net::TcpStream::connect(format!("127.0.0.1:{ss_port}"))
-        .await
-        .expect("upstream connect");
-    let metadata = Metadata {
-        network: Network::Tcp,
-        dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        dst_port: echo_addr.port(),
-        ..Default::default()
-    };
-
-    let mut conn = timeout(TIMEOUT, adapter.connect_over(Box::new(upstream), &metadata))
-        .await
-        .expect("connect_over timed out")
-        .expect("connect_over failed");
-
-    let payload = b"ss+builtin-obfs over relay-supplied stream";
-    conn.write_all(payload).await.expect("write failed");
-    conn.flush().await.expect("flush failed");
-    let mut buf = vec![0u8; payload.len()];
-    conn.read_exact(&mut buf).await.expect("read_exact failed");
-    assert_eq!(&buf, payload, "echo mismatch through obfs connect_over");
-}
-
-/// Same as above, but for `mode=tls` simple-obfs: the supplied stream must
-/// be wrapped in the fake-TLS record layer before SS crypto — `obfs-server`
-/// (server side, `obfs=tls`) unwraps it.
-#[tokio::test]
-async fn test_ss_connect_over_builtin_obfs_tls() {
-    if !ssserver_available() {
-        skip_or_fail("ssserver not found in PATH");
-        return;
-    }
-    if !obfs_server_available() {
-        skip_or_fail("obfs-server not found in PATH");
-        return;
-    }
-
-    let (echo_addr, _echo_handle) = start_tcp_echo_server().await;
-    let ss_port = free_port().await;
-    let _ssserver = start_ssserver_with_plugin(ss_port, "obfs-server", "obfs=tls").await;
-
-    // Dead port 1 — only the supplied stream can reach ssserver.
-    let adapter = ShadowsocksAdapter::new(
-        "test-ss-co-builtin-obfs-tls",
-        "127.0.0.1",
-        1,
-        SS_PASSWORD,
-        SS_CIPHER,
-        false,
-        Some("obfs"),
-        Some("mode=tls;host=cloudflare.com"),
-        None,
-        Arc::new(DirectDialer),
-    )
-    .expect("failed to create adapter with built-in obfs tls");
-
-    let upstream = tokio::net::TcpStream::connect(format!("127.0.0.1:{ss_port}"))
-        .await
-        .expect("upstream connect");
-    let metadata = Metadata {
-        network: Network::Tcp,
-        dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        dst_port: echo_addr.port(),
-        ..Default::default()
-    };
-
-    let mut conn = timeout(TIMEOUT, adapter.connect_over(Box::new(upstream), &metadata))
-        .await
-        .expect("connect_over timed out")
-        .expect("connect_over failed");
-
-    let payload = b"ss+builtin-obfs-tls over relay-supplied stream";
-    conn.write_all(payload).await.expect("write failed");
-    conn.flush().await.expect("flush failed");
-    let mut buf = vec![0u8; payload.len()];
-    conn.read_exact(&mut buf).await.expect("read_exact failed");
-    assert_eq!(&buf, payload, "echo mismatch through obfs-tls connect_over");
 }
 
 // ─── Server-first protocols (SMTP/FTP/POP3/IMAP/MySQL/VNC) ──────────────────

@@ -1,4 +1,4 @@
-use astra_convert::{convert, Options};
+use astra_convert::{convert, merge_legacy, Options};
 use std::{fs, process::Command};
 
 const FIXTURE: &str = include_str!("../../../../configs/mihomo-example.yaml");
@@ -6,12 +6,18 @@ fn toml(text: &str) -> toml::Value {
     toml::from_str(text).unwrap()
 }
 
-fn warning_at(warnings: &[String], text: &str, line: usize) {
+fn routing(text: &str) -> toml::Value {
+    toml(text)
+}
+
+fn has_warning(warnings: &[String], text: &str) {
     assert!(
-        warnings
-            .iter()
-            .any(|s| s.contains(text) && s.starts_with(&format!("[第 {line} 行]"))),
-        "missing line {line} for {text}: {warnings:#?}"
+        warnings.iter().any(|s| s.contains(text)),
+        "missing warning containing {text}: {warnings:#?}"
+    );
+    assert!(
+        !warnings.iter().any(|s| s.starts_with("[第 ")),
+        "unexpected line-number prefix in warnings: {warnings:#?}"
     );
 }
 
@@ -23,7 +29,7 @@ fn geoip_categories_select_dat_and_keep_explicit_database_overrides() {
     };
     let source = "geodata-mode: true\ngeox-url: {geoip: 'https://example.com/geoip.dat', mmdb: 'https://example.com/country.mmdb'}\nrule-providers: {ips: {type: inline, behavior: classical, payload: ['GEOIP,telegram,no-resolve']}}\nrules: ['GEOIP,telegram,DIRECT,no-resolve','RULE-SET,ips,REJECT,no-resolve','MATCH,REJECT']";
     let result = convert(source, &options).unwrap();
-    let rules = toml(&result.rules);
+    let rules = routing(&result.routing);
     assert_eq!(result.rule_count, 2);
     assert_eq!(
         rules["geoip_url"].as_str(),
@@ -35,11 +41,11 @@ fn geoip_categories_select_dat_and_keep_explicit_database_overrides() {
         geoip_database: Some("custom.mmdb".into()),
         ..options
     };
-    let overridden = toml(&convert(source, &options).unwrap().rules);
+    let overridden = routing(&convert(source, &options).unwrap().routing);
     assert_eq!(overridden["geoip_database"].as_str(), Some("custom.mmdb"));
     assert!(overridden.get("geoip_url").is_none());
     let source = "rules: ['GEOIP,telegram,DIRECT','MATCH,REJECT']";
-    let automatic = toml(&convert(source, &Options::default()).unwrap().rules);
+    let automatic = routing(&convert(source, &Options::default()).unwrap().routing);
     assert_eq!(
         automatic["geoip_database"].as_str(),
         Some("geoip/geoip.dat")
@@ -48,7 +54,7 @@ fn geoip_categories_select_dat_and_keep_explicit_database_overrides() {
         .as_str()
         .unwrap()
         .ends_with("/geoip.dat"));
-    let country = toml(&convert("geox-url: {mmdb: 'https://example.com/country.mmdb'}\nrules: ['GEOIP,CN,DIRECT','MATCH,REJECT']", &Options::default()).unwrap().rules);
+    let country = routing(&convert("geox-url: {mmdb: 'https://example.com/country.mmdb'}\nrules: ['GEOIP,CN,DIRECT','MATCH,REJECT']", &Options::default()).unwrap().routing);
     assert_eq!(
         country["geoip_url"].as_str(),
         Some("https://example.com/country.mmdb")
@@ -66,8 +72,8 @@ fn no_resolve_domain_rules_are_kept_in_order_and_in_strict_mode() {
     let plain = convert(&source.replace(",no-resolve", ""), &options).unwrap();
     assert_eq!(flagged.rule_count, 6);
     assert!(!flagged.warnings.iter().any(|s| s.contains("跳过规则")));
-    let rules = toml(&flagged.rules);
-    let plain_rules = toml(&plain.rules);
+    let rules = routing(&flagged.routing);
+    let plain_rules = routing(&plain.routing);
     assert_eq!(rules["rules"], plain_rules["rules"]);
     assert_eq!(rules["rules"][0]["kind"].as_str(), Some("domain_exact"));
     assert_eq!(rules["rules"][1]["action"].as_str(), Some("block"));
@@ -75,71 +81,75 @@ fn no_resolve_domain_rules_are_kept_in_order_and_in_strict_mode() {
         let bad = format!("rules: ['DOMAIN,a.test,DIRECT,{suffix}']");
         assert!(convert(&bad, &options).is_err());
         let skipped = convert(&bad, &Options::default()).unwrap();
-        warning_at(&skipped.warnings, "跳过规则 1", 1);
+        has_warning(&skipped.warnings, "跳过规则 1");
     }
 }
 
 #[test]
-fn skipped_entries_report_original_lines_instead_of_list_positions() {
+fn skipped_entries_report_clear_section_and_item_warnings() {
     let input = "# 跳过节点 bad: this comment is not the node\n\nproxies:\n  # spacer\n  - name: bad\n    type: ssr\n    server: localhost\n    port: 443\nproxy-groups: [\n  {name: cycle, type: select, proxies: [cycle]},\n  {type: select, proxies: [DIRECT]}\n]\nrule-providers:\n  broken:\n    type: inline\n    behavior: domain\n    format: mrs\n    payload: ['example.com']\ndns: {enable: true}\nrules:\n  # UNSUPPORTED,example.com,DIRECT is just a comment\n  - UNSUPPORTED,example.com,DIRECT\n  - UNSUPPORTED,example.com,DIRECT\n  - 123\n  - DOMAIN,example.com,bad\n  - >-\n    UNKNOWN,example.com,DIRECT\n  - MATCH,DIRECT\n";
     let c = convert(input, &Options::default()).unwrap();
-    for (message, line) in [
-        ("跳过节点 bad", 5),
-        ("跳过代理组 cycle", 10),
-        ("跳过无名称代理组", 11),
-        ("规则集 broken 不可转换", 14),
-        ("跳过规则 1", 22),
-        ("跳过规则 2", 23),
-        ("跳过规则 3", 24),
-        ("跳过规则 4", 25),
-        ("跳过规则 5", 27),
+    for message in [
+        "跳过节点 bad",
+        "跳过代理组 cycle",
+        "跳过无名称代理组",
+        "规则集 broken 不可转换",
+        "跳过规则 1",
+        "跳过规则 2",
+        "跳过规则 3",
+        "跳过规则 4",
+        "跳过规则 5",
     ] {
-        warning_at(&c.warnings, message, line);
+        has_warning(&c.warnings, message);
     }
     let windows = format!("\u{feff}{}", input.replace('\n', "\r\n"));
     let c = convert(&windows, &Options::default()).unwrap();
-    warning_at(&c.warnings, "跳过节点 bad", 5);
-    warning_at(&c.warnings, "跳过规则 5", 27);
+    has_warning(&c.warnings, "跳过节点 bad");
+    has_warning(&c.warnings, "跳过规则 5");
 }
 
 #[test]
-fn aliases_flow_sequences_and_root_merges_keep_source_locations() {
+fn aliases_flow_sequences_and_root_merges_report_item_warnings() {
     let input = "bad: &bad {name: aliased, type: ssr, server: localhost, port: 1}\nbad-rule: &bad-rule 'UNKNOWN,x,DIRECT'\nbase: &base\n  rules:\n    - *bad-rule\n    - *bad-rule\n    - MATCH,DIRECT\n<<: *base\nproxies:\n  - *bad\n";
     let c = convert(input, &Options::default()).unwrap();
-    warning_at(&c.warnings, "跳过节点 aliased", 10);
-    warning_at(&c.warnings, "跳过规则 1", 5);
-    warning_at(&c.warnings, "跳过规则 2", 6);
+    has_warning(&c.warnings, "跳过节点 aliased");
+    has_warning(&c.warnings, "跳过规则 1");
+    has_warning(&c.warnings, "跳过规则 2");
     let input="base: &base\n  rules: ['UNKNOWN,x,DIRECT']\n<<: *base\nrules: [123, 'UNKNOWN,x,DIRECT', 'MATCH,DIRECT']\n";
     let c = convert(input, &Options::default()).unwrap();
-    warning_at(&c.warnings, "跳过规则 1", 4);
-    warning_at(&c.warnings, "跳过规则 2", 4);
-    assert!(!c.warnings.iter().any(|s| s.contains("[第 2 行]")));
+    has_warning(&c.warnings, "跳过规则 1");
+    has_warning(&c.warnings, "跳过规则 2");
     let input="sets: &sets\n  bad: {type: inline, format: mrs, behavior: domain, payload: []}\nrule-providers:\n  <<: *sets\nrules: ['MATCH,DIRECT']\n";
     let c = convert(input, &Options::default()).unwrap();
-    warning_at(&c.warnings, "规则集 bad 不可转换", 2);
+    has_warning(&c.warnings, "规则集 bad 不可转换");
 }
 
 #[test]
-fn strict_rule_and_provider_errors_include_source_lines() {
+fn strict_rule_and_provider_errors_identify_failing_items() {
     let options = Options {
         strict_rules: true,
         ..Default::default()
     };
-    for (input, line) in [
-        ("# comment\n\nrules:\n  - UNKNOWN,x,DIRECT\n", 4),
-        ("rules:\n  - DOMAIN,x,absent\n", 2),
-        ("rules: [123]\n", 1),
+    for (input, expected) in [
+        ("# comment\n\nrules:\n  - UNKNOWN,x,DIRECT\n", "rule 1"),
+        (
+            "rules:\n  - DOMAIN,x,absent\n",
+            "规则 1 的策略不存在或不可转换",
+        ),
+        ("rules: [123]\n", "规则 1 必须为字符串"),
         (
             "rule-providers:\n  bad: {type: inline, behavior: domain, format: mrs}\n",
-            2,
+            "rule-provider bad",
         ),
-        ("rules:\n  - RULE-SET,absent,DIRECT\n", 2),
+        (
+            "rules:\n  - RULE-SET,absent,DIRECT\n",
+            "RULE-SET references missing or unsupported provider: absent",
+        ),
     ] {
         let error = convert(input, &options).err().expect("invalid input");
-        assert!(
-            format!("{error:#}").contains(&format!("[第 {line} 行]")),
-            "{error:#}"
-        );
+        let message = format!("{error:#}");
+        assert!(message.contains(expected), "{message}");
+        assert!(!message.contains("[第 "), "{message}");
     }
 }
 
@@ -176,7 +186,7 @@ fn cli_diagnostics_group_under_one_absolute_source_path_and_keep_lines() {
         fs::canonicalize(&path).unwrap(),
         "{stderr}"
     );
-    assert!(stderr.contains("提示: [第 3 行] 跳过节点 bad"), "{stderr}");
+    assert!(stderr.contains("提示: 跳过节点 bad"), "{stderr}");
     assert_eq!(stderr.matches(source_label).count(), 1, "{stderr}");
     assert_eq!(
         stderr
@@ -209,7 +219,7 @@ fn cli_diagnostics_group_under_one_absolute_source_path_and_keep_lines() {
     assert!(result.status.success());
     let stderr = String::from_utf8(result.stderr).unwrap();
     assert!(
-        stderr.starts_with("── <stdin> ──\n") && stderr.contains("提示: [第 3 行] 跳过节点 bad"),
+        stderr.starts_with("── <stdin> ──\n") && stderr.contains("提示: 跳过节点 bad"),
         "{stderr}"
     );
     assert_eq!(stderr.matches("<stdin>").count(), 1, "{stderr}");
@@ -220,8 +230,9 @@ fn cli_diagnostics_group_under_one_absolute_source_path_and_keep_lines() {
 #[test]
 fn protocols_transports_and_rules() {
     let c = convert(FIXTURE, &Options::default()).unwrap();
-    let p = toml(&c.proxy);
-    let r = toml(&c.rules);
+    let p = toml(&c.core);
+    let r = routing(&c.routing);
+    assert!(p.get("routing").is_none());
     assert_eq!(c.nodes, 7);
     assert_eq!(c.rule_count, 7);
     assert_eq!(p["mixed_listen"].as_str(), Some("127.0.0.1:7890"));
@@ -245,7 +256,10 @@ fn unsupported_nodes_and_policies_do_not_leave_dangling_references() {
     let c = convert("proxies:\n- {name: bad, type: ssr, server: localhost, port: 443}\nrules:\n- DOMAIN,example.com,bad\n- GEOIP,CN,DIRECT\n- MATCH,bad\n", &Options::default()).unwrap();
     assert_eq!(c.nodes, 0);
     assert_eq!(c.rule_count, 1);
-    assert_eq!(toml(&c.rules)["default_action"].as_str(), Some("block"));
+    assert_eq!(
+        routing(&c.routing)["default_action"].as_str(),
+        Some("block")
+    );
     assert!(c.warnings.iter().any(|s| s.contains("ssr")));
 }
 
@@ -253,11 +267,17 @@ fn unsupported_nodes_and_policies_do_not_leave_dangling_references() {
 fn groups_cycles_and_explicit_selection() {
     let source = "proxy-groups:\n- {name: cycle, type: select, proxies: [cycle]}\n- {name: group, type: url-test, proxies: [cycle, DIRECT, REJECT]}\nrules: [MATCH,group]\n".replace("[MATCH,group]", "['MATCH,group']");
     let c = convert(&source, &Options::default()).unwrap();
-    assert_eq!(toml(&c.rules)["default_action"].as_str(), Some("direct"));
+    assert_eq!(
+        routing(&c.routing)["default_action"].as_str(),
+        Some("direct")
+    );
     let mut options = Options::default();
     options.selections.insert("group".into(), "REJECT".into());
     let c = convert(&source, &options).unwrap();
-    assert_eq!(toml(&c.rules)["default_action"].as_str(), Some("block"));
+    assert_eq!(
+        routing(&c.routing)["default_action"].as_str(),
+        Some("block")
+    );
     options.selections.insert("group".into(), "missing".into());
     assert!(convert(&source, &options).is_err());
 }
@@ -266,11 +286,11 @@ fn groups_cycles_and_explicit_selection() {
 fn yaml_merge_unicode_and_numeric_passwords() {
     let c = convert("base: &b {type: trojan, server: example.com, port: 443, password: 12345}\nproxies:\n- <<: *b\n  name: 香港\nrules: ['MATCH,香港']", &Options::default()).unwrap();
     assert_eq!(
-        toml(&c.proxy)["outbounds"][0]["config"]["password"].as_str(),
+        toml(&c.core)["outbounds"][0]["config"]["password"].as_str(),
         Some("12345")
     );
     assert_eq!(
-        toml(&c.rules)["default_action"].as_str(),
+        routing(&c.routing)["default_action"].as_str(),
         Some("proxy:PROXY")
     );
 }
@@ -280,7 +300,10 @@ fn match_order_and_modes() {
     let source = "rules: ['DST-PORT,443,REJECT', 'MATCH,DIRECT', 'DOMAIN,example.com,REJECT']";
     let c = convert(source, &Options::default()).unwrap();
     assert_eq!(c.rule_count, 1);
-    assert_eq!(toml(&c.rules)["default_action"].as_str(), Some("direct"));
+    assert_eq!(
+        routing(&c.routing)["default_action"].as_str(),
+        Some("direct")
+    );
     let c = convert(&format!("mode: direct\n{source}"), &Options::default()).unwrap();
     assert_eq!(c.rule_count, 0);
     let c = convert(
@@ -289,11 +312,11 @@ fn match_order_and_modes() {
     )
     .unwrap();
     assert_eq!(
-        toml(&c.rules)["default_action"].as_str(),
+        routing(&c.routing)["default_action"].as_str(),
         Some("proxy:PROXY")
     );
     assert_eq!(
-        toml(&c.proxy)["proxy_groups"]["GLOBAL"]["members"][0].as_str(),
+        toml(&c.core)["proxy_groups"]["GLOBAL"]["members"][0].as_str(),
         Some("REJECT")
     );
 }
@@ -317,11 +340,11 @@ fn malformed_values_duplicates_and_authentication() {
     )
     .unwrap();
     assert_eq!(
-        toml(&c.proxy)["socks5_listen"].as_str(),
+        toml(&c.core)["socks5_listen"].as_str(),
         Some("0.0.0.0:1080")
     );
     assert_eq!(
-        toml(&c.proxy)["authentication"][0].as_str(),
+        toml(&c.core)["authentication"][0].as_str(),
         Some("user:password")
     );
     let c = convert("rules: ['DST-PORT,80-90,DIRECT', 'IP-CIDR,bad,DIRECT', 'NETWORK,icmp,DIRECT', 'DOMAIN,,DIRECT']", &Options::default()).unwrap();
@@ -348,15 +371,12 @@ fn transport_options_and_http_upstream() {
         let c = convert(&source, &Options::default()).unwrap();
         assert_eq!(c.nodes, 1);
         assert_eq!(
-            toml(&c.proxy)["outbounds"][0]["config"]["transport"]["kind"].as_str(),
+            toml(&c.core)["outbounds"][0]["config"]["transport"]["kind"].as_str(),
             Some(expected)
         );
     }
     let c = convert("proxies: [{name: upstream, type: http, server: localhost, port: 8080, username: user, password: pass}]", &Options::default()).unwrap();
-    assert_eq!(
-        toml(&c.proxy)["outbounds"][0]["kind"].as_str(),
-        Some("http")
-    );
+    assert_eq!(toml(&c.core)["outbounds"][0]["kind"].as_str(), Some("http"));
     let c = convert("proxies: [{name: plugin, type: ss, server: localhost, port: 8080, cipher: aes-128-gcm, password: pass, plugin: obfs}]", &Options::default()).unwrap();
     assert_eq!(c.nodes, 0);
 }
@@ -372,9 +392,6 @@ fn cli_defaults_to_nodes_only_for_files_stdin_and_bound_subscriptions() {
     for mode in ["file", "stdin", "subscription", "full"] {
         let output = dir.join(mode);
         fs::create_dir_all(&output).unwrap();
-        if mode != "full" {
-            fs::write(output.join("rule.toml"), "existing rules").unwrap();
-        }
         let mut command = Command::new(binary);
         command.arg(if mode == "stdin" {
             std::path::Path::new("-")
@@ -405,39 +422,32 @@ fn cli_defaults_to_nodes_only_for_files_stdin_and_bound_subscriptions() {
             String::from_utf8_lossy(&result.stderr)
         );
         assert!(result.stdout.is_empty());
-        let proxy = toml(&fs::read_to_string(output.join("proxy.toml")).unwrap());
-        assert_eq!(proxy["outbounds"].as_array().unwrap().len(), 7);
+        let core = toml(&fs::read_to_string(output.join("core.toml")).unwrap());
+        assert!(!output.join("rule.toml").exists());
+        assert!(!output.join("proxy.toml").exists());
+        assert!(core.get("routing").is_none());
+        assert_eq!(core["outbounds"].as_array().unwrap().len(), 7);
         if mode == "full" {
-            assert!(proxy.get("dns").is_some());
-            assert!(proxy.get("mixed_listen").is_some());
-            assert!(proxy["proxy_groups"].get("Proxy").is_some());
-            assert!(
-                !toml(&fs::read_to_string(output.join("rule.toml")).unwrap())["rules"]
-                    .as_array()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(core.get("dns").is_some());
+            assert!(core.get("mixed_listen").is_some());
+            assert!(core["proxy_groups"].get("Proxy").is_some());
+            let routing_doc = toml(&fs::read_to_string(output.join("core.routing.toml")).unwrap());
+            assert!(!routing_doc["rules"].as_array().unwrap().is_empty());
+            fs::remove_file(output.join("core.routing.toml")).unwrap();
         } else {
-            assert!(proxy.get("dns").is_none());
-            assert!(proxy.get("mixed_listen").is_none());
-            assert!(proxy["proxy_groups"].get("Proxy").is_none());
-            assert_eq!(
-                fs::read_to_string(output.join("rule.toml")).unwrap(),
-                "existing rules"
-            );
+            assert!(!output.join("core.routing.toml").exists());
+            assert!(core.get("dns").is_none());
+            assert!(core.get("mixed_listen").is_none());
+            assert!(core["proxy_groups"].get("Proxy").is_none());
             if mode == "subscription" {
+                assert_eq!(core["subscription"]["import_groups"].as_bool(), Some(false));
                 assert_eq!(
-                    proxy["subscription"]["import_groups"].as_bool(),
-                    Some(false)
-                );
-                assert_eq!(
-                    proxy["subscription"]["user_agent"].as_str(),
+                    core["subscription"]["user_agent"].as_str(),
                     Some("mihomo/1.19.0")
                 );
             }
         }
-        fs::remove_file(output.join("proxy.toml")).unwrap();
-        fs::remove_file(output.join("rule.toml")).unwrap();
+        fs::remove_file(output.join("core.toml")).unwrap();
         fs::remove_dir(output).unwrap();
     }
     fs::remove_file(input).unwrap();
@@ -464,29 +474,43 @@ fn cli_never_overwrites_and_check_does_not_write() {
     assert!(run(&["--check"]).status.success());
     assert!(!dir.exists());
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("rule.toml"), "original").unwrap();
+    fs::write(dir.join("core.toml"), "original").unwrap();
     assert!(!run(&["--include-config"]).status.success());
-    assert!(!dir.join("proxy.toml").exists());
     assert_eq!(
-        fs::read_to_string(dir.join("rule.toml")).unwrap(),
+        fs::read_to_string(dir.join("core.toml")).unwrap(),
         "original"
     );
-    fs::remove_file(dir.join("rule.toml")).unwrap();
-    assert!(run(&["--include-config"]).status.success());
-    let original = fs::read(dir.join("proxy.toml")).unwrap();
+    assert!(!dir.join("core.routing.toml").exists());
+    fs::remove_file(dir.join("core.toml")).unwrap();
+
+    fs::write(dir.join("core.routing.toml"), "original-routing").unwrap();
     assert!(!run(&["--include-config"]).status.success());
-    assert_eq!(fs::read(dir.join("proxy.toml")).unwrap(), original);
+    assert!(!dir.join("core.toml").exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("core.routing.toml")).unwrap(),
+        "original-routing"
+    );
+    fs::remove_file(dir.join("core.routing.toml")).unwrap();
+
+    assert!(run(&["--include-config"]).status.success());
+    assert!(!dir.join("rule.toml").exists());
+    let original = fs::read(dir.join("core.toml")).unwrap();
+    let original_routing = fs::read(dir.join("core.routing.toml")).unwrap();
+    assert!(!run(&["--include-config"]).status.success());
+    assert_eq!(fs::read(dir.join("core.toml")).unwrap(), original);
+    assert_eq!(
+        fs::read(dir.join("core.routing.toml")).unwrap(),
+        original_routing
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(dir.join("proxy.toml"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
+        for file in ["core.toml", "core.routing.toml"] {
+            assert_eq!(
+                fs::metadata(dir.join(file)).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
     fs::remove_dir_all(dir).unwrap();
 }
@@ -499,7 +523,7 @@ fn rule_providers_geoip_and_processes_are_translated_in_source_order() {
         ..Default::default()
     };
     let result = convert(source, &options).unwrap();
-    let rules = toml(&result.rules);
+    let rules = routing(&result.routing);
     assert_eq!(result.rule_count, 5);
     assert_eq!(rules["rules"][0]["kind"].as_str(), Some("process_name"));
     assert_eq!(rules["rules"][1]["kind"].as_str(), Some("rule_set"));
@@ -537,7 +561,7 @@ fn unsupported_or_missing_referenced_providers_never_leave_a_dangling_rule() {
 fn geosite_rules_and_classical_providers_keep_resources_selectors_and_order() {
     let source="geox-url: {geosite: 'https://example.com/geosite.dat'}\nrule-providers:\n  sites: {type: inline, behavior: classical, payload: ['GEOSITE,google@!cn']}\nrules: ['DOMAIN,first.test,DIRECT','GEOSITE,cn,DIRECT','RULE-SET,sites,REJECT','MATCH,REJECT']";
     let result = convert(source, &Options::default()).unwrap();
-    let rules = toml(&result.rules);
+    let rules = routing(&result.routing);
     assert_eq!(rules["rules"][1]["kind"].as_str(), Some("geosite"));
     assert_eq!(rules["rules"][1]["value"].as_str(), Some("cn"));
     assert_eq!(
@@ -556,7 +580,7 @@ fn geosite_rules_and_classical_providers_keep_resources_selectors_and_order() {
         geosite_database: Some("local.dat".into()),
         ..Default::default()
     };
-    assert!(toml(&convert(source, &options).unwrap().rules)
+    assert!(routing(&convert(source, &options).unwrap().routing)
         .get("geosite_url")
         .is_none());
     assert!(convert(
@@ -593,8 +617,9 @@ fn cli_defaults_to_yaml_directory_and_stdin_to_working_directory() {
     fs::write(&input, "rules: ['MATCH,DIRECT']\n").unwrap();
     let binary = env!("CARGO_BIN_EXE_astra-convert");
     let clear = |path: &std::path::Path| {
-        fs::remove_file(path.join("proxy.toml")).unwrap();
+        fs::remove_file(path.join("core.toml")).unwrap();
         assert!(!path.join("rule.toml").exists());
+        assert!(!path.join("proxy.toml").exists());
     };
     let result = Command::new(binary)
         .current_dir(&work)
@@ -603,7 +628,7 @@ fn cli_defaults_to_yaml_directory_and_stdin_to_working_directory() {
         .output()
         .unwrap();
     assert!(result.status.success());
-    assert!(!source.join("proxy.toml").exists());
+    assert!(!source.join("core.toml").exists());
     for (cwd, input_arg) in [
         (&work, std::path::PathBuf::from("../配置/sample.yaml")),
         (&work, input.clone()),
@@ -619,9 +644,9 @@ fn cli_defaults_to_yaml_directory_and_stdin_to_working_directory() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert!(source.join("proxy.toml").exists());
+        assert!(source.join("core.toml").exists());
         assert!(!source.join("rule.toml").exists());
-        assert!(!work.join("proxy.toml").exists() && !work.join("converted").exists());
+        assert!(!work.join("core.toml").exists() && !work.join("converted").exists());
         clear(&source);
     }
     let result = Command::new(binary)
@@ -631,8 +656,8 @@ fn cli_defaults_to_yaml_directory_and_stdin_to_working_directory() {
         .output()
         .unwrap();
     assert!(result.status.success());
-    assert!(explicit.join("proxy.toml").exists());
-    assert!(!source.join("proxy.toml").exists());
+    assert!(explicit.join("core.toml").exists());
+    assert!(!source.join("core.toml").exists());
     let mut child = Command::new(binary)
         .current_dir(&work)
         .arg("-")
@@ -655,8 +680,8 @@ fn cli_defaults_to_yaml_directory_and_stdin_to_working_directory() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert!(work.join("proxy.toml").exists());
-    assert!(!source.join("proxy.toml").exists());
+    assert!(work.join("core.toml").exists());
+    assert!(!source.join("core.toml").exists());
     clear(&work);
     clear(&explicit);
     fs::remove_dir(explicit).unwrap();
@@ -670,13 +695,13 @@ fn cli_defaults_to_yaml_directory_and_stdin_to_working_directory() {
 fn select_and_url_test_groups_preserve_members_nesting_and_explicit_choice() {
     let source = "proxies: [{name: a, type: socks5, server: localhost, port: 1081}, {name: b, type: http, server: localhost, port: 1082}]\nproxy-groups:\n- {name: speed, type: url-test, proxies: [a,b], url: 'http://example.test/204', interval: 60, tolerance: 25}\n- {name: choose, type: select, proxies: [speed, DIRECT]}\nrules: ['MATCH,choose']";
     let converted = convert(source, &Options::default()).unwrap();
-    let proxy = toml(&converted.proxy);
+    let core = toml(&converted.core);
     assert_eq!(
-        toml(&converted.rules)["default_action"].as_str(),
+        routing(&converted.routing)["default_action"].as_str(),
         Some("proxy:PROXY")
     );
     let groups: std::collections::BTreeMap<String, astra_model::groups::Group> =
-        proxy["proxy_groups"].clone().try_into().unwrap();
+        core["proxy_groups"].clone().try_into().unwrap();
     astra_model::groups::validate(
         &groups,
         &std::collections::HashSet::from(["a".into(), "b".into()]),
@@ -690,11 +715,11 @@ fn select_and_url_test_groups_preserve_members_nesting_and_explicit_choice() {
     options.selections.insert("speed".into(), "b".into());
     let converted = convert(source, &options).unwrap();
     assert_eq!(
-        toml(&converted.proxy)["proxy_groups"]["speed"]["mode"].as_str(),
+        toml(&converted.core)["proxy_groups"]["speed"]["mode"].as_str(),
         Some("select")
     );
     assert_eq!(
-        toml(&converted.proxy)["proxy_groups"]["speed"]["selected"].as_str(),
+        toml(&converted.core)["proxy_groups"]["speed"]["selected"].as_str(),
         Some("b")
     );
 }
@@ -714,8 +739,8 @@ fn group_limits_apply_to_the_whole_converted_configuration() {
 fn every_proxy_action_uses_default_proxy_while_direct_block_and_order_remain() {
     let source="proxies: [{name: a, type: socks5, server: localhost, port: 1081}, {name: b, type: socks5, server: localhost, port: 1082}]\nproxy-groups: [{name: speed, type: url-test, proxies: [a,b]}]\nrule-providers: {domains: {type: inline, behavior: domain, payload: ['+.example.test']}}\nrules: ['DOMAIN,a.test,a','DOMAIN,b.test,speed','RULE-SET,domains,b','DOMAIN,local.test,DIRECT','DOMAIN,blocked.test,REJECT','MATCH,speed']";
     let converted = convert(source, &Options::default()).unwrap();
-    let rules = toml(&converted.rules);
-    let proxy = toml(&converted.proxy);
+    let core = toml(&converted.core);
+    let rules = toml(&converted.routing);
     assert_eq!(rules["default_action"].as_str(), Some("proxy:PROXY"));
     let entries = rules["rules"].as_array().unwrap();
     assert_eq!(entries.len(), 5);
@@ -726,23 +751,20 @@ fn every_proxy_action_uses_default_proxy_while_direct_block_and_order_remain() {
     assert_eq!(entries[4]["action"].as_str(), Some("block"));
     assert_eq!(entries[2]["kind"].as_str(), Some("rule_set"));
     assert_eq!(
-        proxy["proxy_groups"]["PROXY"]["include_all"].as_bool(),
+        core["proxy_groups"]["PROXY"]["include_all"].as_bool(),
         Some(true)
     );
-    assert!(proxy["proxy_groups"]["PROXY"]["members"]
+    assert!(core["proxy_groups"]["PROXY"]["members"]
         .as_array()
         .unwrap()
         .is_empty());
-    assert_eq!(
-        proxy["proxy_groups"]["speed"]["mode"].as_str(),
-        Some("auto")
-    );
+    assert_eq!(core["proxy_groups"]["speed"]["mode"].as_str(), Some("auto"));
 }
 #[test]
 fn mihomo_dynamic_node_filters_survive_conversion() {
     let converted=convert("proxies: [{name: JP-a, type: socks5, server: localhost, port: 1081}]\nproxy-groups: [{name: region, type: select, include-all-proxies: true, filter: '^JP-', exclude-filter: 'expired'}]\nrules: ['MATCH,region']",&Options::default()).unwrap();
     let groups: std::collections::BTreeMap<String, astra_model::groups::Group> =
-        toml(&converted.proxy)["proxy_groups"]
+        toml(&converted.core)["proxy_groups"]
             .clone()
             .try_into()
             .unwrap();
@@ -755,26 +777,269 @@ fn mihomo_dynamic_node_filters_survive_conversion() {
 #[test]
 fn mixed_authenticated_lan_and_new_group_modes_are_preserved() {
     let converted = convert("mixed-port: 7890\nallow-lan: true\nauthentication: ['user:password']\nlan-allowed-ips: ['192.0.2.0/24']\nlan-disallowed-ips: ['192.0.2.10/32']\nskip-auth-prefixes: ['127.0.0.1/32']\nproxy-groups:\n  - name: Backup\n    type: fallback\n    proxies: [DIRECT]\n  - name: Balance\n    type: load-balance\n    strategy: round-robin\n    proxies: [DIRECT]\n", &Options::default()).unwrap();
-    let proxy = toml(&converted.proxy);
-    assert_eq!(proxy["mixed_listen"].as_str(), Some("0.0.0.0:7890"));
-    assert!(proxy.get("allow_lan").is_none());
-    assert_eq!(proxy["authentication"][0].as_str(), Some("user:password"));
-    assert_eq!(proxy["lan_allowed_ips"][0].as_str(), Some("192.0.2.0/24"));
+    let core = toml(&converted.core);
+    assert_eq!(core["mixed_listen"].as_str(), Some("0.0.0.0:7890"));
+    assert!(core.get("allow_lan").is_none());
+    assert_eq!(core["authentication"][0].as_str(), Some("user:password"));
+    assert_eq!(core["lan_allowed_ips"][0].as_str(), Some("192.0.2.0/24"));
     assert_eq!(
-        proxy["lan_disallowed_ips"][0].as_str(),
+        core["lan_disallowed_ips"][0].as_str(),
         Some("192.0.2.10/32")
     );
+    assert_eq!(core["skip_auth_prefixes"][0].as_str(), Some("127.0.0.1/32"));
     assert_eq!(
-        proxy["skip_auth_prefixes"][0].as_str(),
-        Some("127.0.0.1/32")
-    );
-    assert_eq!(
-        proxy["proxy_groups"]["Backup"]["mode"].as_str(),
+        core["proxy_groups"]["Backup"]["mode"].as_str(),
         Some("fallback")
     );
     assert_eq!(
-        proxy["proxy_groups"]["Balance"]["mode"].as_str(),
+        core["proxy_groups"]["Balance"]["mode"].as_str(),
         Some("load_balance")
     );
     assert!(convert("lan-allowed-ips: ['invalid']", &Options::default()).is_err());
+}
+
+#[test]
+fn chains_preserve_front_references_and_relay_order() {
+    let converted = convert("mixed-port: 7890\nproxies:\n  - {name: entry, type: socks5, server: 127.0.0.1, port: 1081}\n  - {name: exit, type: socks5, server: 127.0.0.1, port: 1082, dialer-proxy: entry}\nproxy-groups:\n  - {name: chain, type: relay, proxies: [entry, exit]}\nrules: [MATCH,chain]\n", &Options::default()).unwrap();
+    let core = toml(&converted.core);
+    assert_eq!(core["outbounds"][1]["dialer_proxy"].as_str(), Some("entry"));
+    assert_eq!(
+        core["proxy_groups"]["chain"]["mode"].as_str(),
+        Some("relay")
+    );
+    assert_eq!(
+        core["proxy_groups"]["chain"]["members"][0].as_str(),
+        Some("entry")
+    );
+    assert!(astra_convert::share::export_node(&core["outbounds"][1]).is_err());
+}
+
+#[test]
+fn chain_import_rejects_unknown_front_instead_of_discarding_it() {
+    assert!(convert("mixed-port: 7890\nproxies: [{name: exit, type: socks5, server: 127.0.0.1, port: 1082, dialer-proxy: missing}]\n", &Options::default()).is_err());
+}
+
+#[test]
+fn merge_legacy_preserves_comments_moves_routing_and_strips_ipc_fields() {
+    let legacy_proxy = r#"# proxy top comment
+rule_socket = "/tmp/legacy-rule.sock"
+rule_file = "configs/rule.toml"
+ipc_connections = 8
+decision_timeout_ms = 2000
+mixed_listen = "127.0.0.1:7890" # inline listen comment
+
+[dns]
+enable = true
+listen = ["127.0.0.1:1053"]
+
+[[outbounds]]
+tag = "node"
+kind = "socks5"
+server = "127.0.0.1:1081"
+"#;
+    let legacy_rule = r#"# rule header comment
+auto_start = true
+socket = "/tmp/legacy-rule.sock"
+watch_config = true
+default_action = "proxy:node"
+direct_local = true
+
+[rule_sets.ads]
+behavior = "domain"
+payload = ["ads.example"]
+
+[[rules]]
+# rule entry comment
+kind = "rule_set"
+value = "ads"
+action = "block"
+"#;
+
+    let (core_out, routing_out) = merge_legacy(legacy_proxy, legacy_rule).unwrap();
+    assert!(core_out.contains("# proxy top comment"));
+    assert!(core_out.contains("# inline listen comment"));
+    assert!(!core_out.contains("# rule header comment"));
+    assert!(routing_out.contains("# rule header comment"));
+    assert!(routing_out.contains("# rule entry comment"));
+
+    let parsed: astra_model::config::proxy::ProxyConfig = ::toml::from_str(&core_out).unwrap();
+    let routing: astra_model::config::routing::RoutingConfig =
+        ::toml::from_str(&routing_out).unwrap();
+    parsed.validate_with_routing(Some(&routing)).unwrap();
+    assert!(parsed.watch_config);
+    assert_eq!(routing.default_action, "proxy:node");
+    assert!(routing.direct_local);
+    assert_eq!(routing.rules.len(), 1);
+    assert_eq!(routing.rules[0].kind, "rule_set");
+    assert_eq!(routing.rules[0].value, "ads");
+    assert!(routing.rule_sets.contains_key("ads"));
+
+    let raw_core = toml(&core_out);
+    for removed in [
+        "rule_socket",
+        "rule_file",
+        "ipc_connections",
+        "decision_timeout_ms",
+        "routing",
+    ] {
+        assert!(
+            raw_core.get(removed).is_none(),
+            "expected {removed} stripped"
+        );
+    }
+    let raw_routing = toml(&routing_out);
+    for removed in ["socket", "auto_start", "watch_config"] {
+        assert!(
+            raw_routing.get(removed).is_none(),
+            "expected routing.{removed} stripped"
+        );
+    }
+
+    // Invalid proxy:TAG in migrated routing fails structural validation.
+    let bad_rule = legacy_rule.replace("proxy:node", "proxy:missing");
+    assert!(merge_legacy(legacy_proxy, &bad_rule).is_err());
+    // Refuses proxy.toml that already contains [routing].
+    let with_inline = format!("{legacy_proxy}\n[routing]\ndefault_action = 'direct'\n");
+    assert!(merge_legacy(&with_inline, legacy_rule).is_err());
+
+    // Legacy standalone=true strips standalone fields and sets default_action on routing.
+    let standalone_proxy = r#"# standalone comment
+standalone = true
+standalone_outbound = "node"
+mixed_listen = "127.0.0.1:7890"
+[[outbounds]]
+tag = "node"
+kind = "socks5"
+server = "127.0.0.1:1081"
+"#;
+    let (core_s, routing_s) =
+        merge_legacy(standalone_proxy, "default_action = 'direct'\n").unwrap();
+    assert!(toml(&core_s).get("standalone").is_none());
+    assert!(toml(&core_s).get("standalone_outbound").is_none());
+    assert_eq!(
+        toml(&routing_s)["default_action"].as_str(),
+        Some("proxy:node")
+    );
+
+    let empty_outbounds_standalone = r#"standalone = true
+[dns]
+enable = true
+listen = ["127.0.0.1:1053"]
+"#;
+    let (core_d, routing_d) = merge_legacy(empty_outbounds_standalone, "").unwrap();
+    assert!(toml(&core_d).get("standalone").is_none());
+    assert_eq!(toml(&routing_d)["default_action"].as_str(), Some("direct"));
+}
+
+#[test]
+fn cli_merge_legacy_writes_valid_core_and_routing_toml_and_honors_check_and_no_overwrite() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("astra-merge-legacy-{}-{nonce}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let proxy_path = dir.join("proxy.toml");
+    let rule_path = dir.join("rule.toml");
+    let out_path = dir.join("core.toml");
+    let routing_out_path = dir.join("core.routing.toml");
+    fs::write(
+        &proxy_path,
+        "rule_socket = '/tmp/legacy-rule.sock'\nsocks5_listen = '127.0.0.1:1080'\n[[outbounds]]\ntag = 'node'\nkind = 'socks5'\nserver = '127.0.0.1:1081'\n",
+    )
+    .unwrap();
+    fs::write(
+        &rule_path,
+        "socket = '/tmp/legacy-rule.sock'\ndefault_action = 'proxy:node'\n[[rules]]\nkind = 'domain_exact'\nvalue = 'example.com'\naction = 'direct'\n",
+    )
+    .unwrap();
+
+    let binary = env!("CARGO_BIN_EXE_astra-convert");
+    let check_res = Command::new(binary)
+        .arg("merge-legacy")
+        .arg(&proxy_path)
+        .arg(&rule_path)
+        .arg("--check")
+        .output()
+        .unwrap();
+    assert!(
+        check_res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check_res.stderr)
+    );
+    assert!(!out_path.exists());
+    assert!(!routing_out_path.exists());
+
+    let write_res = Command::new(binary)
+        .arg("merge-legacy")
+        .arg(&proxy_path)
+        .arg(&rule_path)
+        .arg("-o")
+        .arg(&out_path)
+        .output()
+        .unwrap();
+    assert!(
+        write_res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&write_res.stderr)
+    );
+    let core_out = fs::read_to_string(&out_path).unwrap();
+    let routing_out = fs::read_to_string(&routing_out_path).unwrap();
+    let parsed: astra_model::config::proxy::ProxyConfig = ::toml::from_str(&core_out).unwrap();
+    let routing: astra_model::config::routing::RoutingConfig =
+        ::toml::from_str(&routing_out).unwrap();
+    parsed.validate_with_routing(Some(&routing)).unwrap();
+
+    // Must not overwrite existing output files (neither core nor routing).
+    assert!(!Command::new(binary)
+        .arg("merge-legacy")
+        .arg(&proxy_path)
+        .arg(&rule_path)
+        .arg("-o")
+        .arg(&out_path)
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    // If only the routing file exists, writing must fail and remove any newly created core file.
+    let partial_out = dir.join("partial.toml");
+    let partial_routing = dir.join("partial.routing.toml");
+    fs::write(&partial_routing, "keep-routing").unwrap();
+    assert!(!Command::new(binary)
+        .arg("migrate-legacy")
+        .arg(&proxy_path)
+        .arg(&rule_path)
+        .arg("-o")
+        .arg(&partial_out)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!partial_out.exists());
+    assert_eq!(
+        fs::read_to_string(&partial_routing).unwrap(),
+        "keep-routing"
+    );
+
+    // Alias migrate-legacy works as expected.
+    let alias_out = dir.join("migrated.toml");
+    let alias_routing = dir.join("migrated.routing.toml");
+    let alias_res = Command::new(binary)
+        .arg("migrate-legacy")
+        .arg(&proxy_path)
+        .arg(&rule_path)
+        .arg("-o")
+        .arg(&alias_out)
+        .output()
+        .unwrap();
+    assert!(
+        alias_res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&alias_res.stderr)
+    );
+    assert!(alias_out.is_file() && alias_routing.is_file());
+
+    fs::remove_dir_all(dir).unwrap();
 }

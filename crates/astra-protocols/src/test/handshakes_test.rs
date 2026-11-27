@@ -1,3 +1,4 @@
+#![cfg(all(feature = "client", feature = "server"))]
 use astra_model::Target;
 use astra_protocols::{
     accept::{Request, User},

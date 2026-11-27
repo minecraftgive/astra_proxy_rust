@@ -56,38 +56,37 @@ impl Stream for ReadHalf {
     type Item = UdpMsg;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Self::Item>> {
-        self.udp_rx.poll_recv(cx).map(|item| {
-            item.and_then(|frame| {
-                let packet = match IpPacket::new_checked(frame.as_slice()) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        error!("invalid IP packet: {}", err);
-                        return None;
-                    }
-                };
+        while let Some(frame) = ready!(self.udp_rx.poll_recv(cx)) {
+            let packet = match IpPacket::new_checked(frame.as_slice()) {
+                Ok(p) => p,
+                Err(err) => {
+                    error!("invalid IP packet: {}", err);
+                    continue;
+                }
+            };
 
-                let src_ip = packet.src_addr();
-                let dst_ip = packet.dst_addr();
-                let payload = packet.payload();
+            let src_ip = packet.src_addr();
+            let dst_ip = packet.dst_addr();
+            let payload = packet.payload();
 
-                let packet = match UdpPacket::new_checked(payload) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        error!("invalid err: {err}, src_ip: {src_ip}, dst_ip: {dst_ip}, payload: {payload:?}");
-                        return None;
-                    }
-                };
-                let src_port = packet.src_port();
-                let dst_port = packet.dst_port();
+            let packet = match UdpPacket::new_checked(payload) {
+                Ok(p) => p,
+                Err(err) => {
+                    error!("invalid UDP packet from {src_ip} to {dst_ip}: {err}");
+                    continue;
+                }
+            };
+            let src_port = packet.src_port();
+            let dst_port = packet.dst_port();
 
-                let src_addr = SocketAddr::new(src_ip, src_port);
-                let dst_addr = SocketAddr::new(dst_ip, dst_port);
+            let src_addr = SocketAddr::new(src_ip, src_port);
+            let dst_addr = SocketAddr::new(dst_ip, dst_port);
 
-                trace!("created UDP socket for {} <-> {}", src_addr, dst_addr);
+            trace!("created UDP socket for {} <-> {}", src_addr, dst_addr);
 
-                Some((packet.payload().to_vec(), src_addr, dst_addr))
-            })
-        })
+            return Poll::Ready(Some((packet.payload().to_vec(), src_addr, dst_addr)));
+        }
+        Poll::Ready(None)
     }
 }
 

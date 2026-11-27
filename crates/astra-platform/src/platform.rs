@@ -134,6 +134,14 @@ pub fn home_dir() -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
+pub fn program_data_dir() -> io::Result<PathBuf> {
+    known_folder_dir(
+        &windows_sys::Win32::UI::Shell::FOLDERID_ProgramData,
+        "ProgramData",
+    )
+}
+
+#[cfg(windows)]
 fn known_folder_dir(folder: &windows_sys::core::GUID, name: &str) -> io::Result<PathBuf> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     use windows_sys::Win32::{
@@ -671,7 +679,7 @@ mod windows {
                 .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE | WRITE_OWNER)
                 .create_new(true)
                 .open(&marker)?;
-            let result = crate::elevation::set_new_marker_owner(&file, &marker)
+            let result = crate::elevation::set_new_file_owner(&file, &marker)
                 .and_then(|()| set_private(&marker))
                 .and_then(|()| server(&name, true));
             match result {
@@ -810,6 +818,19 @@ mod windows {
             info.dwVolumeSerialNumber as u64,
             (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
         ))
+    }
+}
+
+pub fn file_identity_sync(file: &std::fs::File) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(windows)]
+    {
+        windows::file_identity(file)
     }
 }
 

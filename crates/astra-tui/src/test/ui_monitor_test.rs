@@ -145,7 +145,11 @@ fn monitor_renders_in_all_languages_and_small_terminals() {
             for (width, height) in [(120, 24), (60, 20), (20, 8), (8, 4)] {
                 let mut terminal =
                     Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-                terminal.draw(|f| view.render(f, f.area())).unwrap();
+                terminal
+                    .draw(|f| {
+                        render(&view, f, f.area());
+                    })
+                    .unwrap();
                 if width == 120 {
                     let content = terminal
                         .backend()
@@ -164,12 +168,12 @@ fn monitor_renders_in_all_languages_and_small_terminals() {
 
 #[test]
 fn shortcut_captures_input_and_preserves_the_underlying_draft() {
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.page = PROFILES;
     ui.rows.push(Row {
         instance: Instance {
             name: "proxy".into(),
-            kind: Kind::Proxy,
+            kind: Kind::Core,
             config: "proxy.toml".into(),
         },
         pid: Some(42),
@@ -177,28 +181,25 @@ fn shortcut_captures_input_and_preserves_the_underlying_draft() {
         uptime: 10,
         changed: false,
     });
-    ui.editor = Some(Editor::new("proxy".into(), "standalone=true\n".into()));
-    ui.prompt(Prompt::AddName);
+    ui.editor = Some(Editor::new("proxy".into(), "auto_start=true\n".into()));
+    ui.prompt(Prompt::AddName(Kind::Core));
     ui.paste_prompt("pending name");
-    let editor = serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap();
+    let editor_text = ui.editor.as_ref().unwrap().text();
     ui.key(event::KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE));
-    assert_eq!(ui.monitor.as_ref().unwrap().name, "proxy");
+    assert_eq!(ui.overlays.monitor.as_ref().unwrap().name, "proxy");
     ui.paste("must not reach the draft");
     ui.key(event::KeyEvent::new(
         KeyCode::Char('s'),
         KeyModifiers::CONTROL,
     ));
     ui.key(event::KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
-    assert!(ui.monitor.as_ref().unwrap().paused);
+    assert!(ui.overlays.monitor.as_ref().unwrap().paused);
     ui.key(event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(ui.monitor.is_none());
+    assert!(ui.overlays.monitor.is_none());
     assert_eq!(ui.input, "pending name");
-    assert_eq!(
-        serde_json::to_value(ui.editor.as_ref().unwrap()).unwrap(),
-        editor
-    );
+    assert_eq!(ui.editor.as_ref().unwrap().text(), editor_text);
     ui.key(event::KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE));
     ui.key(event::KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
-    assert!(ui.monitor.is_none());
+    assert!(ui.overlays.monitor.is_none());
     assert!(ui.palette.is_some());
 }

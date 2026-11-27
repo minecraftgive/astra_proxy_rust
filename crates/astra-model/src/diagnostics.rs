@@ -1,5 +1,7 @@
 //! Result data shared by the core and manager; no credentials or configuration text.
 use serde::{Deserialize, Serialize};
+/// Bounds instance-configurable diagnostic waits, including client watchdogs.
+pub const MAX_CONNECT_TIMEOUT_SECS: u64 = 60;
 /// Stdin payload keeps large node selections within OS command-line limits.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -43,4 +45,17 @@ pub enum Event {
         probe: Probe,
     },
     Done,
+}
+
+/// First stdin line of a `--probe-serve` core: the configuration it keeps loaded.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ProbeServe {
+    pub config: String,
+}
+/// One request line to a `--probe-serve` core; the reply line is a [`Probe`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeRequest {
+    pub outbound: String,
+    /// Also look up the exit IP; otherwise only the TCP handshake is timed.
+    pub ip: bool,
 }

@@ -34,7 +34,7 @@ fn assert_vector(aead: &Aead, nonce: &str, ad: &str, plain: &str, sealed: &str) 
     assert_eq!(buf, plain);
 }
 
-#[cfg(any(feature = "snell", feature = "vmess"))]
+#[cfg(feature = "vmess")]
 #[test]
 fn aes_128_gcm_matches_gcm_spec() {
     // Test case 2: zero key and nonce, one zero block, no AAD.
@@ -103,7 +103,7 @@ fn chacha20_poly1305_matches_rfc8439() {
     );
 }
 
-#[cfg(any(feature = "snell", feature = "vmess"))]
+#[cfg(feature = "vmess")]
 #[test]
 fn open_rejects_tampering_and_short_input() {
     let aead = Aead::aes_128_gcm(&[7; 16]);

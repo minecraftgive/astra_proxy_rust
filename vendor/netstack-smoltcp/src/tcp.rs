@@ -14,7 +14,6 @@ use smoltcp::{
     iface::{Config as InterfaceConfig, Interface, SocketHandle, SocketSet},
     phy::Device,
     socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState},
-    storage::RingBuffer,
     time::{Duration, Instant},
     wire::{HardwareAddress, IpAddress, IpCidr, IpProtocol, Ipv4Address, Ipv6Address, TcpPacket},
 };
@@ -44,9 +43,9 @@ enum TcpSocketState {
 
 struct TcpSocketControl {
     dropped: bool,
-    send_buffer: RingBuffer<'static, u8>,
+    send_buffer: crate::staging::Staging,
     send_waker: Option<Waker>,
-    recv_buffer: RingBuffer<'static, u8>,
+    recv_buffer: crate::staging::Staging,
     recv_waker: Option<Waker>,
     recv_state: TcpSocketState,
     send_state: TcpSocketState,
@@ -74,13 +73,14 @@ impl TcpListenerRunner {
         sockets: HashMap<SocketHandle, SharedControl>,
         tcp_recv_buffer_size: u32,
         tcp_send_buffer_size: u32,
+        tcp_staging_buffer_size: Option<u32>,
         tcp_socket_limit: usize,
     ) -> Runner {
         Runner::new(async move {
             let notify = Arc::new(Notify::new());
             let (socket_tx, socket_rx) = unbounded_channel::<TcpSocketCreation>();
             let res = tokio::select! {
-                v = Self::handle_packet(notify.clone(), iface_ingress_tx, iface_ingress_tx_avail.clone(), tcp_rx, stream_tx, socket_tx, tcp_recv_buffer_size, tcp_send_buffer_size, tcp_socket_limit) => v,
+                v = Self::handle_packet(notify.clone(), iface_ingress_tx, iface_ingress_tx_avail.clone(), tcp_rx, stream_tx, socket_tx, tcp_recv_buffer_size, tcp_send_buffer_size, tcp_staging_buffer_size, tcp_socket_limit) => v,
                 v = Self::handle_socket(notify, device, iface, iface_ingress_tx_avail, sockets, socket_rx) => v,
             };
             res?;
@@ -99,6 +99,7 @@ impl TcpListenerRunner {
         socket_tx: UnboundedSender<TcpSocketCreation>,
         tcp_recv_buffer_size: u32,
         tcp_send_buffer_size: u32,
+        tcp_staging_buffer_size: Option<u32>,
         tcp_socket_limit: usize,
     ) -> std::io::Result<()> {
         let mut connections: HashMap<(SocketAddr, SocketAddr), Weak<SpinMutex<TcpSocketControl>>> =
@@ -145,7 +146,7 @@ impl TcpListenerRunner {
                 connections.retain(|_, control| control.strong_count() > 0);
             }
             if packet.syn() && !packet.ack() && !connections.contains_key(&(src_addr, dst_addr)) {
-                // Reserve capacity before allocating four per-connection windows.
+                // Reserve capacity before allocating TCP windows and staging buffers.
                 // Retransmitted SYNs must reuse the original socket.
                 if connections.len() >= tcp_socket_limit {
                     continue;
@@ -169,9 +170,15 @@ impl TcpListenerRunner {
 
                 let control = Arc::new(SpinMutex::new(TcpSocketControl {
                     dropped: false,
-                    send_buffer: RingBuffer::new(vec![0u8; tcp_send_buffer_size as usize]),
+                    send_buffer: crate::staging::Staging::new(
+                        tcp_staging_buffer_size.unwrap_or(tcp_send_buffer_size) as usize,
+                        tcp_staging_buffer_size.is_some(),
+                    ),
                     send_waker: None,
-                    recv_buffer: RingBuffer::new(vec![0u8; tcp_recv_buffer_size as usize]),
+                    recv_buffer: crate::staging::Staging::new(
+                        tcp_staging_buffer_size.unwrap_or(tcp_recv_buffer_size) as usize,
+                        tcp_staging_buffer_size.is_some(),
+                    ),
                     recv_waker: None,
                     recv_state: TcpSocketState::Normal,
                     send_state: TcpSocketState::Normal,
@@ -272,6 +279,11 @@ impl TcpListenerRunner {
                     control.send_state = TcpSocketState::Closing;
                 }
 
+                let now = std::time::Instant::now();
+                control.send_buffer.idle(now);
+                control.recv_buffer.idle(now);
+                control.recv_buffer.grow_if_full(socket.can_recv());
+
                 // Check if readable
                 let mut wake_receiver = false;
                 while socket.can_recv() && !control.recv_buffer.is_full() {
@@ -281,7 +293,10 @@ impl TcpListenerRunner {
                     });
 
                     match result {
-                        Ok(..) => wake_receiver = true,
+                        Ok(..) => {
+                            wake_receiver = true;
+                            control.recv_buffer.grow_if_full(socket.can_recv());
+                        }
                         Err(err) => {
                             error!("socket recv error: {:?}, {:?}", err, socket.state());
 
@@ -380,7 +395,8 @@ impl TcpListenerRunner {
             } else {
                 let next_duration = iface
                     .poll_delay(before_poll, &socket_set)
-                    .unwrap_or(Duration::from_millis(5));
+                    .unwrap_or(Duration::from_millis(5))
+                    .min(Duration::from_secs(5));
                 if next_duration != Duration::ZERO {
                     let _ = tokio::time::timeout(
                         tokio::time::Duration::from(next_duration),
@@ -406,6 +422,7 @@ impl TcpListener {
         mtu: usize,
         tcp_recv_buffer_size: u32,
         tcp_send_buffer_size: u32,
+        tcp_staging_buffer_size: Option<u32>,
         tcp_socket_limit: usize,
     ) -> std::io::Result<(Runner, Self)> {
         let (mut device, iface_ingress_tx, iface_ingress_tx_avail) =
@@ -424,6 +441,7 @@ impl TcpListener {
             HashMap::new(),
             tcp_recv_buffer_size,
             tcp_send_buffer_size,
+            tcp_staging_buffer_size,
             tcp_socket_limit,
         );
 
@@ -563,6 +581,7 @@ impl AsyncWrite for TcpStream {
 
         // Write to buffer
 
+        control.send_buffer.grow_if_full(!buf.is_empty());
         if control.send_buffer.is_full() {
             if let Some(old_waker) = control.send_waker.replace(cx.waker().clone()) {
                 if !old_waker.will_wake(cx.waker()) {
@@ -609,3 +628,11 @@ impl AsyncWrite for TcpStream {
         Poll::Pending
     }
 }
+
+#[cfg(test)]
+#[path = "test/tcp_staging_test.rs"]
+mod staging_tests;
+
+#[cfg(test)]
+#[path = "test/tcp_window_test.rs"]
+mod window_tests;

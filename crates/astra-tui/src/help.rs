@@ -7,7 +7,7 @@ use ratatui::{
 };
 
 pub fn popup(area: ratatui::layout::Rect, text: &str) -> ratatui::layout::Rect {
-    astra_tui_kit::layout::content_popup(area, text)
+    crate::kit::layout::content_popup(area, text)
 }
 
 pub fn render(

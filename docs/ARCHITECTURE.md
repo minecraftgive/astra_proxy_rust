@@ -1,66 +1,64 @@
 # 模块边界与依赖方向
 
-Astra 将纯数据模型、平台操作、通信、文档算法、管理服务和界面分开。Linux、macOS、Windows 使用同一份协议与业务代码；平台差异由适配层处理。Controller/Agent 部署与初始化见 [MANAGEMENT.md](MANAGEMENT.md)。
+Astra 将纯数据模型、平台适配、通信协议、核心运行时、本地管理守护进程与终端界面分离，工作区由 **11 个 crate** 组成。Linux、macOS 与 Windows 共用同一份协议、路由与业务代码，平台差异全部收口到适配层。
 
-## 运行进程
+## 运行进程与通信拓扑
 
 ```text
-浏览器 -> astra-web -> Controller 私有 IPC
-                           ^
-                    Agent 主动 WSS 连接
-                           |
-astra-tui ----------> Agent 私有 IPC
-                           |
-                   本地生命周期服务
-                    /      |       \
-          astra-proxy  astra-rule  astra-server-core
+astra-tui / astra-server-tui（前端界面）
+        ├── 本地管理 IPC（UDS / Windows 命名管道，v2::VERSION = 6 + build_id 校验）
+        │     └──▶ astra-tui --manager / astra-server-tui --manager（内置守护模式 + Windows astra-service）
+        │                ├── 控制 IPC（API_VERSION = 5） ──────────────► astra-core（单进程客户端核心）
+        │                ├── 服务端控制 IPC（server::VERSION = 2） ────► astra-server-core（独立认证服务端核心）
+        │                └── --network-diagnostics-stream ────────────► 隔离网络诊断子进程（astra-nettool）
+        ├── 直连控制 IPC（astra-ipc::control，API_VERSION = 5） ──────► astra-core（运行时快照、开关、代理组、路由解释与 Fake-IP）
+        └── 直接跟踪本地会话日志文件（<state_dir>/logs/<instance>/）
 ```
 
-`astra-manager` 的配置选择 Controller 或 Agent。Controller 只做节点认证、连接、请求路由、任务及快照索引，不运行 Core。Agent 拥有源配置、草稿、资源、进程与更新操作；关闭 upstream 时保留完整本地模式。远程连接中断不自动结束运行中的 Core，也不会重放未确定结果的修改。
+- 客户端采用单进程 **`astra-core`**，原分离的规则进程与代理进程已合并，无跨进程路由 IPC，且已移除 `standalone` 模式；节点、代理组、订阅、DNS 与监听配置保存在 `core.toml`（禁止内嵌 `[routing]`），规则表、规则集与 GeoIP/GeoSite 配置保存在伴随的 `<stem>.routing.toml`。
+- **`astra-manager`** 已作为库内置于 `astra-tui` / `astra-server-tui`（通过 `--manager` 运行本地 Agent 管理服务，不再发行独立 `astra-manager` 可执行文件；Windows 保留 `astra-service.exe`），负责原子实例注册（`<state_dir>/instances.toml`，无 SQLite / `rusqlite`）、有界内存任务/事件/诊断队列、合并 `StartOutcome`（`PrepareConfig` + `Start` + `StaleSession`）、单 RPC `SaveConfig` / `SaveRouting` 保存、订阅/日志级别持久化与隔离诊断调度（通过 `<current_exe> --network-diagnostics-stream` 运行 `astra-nettool`）；已移除 `astra-update`、内置安装器与多阶段维护重启协调器。
+- **`astra-tui`** 与独立入口 **`astra-server-tui`** 均由 `astra-tui` crate 提供，内部整合客户端状态机、TOML 文档/Schema/草稿编辑逻辑与 `--manager` 守护模式：实例生命周期、配置保存与后台诊断经 `v2::VERSION = 6` 管理 IPC 处理；运行时快照与控制操作直连 `astra-core` 控制 IPC（`astra-ipc::control`），日志页直接跟踪 `<state_dir>/logs/<instance>/` 会话文件；关闭界面不停止运行中的核心。
 
-`astra-web` 是独立二进制，静态 React 前端、管理员认证和固定管理 IPC 网关均在该进程。Manager 可监督这个子进程，但 Web 不嵌入 manager/core。`astra-host` 是 manager crate 的兼容入口；`astra-server-tui` 是 tui crate 默认选择 Server 的薄入口，两者都没有复制模块树。
+## 11 个 Crate 职责与依赖
 
-## 库职责
+| 分层 | crate | 依赖（内部） | 所有权与边界限制 |
+|---|---|---|---|
+| **纯模型** | `astra-model` | — | `CoreKind`、路由/运行/管理/诊断 DTO、配置与纯校验、文档 Schema、`observe` 进程内原子指标；无 Tokio、文件或网络 I/O |
+| **基础库** | `astra-platform` | `model` | 私有 IPC 端点与权限、原子存储、进程生命周期、`program_info`、提权、Unix handoff、`diagnostic_path`、`network_snapshot`、`client_os`、`egress_os` 与 `process_routing`（含 `native/` 原生驱动/扩展） |
+| | `astra-ipc` | `model`, `platform` | 定长 bincode 帧、核心控制 IPC（`API_VERSION = 5`）、本地管理协议（`management::v2::VERSION = 6`）、会话池与进度时间戳 |
+| | `astra-protocols` | `model` | SOCKS5/HTTP/Trojan/VLESS/VMess/SS/TUIC/Hysteria2/XHTTP 协议编解码与传输，按 `client` / `server` feature 拆分；不依赖核心、manager 或 OS crate |
+| | `astra-dns` | `model` | DNS 报文编解码、DoH/DoT/UDP/TCP 上游、TTL 缓存、Magic DNS 与 Fake-IP 映射 |
+| | `astra-nettool` | `model`, `platform`, `dns`, `protocols`（`client`） | 精简网络诊断引擎（Ping/TCP/DNS/HTTP(S)/Trace），由 `astra-tui --network-diagnostics-stream`（或 `astra-server-tui`）在隔离环境中执行；已移除 STUN/NAT、X.509 证书取证与旧 `--nettool` 入口 |
+| | `astra-convert` | `model` | 离线 Mihomo YAML / 订阅 / 分享链接转换（含可选 `download` feature，基于 `serde_yaml`，已移除 `yaml-rust2`）与 `merge-legacy` 旧配置迁移命令 |
+| **应用核心** | `astra-core` | `model`, `platform`, `dns`, `protocols`（`client`）, `ipc`, `convert` | 单进程客户端核心：入站、代理组、伴随 `.routing.toml` 规则与资源监测、DNS 监听/接管、订阅定时更新与节点连通性探测（无 `standalone` 模式） |
+| | `astra-server-core` | `model`, `platform`, `protocols`（`server`）, `ipc` | 独立多用户认证服务端核心（入站协议、REALITY、Vision、VLESS 解密、Mux/XUDP、Salamander）；不依赖客户端路由或 DNS |
+| **管理服务库** | `astra-manager` | `model`, `platform`, `ipc`, `nettool` | 本地守护服务库（`<state_dir>/instances.toml` 原子存储、有界内存队列、`SaveConfig`、`StartOutcome`、`--network-diagnostics-stream`）与 Windows 权限服务 `astra-service`；不依赖终端渲染或核心实现 |
+| **前端** | `astra-tui` | `model`, `platform`, `ipc`, `convert`, `manager` | 统一终端前端（内部整合 `client` 状态机/命令/诊断客户端、`app` TOML 文档/Schema/i18n/草稿编辑、`kit` 组件与内置 `--manager` 守护模式），提供 `astra-tui` 与独立 `astra-server-tui`；不依赖 `astra-core`、`astra-server-core` 或 OS crate |
 
-| crate | 所有权与限制 |
+依赖方向严格单向：基础库不依赖应用核心、管理库与前端；`astra-tui` 允许依赖 `astra-manager` 库以提供 `--manager` 守护模式，但严禁依赖 `astra-core` 或 `astra-server-core`；`astra-manager` 及所有非前端 crate 严禁依赖 `astra-tui`、`ratatui` 或 `crossterm`；`astra-model` 不依赖 `tokio`；`astra-protocols`/`astra-core`/`astra-server-core`/`astra-nettool` 的平台差异仅允许写在 `platform/` 模块中。
+
+## 客户端流量路径
+
+| 职责 | 所有者 |
 |---|---|
-| `astra-model` | CoreKind、路由/运行状态/管理业务 DTO、各类配置与默认值、纯字段/引用校验、文档 schema/编辑命令；可选 TS 绑定；无文件、进程或网络访问 |
-| `astra-observe` | 进程内固定名称原子指标、操作耗时与取消计数；不执行 I/O、不创建采样线程，通过管理接口按需导出 |
-| `astra-platform` | 私有 IPC 端点、权限、原子文件写入、运行目录、日志、进程标志、提权与 Unix handoff；不依赖 IPC/manager/UI |
-| `astra-resource` | 有大小、超时及重定向限制的资源加载和缓存；每个 ResourceLoader 独立选择 Refresh/PreferCache/ReadOnly；不使用全局可变策略 |
-| `astra-ipc` | bincode/控制帧、会话、Core 控制服务器、宿主/worker 数据通道及任务进度传输；不再作为平台/业务类型的转发集合 |
-| `astra-protocols` | SOCKS/HTTP/Trojan/VLESS/VMess/SS/TUIC/Hysteria2 协议适配、wire/datagram；不依赖 proxy/server/manager |
-| `astra-dns` | DNS 编解码、Fake IP 映射等 DNS 能力；配置类型归 model |
-| `astra-rule-data` | 规则集资源装配和 GeoIP/GeoSite DAT 解码；纯匹配声明与解析归 model，缓存下载归 resource |
-| `astra-convert` | 离线 YAML/分享链接转换；下载由可选 download feature 提供；不依赖 IPC/DNS运行时 |
-| `astra-app` | TOML 文档、schema、引用更新、模板、导入、撤销/重做；以禁用下载的 converter 为依赖，无终端或 HTTP 客户端 |
-| `astra-management` | 管理 v2 DTO、客户端与部署配置，组合 model 中的公共数据；含 server/host control 客户端，不依赖 Core 或 UI |
-| `astra-manager` | Agent 生命周期、草稿/任务数据库、更新与诊断服务；Controller 路由与认证；同一个本地服务被 TUI 和远程入口调用 |
-| `astra-update` | 版本清单、解包、校验、版本存储与事务支持；不承担界面或 Controller 路由 |
-| `astra-tui-kit` | ratatui 终端会话、输入、列表、面板和布局工具；不依赖管理业务 |
-| `astra-tui` | UI 状态、命令与终端渲染，调用 app/management/tui-kit；不包含管理 daemon 实现 |
-| `astra-web` / `apps/web` | 独立 HTTPS 网关与浏览器界面，通过管理契约操作 Agent |
+| 应用接入 | `astra-core::inbound` 接收 SOCKS5、HTTP、Mixed、TUN、TPROXY/REDIRECT 及 Windows WFP 分应用流量，保留原始目标、来源和可用的进程身份。 |
+| DNS 与 Fake-IP | `astra-dns` 负责解析、上游策略与映射；`astra-core::dns` 接管监听与出站查询；TUN 启动时按需挂载 Fake-IP 路由与系统 DNS 接管。 |
+| 规则决策 | `astra-core::routing` 在同进程内根据运行模式（Rule / Global / Direct）、`self_routed_inbounds()`、版本隔离决策缓存与伴随 `<stem>.routing.toml` 规则表输出路由动作。 |
+| 代理出站 | `astra-core::proxy` 管理代理组（`select`/`auto` 等）、链式前置（`dialer_proxy`）与会话配额，并通过 `astra-protocols`（`client`）建立 TCP/UDP 出站。 |
 
-依赖方向是从应用到能力库。model 不依赖 platform/ipc；platform 不依赖 ipc；management 不依赖 manager/core/tui；app 不依赖 management，避免文档 schema 与管理 DTO 互相引用。核心直接消费 model DTO 和 ipc framing，客户端 UI 不需要链接代理实现。
+TUN 处理真实目标 IP 时可通过 `tun.sniff` 嗅探 HTTP Host / TLS SNI 补充域名匹配规则，实际拨号仍保留原目标 IP；Fake-IP 流量先还原域名再匹配规则并远端解析。
 
 ## 配置处理的三个阶段
 
-1. 解析：带大小限制的 TOML 文档或类型反序列化。编辑草稿保留注释、格式和未知字段；不完整草稿也可保存为草稿。
-2. 纯校验：model 的 `validate_structure` 检查字段、凭据约束、监听/TUN 形状、规则动作/匹配器、引用和跨字段组合，不访问磁盘或系统资源。app 提供统一文档入口。
-3. 资源准备：Core 加载证书、规则数据、协议加密参数，检查目标平台能力并准备候选。候选准备失败保留当前运行配置。真正监听与权限变更只在启动/应用阶段执行。
+1. **解析**：带 480 KiB 上限的 TOML 文档解析；编辑器草稿保留注释、格式与未知字段。
+2. **纯校验**：`astra-model` 的 `validate_structure` / 规则配置校验检查字段类型、凭据约束、监听/TUN 形状、路由动作与匹配器、代理组引用与无环约束（并拒绝 `core.toml` 中出现 `[routing]`），不访问磁盘或网络。
+3. **资源准备与切换**：`astra-core` / `astra-server-core` 加载证书、伴随 `.routing.toml`、GeoIP/GeoSite/规则集、订阅缓存并检查平台接管能力；候选配置校验与资源准备全部成功后才原子切换，失败保留原运行配置。`--check-stdin PATH` 与 `--check-routing-stdin PATH` 分别从标准输入校验主配置与伴随规则配置并保持原配置目录作为相对资源基准。
 
-Server 的 `--check-stdin PATH` 保留原配置路径作为相对资源基目录，不创建临时源文件。Agent 的 runtime_dir 被显式传给本地生命周期服务、诊断/校验子进程与更新代；manager 通过带 root 参数的存储 API 读取相同状态，不修改多线程进程的全局环境。
+## 架构检查与验证
 
-## 协议与平台适配
+运行 `python3 scripts/check_architecture.py` 验证以下不变量：
+- Crate 依赖方向与无环约束（允许 `astra-tui` 依赖 `astra-manager` 库但不允许依赖 `astra-core`/`astra-server-core`；基础库不依赖 `astra-core`/`astra-server-core`/`astra-manager`/TUI；`astra-manager` 及非 UI crate 不依赖 `astra-tui`/`ratatui`/`crossterm`；核心包消费 `astra-protocols`；`astra-model` 保持同步无 Tokio）。
+- 前端与纯模型/协议/转换/DNS 库不直接依赖 `windows` / `windows-sys` / `libc`。
+- `astra-core` 与 `astra-server-core` 的 `main.rs` 保持薄入口，OS 适配隔离在 `platform/` 目录。
 
-`astra-protocols::accept` 接收流与凭据，返回请求信息；路由、配额、超时、重载与统计由 Core 负责。客户端本地入口与服务器强制认证是不同策略，共用格式解析不改变认证要求。密码学继续使用已有 meow-proxy/shadowsocks/TLS 库。
-
-`astra-proxy/src/platform/` 保留与代理网络资源紧密相关的 TUN、系统代理、透明代理、接口/进程绑定及 ICMP 适配。通用权限、本地流、日志、提权和存储归 astra-platform。服务器 protocols/transports 模块是服务端会话协调，不复制到客户端。协议库不得引入 Windows API、std::os 或操作系统条件分支。
-
-## 修改与验证
-
-`python scripts/check_architecture.py` 检查 crate 依赖、薄入口、模块与平台边界。构建工具公共代码集中于 scripts/astra_tools，角色包清单和产物索引统一，脚本按 Cargo package/产物定位而非旧源码路径。
-
-修改纯文档或模型后运行对应库测试；改协议或运行时后增加核心互通/生命周期回归。Windows 使用 scripts/build.py 的构建环境找到 NASM/libclang。Linux/macOS 的系统代理、TUN、权限与服务安装仍需要对应平台验收，Windows 的编译/单元测试不能替代它们。
-
-本次是允许不兼容的管理与库边界重构。原生 Core 配置语义尽量保持，新的部署配置和 v2 管理契约以当前文档为准；旧状态迁移、备份与回退步骤见 MANAGEMENT.md。历史验收报告的日期和二进制哈希保持原值。
+历史上分立的架构审查、双核心重构与优化记录归档于 [history/README.md](history/README.md)。

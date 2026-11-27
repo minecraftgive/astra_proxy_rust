@@ -1,10 +1,12 @@
-# 本地 release 性能基线
+# 本地 release 性能基线（历史双核基线）
+
+本页保留 2026-10 初始双核基线数据。自适应缓冲、DNS、规则和日志的后续优化及独立对照结果归档在 [自适应内存优化](history/ADAPTIVE_MEMORY.md)。当前版本已将原代理核心与规则核心合并为单进程 `astra-core`。
 
 本次是可复现的初始测量，不是容量承诺，也不是优化前后对比。
 
 环境：macOS-27.0.1-arm64-arm-64bit，arm64，12 个逻辑 CPU，Python 3.9.6。
 
-每组 3 轮、每轮 300 个新 SOCKS5 连接；每连接回显 1024 字节。混合规则包含域名精确、后缀、CIDR 和端口。目标固定为本机 IPv4，缓存组在测量前预热；禁用缓存组每次请求经过 IPC。客户端等待并发名额的时间不计入单请求延迟。
+每组 3 轮、每轮 300 个新 SOCKS5 连接；每连接回显 1024 字节。混合规则包含域名精确、后缀、CIDR 和端口。目标固定为本机 IPv4，缓存组在测量前预热；历史双核基线中禁用缓存组每次请求经过跨进程 IPC。客户端等待并发名额的时间不计入单请求延迟。
 
 客户端和 echo 服务均为同机 Python asyncio；数值包含其调度、socket 和处理开销。因此不能据此推断 Rust 规则引擎吞吐、加密代理带宽或生产最大连接数。
 
@@ -19,13 +21,13 @@
 | 10000 | warm | 1 | 1.035 | 1.708 | 1.821 | 778.5 |
 | 10000 | warm | 32 | 4.682 | 37.878 | 46.389 | 3372.9 |
 
-缓存组的并发尾延迟没有稳定改善；暂不据此调整默认缓存、IPC 池或 relay 缓冲区，也不宣称性能提升百分比。后续需补多轮交错对比、CPU/RSS、加密长流吞吐及更低开销的负载端。
+缓存组的并发尾延迟没有稳定改善；暂不据此调整默认缓存或 relay 缓冲区，也不宣称性能提升百分比。后续需补多轮交错对比、CPU/RSS、加密长流吞吐及更低开销的负载端。
 
-复现：
+复现当前单核心 `astra-core` 基线（默认输出至 `.test-tools/performance-baseline.json`）：
 
 ```sh
-cargo build --release --workspace
+./scripts/build.sh --profile release --non-interactive
 python3 scripts/benchmark.py
 ```
 
-原始逐组分位数、测试条件和二进制 SHA-256 见 [performance-baseline.json](performance-baseline.json)。
+历史验收、内存与基线归档索引见 [history/README.md](history/README.md)（原始 JSON 转储已按归档策略清理）。

@@ -1,12 +1,12 @@
 use super::super::shell::{OVERVIEW, PROFILES};
 use super::*;
+use astra_model::runtime::Mode;
 use ratatui::backend::TestBackend;
 
 #[test]
-fn escape_returns_through_page_history_after_closing_dialogs() {
-    let mut ui = Ui::new(Session::default());
+fn escape_closes_dialog_without_leaving_current_page() {
+    let mut ui = Ui::new(Kind::Core);
     ui.navigate(PROFILES);
-    ui.navigate(PROFILES); // Reselecting a page must not add a frame.
     ui.navigate(PROXIES);
     ui.help_scroll = Some(0);
     let escape = event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
@@ -14,21 +14,16 @@ fn escape_returns_through_page_history_after_closing_dialogs() {
     assert!(ui.help_scroll.is_none());
     assert_eq!(ui.page, PROXIES);
     ui.key(escape);
-    assert_eq!(ui.page, PROFILES);
-    ui.key(escape);
-    assert_eq!(ui.page, OVERVIEW);
-    ui.key(escape);
-    assert_eq!(ui.page, OVERVIEW);
-    assert!(ui.navigation_stack.is_empty());
+    assert_eq!(ui.page, PROXIES);
 }
 
 fn sample() -> Ui {
-    let mut ui = Ui::new(Session::default());
+    let mut ui = Ui::new(Kind::Core);
     ui.rows = (0..24)
         .map(|index| Row {
             instance: Instance {
                 name: format!("proxy-{index:02}"),
-                kind: Kind::Proxy,
+                kind: Kind::Core,
                 config: format!("/profiles/proxy-{index:02}.toml").into(),
             },
             pid: Some(100 + index),
@@ -152,10 +147,10 @@ fn live_sample() -> Ui {
         },
     );
     ui.accept_runtime("proxy-00".into(), ui.live().unwrap().clone());
-    ui.rates = [2_300, 762_900];
+    ui.runtime.rates = [2_300, 762_900];
     for value in 0..64u64 {
-        ui.history[0].push_back(if value % 3 == 0 { 2_300 } else { 0 });
-        ui.history[1].push_back(762_900 - value * 8_000);
+        ui.runtime.history[0].push_back(if value % 3 == 0 { 2_300 } else { 0 });
+        ui.runtime.history[1].push_back(762_900 - value * 8_000);
     }
     ui
 }
@@ -190,7 +185,10 @@ fn network_recovery_notice_keeps_conflict_evidence_visible() {
         assert!(ui.next_notice_expiry().is_none());
         let old = Instant::now().checked_sub(Duration::from_secs(16)).unwrap();
         for (_, message) in &notices {
-            ui.notice_since.borrow_mut().insert(message.clone(), old);
+            ui.overlays
+                .notice_since
+                .borrow_mut()
+                .insert(message.clone(), old);
         }
         assert_eq!(ui.notices(), notices, "conflicts never time out");
         ui.details
@@ -228,10 +226,12 @@ fn network_recovery_success_expires_without_reviving_on_redraw() {
         assert!(!ui.expire_notices(), "not due yet");
 
         let old = Instant::now().checked_sub(Duration::from_secs(16)).unwrap();
-        for shown in ui.notice_since.borrow_mut().values_mut() {
+        for shown in ui.overlays.notice_since.borrow_mut().values_mut() {
             *shown = old;
         }
-        ui.notice_expiry.set(Some(old + Duration::from_secs(15)));
+        ui.overlays
+            .notice_expiry
+            .set(Some(old + Duration::from_secs(15)));
         assert!(ui.expire_notices(), "wake even without input or telemetry");
         assert!(ui.next_notice_expiry().is_none());
         assert!(!ui.expire_notices(), "consume the idle wakeup only once");
@@ -270,7 +270,7 @@ fn overview_attention_hides_warnings_but_keeps_errors() {
         ui.rows[0].changed = true;
         assert_eq!(ui.notices().len(), 2, "error and warning both shown");
         let old = Instant::now().checked_sub(Duration::from_secs(16)).unwrap();
-        for shown in ui.notice_since.borrow_mut().values_mut() {
+        for shown in ui.overlays.notice_since.borrow_mut().values_mut() {
             *shown = old;
         }
         let notices = ui.notices();
@@ -286,10 +286,10 @@ fn overview_layout_prioritizes_connections_and_adapts_to_width() {
         let ui = live_sample();
         let text = screen(&render(&ui, 140, 40));
         assert_eq!(text.matches("Astra").count(), 1);
-        assert!(text.contains("├─ 1 Overview"));
+        assert!(text.contains(" 1 Overview "));
         assert!(text.contains("LIVE CONNECTIONS · 3/3"));
         assert!(text.contains("SNAPSHOT"));
-        assert!(text.contains("●G proxy-00 · P"));
+        assert!(text.contains("●G proxy-00 · Rules + System proxy"));
         assert!(text.contains("CONTROLS"));
         assert!(text.contains("S System proxy ●"));
         assert!(text.contains("N Network tools"));
@@ -311,9 +311,10 @@ fn overview_layout_prioritizes_connections_and_adapts_to_width() {
         assert!(text.contains("S System proxy ●"));
 
         let text = screen(&render(&ui, 70, 30));
-        assert!(text.contains("Astra · proxy-00 · ● Connected"));
-        assert_eq!(text.matches("Connected").count(), 1);
-        assert!(text.contains("├─ 1 Overview"));
+        // Too narrow for rates: the header keeps the profile, mode and exit node.
+        assert!(text.contains("Astra │ ● proxy-00 Connected │ Rule Exit AJP-80-Direct-Vision (—)"));
+        assert!(!text.contains("/s"));
+        assert!(text.contains(" 1 Overview "));
         assert!(text.contains("DIRECT · Tcp"));
         assert!(text.contains("S proxy ●"));
         assert!(text.contains("A LAN ○"));
@@ -323,19 +324,19 @@ fn overview_layout_prioritizes_connections_and_adapts_to_width() {
 #[test]
 fn header_rates_keep_columns_and_actions_stay_in_controls() {
     crate::i18n::with_language(crate::i18n::Language::English, || {
-        for width in [70, 100, 140] {
+        for width in [120, 140, 190] {
             let mut ui = live_sample();
             let mut columns = None;
             for value in [0, 1_023, 1_048_575, 1 << 30, u64::MAX] {
-                ui.rates = [value, value / 2];
-                ui.direct_rates = [value / 3, value / 4];
+                ui.runtime.rates = [value, value / 2];
+                ui.runtime.direct_rates = [value / 3, value / 4];
                 let terminal = render(&ui, width, 30);
                 let buffer = terminal.backend().buffer();
                 let up: Vec<_> = (0..width)
-                    .filter(|&x| buffer[(x, 1)].symbol() == "↑")
+                    .filter(|&x| buffer[(x, 0)].symbol() == "↑")
                     .collect();
                 let down: Vec<_> = (0..width)
-                    .filter(|&x| buffer[(x, 2)].symbol() == "↓")
+                    .filter(|&x| buffer[(x, 1)].symbol() == "↓")
                     .collect();
                 assert_eq!(up.len(), 2, "both rate columns at width {width}");
                 assert_eq!(up, down, "upload and download columns align");
@@ -357,9 +358,10 @@ fn header_rates_keep_columns_and_actions_stay_in_controls() {
                     .find(|(_, target)| matches!(target, Target::NetTools))
                     .unwrap()
                     .0;
+                // The header's profile segment also connects; this is the Controls button.
                 let connect = hits
                     .iter()
-                    .find(|(_, target)| matches!(target, Target::Connect))
+                    .find(|(rect, target)| matches!(target, Target::Connect) && rect.y > 2)
                     .unwrap()
                     .0;
                 assert!(tools.y > controls_y);
@@ -368,15 +370,163 @@ fn header_rates_keep_columns_and_actions_stay_in_controls() {
                 assert!(tools.right() < connect.x);
                 assert!(connect.right() >= width - 3 && connect.right() < width);
             }
-            // Missing telemetry keeps the same columns as live values.
+            // Missing telemetry still reserves both aligned rate columns.
             let terminal = render(&sample(), width, 30);
             let buffer = terminal.backend().buffer();
             let up: Vec<_> = (0..width)
-                .filter(|&x| buffer[(x, 1)].symbol() == "↑")
+                .filter(|&x| buffer[(x, 0)].symbol() == "↑")
                 .collect();
-            assert_eq!(columns.unwrap(), up);
+            let down: Vec<_> = (0..width)
+                .filter(|&x| buffer[(x, 1)].symbol() == "↓")
+                .collect();
+            assert_eq!(up.len(), 2);
+            assert_eq!(up, down);
+            if width >= 190 {
+                assert_eq!(columns.unwrap(), up, "same format, same columns");
+            }
         }
     });
+}
+
+#[test]
+fn snapshot_second_row_shows_session_totals_and_cycles_node_windows() {
+    use astra_model::runtime::{Coverage, NodeTraffic, RuntimeTelemetry};
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut ui = live_sample();
+        let snapshot = ui.runtime.snapshot.as_mut().unwrap();
+        snapshot.proxy_upload = 2048;
+        snapshot.proxy_download = 3072;
+        snapshot.upload = 6144;
+        snapshot.download = 8192;
+        ui.runtime.telemetry = Some(RuntimeTelemetry {
+            coverage: Coverage::Complete,
+            traffic: Some(Box::new(astra_model::runtime::TrafficTelemetry {
+                nodes: Some(
+                    [(
+                        "AJP-80-Direct-Vision".into(),
+                        NodeTraffic {
+                            session: 1024,
+                            hour: 2048,
+                            day: 3072,
+                            week: 4096,
+                            month: 5120,
+                            persist: 6144,
+                        },
+                    )]
+                    .into(),
+                ),
+                history_error: None,
+                selected_node: None,
+            })),
+            ..Default::default()
+        });
+        for (label, value) in [
+            ("this session", "1.0K"),
+            ("1h", "2.0K"),
+            ("24h", "3.0K"),
+            ("7d", "4.0K"),
+            ("1mon", "5.0K"),
+            ("persist", "6.0K"),
+            ("this session", "1.0K"),
+        ] {
+            for width in [120, 140, 190] {
+                let terminal = render(&ui, width, 30);
+                let buffer = terminal.backend().buffer();
+                let title_y = (0..30)
+                    .find(|&y| {
+                        (0..width)
+                            .map(|x| buffer[(x, y)].symbol())
+                            .collect::<String>()
+                            .contains("SNAPSHOT")
+                    })
+                    .unwrap();
+                let line: String = (0..width)
+                    .map(|x| buffer[(x, title_y + 2)].symbol())
+                    .collect();
+                assert!(
+                    line.contains(&format!("S P5.0K D9.0K │ {label} {value}")),
+                    "{width}: {line}"
+                );
+            }
+            ui.focus.region = focus::Region::Secondary;
+            ui.key(event::KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        }
+        ui.runtime.snapshot.as_mut().unwrap().groups[0].selected = Some("unknown".into());
+        assert_eq!(
+            ui.node_traffic(),
+            None,
+            "never attribute profile totals to another node"
+        );
+        ui.runtime.telemetry = None;
+        assert_eq!(
+            ui.node_traffic(),
+            None,
+            "old cores have no per-node history"
+        );
+        assert_eq!(ui.session_traffic(), Some((5120, 9216)));
+    });
+}
+
+#[test]
+fn traffic_period_shortcut_does_not_capture_text_input_or_modified_keys() {
+    let mut ui = live_sample();
+    for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+        ui.key(event::KeyEvent::new(KeyCode::Char('b'), modifiers));
+        assert_eq!(
+            ui.live_state.traffic_period,
+            crate::client::traffic::Period::Session
+        );
+    }
+    ui.live_state.connection_filtering = true;
+    ui.key(event::KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+    assert_eq!(ui.live_state.connection_filter, "b");
+    assert_eq!(
+        ui.live_state.traffic_period,
+        crate::client::traffic::Period::Session
+    );
+}
+
+#[test]
+fn cumulative_traffic_fits_in_all_languages_and_keeps_missing_data_distinct_from_zero() {
+    use astra_model::runtime::{Coverage, NodeTraffic, RuntimeTelemetry};
+    for language in [
+        crate::i18n::Language::English,
+        crate::i18n::Language::Simplified,
+        crate::i18n::Language::Traditional,
+    ] {
+        crate::i18n::with_language(language, || {
+            let mut ui = live_sample();
+            let snapshot = ui.runtime.snapshot.as_mut().unwrap();
+            snapshot.upload = u64::MAX;
+            snapshot.download = u64::MAX;
+            snapshot.proxy_upload = u64::MAX / 2;
+            snapshot.proxy_download = u64::MAX / 2;
+            ui.runtime.telemetry = Some(RuntimeTelemetry {
+                coverage: Coverage::Complete,
+                traffic: Some(Box::new(astra_model::runtime::TrafficTelemetry {
+                    nodes: Some(
+                        [(
+                            "AJP-80-Direct-Vision".into(),
+                            NodeTraffic {
+                                session: u64::MAX,
+                                ..Default::default()
+                            },
+                        )]
+                        .into(),
+                    ),
+                    history_error: None,
+                    selected_node: None,
+                })),
+                ..Default::default()
+            });
+            assert!(screen(&render(&ui, 120, 30)).contains("this session 16.0E"));
+            ui.runtime_disconnected("offline".into());
+            let text = screen(&render(&ui, 120, 30));
+            assert!(text.contains("16.0E ~"), "{language:?}: {text}");
+            ui.reset_runtime_identity();
+            assert!(screen(&render(&ui, 120, 30)).contains("this session —"));
+        });
+    }
 }
 
 #[test]
@@ -512,19 +662,11 @@ fn mouse_navigation_actions_scrolling_and_modal_capture() {
         .unwrap()
         .0;
     ui.mouse(click(rect));
-    assert_eq!(ui.selections[0], 1);
-    assert_eq!(ui.menu, Some(0));
-    render(&ui, 120, 36);
-    assert!(ui
-        .hits
-        .borrow()
-        .iter()
-        .all(|(_, hit)| matches!(hit, Target::Menu(_))));
-    let rect = ui.hits.borrow()[0].0;
-    assert!(
-        matches!(ui.mouse(click(rect)), Input::Run(Action::Stop(name), _) if name == "proxy-01")
-    );
-    ui.menu = None;
+    assert_eq!(ui.selected_profile, 1);
+    assert!(matches!(
+        ui.key(event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)),
+        Input::Run(Action::Stop(name), _) if name == "proxy-01"
+    ));
     for _ in 0..20 {
         ui.mouse(MouseEvent {
             kind: MouseEventKind::ScrollDown,
@@ -533,7 +675,7 @@ fn mouse_navigation_actions_scrolling_and_modal_capture() {
             modifiers: KeyModifiers::NONE,
         });
     }
-    assert_eq!(ui.selections[0], 21);
+    assert_eq!(ui.selected_profile, 21);
     render(&ui, 120, 36);
     assert!(ui
         .hits
@@ -553,7 +695,7 @@ fn overview_resizes_follows_active_profile_and_palette_runs_commands() {
         let text = screen(&render(&ui, 140, 40));
         for value in [
             "1 Overview",
-            "6 Profiles",
+            "7 Profiles",
             "Connected",
             "proxy-00",
             "SOCKS5 127.0.0.1:7890",
@@ -569,7 +711,7 @@ fn overview_resizes_follows_active_profile_and_palette_runs_commands() {
             ui.key(event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)),
             Input::Run(Action::Stop(name), _) if name == "proxy-00"
         ));
-        ui.key(event::KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        ui.key(event::KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
         for c in "node".chars() {
             ui.key(event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
@@ -579,12 +721,13 @@ fn overview_resizes_follows_active_profile_and_palette_runs_commands() {
             Input::Run(Action::Diagnostics(name), _) if name == "proxy-00"
         ));
         assert!(ui.palette.is_none());
-        // p lists profiles; choosing one makes it active everywhere.
-        ui.key(event::KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        // Profiles (7) selects a profile with Enter to make it active everywhere.
+        ui.key(event::KeyEvent::new(KeyCode::Char('7'), KeyModifiers::NONE));
         ui.key(event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         ui.key(event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(ui.active_proxy().unwrap().instance.name, "proxy-02");
+        ui.key(event::KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert_eq!(ui.active_core().unwrap().instance.name, "proxy-02");
         assert_eq!(ui.page, OVERVIEW);
         if std::env::var_os("ASTRA_TUI_PREVIEW").is_some() {
             ui.page = OVERVIEW;
@@ -608,9 +751,13 @@ async fn overview_opens_network_tools_and_esc_returns_to_overview() {
     assert!(matches!(&action, Action::Diagnostics(name) if name == "proxy-00"));
     ui.execute(std::path::Path::new("unused-overview.sock"), action, None)
         .await;
-    let view = ui.diagnostics.as_ref().expect("network tools open");
+    let view = ui
+        .overlays
+        .diagnostics
+        .as_ref()
+        .expect("network tools open");
     assert!(view.handles_escape(), "opens straight into the tools page");
-    assert!(!ui.open_nettools, "the request flag is consumed");
+    assert!(!ui.overlays.open_nettools, "the request flag is consumed");
     let text = crate::i18n::with_language(crate::i18n::Language::English, || {
         screen(&render(&ui, 120, 30))
     });
@@ -634,9 +781,9 @@ async fn overview_opens_network_tools_and_esc_returns_to_overview() {
         row: button.y,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(matches!(click, Input::Run(Action::Diagnostics(_), _)) && ui.open_nettools);
-    ui.open_nettools = false;
-    assert!(ui.diagnostics.is_none());
+    assert!(matches!(click, Input::Run(Action::Diagnostics(_), _)) && ui.overlays.open_nettools);
+    ui.overlays.open_nettools = false;
+    assert!(ui.overlays.diagnostics.is_none());
     assert_eq!(ui.page, OVERVIEW);
     for live in [false, true] {
         let mut controls = if live { live_sample() } else { sample() };
@@ -646,7 +793,7 @@ async fn overview_opens_network_tools_and_esc_returns_to_overview() {
             press(&mut controls, KeyCode::Enter),
             Input::Run(Action::Diagnostics(_), _)
         ));
-        assert!(controls.open_nettools);
+        assert!(controls.overlays.open_nettools);
         press(&mut controls, KeyCode::Right);
         assert!(matches!(
             press(&mut controls, KeyCode::Enter),
@@ -659,5 +806,388 @@ async fn overview_opens_network_tools_and_esc_returns_to_overview() {
     };
     ui.execute(std::path::Path::new("unused-overview.sock"), action, None)
         .await;
-    assert!(!ui.diagnostics.as_ref().unwrap().handles_escape());
+    assert!(!ui.overlays.diagnostics.as_ref().unwrap().handles_escape());
+}
+#[test]
+fn overview_group_column_folds_out_nodes_without_leaving_overview() {
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        use astra_model::runtime::{Command, Member};
+        let mut ui = live_sample();
+        let mut snapshot = ui.live().unwrap().clone();
+        snapshot.groups[0].members.push(Member {
+            name: "HK-02".into(),
+            delay_ms: Some(55),
+            alive: Some(true),
+        });
+        ui.accept_runtime("proxy-00".into(), snapshot);
+        let key = |ui: &mut Ui, code| ui.key(event::KeyEvent::new(code, KeyModifiers::NONE));
+        let _ = render(&ui, 140, 40);
+        // Arrows belong to the connections until Tab moves focus to the group column.
+        key(&mut ui, KeyCode::Tab);
+        assert_eq!(ui.focus.region, focus::Region::Secondary);
+        key(&mut ui, KeyCode::Right);
+        assert_eq!(ui.overview_unfolded.as_deref(), Some("PROXY"));
+        let text = screen(&render(&ui, 140, 40));
+        assert!(text.contains("▾PROXY"), "group did not unfold: {text}");
+        assert!(text.contains("✓ AJP-80-Direct-Vision"));
+        assert!(text.contains("HK-02"));
+        key(&mut ui, KeyCode::Left);
+        assert_eq!(ui.overview_unfolded, None);
+        key(&mut ui, KeyCode::Right);
+        key(&mut ui, KeyCode::Down);
+        key(&mut ui, KeyCode::Down);
+        assert_eq!(ui.overview_group_row(), (0, Some(1)));
+        let input = key(&mut ui, KeyCode::Enter);
+        assert!(matches!(
+            input,
+            Input::Run(Action::Runtime { command: Command::Select { ref member, .. }, .. }, _)
+                if member == "HK-02"
+        ));
+        assert_eq!(ui.page, OVERVIEW);
+        assert_eq!(ui.overview_unfolded, None);
+        assert!(ui.runtime_picker.is_none());
+        assert_eq!(ui.overview_group_row(), (0, None));
+        // ↓ past the folded group reaches the next group.
+        key(&mut ui, KeyCode::Down);
+        assert_eq!(ui.overview_group_row(), (1, None));
+        // A mouse click on a group row unfolds it in place too.
+        let _ = render(&ui, 140, 40);
+        let rect = ui
+            .hits
+            .borrow()
+            .iter()
+            .find_map(|(rect, target)| matches!(target, Target::Group(0)).then_some(*rect))
+            .unwrap();
+        ui.mouse(click(rect));
+        assert_eq!(ui.page, OVERVIEW);
+        assert_eq!(ui.overview_unfolded.as_deref(), Some("PROXY"));
+    });
+}
+
+fn dns_sample() -> Ui {
+    use astra_model::runtime::{Coverage, DnsQuery, DnsQueryLog, RuntimeTelemetry};
+    let mut ui = live_sample();
+    ui.runtime.telemetry = Some(RuntimeTelemetry {
+        host_boot_id: "dns-test".into(),
+        coverage: Coverage::Complete,
+        dns_resolver: Some(Box::new(astra_model::runtime::DnsResolverStatus {
+            enabled: true,
+            fake_ip: true,
+            listen: vec!["127.0.0.1:1053".parse().unwrap()],
+            proxy_nameserver: vec![astra_model::runtime::DnsServer {
+                address: "https://resolver.example/dns-query".into(),
+                transport: "DoH".into(),
+            }],
+            fallback: vec![astra_model::runtime::DnsServer {
+                address: "tls://1.1.1.1:853".into(),
+                transport: "DoT".into(),
+            }],
+            direct_nameserver: vec![astra_model::runtime::DnsServer {
+                address: "https://192.0.2.53/dns-query".into(),
+                transport: "DoH".into(),
+            }],
+            ..Default::default()
+        })),
+        dns: Some(Box::new(DnsQueryLog {
+            records: (1..=40)
+                .rev()
+                .map(|id| DnsQuery {
+                    resolver: "resolver".into(),
+                    id,
+                    timestamp_ms: 1_800_000_000_000 + id,
+                    domain: format!("query-{id}.example"),
+                    query_type: "A".into(),
+                    source: "cache".into(),
+                    status: "NoError".into(),
+                    answers: vec!["query.example. A TTL=60 203.0.113.1".into()],
+                    duration_us: 250,
+                    ..Default::default()
+                })
+                .collect(),
+            truncated: false,
+        })),
+        ..Default::default()
+    });
+    ui
+}
+
+#[test]
+fn dns_query_form_keeps_input_local_and_displays_settings_errors_and_answers() {
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut ui = dns_sample();
+        let key = |code| event::KeyEvent::new(code, KeyModifiers::NONE);
+        ui.navigate(shell::DNS);
+        let text = screen(&render(&ui, 160, 45));
+        for label in [
+            "Current DNS",
+            "DoH",
+            "resolver.example/dns-query",
+            "Fake IP",
+        ] {
+            assert!(text.contains(label), "{label}");
+        }
+        ui.key(key(KeyCode::Char('s')));
+        let text = screen(&render(&ui, 100, 30));
+        assert!(text.contains("DoT tls://1.1.1.1:853"));
+        assert!(text.contains("Direct DNS upstream"));
+        assert!(text.contains("https://192.0.2.53/dns-query"));
+        assert!(text.contains("127.0.0.1:1053"));
+        ui.key(key(KeyCode::Esc));
+        assert!(!ui.dns_state.status_open);
+        ui.key(key(KeyCode::Char('n')));
+        assert!(ui.dns_state.query_open);
+        ui.key(event::KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        ));
+        for c in "query-1234.example".chars() {
+            ui.key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(ui.page, shell::DNS);
+        assert_eq!(ui.dns_state.target, "query-1234.example");
+        ui.key(key(KeyCode::Tab));
+        ui.key(key(KeyCode::Right));
+        assert_eq!(
+            crate::client::nettools::RECORDS[ui.dns_state.record],
+            "AAAA"
+        );
+        ui.key(key(KeyCode::Enter));
+        assert!(ui.dns_query_running(), "{:?}", ui.dns_state.query_error);
+        ui.key(event::KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::CONTROL,
+        ));
+        assert!(!ui.dns_query_running());
+        ui.dns_state.target = "bad name".into();
+        ui.key(key(KeyCode::Enter));
+        assert!(screen(&render(&ui, 100, 30)).contains("Enter a valid DNS name"));
+        ui.dns_state.query_error = None;
+        let mut view = crate::client::nettools::View::new(
+            std::path::Path::new("unused.sock"),
+            "proxy-00".into(),
+            &[],
+        );
+        view.kind = crate::client::nettools::Kind::Dns;
+        view.target = "example.com".into();
+        view.attempts.push(astra_model::nettool::Attempt {
+            seq: 1,
+            rtt_ms: Some(1.0),
+            detail: "example.com. A 198.18.0.1".into(),
+            error: None,
+        });
+        ui.dns_state.query = Some(Box::new(view));
+        assert!(screen(&render(&ui, 160, 45)).contains("198.18.0.1"));
+        for (width, height) in [(100, 30), (80, 24), (60, 20), (35, 12), (12, 5)] {
+            render(&ui, width, height);
+        }
+        ui.key(key(KeyCode::Esc));
+        assert!(!ui.dns_state.query_open);
+        assert_eq!(ui.page, shell::DNS);
+    });
+}
+
+#[test]
+fn dns_preview_opens_details_and_does_not_displace_connections_or_snapshot() {
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut ui = dns_sample();
+        let terminal = render(&ui, 160, 45);
+        let text = screen(&terminal);
+        assert!(text.contains("LIVE CONNECTIONS"));
+        assert!(text.contains("SNAPSHOT"));
+        assert!(text.contains("DNS queries"));
+        assert!(text.contains("query-40.example"));
+        // Click the preview row using the rendered cell coordinates.
+        let buffer = terminal.backend().buffer();
+        let mut target = None;
+        for y in 0..45 {
+            for x in 95..145 {
+                let row: String = (x..160).map(|c| buffer[(c, y)].symbol()).collect();
+                if row.starts_with("query-40.example") {
+                    target = Some(Rect::new(x, y, 1, 1));
+                    break;
+                }
+            }
+        }
+        ui.mouse(click(target.expect("DNS preview in the lower right")));
+        assert_eq!(ui.page, shell::DNS);
+        assert!(ui.dns_state.detail);
+        assert_eq!(ui.dns_state.selected.as_ref().unwrap().1, 40);
+        assert!(screen(&render(&ui, 160, 45)).contains("203.0.113.1"));
+    });
+}
+
+#[test]
+fn dns_filter_pause_navigation_and_identity_reset() {
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut ui = dns_sample();
+        let key = |code| event::KeyEvent::new(code, KeyModifiers::NONE);
+        ui.key(key(KeyCode::Char('4')));
+        assert_eq!(ui.page, shell::DNS);
+        ui.key(key(KeyCode::Char('/')));
+        assert!(ui.dns_state.filtering);
+        for c in "query-3".chars() {
+            ui.key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(
+            ui.page,
+            shell::DNS,
+            "digits in the filter must not navigate"
+        );
+        assert!(ui
+            .dns_rows()
+            .iter()
+            .all(|row| row.domain.contains("query-3")));
+        ui.key(key(KeyCode::Enter));
+        ui.key(key(KeyCode::Char(' ')));
+        assert!(ui.dns_state.frozen.is_some());
+        assert!(!ui.connections_paused());
+        ui.runtime
+            .telemetry
+            .as_mut()
+            .unwrap()
+            .dns
+            .as_mut()
+            .unwrap()
+            .records
+            .clear();
+        assert!(!ui.dns_rows().is_empty());
+        ui.key(key(KeyCode::End));
+        assert_eq!(ui.dns_selected_index(), ui.dns_rows().len() - 1);
+        ui.key(key(KeyCode::Enter));
+        assert!(ui.dns_state.detail);
+        let domain = ui.dns_state.detail_record.as_ref().unwrap().domain.clone();
+        ui.dns_state.frozen.as_mut().unwrap().records.clear();
+        assert!(
+            screen(&render(&ui, 100, 30)).contains(&domain),
+            "open details survive history eviction"
+        );
+        ui.key(key(KeyCode::Esc));
+        assert!(!ui.dns_state.detail);
+        ui.key(key(KeyCode::Esc));
+        assert!(ui.dns_state.filter.is_empty());
+        ui.key(key(KeyCode::Char(' ')));
+        assert!(ui.dns_rows().is_empty());
+        ui.reset_runtime_identity();
+        assert!(ui.dns_state.frozen.is_none());
+        assert!(ui.dns_state.selected.is_none());
+    });
+}
+
+#[test]
+fn dns_page_handles_small_sizes_empty_and_older_cores() {
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut ui = dns_sample();
+        ui.navigate(shell::DNS);
+        for (width, height) in [(160, 45), (100, 30), (80, 24), (60, 20), (35, 12), (12, 5)] {
+            render(&ui, width, height);
+            ui.dns_state.detail = true;
+            render(&ui, width, height);
+            ui.dns_state.detail = false;
+        }
+        ui.runtime
+            .telemetry
+            .as_mut()
+            .unwrap()
+            .dns
+            .as_mut()
+            .unwrap()
+            .records
+            .clear();
+        assert!(screen(&render(&ui, 100, 30)).contains("No DNS queries yet"));
+        ui.runtime.telemetry.as_mut().unwrap().dns = None;
+        assert!(screen(&render(&ui, 100, 30)).contains("DNS history unavailable"));
+        ui.runtime.error = "offline".into();
+        assert!(screen(&render(&ui, 100, 30)).contains("Reconnecting"));
+    });
+}
+
+#[test]
+fn reordered_dns_page_keeps_shortcuts_tabs_and_palette_consistent() {
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        use super::super::shell::{CONNECTIONS, DNS, LOGS, RULES, SETTINGS};
+        let mut ui = dns_sample();
+        for (key, page) in [
+            ('4', DNS),
+            ('5', RULES),
+            ('6', LOGS),
+            ('7', PROFILES),
+            ('8', SETTINGS),
+        ] {
+            ui.key(event::KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+            assert_eq!(ui.page, page);
+        }
+        ui.navigate(CONNECTIONS);
+        ui.palette = Some(super::super::shell::Palette::default());
+        ui.palette.as_mut().unwrap().query = "DNS queries 4".into();
+        ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(ui.page, DNS);
+        ui.navigate(CONNECTIONS);
+        ui.palette = None;
+        let help = ui.command_help();
+        for label in [
+            "4  DNS queries",
+            "5  Rules",
+            "6  Logs",
+            "7  Profiles",
+            "8  Settings",
+        ] {
+            assert!(help.contains(label), "{label}");
+        }
+        let screen = screen(&render(&ui, 160, 35));
+        assert!(screen.find("3 Connections").unwrap() < screen.find("4 DNS queries").unwrap());
+        assert!(screen.find("4 DNS queries").unwrap() < screen.find("5 Rules").unwrap());
+        let tab = ui
+            .hits
+            .borrow()
+            .iter()
+            .find_map(|(rect, target)| matches!(target, Target::Page(DNS)).then_some(*rect))
+            .unwrap();
+        ui.mouse(click(tab));
+        assert_eq!(ui.page, DNS);
+    });
+}
+
+#[test]
+fn chain_snapshot_follows_focus_and_never_rewrites_captured_connections() {
+    use astra_model::runtime::{ChainHop, ChainPath, ChainTelemetry, Coverage, RuntimeTelemetry};
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut ui = live_sample();
+        let path = |prefix: &str| ChainPath {
+            status: "proxy".into(),
+            hops: (0..4)
+                .map(|index| ChainHop {
+                    name: format!("{prefix}{index}"),
+                    protocol: "SOCKS5".into(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        ui.runtime.telemetry = Some(RuntimeTelemetry {
+            coverage: Coverage::Complete,
+            chains: Some(Box::new(ChainTelemetry {
+                connections: [(1, path("old"))].into(),
+                previews: [("PROXY".into(), path("new"))].into(),
+            })),
+            ..Default::default()
+        });
+        ui.select_connection_row_key(ConnectionRowKey::Connection(1));
+        ui.focus.region = focus::Region::Main;
+        let text = screen(&render(&ui, 150, 70));
+        assert!(text.contains("Actual connection"));
+        assert!(text.contains("entry  old0"));
+        assert!(text.contains("relay  old1"));
+        assert!(text.contains("relay  old2"));
+        assert!(text.contains("exit  old3"));
+        assert!(!text.contains("entry  new0"));
+        ui.focus.region = focus::Region::Secondary;
+        ui.select_proxy_group("PROXY");
+        let text = screen(&render(&ui, 150, 70));
+        assert!(text.contains("Path preview"));
+        assert!(text.contains("entry  new0"));
+        for (width, height) in [(120, 24), (140, 40), (70, 20), (20, 8)] {
+            let _ = render(&ui, width, height);
+        }
+        ui.runtime.telemetry = None;
+        assert!(screen(&render(&ui, 150, 70)).contains("Proxy path unavailable"));
+    });
 }

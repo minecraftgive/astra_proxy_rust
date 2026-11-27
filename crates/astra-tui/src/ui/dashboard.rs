@@ -1,14 +1,9 @@
 //! Overview page and shared mouse hit testing. Never synthesize telemetry.
 use super::connections::{ConnectionRow, ConnectionRowKey};
-use super::shell::{duration, CONNECTIONS, LOGS, PAGES, PROXIES};
+use super::shell::{CONNECTIONS, PROXIES};
 use super::*;
-use astra_model::runtime::Mode;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-use ratatui::{
-    layout::Rect,
-    style::Modifier,
-    widgets::{BorderType, Sparkline},
-};
+use ratatui::{layout::Rect, style::Modifier, widgets::Sparkline};
 
 pub(super) use crate::theme::{BLUE, MUTED};
 
@@ -17,14 +12,17 @@ pub(super) enum Target {
     TaskDetails,
     Page(usize),
     Row(usize),
-    Menu(usize),
-    Binding(usize),
     Back,
-    Core,
     Runtime(astra_model::runtime::Command),
     Group(usize),
     Member(usize),
+    /// A node row of a group unfolded in the Overview: (group, member).
+    OverviewMember(usize, usize),
     Connection(u64),
+    DnsQuery(String, u64),
+    DnsQueryField(usize),
+    DnsQueryRun,
+    DnsStatus,
     ConnectionRow(ConnectionRowKey),
     Connect,
     Palette(usize),
@@ -34,78 +32,55 @@ pub(super) enum Target {
 }
 
 fn fit_cells(text: &str, width: usize) -> String {
-    astra_tui_kit::text::truncate_cells(text, width, "…")
+    crate::kit::text::truncate_cells(text, width, "…")
 }
 
 fn pad_cells(text: &str, width: usize) -> String {
-    astra_tui_kit::text::pad_cells(text, width)
+    crate::kit::text::pad_cells(text, width)
 }
 
 /// Current instance state as the uppercase colour code used by the layouts.
 fn indicator_state(row: &Row) -> (&'static str, Color) {
-    if row.state == "Starting" || row.state == "Stopping" {
-        ("●Y", Color::Yellow)
-    } else if row.state.starts_with("Unresponsive")
-        || row.state.starts_with("Exited")
-        || row.state.starts_with("Failed")
-    {
-        ("●R", Color::Red)
-    } else if row.pid.is_some() && row.state == "Running" {
-        ("●G", Color::Green)
-    } else {
-        ("○", MUTED)
+    use crate::client::overview::InstanceState;
+    match crate::client::overview::indicator_state(row) {
+        InstanceState::Starting => ("●Y", Color::Yellow),
+        InstanceState::Error => ("●R", Color::Red),
+        InstanceState::Running => ("●G", Color::Green),
+        InstanceState::Stopped => ("○", MUTED),
     }
 }
 
 pub(super) fn card(title: &str) -> Block<'_> {
-    astra_tui_kit::Panel::new(format!(" {} ", t(title))).block()
+    crate::kit::Panel::new(format!(" {} ", t(title))).block()
 }
 
 impl Ui {
-    pub(super) fn overview_input(&self) -> bool {
-        self.live_input() && self.runtime_picker.is_none() && self.palette.is_none()
-    }
-
-    pub(super) fn remember_page(&mut self, page: usize) {
-        if self.page != page {
-            self.navigation_stack.push(self.page);
-            self.page = page;
-        }
-    }
-
-    pub(super) fn navigate_back(&mut self) -> Input {
-        let Some(page) = self.navigation_stack.pop() else {
-            return Input::Idle;
-        };
-        // navigate performs normal page setup; returning must not push history.
-        let history_len = self.navigation_stack.len();
-        let input = self.navigate(page);
-        self.navigation_stack.truncate(history_len);
+    pub(super) fn navigate(&mut self, page: usize) -> Input {
+        self.focus = Default::default();
+        let input = self.client.navigate(page);
+        self.sync_overview_cursor(None);
         input
     }
+    fn notices(&self) -> Vec<(Color, String)> {
+        use crate::client::overview::Severity;
+        self.client
+            .notices()
+            .into_iter()
+            .map(|(severity, text)| {
+                (
+                    match severity {
+                        Severity::Success => Color::Green,
+                        Severity::Warning => Color::Yellow,
+                        Severity::Error => Color::Red,
+                    },
+                    text,
+                )
+            })
+            .collect()
+    }
 
-    pub(super) fn navigate(&mut self, page: usize) -> Input {
-        self.suspend_editor();
-        self.focus = Default::default();
-        let page = page.min(PAGES.len() - 1);
-        if self.page == LOGS && page != LOGS {
-            self.close_viewer();
-        }
-        self.remember_page(page);
-        if page == shell::SETTINGS {
-            self.refresh_program_info();
-        }
-        if page == CONNECTIONS {
-            self.reveal_selected_connection();
-        }
-        self.connection_filtering = false;
-        self.runtime_picker = None;
-        if page == LOGS && self.viewer.is_none() {
-            if let Some(name) = self.log_source(true) {
-                return self.open_logs(name);
-            }
-        }
-        Input::Idle
+    pub(super) fn overview_input(&self) -> bool {
+        self.live_input() && self.runtime_picker.is_none() && self.palette.is_none()
     }
 
     pub(super) fn hit(&self, rect: Rect, target: Target) {
@@ -115,299 +90,36 @@ impl Ui {
     }
 
     pub(super) fn button(&self, f: &mut Frame<'_>, area: Rect, label: &str, target: Target) {
-        f.render_widget(
-            Paragraph::new(format!(" {} ", t(label)))
-                .style(Style::default().bg(BLUE).fg(Color::White)),
-            area,
-        );
-        self.hit(area, target);
+        self.button_enabled(f, area, label, target, true);
     }
 
-    /// Recovery feedback and problems that need the user's attention.
-    fn notices(&self) -> Vec<(Color, String)> {
-        self.notice_expiry.set(None);
-        let mut notices = Vec::new();
-        let Some(row) = self.active_proxy() else {
-            return notices;
+    /// A disabled button is dimmed and never registers a click target.
+    pub(super) fn button_enabled(
+        &self,
+        f: &mut Frame<'_>,
+        area: Rect,
+        label: &str,
+        target: Target,
+        enabled: bool,
+    ) {
+        let style = if enabled {
+            Style::default().bg(BLUE).fg(Color::White)
+        } else {
+            Style::default().bg(Color::DarkGray).fg(MUTED)
         };
-        if let Some(notice) = self
-            .details
-            .get(&row.instance.name)
-            .and_then(|d| d.network_recovery.as_ref())
-        {
-            use astra_model::recovery::RecoveryState;
-            let (label, color) = match notice.state {
-                RecoveryState::Recovered => ("Network settings recovered", Color::Green),
-                RecoveryState::Pending => ("Network recovery pending", Color::Red),
-                RecoveryState::Conflict => ("Network recovery conflict", Color::Red),
-            };
-            let time = i64::try_from(notice.timestamp_ms)
-                .ok()
-                .and_then(chrono::DateTime::from_timestamp_millis)
-                .map(|date| {
-                    date.with_timezone(&chrono::Local)
-                        .format("%Y-%m-%d %H:%M:%S %:z")
-                        .to_string()
-                })
-                .unwrap_or_else(|| "?".into());
-            notices.push((color, format!("{} · {time}", t(label))));
-            notices.push((color, notice.message.clone()));
-            notices.push((
-                color,
-                format!("{}: {}", t("Recovery record"), notice.journal.display()),
-            ));
-        }
-        if row.state.starts_with("Exited") || row.state == "Unresponsive" {
-            notices.push((
-                Color::Red,
-                tr!(
-                    "Core stopped unexpectedly ({}) · L logs · e edit · c retry",
-                    t(&row.state)
-                ),
-            ));
-        }
-        if row.changed {
-            notices.push((
-                Color::Yellow,
-                t("Configuration changed but not applied · r apply").into(),
-            ));
-        }
-        if let Some(rule) = self.active_rule() {
-            if rule.changed {
-                notices.push((
-                    Color::Yellow,
-                    tr!(
-                        "Rule core {} has unapplied changes · reload it in Profiles",
-                        rule.instance.name
-                    ),
-                ));
-            }
-            if row.pid.is_some() && rule.pid.is_none() {
-                notices.push((
-                    Color::Yellow,
-                    tr!(
-                        "Rule core {} is not running; routed connections will fail",
-                        rule.instance.name
-                    ),
-                ));
-            }
-        }
-        if row.pid.is_some() && !self.runtime_error.is_empty() {
-            notices.push((Color::Red, self.runtime_error.clone()));
-        }
-        if self
-            .details
-            .get(&row.instance.name)
-            .is_some_and(|d| d.config_unavailable)
-        {
-            notices.push((Color::Red, t("Configuration unavailable · e edit").into()));
-        }
-        // Successes and warnings recede after 15 seconds; errors stay until fixed.
-        let now = Instant::now();
-        let mut seen = self.notice_since.borrow_mut();
-        seen.retain(|message, _| notices.iter().any(|(_, text)| text == message));
-        notices.retain(|(color, message)| {
-            if !matches!(color, Color::Yellow | Color::Green) {
-                return true;
-            }
-            let deadline = *seen.entry(message.clone()).or_insert(now) + Duration::from_secs(15);
-            if deadline <= now {
-                return false;
-            }
-            self.notice_expiry.set(Some(
-                self.notice_expiry
-                    .get()
-                    .map_or(deadline, |next| next.min(deadline)),
-            ));
-            true
-        });
-        notices
-    }
-
-    pub(super) fn next_notice_expiry(&self) -> Option<Instant> {
-        if self.page == shell::OVERVIEW && self.kind != Kind::Server {
-            self.notice_expiry.get()
-        } else {
-            None
+        f.render_widget(Paragraph::new(format!(" {} ", t(label))).style(style), area);
+        if enabled {
+            self.hit(area, target);
         }
     }
 
-    pub(super) fn expire_notices(&self) -> bool {
-        if self
-            .next_notice_expiry()
-            .is_some_and(|deadline| deadline <= Instant::now())
-        {
-            // Keep first-seen times so a later redraw cannot revive expired notices.
-            self.notice_expiry.set(None);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(super) fn overview_header_height(&self, _width: u16) -> u16 {
-        5
-    }
-
-    /// One bordered panel for the active instance, its profile and the page tabs.
-    pub(super) fn render_overview_header(&self, f: &mut Frame<'_>, area: Rect) {
-        if self.kind == Kind::Server {
-            self.render_server_header(f, area);
-            return;
-        }
-        let Some(row) = self.active_proxy() else {
-            return;
-        };
-        if area.width < 4 || area.height < 3 {
-            return;
-        }
-        let narrow = area.width < 80;
-        let bold = Style::default().add_modifier(Modifier::BOLD);
-        let muted = Style::default().fg(MUTED);
-        let dark = Style::default().fg(Color::DarkGray);
-        let failed = row.state.starts_with("Exited")
-            || row.state.starts_with("Unresponsive")
-            || row.state.starts_with("Failed");
-        let (dot, color, state) = if failed {
-            ("●", Color::Red, t("Failed"))
-        } else if row.pid.is_some() && row.state == "Running" {
-            ("●", Color::Green, t("Connected"))
-        } else {
-            ("○", MUTED, t("Not connected"))
-        };
-        let color = self.indicator_color(color);
-        let mut title = vec![Span::styled(" Astra", bold.fg(BLUE))];
-        if narrow {
-            title.push(Span::styled(" · ", dark));
-            title.push(Span::styled(row.instance.name.clone(), bold));
-            title.push(Span::styled(" · ", dark));
-            title.push(Span::styled(
-                format!("{dot} {state}"),
-                Style::default().fg(color),
-            ));
-            if row.pid.is_some() {
-                title.push(Span::styled(
-                    format!(" · {} {}", t("Up"), duration(row.uptime)),
-                    muted,
-                ));
-            }
-        }
-        title.push(Span::raw(" "));
-        let block = Block::default()
-            .title(Line::from(title))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(dark);
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-        if inner.width == 0 || inner.height == 0 {
-            return;
-        }
-
-        let mode_style = |mode: Mode| match mode {
-            Mode::Rule => Style::default().fg(Color::Cyan),
-            Mode::Global => Style::default().fg(BLUE),
-            Mode::Direct => Style::default().fg(Color::Green),
-        };
-        let mut status = Vec::new();
-        if narrow {
-            // The title already carries the profile name, state and uptime.
-            status.push(Span::raw(" "));
-        } else {
-            status.push(Span::styled(format!(" {dot} "), Style::default().fg(color)));
-            status.push(Span::styled(row.instance.name.clone(), bold));
-            status.push(Span::styled(
-                format!(" {state}"),
-                Style::default().fg(color),
-            ));
-            if row.pid.is_some() {
-                status.push(Span::styled(format!(" {}", duration(row.uptime)), muted));
-            }
-        }
-        if let Some(snapshot) = self.live() {
-            if !narrow {
-                status.push(Span::styled("  │  ", dark));
-            }
-            status.push(Span::styled(
-                t(match snapshot.mode {
-                    Mode::Rule => "Rule",
-                    Mode::Global => "Global",
-                    Mode::Direct => "Direct",
-                }),
-                bold.patch(mode_style(snapshot.mode)),
-            ));
-            let (chain, delay, alive) = live::exit_chain(snapshot);
-            if !chain.is_empty() {
-                status.push(Span::styled(format!("  ·  {} ", t("Exit")), muted));
-                for (index, hop) in chain.iter().enumerate() {
-                    if index > 0 {
-                        status.push(Span::styled(" ▸ ", dark));
-                    }
-                    status.push(if index + 1 == chain.len() {
-                        Span::styled(hop.clone(), bold.fg(BLUE))
-                    } else {
-                        Span::raw(hop.clone())
-                    });
-                }
-                status.push(Span::raw("  "));
-                status.push(live::delay_span(delay, alive));
-            }
-            status.push(Span::styled(format!(" · {}", self.runtime_health()), muted));
-        } else if narrow {
-            status.push(Span::styled(t("Waiting for runtime data…"), muted));
-        } else {
-            status.push(Span::styled(
-                format!("  ·  {}", t("Waiting for runtime data…")),
-                muted,
-            ));
-        }
-        let compact = area.width < 110;
-        let rates = self.rate_spans(0, compact);
-        Self::render_right_aligned(
-            f,
-            Rect::new(inner.x, inner.y, inner.width, 1),
-            status,
-            rates,
-        );
-
-        let mut meta = vec![Span::raw(" ")];
-        if let Some(details) = self.details.get(&row.instance.name) {
-            if !details.listeners.is_empty() {
-                meta.push(Span::raw(details.listeners.join(" · ")));
-            }
-            if details.outbound_count > 0 {
-                if !details.listeners.is_empty() {
-                    meta.push(Span::styled("  ·  ", muted));
-                }
-                meta.push(Span::styled(
-                    tr!("{} outbounds", details.outbound_count),
-                    muted,
-                ));
-            }
-        }
-        if let Some(rule) = self.active_rule() {
-            if meta.len() > 1 {
-                meta.push(Span::styled("  ·  ", muted));
-            }
-            meta.push(Span::styled(tr!("Rule core {}", rule.instance.name), muted));
-        }
-        if meta.len() == 1 {
-            meta.push(Span::styled(t("No listener details yet."), muted));
-        }
-        let meta_row = inner.y + 1;
-        if meta_row < inner.bottom() {
-            Self::render_right_aligned(
-                f,
-                Rect::new(inner.x, meta_row, inner.width, 1),
-                meta,
-                self.rate_spans(1, compact),
-            );
-        }
-        // Span the whole panel so the separator replaces the side borders.
-        self.render_embedded_page_bar(f, Rect::new(area.x, inner.bottom() - 1, area.width, 1));
-    }
-
-    pub(super) fn rate_spans(&self, index: usize, compact: bool) -> Vec<Span<'static>> {
+    /// One rate row; `short` labels them P / D when the header runs out of room.
+    pub(super) fn rate_spans(
+        &self,
+        index: usize,
+        compact: bool,
+        short: bool,
+    ) -> Vec<Span<'static>> {
         let available = self.runtime_rates_available();
         let arrow = if index == 0 { "↑" } else { "↓" };
         let color = if index == 0 {
@@ -424,15 +136,21 @@ impl Ui {
         };
         let value = |bytes| live::rate_value(available.then_some(bytes), compact);
         vec![
-            Span::styled("Proxy ", Style::default().fg(MUTED)),
             Span::styled(
-                format!("{arrow} {}/s", value(self.rates[index])),
-                style(self.rates[index], color),
+                if short { "P " } else { "Proxy " },
+                Style::default().fg(MUTED),
             ),
-            Span::styled(" · Direct ", Style::default().fg(MUTED)),
             Span::styled(
-                format!("{arrow} {}/s", value(self.direct_rates[index])),
-                style(self.direct_rates[index], color),
+                format!("{arrow} {}/s", value(self.runtime.rates[index])),
+                style(self.runtime.rates[index], color),
+            ),
+            Span::styled(
+                if short { " · D " } else { " · Direct " },
+                Style::default().fg(MUTED),
+            ),
+            Span::styled(
+                format!("{arrow} {}/s", value(self.runtime.direct_rates[index])),
+                style(self.runtime.direct_rates[index], color),
             ),
             Span::raw(" "),
         ]
@@ -470,56 +188,13 @@ impl Ui {
         f.render_widget(Paragraph::new(Line::from(left)), area);
     }
 
-    /// Page tabs drawn on a separator row inside the merged Astra panel.
-    fn render_embedded_page_bar(&self, f: &mut Frame<'_>, area: Rect) {
-        if area.width < 3 || area.height == 0 {
-            return;
-        }
-        let border = Style::default().fg(Color::DarkGray);
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("├", border),
-                Span::styled("─".repeat(area.width.saturating_sub(2) as usize), border),
-                Span::styled("┤", border),
-            ])),
-            area,
-        );
-        let compact = area.width < 100;
-        let mut x = area.x + 2;
-        for (index, page) in PAGES.iter().enumerate() {
-            let label = if compact && index != self.page {
-                format!(" {} ", index + 1)
-            } else {
-                format!(" {} {} ", index + 1, t(page))
-            };
-            let width = Line::from(label.as_str()).width() as u16;
-            if x + width + 1 >= area.right() {
-                break;
-            }
-            let rect = Rect::new(x, area.y, width, 1);
-            f.render_widget(
-                Paragraph::new(label).style(if index == self.page {
-                    Style::default()
-                        .bg(BLUE)
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(MUTED)
-                }),
-                rect,
-            );
-            self.hit(rect, Target::Page(index));
-            x = x.saturating_add(width + 1);
-        }
-    }
-
     pub(super) fn render_overview(&self, f: &mut Frame<'_>, area: Rect) {
         self.record_live_viewport(live::Viewport::Overview, 0);
         self.record_live_viewport(live::Viewport::Groups, 0);
-        let Some(row) = self.active_proxy() else {
+        let Some(row) = self.active_core() else {
             f.render_widget(
                 Paragraph::new(t(
-                    "No profile yet. Press 6 for Profiles, then n to create a proxy instance; : lists every command.",
+                    "No profile yet. Press 7 for Profiles, then n to create a proxy instance; : lists every command.",
                 ))
                 .wrap(Wrap { trim: false })
                 .block(card("Overview")),
@@ -531,7 +206,7 @@ impl Ui {
         let notice_lines: usize = notices
             .iter()
             .map(|(_, text)| {
-                (astra_tui_kit::text::width(text) + 3)
+                (crate::kit::text::width(text) + 3)
                     .div_ceil(area.width.saturating_sub(2).max(1) as usize)
                     .max(1)
             })
@@ -574,7 +249,7 @@ impl Ui {
         if area.height < 3 {
             return;
         }
-        if self.traffic_expanded && area.width >= 80 && area.height >= 10 {
+        if self.live_state.traffic_expanded && area.width >= 80 && area.height >= 10 {
             let requested = ((area.height as u32 * 40 / 100) as u16).clamp(6, 14);
             let traffic_height = requested.min(area.height.saturating_sub(4));
             let rows = Layout::vertical([Constraint::Length(traffic_height), Constraint::Min(0)])
@@ -589,12 +264,20 @@ impl Ui {
     fn render_overview_main(&self, f: &mut Frame<'_>, area: Rect, row: &Row) {
         let connection_count = self.connection_rows().len();
         if area.width >= 120 {
+            let sidebar = ((u32::from(area.width) * 29 / 100) as u16).max(48);
             let columns =
-                Layout::horizontal([Constraint::Percentage(71), Constraint::Percentage(29)])
-                    .split(area);
+                Layout::horizontal([Constraint::Min(0), Constraint::Length(sidebar)]).split(area);
             self.overview_item_count.set(connection_count);
             self.render_overview_connections(f, columns[0], false);
-            self.render_snapshot(f, columns[1]);
+            if columns[1].height >= 12 {
+                let right =
+                    Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)])
+                        .split(columns[1]);
+                self.render_snapshot(f, right[0]);
+                self.render_dns_preview(f, right[1]);
+            } else {
+                self.render_snapshot(f, columns[1]);
+            }
             return;
         }
         let narrow = area.width < 80;
@@ -625,7 +308,8 @@ impl Ui {
     }
 
     fn render_snapshot(&self, f: &mut Frame<'_>, area: Rect) {
-        let block = self.focused_card("SNAPSHOT", focus::Region::Secondary);
+        let title = format!("{} · {}", t("SNAPSHOT"), t("b period"));
+        let block = self.focused_card(&title, focus::Region::Secondary);
         let inner = block.inner(area);
         f.render_widget(block, area);
         if inner.width == 0 || inner.height == 0 {
@@ -643,6 +327,10 @@ impl Ui {
             inner.bottom()
         };
         let mut y = inner.y + 1;
+        if y < bottom {
+            self.render_traffic_totals(f, Rect::new(inner.x, y, inner.width, 1));
+            y += 1;
+        }
         if bottom.saturating_sub(y) >= 4 {
             y += 1;
             let label = self
@@ -655,17 +343,101 @@ impl Ui {
             );
             y += 1;
         }
+        let remaining = bottom.saturating_sub(y);
+        let group_rows = if self.overview_unfolded.is_some() {
+            self.overview_group_rows().len().min(8) as u16
+        } else {
+            2
+        };
+        let available = remaining.saturating_sub(group_rows);
+        let supported = self
+            .runtime
+            .telemetry
+            .as_ref()
+            .is_some_and(|meta| meta.chains.is_some());
+        let path_height = if supported && available >= 3 {
+            available.min(11)
+        } else if remaining >= 3 {
+            1
+        } else {
+            0
+        };
         self.render_group_rows(
             f,
-            Rect::new(inner.x, y, inner.width, bottom.saturating_sub(y)),
+            Rect::new(
+                inner.x,
+                y,
+                inner.width,
+                remaining.saturating_sub(path_height),
+            ),
             0,
         );
+        if path_height > 0 {
+            self.render_chain(
+                f,
+                Rect::new(inner.x, bottom - path_height, inner.width, path_height),
+            );
+        }
         if footer {
             f.render_widget(
-                Paragraph::new(Span::styled(format!(" {}", t("p switch profiles")), muted)),
+                Paragraph::new(Span::styled(
+                    format!(
+                        " {}",
+                        if self.focus.region == focus::Region::Secondary {
+                            t("↑↓ move · →/← fold · Enter pick · t test")
+                        } else {
+                            t("Tab groups · p switch profiles")
+                        }
+                    ),
+                    muted,
+                )),
                 Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
             );
         }
+    }
+
+    fn render_traffic_totals(&self, f: &mut Frame<'_>, area: Rect) {
+        let totals = self.session_traffic();
+        let value = |bytes| live::rate_value(bytes, true).trim().to_owned();
+        let muted = Style::default().fg(MUTED);
+        let stale = !self.runtime.error.is_empty()
+            || self
+                .runtime
+                .received
+                .is_none_or(|at| at.elapsed() > Duration::from_secs(3))
+            || self.runtime.telemetry.as_ref().is_some_and(|meta| {
+                meta.coverage != astra_model::runtime::Coverage::Complete
+                    || meta.sample_age_ms.saturating_add(
+                        self.runtime
+                            .received
+                            .map_or(0, |at| at.elapsed().as_millis() as u64),
+                    ) > 3000
+            });
+        let node = self.node_traffic();
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(t("Session P"), muted),
+                Span::styled(
+                    value(totals.map(|(proxy, _)| proxy)),
+                    Style::default().fg(Color::Cyan),
+                ),
+                Span::styled(format!(" {}", t("Traffic D")), muted),
+                Span::styled(
+                    value(totals.map(|(_, direct)| direct)),
+                    Style::default().fg(Color::Magenta),
+                ),
+                Span::styled(
+                    format!(" │ {} ", self.live_state.traffic_period.label()),
+                    muted,
+                ),
+                Span::styled(
+                    value(node),
+                    Style::default().fg(if stale { MUTED } else { BLUE }),
+                ),
+                Span::styled(if stale { " ~" } else { "" }, muted),
+            ])),
+            area,
+        );
     }
 
     fn render_groups_panel(
@@ -699,18 +471,19 @@ impl Ui {
 
     fn instance_indicator(&self) -> Line<'static> {
         let mut spans = vec![Span::raw(" ")];
-        if let Some(proxy) = self.active_proxy() {
-            let (flag, color) = indicator_state(proxy);
+        if let Some(core) = self.active_core() {
+            let (flag, color) = indicator_state(core);
             spans.push(Span::styled(flag.to_owned(), Style::default().fg(color)));
-            spans.push(Span::raw(format!(" {} · P", proxy.instance.name)));
-        }
-        spans.push(Span::raw("   "));
-        if let Some(rule) = self.active_rule() {
-            let (flag, color) = indicator_state(rule);
-            spans.push(Span::styled(flag.to_owned(), Style::default().fg(color)));
-            spans.push(Span::raw(format!(" {} · R", rule.instance.name)));
-        } else {
-            spans.push(Span::styled("○ — · R", Style::default().fg(MUTED)));
+            spans.push(Span::raw(format!(" {}", core.instance.name)));
+            if let Some(d) = self.details.get(&core.instance.name) {
+                if !d.modes.is_empty() {
+                    let modes: Vec<_> = d.modes.iter().map(|m| t(m)).collect();
+                    spans.push(Span::styled(
+                        format!(" · {}", modes.join(" + ")),
+                        Style::default().fg(MUTED),
+                    ));
+                }
+            }
         }
         Line::from(spans)
     }
@@ -729,7 +502,7 @@ impl Ui {
         }
         let Some(snapshot) = self.live() else {
             let outbounds = self
-                .active_proxy()
+                .active_core()
                 .and_then(|r| self.details.get(&r.instance.name))
                 .map(|d| d.outbounds.join("  ·  "))
                 .unwrap_or_default();
@@ -753,25 +526,69 @@ impl Ui {
             .unwrap_or(0)
             .min(18);
         let visible = area.height as usize;
-        let total = snapshot.groups.len();
-        let selected = if self.focus.region == focus::Region::Secondary {
-            Some(self.group_selection)
+        // Groups and, under an unfolded group, its nodes as a fold-out menu.
+        let rows = self.overview_group_rows();
+        let total = rows.len();
+        let focused = self.focus.region == focus::Region::Secondary;
+        let cursor = self.overview_group_row();
+        let selected = if focused {
+            rows.iter().position(|row| *row == cursor)
         } else if self.overview_cursor >= self.connection_rows().len()
             && self.overview_cursor < self.overview_item_count.get()
         {
-            Some(start)
+            rows.iter().position(|row| *row == (start, None))
         } else {
             None
         };
         let start = self.live_list_offset(live::Viewport::OverviewGroups, selected, total, visible);
-        for (offset, group) in snapshot.groups.iter().skip(start).take(visible).enumerate() {
+        let highlight = |row: (usize, Option<usize>)| {
+            if focused && row == cursor {
+                crate::theme::selected_keep_colors()
+            } else {
+                Style::default()
+            }
+        };
+        for (offset, &(group_index, member_index)) in
+            rows.iter().skip(start).take(visible).enumerate()
+        {
+            let group = &snapshot.groups[group_index];
+            let rect = Rect::new(area.x, area.y + offset as u16, area.width, 1);
+            let open = self.overview_unfolded.as_deref() == Some(group.name.as_str());
+            if let Some(member_index) = member_index {
+                let member = &group.members[member_index];
+                let pending = self.proxy_member_pending(&group.name, &member.name);
+                let chosen = group.selected.as_deref() == Some(member.name.as_str()) || pending;
+                let accent = Style::default().fg(BLUE).add_modifier(Modifier::BOLD);
+                f.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled("   │ ", Style::default().fg(MUTED)),
+                        Span::styled(if chosen { "✓ " } else { "  " }, accent),
+                        Span::styled(
+                            format!(
+                                "{}  ",
+                                if pending {
+                                    format!("{} · {}", member.name, t("Selecting…"))
+                                } else {
+                                    member.name.clone()
+                                }
+                            ),
+                            if chosen { accent } else { Style::default() },
+                        ),
+                        live::delay_span(member.delay_ms, member.alive),
+                    ]))
+                    .style(highlight((group_index, Some(member_index)))),
+                    rect,
+                );
+                self.hit(rect, Target::OverviewMember(group_index, member_index));
+                continue;
+            }
             let selected = group.selected.as_deref().unwrap_or("—");
             let member = group.members.iter().find(|m| m.name == selected);
-            let rect = Rect::new(area.x, area.y + offset as u16, area.width, 1);
             f.render_widget(
                 Paragraph::new(Line::from(vec![
+                    Span::styled(if open { "▾" } else { "▸" }, Style::default().fg(MUTED)),
                     Span::styled(
-                        format!(" {:<name_width$} ", group.name),
+                        format!("{:<name_width$} ", group.name),
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
@@ -788,18 +605,10 @@ impl Ui {
                         )
                     },
                 ]))
-                .style(
-                    if self.focus.region == focus::Region::Secondary
-                        && self.group_selection == start + offset
-                    {
-                        crate::theme::selected_keep_colors()
-                    } else {
-                        Style::default()
-                    },
-                ),
+                .style(highlight((group_index, None))),
                 rect,
             );
-            self.hit(rect, Target::Group(start + offset));
+            self.hit(rect, Target::Group(group_index));
         }
         let hidden = total.saturating_sub(start + visible);
         if hidden > 0 && area.height > 0 {
@@ -880,7 +689,7 @@ impl Ui {
             } else {
                 tr!(
                     "Enter expand/open · ←→ fold · Space pause · {}",
-                    if self.traffic_expanded {
+                    if self.live_state.traffic_expanded {
                         t("z collapse")
                     } else {
                         t("z chart")
@@ -1035,9 +844,13 @@ impl Ui {
         if !self.runtime_rates_available() {
             return;
         }
-        let len = self.history[0].len().min(self.history[1].len());
+        let len = self.runtime.history[0]
+            .len()
+            .min(self.runtime.history[1].len());
         let data: Vec<u64> = (0..len)
-            .map(|index| self.history[0][index].saturating_add(self.history[1][index]))
+            .map(|index| {
+                self.runtime.history[0][index].saturating_add(self.runtime.history[1][index])
+            })
             .collect();
         if data.len() < 2 || data.iter().all(|value| *value == 0) {
             return;
@@ -1108,7 +921,7 @@ impl Ui {
                 continue;
             }
             let label = if self.runtime_rates_available() {
-                format!(" {arrow} {:>10}/s ", live::bytes(self.rates[index]))
+                format!(" {arrow} {:>10}/s ", live::bytes(self.runtime.rates[index]))
             } else {
                 format!(" {arrow} —/s ")
             };
@@ -1125,7 +938,7 @@ impl Ui {
             );
             // Newest samples sit at the right edge, like the GUI chart.
             let room = lane.width.saturating_sub(label_width + 1) as usize;
-            let data: Vec<_> = self.history[index].iter().copied().collect();
+            let data: Vec<_> = self.runtime.history[index].iter().copied().collect();
             let data = &data[data.len().saturating_sub(room)..];
             let width = data.len() as u16;
             let chart = Rect::new(
@@ -1143,23 +956,8 @@ impl Ui {
         }
     }
 
-    pub(super) fn menu_hits(&self, area: Rect, offset: usize) {
-        let count = self
-            .binding_picker
-            .as_ref()
-            .map_or_else(|| self.operations().len(), |p| p.choices.len());
-        let rows = astra_tui_kit::RenderedRows::fixed(card("").inner(area), offset, count, 1);
-        self.hits.borrow_mut().bind_rows(&rows, |index| {
-            if self.binding_picker.is_some() {
-                Target::Binding(index)
-            } else {
-                Target::Menu(index)
-            }
-        });
-    }
-
     pub(super) fn mouse(&mut self, mouse: MouseEvent) -> Input {
-        if self.monitor.is_some() {
+        if self.overlays.monitor.is_some() {
             return Input::Idle;
         }
         if matches!(
@@ -1168,7 +966,7 @@ impl Ui {
         ) {
             if self.page == shell::SETTINGS
                 && self.overview_input()
-                && !self.tasks.showing_details()
+                && !self.client.tasks.showing_details()
                 && self.tui_viewer.is_none()
             {
                 self.scroll_settings(mouse.kind == MouseEventKind::ScrollDown);
@@ -1188,9 +986,8 @@ impl Ui {
         }
         if self.help_scroll.is_some()
             || self.prompt.is_some()
-            || self.recovery.is_some()
-            || self.diagnostics.is_some()
-            || self.explanation.is_some()
+            || self.overlays.diagnostics.is_some()
+            || self.overlays.explanation.is_some()
         {
             return Input::Idle;
         }
@@ -1208,11 +1005,19 @@ impl Ui {
                 self.active_operation(super::Operation::NetTools)
             }
             Some(Target::Runtime(command)) => self.runtime_action(command),
+            // The Overview unfolds groups in place; other pages open the picker.
+            Some(Target::Group(index)) if self.page == super::shell::OVERVIEW => {
+                self.toggle_overview_group(index);
+                Input::Idle
+            }
+            Some(Target::OverviewMember(group, member)) => {
+                self.choose_overview_member(group, member)
+            }
             Some(Target::Group(index)) => {
                 if self.page != PROXIES {
                     self.navigate(PROXIES);
                 }
-                self.group_selection = index;
+                self.live_state.group_selection = index;
                 self.open_runtime_group();
                 Input::Idle
             }
@@ -1221,6 +1026,43 @@ impl Ui {
                 self.focus.region = focus::Region::Main;
                 self.select_connection_row_key(key);
                 self.toggle_connection_group();
+                Input::Idle
+            }
+            Some(Target::DnsStatus) if self.page == shell::DNS && self.live_input() => {
+                self.dns_state.status_open = true;
+                self.dns_state.query_open = false;
+                Input::Idle
+            }
+            Some(Target::DnsQueryField(field)) if self.page == shell::DNS && self.live_input() => {
+                if !self.dns_state.query_open {
+                    self.open_dns_query();
+                }
+                if field == 1 && self.dns_state.query_field == 1 {
+                    self.dns_state.record =
+                        (self.dns_state.record + 1) % crate::client::nettools::RECORDS.len();
+                }
+                self.dns_state.query_field = field;
+                Input::Idle
+            }
+            Some(Target::DnsQueryRun) if self.page == shell::DNS && self.live_input() => {
+                self.dns_state.query_field = 2;
+                if self.dns_query_running() {
+                    self.cancel_dns_query();
+                } else {
+                    self.request_dns_query();
+                }
+                Input::Idle
+            }
+            Some(Target::DnsQuery(resolver, id)) if self.can_switch_page() => {
+                if self.page != shell::DNS {
+                    self.navigate(shell::DNS);
+                    self.dns_state.filter.clear();
+                    self.dns_state.frozen = None;
+                }
+                self.focus.region = focus::Region::Main;
+                self.dns_state.selected = Some((resolver, id));
+                self.dns_state.query_open = false;
+                self.open_dns_detail();
                 Input::Idle
             }
             Some(Target::Connection(id)) => {
@@ -1234,33 +1076,10 @@ impl Ui {
             Some(Target::Page(page)) if self.can_switch_page() => self.navigate(page),
             Some(Target::Setting(row, choice)) => self.click_setting(row, choice),
             Some(Target::Row(index)) => {
-                let slot = self.index();
-                self.selections[slot] = index;
-                self.menu = Some(0);
+                self.selected_profile = index;
                 Input::Idle
-            }
-            Some(Target::Menu(index)) => {
-                self.menu = None;
-                if let Some(op) = self.operations().get(index).copied() {
-                    self.operation(op)
-                } else {
-                    Input::Idle
-                }
-            }
-            Some(Target::Binding(index)) => {
-                if let Some(picker) = &mut self.binding_picker {
-                    picker.selected = index;
-                }
-                self.key(event::KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))
             }
             Some(Target::Back) => self.key(event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-            Some(Target::Core) => {
-                let kind = next_kind(self.kind);
-                self.switch_core(kind);
-                self.focus.region = focus::Region::Controls;
-                self.focus.cursor = kind_index(kind);
-                Input::Idle
-            }
             _ => Input::Idle,
         }
     }

@@ -30,7 +30,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', type=pathlib.Path, required=True)
     args = parser.parse_args()
-    binary = str(args.bin_dir.resolve()/executable('astra-proxy'))
+    binary = str(args.bin_dir.resolve()/executable('astra-core'))
     env = dict(os.environ, RUST_LOG='info', ASTRA_LOG_LEVEL='info')
     with tempfile.TemporaryDirectory(prefix='astra subscription diagnostics ') as td, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Subscription) as server:
         directory = pathlib.Path(td)
@@ -40,8 +40,9 @@ def main():
         try:
             config = directory/'proxy.toml'
             control = directory/'proxy.ctl'
-            text = f"standalone=true\nsocks5_listen='127.0.0.1:{free_port()}'\nshutdown_timeout_secs=1\n[subscriptions.no]\nproxy='DIRECT'\nurl='http://127.0.0.1:{server.server_port}/private-secret?token=query-secret'\ninterval=60\n"
+            text = f"socks5_listen='127.0.0.1:{free_port()}'\nshutdown_timeout_secs=1\n[subscriptions.no]\nproxy='DIRECT'\nurl='http://127.0.0.1:{server.server_port}/private-secret?token=query-secret'\ninterval=60\n"
             config.write_text(text, encoding='utf-8')
+            (directory/'proxy.routing.toml').write_text('default_action="direct"\n', encoding='utf-8')
             log_path = directory/'proxy.log'
             with log_path.open('w', encoding='utf-8') as log:
                 child = subprocess.Popen([binary, str(config)], env=dict(env, ASTRA_CONTROL_SOCKET=str(control)), stdout=log, stderr=subprocess.STDOUT, **process_flags())

@@ -1,9 +1,10 @@
 [workspace]
-members = ["crates/astra-observe", "crates/astra-model", "crates/astra-platform", "crates/astra-resource", "crates/astra-management", "crates/astra-manager", "crates/astra-web", "crates/astra-tui-kit", "crates/astra-app", "crates/astra-update", "crates/astra-dns", "crates/astra-rule-data", "crates/astra-protocols", "crates/astra-ipc", "crates/astra-rule", "crates/astra-proxy", "crates/astra-tui", "crates/astra-convert", "crates/astra-server-core"]
+members = ["crates/astra-model", "crates/astra-platform", "crates/astra-manager", "crates/astra-dns", "crates/astra-nettool", "crates/astra-protocols", "crates/astra-ipc", "crates/astra-core", "crates/astra-tui", "crates/astra-convert", "crates/astra-server-core"]
 resolver = "2"
-exclude = ["vendor/meow-proxy", "vendor/netstack-smoltcp", "vendor/meow-common"]
+exclude = ["vendor/meow-proxy", "vendor/netstack-smoltcp", "vendor/meow-common", "vendor/tokio-tfo", "vendor/quiche"]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
@@ -20,6 +21,8 @@ anyhow = "1"
 meow-common = { path = "vendor/meow-common" }
 meow-proxy = { path = "vendor/meow-proxy" }
 netstack-smoltcp = { path = "vendor/netstack-smoltcp" }
+tokio-tfo = { path = "vendor/tokio-tfo" }
+quiche = { path = "vendor/quiche" }
 
 # Exactly two build profiles are supported: `dev` and `release`.
 # Do not add custom [profile.*] sections; the built-in `test` and `bench`
@@ -55,3 +58,4 @@ lto = "fat"
 codegen-units = 1
 incremental = false
 panic = "unwind"
+strip = "symbols"

@@ -2,40 +2,6 @@ use super::*;
 use meow_common::atomic::Uint;
 use std::sync::Mutex;
 
-#[test]
-fn sip003u_mode_extraction() {
-    // Mode has no PartialEq; compare via its tcp/udp semantics.
-    let sem = |m: Mode| (m.enable_tcp(), m.enable_udp());
-
-    // Default: no opts → TcpOnly, nothing forwarded.
-    let (m, o) = extract_sip003_plugin_mode(None);
-    assert_eq!(sem(m), (true, false));
-    assert_eq!(o, None);
-
-    // No mode token → TcpOnly, opts preserved verbatim.
-    let (m, o) = extract_sip003_plugin_mode(Some("host=a.com;path=/x"));
-    assert_eq!(sem(m), (true, false));
-    assert_eq!(o.as_deref(), Some("host=a.com;path=/x"));
-
-    // SIP003u transport mode is consumed and translated; other opts kept.
-    let (m, o) = extract_sip003_plugin_mode(Some("mode=tcp_and_udp;host=a.com"));
-    assert_eq!(sem(m), (true, true));
-    assert_eq!(o.as_deref(), Some("host=a.com"));
-
-    let (m, o) = extract_sip003_plugin_mode(Some("mode=udp_only"));
-    assert_eq!(sem(m), (false, true));
-    assert_eq!(o, None, "a lone transport-mode token leaves empty opts");
-
-    // A plugin-specific `mode` value (v2ray quic, obfs tls) is NOT consumed.
-    let (m, o) = extract_sip003_plugin_mode(Some("mode=quic;host=a.com"));
-    assert_eq!(
-        sem(m),
-        (true, false),
-        "non-transport mode must not change Mode"
-    );
-    assert_eq!(o.as_deref(), Some("mode=quic;host=a.com"));
-}
-
 /// A dialer that reports itself as proxied but cannot carry UDP —
 /// stands in for a `ProxyDialer` whose front hop lacks UDP support.
 struct FakeProxyDialer;
@@ -678,95 +644,6 @@ async fn front_udp_domain_target_encrypts_domain_inner() {
     );
 }
 
-/// Every built-in TCP-only plugin must refuse `dial_udp` and name
-/// itself in the refusal — the tunnel's UDP dispatch never consults
-/// `support_udp`, so this is the enforcement seam.
-///
-/// `mux=false` on the gost fixture keeps it valid under a
-/// `ss`-without-`mux` build (the upstream mux default is a parse
-/// error there).
-#[tokio::test]
-async fn builtin_tcp_plugins_refuse_udp() {
-    for (plugin, opts, tag) in [
-        ("v2ray-plugin", "host=cdn.example.com", "v2ray-plugin"),
-        (
-            "gost-plugin",
-            "mode=websocket;mux=false;host=cdn.example.com",
-            "gost-plugin",
-        ),
-        (
-            "shadow-tls",
-            "host=cover.example.com;password=p;version=2",
-            "shadow-tls",
-        ),
-        (
-            "restls",
-            "host=cover.example.com;password=p;version-hint=tls13",
-            "restls",
-        ),
-        ("jls", "host=cover.example.com;username=u;password=p", "jls"),
-    ] {
-        let adapter = ShadowsocksAdapter::new(
-            "ss-test",
-            "127.0.0.1",
-            8388,
-            "password",
-            "aes-256-gcm",
-            true,
-            Some(plugin),
-            Some(opts),
-            None,
-            Arc::new(crate::dialer::DirectDialer),
-        )
-        .unwrap_or_else(|e| panic!("{plugin} adapter builds: {e}"));
-        assert!(
-            !adapter.support_udp(),
-            "{plugin} must not advertise UDP it will refuse"
-        );
-        match adapter.dial_udp(&Metadata::default()).await {
-            Err(MeowError::NotSupported(m)) => assert!(
-                m.contains(tag),
-                "{plugin} refusal should name itself, got: {m}"
-            ),
-            Err(e) => panic!("{plugin} must refuse UDP with NotSupported, got: {e}"),
-            Ok(_) => panic!("{plugin} must refuse UDP, got Ok"),
-        }
-    }
-}
-
-/// A relay-supplied stream already terminates at the real SS server —
-/// a built-in transport that owns its TCP dial (shadow-tls) must fail
-/// loudly on `connect_over` rather than send unwrapped SS traffic
-/// through the front hop.
-#[tokio::test]
-async fn shadow_tls_refuses_relay_supplied_stream() {
-    let adapter = ShadowsocksAdapter::new(
-        "ss-test",
-        "127.0.0.1",
-        8388,
-        "password",
-        "aes-256-gcm",
-        true,
-        Some("shadow-tls"),
-        Some("host=cover.example.com;password=p;version=2"),
-        None,
-        Arc::new(crate::dialer::DirectDialer),
-    )
-    .expect("shadow-tls adapter builds");
-    let (stream, _peer) = tokio::io::duplex(64);
-    let stream = crate::stream_conn::StreamConn(Box::new(stream));
-    match adapter
-        .connect_over(Box::new(stream), &Metadata::default())
-        .await
-    {
-        Err(MeowError::NotSupported(m)) => {
-            assert!(m.contains("shadow-tls"), "refusal names itself: {m}");
-        }
-        Err(e) => panic!("expected NotSupported, got: {e}"),
-        Ok(_) => panic!("shadow-tls must refuse a relay-supplied stream"),
-    }
-}
-
 /// SIP022 §3.2.2/§3.2.4: a client session mints a non-zero ID, counts
 /// packets up, and filters replies — echo match, replay drop, and
 /// server-session rotation resetting the window.
@@ -906,166 +783,6 @@ fn plain_udp_still_advertised_under_direct_dialer() {
     assert!(!ss_adapter(false, Arc::new(crate::dialer::DirectDialer)).support_udp());
 }
 
-#[test]
-fn test_is_builtin_obfs_plugin_accepts_aliases() {
-    assert!(is_builtin_obfs_plugin("obfs"));
-    assert!(is_builtin_obfs_plugin("simple-obfs"));
-    assert!(!is_builtin_obfs_plugin("v2ray-plugin"));
-    assert!(!is_builtin_obfs_plugin("gost-plugin"));
-    assert!(!is_builtin_obfs_plugin("OBFS"));
-    assert!(!is_builtin_obfs_plugin(""));
-}
-
-#[test]
-fn test_parse_obfs_opts_http_yaml_keys() {
-    // YAML map form serializes to `mode=http;host=foo`.
-    let got = parse_obfs_opts(Some("mode=http;host=bing.com"), "1.2.3.4").unwrap();
-    match got {
-        BuiltinObfs::Http { host } => assert_eq!(host, "bing.com"),
-        _ => panic!("expected Http"),
-    }
-}
-
-#[test]
-fn test_parse_obfs_opts_tls_yaml_keys() {
-    let got = parse_obfs_opts(Some("mode=tls;host=gateway.icloud.com"), "1.2.3.4").unwrap();
-    match got {
-        BuiltinObfs::Tls { server } => assert_eq!(server, "gateway.icloud.com"),
-        _ => panic!("expected Tls"),
-    }
-}
-
-#[test]
-fn test_parse_obfs_opts_sip003_alias_keys() {
-    // Native SIP003 keys (`obfs`/`obfs-host`).
-    let got = parse_obfs_opts(Some("obfs=http;obfs-host=cloudflare.com"), "1.2.3.4").unwrap();
-    match got {
-        BuiltinObfs::Http { host } => assert_eq!(host, "cloudflare.com"),
-        _ => panic!("expected Http"),
-    }
-}
-
-#[test]
-fn test_parse_obfs_opts_rejects_ctl_host() {
-    // `host` lands verbatim in the emitted `Host:` header (http) or SNI
-    // (tls) — provider-supplied CTLs and oversized names must not parse
-    // (issue #648). An embedded `;`/`=` is already unusable as a value
-    // (the tokenizer splits there), so CTLs are the injection vector.
-    for opts in [
-        "mode=http;host=a\rb\nc",
-        "mode=tls;obfs-host=a\0b",
-        "mode=http;host=a\tb",
-    ] {
-        assert!(
-            parse_obfs_opts(Some(opts), "1.2.3.4").is_err(),
-            "{opts:?} must be rejected"
-        );
-    }
-    let overlong = format!("mode=http;host={}", "a".repeat(254));
-    assert!(parse_obfs_opts(Some(&overlong), "1.2.3.4").is_err());
-    let at_limit = format!("mode=http;host={}", "a".repeat(253));
-    assert!(parse_obfs_opts(Some(&at_limit), "1.2.3.4").is_ok());
-}
-
-#[test]
-fn test_parse_obfs_opts_mode_is_case_insensitive() {
-    let http = parse_obfs_opts(Some("mode=HTTP;host=foo"), "1.2.3.4").unwrap();
-    assert!(matches!(http, BuiltinObfs::Http { .. }));
-    let tls = parse_obfs_opts(Some("mode=TLS;host=foo"), "1.2.3.4").unwrap();
-    assert!(matches!(tls, BuiltinObfs::Tls { .. }));
-    let mixed = parse_obfs_opts(Some("mode=TlS;host=foo"), "1.2.3.4").unwrap();
-    assert!(matches!(mixed, BuiltinObfs::Tls { .. }));
-}
-
-#[test]
-fn test_parse_obfs_opts_extra_whitespace() {
-    // Tolerate whitespace around `;` and `=`, similar to the Go reference.
-    let got = parse_obfs_opts(Some("  mode = http ;  host = bing.com  "), "1.2.3.4").unwrap();
-    match got {
-        BuiltinObfs::Http { host } => assert_eq!(host, "bing.com"),
-        _ => panic!("expected Http"),
-    }
-}
-
-#[test]
-fn test_parse_obfs_opts_unknown_keys_ignored() {
-    // Forward-compat: unknown keys must be silently dropped.
-    let got = parse_obfs_opts(
-        Some("mode=http;host=foo;fastopen=1;something=else"),
-        "1.2.3.4",
-    )
-    .unwrap();
-    match got {
-        BuiltinObfs::Http { host } => assert_eq!(host, "foo"),
-        _ => panic!("expected Http"),
-    }
-}
-
-#[test]
-fn test_parse_obfs_opts_missing_host_falls_back_to_server() {
-    let got = parse_obfs_opts(Some("mode=http"), "ss.example.org").unwrap();
-    match got {
-        BuiltinObfs::Http { host } => assert_eq!(host, "ss.example.org"),
-        _ => panic!("expected Http"),
-    }
-}
-
-#[test]
-fn test_parse_obfs_opts_empty_host_falls_back_to_server() {
-    let got = parse_obfs_opts(Some("mode=tls;host="), "ss.example.org").unwrap();
-    match got {
-        BuiltinObfs::Tls { server } => assert_eq!(server, "ss.example.org"),
-        _ => panic!("expected Tls"),
-    }
-}
-
-#[test]
-fn test_parse_obfs_opts_missing_mode_errors() {
-    let err = parse_obfs_opts(Some("host=bing.com"), "1.2.3.4").unwrap_err();
-    match err {
-        MeowError::Config(msg) => assert!(
-            msg.contains("mode=http") || msg.contains("mode=tls"),
-            "error message should mention valid modes: {msg}"
-        ),
-        _ => panic!("expected Config error"),
-    }
-}
-
-#[test]
-fn test_parse_obfs_opts_empty_opts_errors() {
-    // Empty / missing opts is also "no mode" — must error.
-    assert!(parse_obfs_opts(None, "1.2.3.4").is_err());
-    assert!(parse_obfs_opts(Some(""), "1.2.3.4").is_err());
-    assert!(parse_obfs_opts(Some("   "), "1.2.3.4").is_err());
-}
-
-#[test]
-fn test_parse_obfs_opts_invalid_mode_errors() {
-    let err = parse_obfs_opts(Some("mode=quic;host=foo"), "1.2.3.4").unwrap_err();
-    match err {
-        MeowError::Config(msg) => {
-            assert!(msg.contains("quic"), "error should mention bad mode: {msg}");
-            assert!(
-                msg.contains("http") && msg.contains("tls"),
-                "error should hint valid modes: {msg}"
-            );
-        }
-        _ => panic!("expected Config error"),
-    }
-}
-
-#[test]
-fn test_parse_obfs_opts_yaml_overrides_sip003_when_both_present() {
-    // If both `mode=` and `obfs=` are passed (unusual but legal), the last
-    // one wins after iteration order. Document the behavior so future
-    // changes notice if it breaks: with the current parser, `obfs` and
-    // `mode` are aliases, so the latter parsed wins.
-    let got = parse_obfs_opts(Some("mode=http;obfs=tls;host=foo"), "1.2.3.4").unwrap();
-    assert!(matches!(got, BuiltinObfs::Tls { .. }));
-    let got = parse_obfs_opts(Some("obfs=tls;mode=http;host=foo"), "1.2.3.4").unwrap();
-    assert!(matches!(got, BuiltinObfs::Http { .. }));
-}
-
 /// The shadowsocks crate `assert!`s `domain.len() <= u8::MAX` while
 /// serializing — a >255-byte target must error, never panic (issue #657
 /// review; the TCP `parse_address` hole predates the UDP path).
@@ -1110,4 +827,59 @@ async fn front_udp_refuses_oversized_domain_target() {
         panic!("oversized domain target must error");
     };
     assert!(matches!(e, MeowError::NotSupported(_)), "{e:?}");
+}
+
+#[test]
+fn pluginless_build_rejects_plugins_without_starting_them() {
+    for plugin in [
+        "obfs",
+        "v2ray-plugin",
+        "gost-plugin",
+        "shadow-tls",
+        "restls",
+        "jls",
+        "external-plugin",
+    ] {
+        let result = ShadowsocksAdapter::new(
+            "node",
+            "127.0.0.1",
+            8388,
+            "secret",
+            "aes-128-gcm",
+            true,
+            Some(plugin),
+            None,
+            None,
+            Arc::new(crate::dialer::DirectDialer),
+        );
+        assert!(
+            matches!(result, Err(MeowError::Config(message)) if message.contains("plugins were not enabled"))
+        );
+    }
+}
+
+#[test]
+fn core_retains_aead_2022_and_stream_ciphers() {
+    for (cipher, password) in [
+        ("aes-128-gcm", "secret"),
+        ("2022-blake3-aes-128-gcm", "MTIzNDU2Nzg5MDEyMzQ1Ng=="),
+        ("aes-128-cfb", "secret"),
+    ] {
+        assert!(
+            ShadowsocksAdapter::new(
+                "node",
+                "127.0.0.1",
+                8388,
+                password,
+                cipher,
+                true,
+                None,
+                None,
+                None,
+                Arc::new(crate::dialer::DirectDialer),
+            )
+            .is_ok(),
+            "cipher removed: {cipher}"
+        );
+    }
 }

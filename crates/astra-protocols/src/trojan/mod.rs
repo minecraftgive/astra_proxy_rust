@@ -1,27 +1,22 @@
-use crate::outbound::{append_socks_address, tls_connect, Stream};
+#[cfg(feature = "client")]
+use crate::outbound::append_socks_address;
+#[cfg(feature = "server")]
+use anyhow::ensure;
+#[cfg(any(feature = "client", feature = "server"))]
 use anyhow::{bail, Result};
+#[cfg(feature = "client")]
 use astra_model::Target;
+#[cfg(feature = "server")]
 use sha2::{Digest, Sha224};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-pub async fn trojan_tls(
-    server: &str,
-    sni: &str,
-    password: &str,
-    target: &Target,
-) -> Result<Stream> {
-    let mut tls = tls_connect(server, sni).await?;
-    let hash = hex::encode(Sha224::digest(password.as_bytes()));
-    let header = request(&hash, 1, target)?;
-    tls.write_all(&header).await?;
-    // Trojan has no successful TCP CONNECT response header.
-    Ok(Box::new(tls))
-}
+#[cfg(feature = "server")]
+use tokio::io::AsyncReadExt;
 
+#[cfg(feature = "server")]
 use crate::{
     accept::{secret, Request as Route},
     wire,
 };
-use anyhow::ensure;
+#[cfg(feature = "server")]
 pub async fn accept<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
     users: &[crate::accept::User],
@@ -47,7 +42,9 @@ pub async fn accept<S: tokio::io::AsyncRead + Unpin>(
     Ok(route)
 }
 
+#[cfg(feature = "client")]
 use crate::native::NativeOutbound;
+#[cfg(feature = "client")]
 pub(crate) async fn trojan_stream(
     outbound: &NativeOutbound,
     target: &astra_model::Target,
@@ -58,20 +55,21 @@ pub(crate) async fn trojan_stream(
         port,
         password_hash,
         transport,
+        dialer,
     } = outbound
     else {
         bail!("not a Trojan outbound");
     };
     use tokio::io::AsyncWriteExt;
-    let tcp = crate::egress::connect((server.as_str(), *port)).await?;
-    tcp.set_nodelay(true)?;
-    let mut stream = transport.connect(Box::new(tcp)).await?;
+    let tcp = dialer.dial(server, *port, false).await?;
+    let mut stream = transport.connect(tcp).await?;
     let header = request(password_hash, command, target)?;
     stream.write_all(&header).await?;
     stream.flush().await?;
     Ok(stream)
 }
 
+#[cfg(feature = "client")]
 pub fn request(password_hash: &str, command: u8, target: &Target) -> Result<Vec<u8>> {
     let mut header = password_hash.as_bytes().to_vec();
     header.extend_from_slice(b"\r\n");

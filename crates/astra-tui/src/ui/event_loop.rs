@@ -5,82 +5,64 @@ pub(super) async fn run_local(
     socket: PathBuf,
     context: crate::windows::Context,
     launch: crate::windows::Launch,
-    resume_ui: bool,
-    mut restart_ready: Option<PathBuf>,
 ) -> Result<()> {
-    let session_path = launch.session_path(&crate::protocol::session_home(&context.home)?)?;
-    let mut ui = restore_session(&session_path, restart_ready.is_some())?;
-    // Preferences are per user, shared by every window and remote target.
+    let mut ui = Ui::new(launch.kind.unwrap_or(Kind::Core));
+    ui.client.state_dir = context.home.clone();
+    // Preferences are per user, shared by every launch and remote target.
     ui.load_preferences(context.home.join(settings::FILE));
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     ui.load_startup_context(&context);
-    let mut startup = if resume_ui {
-        startup::Instances::resumed()
-    } else {
-        startup::Instances::new(&launch)
-    };
-    ui.page = ui.preferences.start_page.page();
+    let mut startup = startup::Instances::new();
+    ui.client.page = ui.client.preferences.start_page.page();
     if let Some(view) = launch.view {
         if let Some(page) = view.page() {
-            ui.page = page;
+            ui.client.page = page;
         }
     }
     if let Some(kind) = launch.kind {
         ui.kind = kind;
     }
-    let window_id = launch.window_id.clone();
+    if let Some(home) = socket.parent() {
+        crate::client::tui_log::begin_session(home);
+    }
     let mut initial = Some(launch);
-    let mut restart = update::Restart::new(resume_ui);
-    let mut restarted = false;
-    let mut opening: Vec<tokio::task::JoinHandle<Result<()>>> = Vec::new();
     ui.mouse_request = None;
     let mut screen = TerminalSession::enter(TerminalOptions {
-        mouse: ui.preferences.mouse,
+        mouse: ui.client.preferences.mouse,
         bracketed_paste: true,
     })?;
-    let mut terminal = astra_tui_kit::frame::screen()?;
-    let mut jobs = background::Jobs::new(&socket);
-    let mut feeds = background::Feeds::new(&socket);
+    let mut terminal = crate::kit::frame::screen()?;
+    let mut jobs = background::Jobs::new(&socket, ui.notify.clone());
+    let mut feeds = background::Feeds::new(&socket, ui.notify.clone());
     if let Some(name) = ui.active_log.clone() {
         jobs.start(&mut ui, Action::Logs(name), None);
     }
     let mut events = Some(event::EventStream::new());
-    let mut maintenance = tokio::time::interval(crate::UI_REFRESH_INTERVAL);
-    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut refresh_interval = tokio::time::interval(crate::UI_REFRESH_INTERVAL);
+    refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut redraw = true;
     let mut refresh = true;
     let mut last_frame = Instant::now() - Duration::from_secs(1);
-    let mut last_notice = (ui.message.clone(), false);
+    let mut last_notice = (ui.client.message.clone(), false);
     let mut last_health = (ui.runtime_health(), ui.runtime_rates_available());
-    let mut checkpoint_at: Option<Instant> = None;
+    let mut attempted_routing: Option<String> = None;
     let shutdown = astra_platform::platform::shutdown_signal();
     tokio::pin!(shutdown);
-    // Keep errors as loop outcomes so every exit reaches checkpoint and terminal restore.
+    // Keep errors as loop outcomes so every exit reaches terminal restore.
     // Avoid wrapping this large event loop in another async future (Windows stack budget).
     let outcome = 'ui: loop {
         if refresh {
-            let previous = MotionState::of(&ui);
             redraw |= ui.poll_terminal_scan().await;
             redraw |= feeds.poll(&mut ui).await;
+            redraw |= ui.client.poll_dns_query(&socket);
             if feeds.ready {
                 if let Some(launch) = initial.take() {
                     if let Some(action) = ui.apply_launch(&launch) {
+                        if let Action::ReadRouting(name) = &action {
+                            attempted_routing = Some(name.clone());
+                        }
                         jobs.start(&mut ui, action, None);
                     }
-                }
-            }
-            let mut index = 0;
-            while index < opening.len() {
-                if opening[index].is_finished() {
-                    ui.message = match opening.remove(index).await {
-                        Ok(Ok(())) => t("Opened in a new window").into(),
-                        Ok(Err(error)) => format!("{}: {error:#}", t("Cannot open a new window")),
-                        Err(error) => error.to_string(),
-                    };
-                    ui.tasks.notice_message(&ui.message);
-                    redraw = true;
-                } else {
-                    index += 1;
                 }
             }
             let quit = jobs.poll(&mut ui).await;
@@ -88,122 +70,109 @@ pub(super) async fn run_local(
             {
                 redraw |= ui.poll_service_change().await;
             }
+            if !quit && !ui.client.tasks.running() {
+                if let Some(action) = ui.take_pending_action() {
+                    jobs.start(&mut ui, action, None);
+                    redraw = true;
+                }
+            }
+            if ui.quit_after_save && !ui.client.tasks.running() {
+                if ui.overlays.operation_failed || ui.prompt.is_some() {
+                    ui.quit_after_save = false;
+                } else {
+                    match ui.save_next_dirty_draft() {
+                        Ok(Some(action)) => {
+                            jobs.start(&mut ui, action, None);
+                            redraw = true;
+                        }
+                        Ok(None) => {
+                            ui.quit_after_save = false;
+                            ui.quit_confirmed = true;
+                            break 'ui Ok(());
+                        }
+                        Err(error) => {
+                            ui.quit_after_save = false;
+                            ui.notify_error(format!("{error:#}"));
+                            redraw = true;
+                        }
+                    }
+                }
+            }
             if !quit {
-                let recovering = ui.recovery.is_some();
                 if let Some(action) = startup.poll(&mut ui, &socket, feeds.ready).await {
                     jobs.start(&mut ui, action, None);
                     redraw = true;
                 }
-                redraw |= recovering != ui.recovery.is_some();
+            }
+            if ui.page != shell::RULES || ui.kind != Kind::Core {
+                attempted_routing = None;
+            } else if let Some(editor) = &ui.rule_editor {
+                attempted_routing = Some(editor.name.clone());
+            } else if feeds.ready && ui.editor.is_none() && ui.prompt.is_none() {
+                let active_name = ui.active_core().map(|row| row.instance.name.clone());
+                if active_name.is_some() && active_name != attempted_routing {
+                    attempted_routing = active_name;
+                    if let Input::Run(action, origin) = ui.ensure_rule_editor() {
+                        jobs.start(&mut ui, action, origin.map(|origin| *origin));
+                        redraw = true;
+                    }
+                }
             }
             let changed = jobs.take_changed();
             redraw |= changed;
-            if changed || quit {
-                checkpoint_at.get_or_insert(Instant::now() + Duration::from_millis(250));
-                if quit && ui.checkpoint(&session_path) {
-                    break Ok(());
+            if quit {
+                if !ui.quit_confirmed
+                    && ui.has_unsaved_drafts()
+                    && !matches!(ui.prompt, Some(Prompt::QuitUnsaved))
+                {
+                    ui.prompt(Prompt::QuitUnsaved);
+                    redraw = true;
+                } else {
+                    break 'ui Ok(());
                 }
             }
-            if let Some(view) = &mut ui.diagnostics {
+            if let Some(view) = &mut ui.client.overlays.diagnostics {
                 redraw |= view.poll();
+                ui.client.remember_exit_ips();
             }
-            if let Some(view) = &mut ui.monitor {
+            redraw |= ui.client.poll_exit_probe(&socket);
+            if let Some(view) = &mut ui.overlays.monitor {
                 redraw |= view.poll(&socket).await;
             }
-            let idle = !quit && initial.is_none() && opening.is_empty() && ui.restart_ready();
-            match restart
-                .poll(ui.update_status.as_ref(), &context, idle)
-                .await
+            for viewer in [&mut ui.client.viewer, &mut ui.client.tui_viewer]
+                .into_iter()
+                .flatten()
             {
-                Ok(Some(mut target)) => {
-                    // Do not relinquish the old UI until its complete draft is
-                    // durable. The new process opens this exact window session.
-                    if ui.checkpoint(&session_path) {
-                        let launch = ui.restart_launch(window_id.clone());
-                        target.language = crate::i18n::language();
-                        drop(events.take());
-                        let result = screen
-                            .suspend()
-                            .map_err(anyhow::Error::from)
-                            .and_then(|()| crate::self_update::restart(&target, &launch));
-                        match result {
-                            Ok(()) => {
-                                restarted = true;
-                                break Ok(());
-                            }
-                            Err(error) => {
-                                if let Err(restore) = screen.resume() {
-                                    break Err(
-                                        error.context(format!("Restore terminal: {restore}"))
-                                    );
-                                }
-                                events = Some(event::EventStream::new());
-                                terminal.backend_mut().writer_mut().invalidate();
-                                ui.animations.resize();
-                                ui.message = tr!(
-                                    "Cannot restart updated interface: {}",
-                                    format!("{error:#}")
-                                );
-                            }
-                        }
-                    } else {
-                        restart.defer(target);
-                    }
-                    redraw = true;
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    ui.message = tr!("Cannot restart updated interface: {}", format!("{error:#}"));
-                    redraw = true;
-                }
-            }
-            for viewer in [&mut ui.viewer, &mut ui.tui_viewer].into_iter().flatten() {
                 let revision = viewer.revision();
                 viewer.poll();
                 redraw |= revision != viewer.revision();
             }
             // One redraw when a successful notice recedes, never a permanent idle timer.
-            let notice = (ui.message.clone(), ui.tasks.notice_is_old());
-            if notice.1 && !last_notice.1 && notice.0 == last_notice.0 {
-                ui.animations.trigger(animation::Kind::Recede);
-            }
+            let notice = (ui.client.message.clone(), ui.client.tasks.notice_is_old());
             redraw |= notice != last_notice;
             last_notice = notice;
             let health = (ui.runtime_health(), ui.runtime_rates_available());
             redraw |= health != last_health;
             last_health = health;
-            previous.apply(&ui);
             refresh = false;
         }
-        if redraw && last_frame.elapsed() >= ui.animations.draw_interval() {
+        if redraw && last_frame.elapsed() >= ui.frame_interval {
+            ui.sync_overlays();
             if let Err(error) = ui.draw(&mut terminal) {
                 break Err(error);
-            }
-            if let Some(path) = restart_ready.take() {
-                if let Err(error) = crate::self_update::signal_ready(&path) {
-                    break Err(error);
-                }
             }
             last_frame = Instant::now();
             redraw = false;
         }
-        let animated = ui.animations.active();
-        let spinner = ui.tasks.running() && ui.animations.mode() == animation::MotionMode::Normal;
-        let marquee = ui.animations.marquee_running();
-        let scheduled = redraw || animated || spinner || marquee;
-        let frame_time = match (redraw || animated, marquee) {
-            (true, true) => ui
-                .animations
-                .frame_interval()
-                .min(ui.animations.marquee_interval()),
-            (true, false) => ui.animations.frame_interval(),
-            (false, true) => ui.animations.marquee_interval(),
-            (false, false) => Duration::from_millis(80),
+        let spinner = ui.client.tasks.running()
+            && ui.motion_mode() == crate::client::preferences::MotionMode::Normal;
+        let scheduled = redraw || spinner;
+        let frame_time = if scheduled {
+            ui.frame_interval
+        } else {
+            Duration::from_millis(80)
         };
         let deadline = tokio::time::Instant::from_std(last_frame + frame_time);
-        let checkpoint_deadline = tokio::time::Instant::from_std(
-            checkpoint_at.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600)),
-        );
         let connection_expiry = ui.next_connection_expiry();
         let connection_deadline = tokio::time::Instant::from_std(
             connection_expiry.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600)),
@@ -221,8 +190,8 @@ pub(super) async fn run_local(
                     None => break 'ui Ok(()),
                 }
             }
-            _ = animation::notify().notified() => { refresh = true; continue; }
-            _ = maintenance.tick() => { refresh = true; continue; }
+            _ = ui.notify.notified() => { refresh = true; continue; }
+            _ = refresh_interval.tick() => { refresh = true; continue; }
             _ = tokio::time::sleep_until(connection_deadline), if connection_expiry.is_some() => {
                 redraw |= ui.expire_connection_highlights();
                 continue;
@@ -232,43 +201,30 @@ pub(super) async fn run_local(
                 continue;
             }
             _ = tokio::time::sleep_until(deadline), if scheduled => { redraw = true; continue; }
-            _ = tokio::time::sleep_until(checkpoint_deadline), if checkpoint_at.is_some() => {
-                checkpoint_at = None;
-                if !ui.checkpoint(&session_path) { redraw = true; }
-                continue;
-            }
         };
-        let checkpoint_now = matches!(&event, Event::Key(key) if key.code == KeyCode::Esc);
-        let previous = MotionState::of(&ui);
-        // Further navigation must never wait for a reveal or an outgoing overlay.
-        if matches!(&event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)) {
-            if ui.palette.is_some() {
-                ui.animations.finish(animation::Kind::Palette);
-            }
-            if ui.tasks.showing_details() {
-                ui.animations.finish(animation::Kind::Drawer);
-            }
-        }
         redraw = true;
         let input = match event {
-            Event::Paste(text) if ui.recovery.is_none() => {
+            Event::Paste(text) => {
                 ui.paste(&text);
                 Input::Idle
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => ui.key(key),
-            Event::Key(key) => {
-                ui.key_release(key);
-                Input::Idle
-            }
             Event::Mouse(mouse) => ui.mouse(mouse),
-            Event::Resize(..) => {
-                ui.animations.resize();
-                Input::Idle
-            }
             _ => Input::Idle,
         };
         let quit = match input {
-            Input::Quit => true,
+            Input::Frontend(_) => unreachable!("TUI commands consume their presentation effects"),
+            Input::Quit => {
+                if !ui.quit_confirmed
+                    && ui.has_unsaved_drafts()
+                    && !matches!(ui.prompt, Some(Prompt::QuitUnsaved))
+                {
+                    ui.prompt(Prompt::QuitUnsaved);
+                    false
+                } else {
+                    true
+                }
+            }
             Input::Run(action, origin) => {
                 if let Action::PrepareElevation { name, expected_pid } = action {
                     // sudo needs the real terminal, so this step cannot run as a
@@ -288,37 +244,18 @@ pub(super) async fn run_local(
                         break Err(error.into());
                     }
                     events = Some(event::EventStream::new());
-                    ui.animations.resize();
                 } else {
                     jobs.start(&mut ui, action, origin.map(|origin| *origin));
                 }
                 false
             }
             Input::Idle => false,
-            Input::OpenWindow(launch) => {
-                if opening.len() < 4 {
-                    let mut context = context.clone();
-                    // New windows open in the language chosen in Settings now.
-                    context.language = crate::i18n::language();
-                    let terminal = ui.preferences.terminal.clone();
-                    opening.push(tokio::task::spawn_blocking(move || {
-                        let result = context.open(&launch, &terminal);
-                        super::wake();
-                        result
-                    }));
-                }
-                false
-            }
             Input::ExternalEditor => {
                 drop(events.take());
                 let result = (|| -> Result<()> {
                     let command = crate::external_editor::command()?;
                     let (draft, directory) =
                         ui.prepare_external(&crate::protocol::session_home(&context.home)?)?;
-                    anyhow::ensure!(
-                        ui.checkpoint(&session_path),
-                        t("Cannot open editor until the draft is checkpointed")
-                    );
                     let launched = (|| -> Result<()> {
                         screen.suspend()?;
                         crate::external_editor::launch(&command, &draft, &directory)
@@ -333,153 +270,27 @@ pub(super) async fn run_local(
                     break Err(error.into());
                 }
                 events = Some(event::EventStream::new());
-                ui.animations.resize();
                 if let Err(error) = result {
-                    ui.fail(format!("{error:#}"), Resume::Editor);
+                    ui.notify_error(format!("{error:#}"));
                 }
                 false
             }
         };
-        previous.apply(&ui);
         if let Some(mouse) = ui.mouse_request.take() {
             if let Err(error) = screen.set_mouse(mouse) {
-                ui.message = format!("{error:#}");
+                ui.client.message = format!("{error:#}");
             }
         }
         refresh = true;
-        if quit || checkpoint_now {
-            checkpoint_at = None;
-            // Failed persistence leaves the in-memory draft open and recoverable.
-            if ui.checkpoint(&session_path) && quit {
-                break Ok(());
-            }
-        } else {
-            // Coalesce fast typing without extending the loss window on every key.
-            checkpoint_at.get_or_insert(Instant::now() + Duration::from_millis(250));
+        if quit {
+            break Ok(());
         }
     };
     drop(events.take());
-    finish_session(
-        outcome,
-        || {
-            // The replacement may already be saving its own session. Never
-            // overwrite it with a late checkpoint from the outgoing process.
-            if restarted {
-                return Ok(());
-            }
-            anyhow::ensure!(
-                ui.checkpoint(&session_path),
-                "Cannot save final UI session: {}",
-                session_path.display()
-            );
-            Ok(())
-        },
-        || screen.suspend().map_err(Into::into),
-    )
-}
-
-fn restore_session(path: &std::path::Path, handoff: bool) -> Result<Ui> {
-    // A replacement must prove it can read the checkpoint before acknowledging
-    // readiness. The outgoing process still owns the recoverable draft.
-    anyhow::ensure!(
-        !handoff || path.is_file(),
-        "Missing saved interface session for restart"
-    );
-    match Session::load(path) {
-        Ok(session) => Ok(Ui::new(session)),
-        Err(error) if handoff => Err(error).context("Restore updated interface session"),
-        Err(error) => {
-            let mut ui = Ui::new(Session::default());
-            ui.fail(
-                tr!("Cannot restore session: {}", format!("{error:#}")),
-                Resume::Session,
-            );
-            Ok(ui)
-        }
+    match (outcome, screen.suspend()) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(restore)) => Err(restore.into()),
+        (Err(error), Err(restore)) => Err(anyhow::anyhow!("{error:#}; terminal restore: {restore:#}")),
     }
 }
-
-impl Ui {
-    fn restart_ready(&self) -> bool {
-        let ready = !self.tasks.running()
-            && !self.persistence_paused
-            && self.recovery.is_none()
-            // Confirmation overlays are intentionally not persisted.
-            && !self.prompt.as_ref().is_some_and(Prompt::confirmation);
-        #[cfg(windows)]
-        let ready = ready && self.service_change.is_none();
-        ready
-    }
-
-    fn restart_launch(&self, window_id: Option<String>) -> crate::windows::Launch {
-        let (view, instance) = if self.tui_viewer.is_some() {
-            (crate::windows::View::TuiLog, None)
-        } else if let Some(viewer) = &self.viewer {
-            (crate::windows::View::Logs, Some(viewer.name.clone()))
-        } else if let Some(view) = &self.diagnostics {
-            (crate::windows::View::Diagnostics, Some(view.name.clone()))
-        } else {
-            (
-                crate::windows::View::from_page(self.page),
-                self.selected().map(|row| row.instance.name.clone()),
-            )
-        };
-        crate::windows::Launch {
-            view: Some(view),
-            instance,
-            kind: Some(self.kind),
-            window_id,
-        }
-    }
-}
-
-fn finish_session(
-    outcome: Result<()>,
-    checkpoint: impl FnOnce() -> Result<()>,
-    restore: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let mut errors = Vec::new();
-    if let Err(error) = outcome {
-        errors.push(format!("{error:#}"));
-    }
-    if let Err(error) = checkpoint() {
-        errors.push(format!("checkpoint: {error:#}"));
-    }
-    if let Err(error) = restore() {
-        errors.push(format!("terminal restore: {error:#}"));
-    }
-    anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
-    Ok(())
-}
-
-/// Only overlays entering or leaving are animated; page, focus, fold and
-/// message changes are instant (see the rules in `animation`).
-struct MotionState {
-    palette: bool,
-    drawer: bool,
-}
-impl MotionState {
-    fn of(ui: &Ui) -> Self {
-        Self {
-            palette: ui.palette.is_some(),
-            drawer: ui.tasks.showing_details(),
-        }
-    }
-    fn apply(self, ui: &Ui) {
-        use animation::Kind;
-        match (self.palette, ui.palette.is_some()) {
-            (false, true) => ui.animations.open(Kind::Palette),
-            (true, false) => ui.animations.close(Kind::Palette),
-            _ => {}
-        }
-        match (self.drawer, ui.tasks.showing_details()) {
-            (false, true) => ui.animations.open(Kind::Drawer),
-            (true, false) => ui.animations.close(Kind::Drawer),
-            _ => {}
-        }
-    }
-}
-
-#[cfg(test)]
-#[path = "../test/ui_event_loop_exit_test.rs"]
-mod exit_tests;

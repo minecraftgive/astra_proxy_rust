@@ -1,5 +1,8 @@
+#[cfg(feature = "server")]
 use astra_model::Target;
+#[cfg(feature = "server")]
 use std::net::SocketAddr;
+#[cfg(feature = "server")]
 pub fn from_ss(a: shadowsocks::relay::socks5::Address) -> Target {
     match a {
         shadowsocks::relay::socks5::Address::SocketAddress(a) => Target {
@@ -9,6 +12,7 @@ pub fn from_ss(a: shadowsocks::relay::socks5::Address) -> Target {
         shadowsocks::relay::socks5::Address::DomainNameAddress(host, port) => Target { host, port },
     }
 }
+#[cfg(feature = "server")]
 pub fn to_ss(a: &Target) -> shadowsocks::relay::socks5::Address {
     match a.host.parse() {
         Ok(ip) => shadowsocks::relay::socks5::Address::SocketAddress(SocketAddr::new(ip, a.port)),
@@ -16,6 +20,7 @@ pub fn to_ss(a: &Target) -> shadowsocks::relay::socks5::Address {
     }
 }
 
+#[cfg(feature = "client")]
 mod adapter {
     use crate::native::*;
     use anyhow::{bail, Result};
@@ -25,7 +30,7 @@ mod adapter {
         tag: &str,
         cfg: &NodeConfig,
         _base: &Path,
-        dialer: Arc<meow_proxy::dialer::DirectDialer>,
+        dialer: Arc<dyn meow_proxy::dialer::TcpDialer>,
         mux: Option<meow_proxy::mux::MuxOptions>,
     ) -> Result<Arc<dyn ProxyAdapter>> {
         if cfg.tls.is_some() || cfg.transport.kind != TransportKind::Tcp {
@@ -48,8 +53,10 @@ mod adapter {
         )?))
     }
 }
+#[cfg(feature = "client")]
 pub(crate) use adapter::build;
 
+#[cfg(feature = "server")]
 pub async fn accept<S>(
     stream: S,
     context: shadowsocks::context::SharedContext,

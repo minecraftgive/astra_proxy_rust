@@ -18,6 +18,6 @@ SOCKS5/HTTP CONNECT 同样支持已知 Fake IP 的域名还原。未知/过期�
 路由日志记录 `destination_ip`；TUN 的 `phase="destination"` 另记录 `original`、`host`、
 `dial`，可区分原始 IP、规则域名与实际连接地址。节点握手失败与分流结果分别诊断。
 
-IPC 版本升级到 4。更新时请一起替换 astra-proxy、astra-rule、astra-tui、astra-convert，
-避免新旧核心混用。回归覆盖规则顺序、GeoIP、显式代理本地监听地址隔离、Fake IP、
+控制 IPC 版本为 5（管理协议 v2 为 6）。更新时请一起替换 `astra-core`、`astra-tui`、`astra-convert`，
+避免新旧版本混用。回归覆盖规则顺序、GeoIP、显式代理本地监听地址隔离、Fake IP、
 跨记录 TLS SNI、HTTP 读取/回放及内存 TUN TCP 完整握手；不会更改系统网卡或路由。

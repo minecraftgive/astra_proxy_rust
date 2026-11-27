@@ -37,11 +37,6 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: apps/web/package-lock.json
       - uses: Swatinem/rust-cache@v2
         with:
           # Dependencies only; workspace crates always rebuild with fat LTO.
@@ -49,7 +44,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install native build dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libclang-dev nasm pkg-config
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libclang-dev nasm pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev
       - name: Install native build dependencies (Windows)
         if: runner.os == 'Windows'
         run: choco install nasm llvm --no-progress -y

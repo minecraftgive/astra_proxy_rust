@@ -58,7 +58,8 @@ fn response_error(response: &Response) -> Option<&str> {
         Response::Config(Err(error))
         | Response::Explanation(Err(error))
         | Response::Runtime(Err(error))
-        | Response::Monitor(Err(error)) => Some(error),
+        | Response::Monitor(Err(error))
+        | Response::RuntimeTelemetry(Err(error)) => Some(error),
         _ => None,
     }
 }
@@ -109,7 +110,7 @@ where
     Fut: Future<Output = Result<(), String>> + Send,
     G: FnMut() -> SF,
     SF: Future<Output = Result<ConfigSnapshot, String>> + Send,
-    H: FnMut(crate::RouteRequest) -> EF,
+    H: FnMut(astra_model::RouteRequest) -> EF,
     EF: Future<Output = Result<RouteExplanation, String>> + Send,
     U: FnMut() -> UF,
     UF: Future<Output = Result<(), String>> + Send,
@@ -152,20 +153,49 @@ where
             Some(work) = commands.recv() => {
                 if work.reply.is_closed() { continue; }
                 let status = || Status { api_version: crate::API_VERSION, pid: std::process::id(), uptime_secs: control.started.elapsed().as_secs(), error: None, applied: applied_snapshot() };
-                let kind = match &work.command { Command::GetConfig => 1, Command::ExplainRoute(_) => 2, Command::Runtime(_) => 3, Command::Monitor => 4, _ => 0 };
+                let kind = match &work.command { Command::GetConfig => 1, Command::ExplainRoute(_) => 2, Command::Runtime(_) => 3, Command::Monitor => 4, Command::FakeIpLookup { .. } => 5, Command::RuntimeTelemetry { .. } => 6, _ => 0 };
                 let mutation = matches!(&work.command, Command::Reload { .. } | Command::UpdateSubscriptions)
                     || matches!(&work.command, Command::Runtime(command) if !matches!(command, astra_model::runtime::Command::Snapshot));
-                let fast = matches!(&work.command, Command::Monitor | Command::Status | Command::Stop | Command::SetLogLevel(_) | Command::Runtime(astra_model::runtime::Command::Snapshot));
+                let fast = matches!(&work.command, Command::RuntimeTelemetry { .. } | Command::FakeIpLookup { .. } | Command::Monitor | Command::Status | Command::Stop | Command::SetLogLevel(_) | Command::Runtime(astra_model::runtime::Command::Snapshot));
                 if jobs.len() >= if fast {64} else {16} { let _ = work.reply.send(failure(kind, "Core is busy; retry shortly".into(), status())); continue; }
                 let baseline = status();
                 let future: Pin<Box<dyn Future<Output=Response> + Send + '_>> = match work.command {
                     Command::CommitService { boot_id } => { let mut reply = status(); reply.error = if boot_id != astra_platform::lifecycle::boot_id() {Some("Core boot changed; readiness commit rejected".into())} else {control.candidate.commit().err().map(|e|e.to_string())}; Box::pin(async move {Response::Status(reply)}) }
                     Command::Identity => { let identity = astra_platform::lifecycle::identity(applied_snapshot())?; Box::pin(async move { Response::Identity(identity) }) }
+                    Command::RuntimeTelemetry { expected_boot_id } => {
+                        let sample = control.telemetry.clone();
+                        Box::pin(async move {
+                            let result = if expected_boot_id != astra_platform::lifecycle::boot_id() {
+                                Err("Core boot changed; refresh runtime identity".into())
+                            } else if let Some(sample) = sample {
+                                sample().await
+                            } else {
+                                Err("Runtime telemetry is not supported by this core".into())
+                            };
+                            Response::RuntimeTelemetry(result)
+                        })
+                    }
+                    Command::FakeIpLookup { expected_boot_id, addresses } => {
+                        let lookup = control.fake_lookup.clone();
+                        let boot_id = astra_platform::lifecycle::boot_id().to_owned();
+                        Box::pin(async move {
+                            let outcome = if expected_boot_id != boot_id { FakeIpLookupOutcome::CoreChanged }
+                            else if addresses.len() > MAX_FAKE_IP_LOOKUP { FakeIpLookupOutcome::InvalidRequest("At most 64 addresses are accepted".into()) }
+                            else if let Some(lookup) = lookup {
+                                match lookup(addresses.clone()).await {
+                                    Ok(mappings) if mappings.len() == addresses.len() && mappings.iter().zip(&addresses).all(|(mapping, address)| mapping.address == *address && mapping.domain.as_ref().is_none_or(|name| !name.is_empty() && name.len() <= 253 && !name.chars().any(char::is_control))) => FakeIpLookupOutcome::Mappings(mappings),
+                                    Ok(_) => FakeIpLookupOutcome::Failed("Invalid mapping provider result".into()),
+                                    Err(error) => FakeIpLookupOutcome::Failed(error.chars().take(512).collect()),
+                                }
+                            } else { FakeIpLookupOutcome::Failed("Fake-IP lookup is not supported by this core".into()) };
+                            Response::FakeIpLookup(FakeIpLookupResponse { version: 1, boot_id, outcome })
+                        })
+                    }
                     Command::Monitor => {
-                        astra_observe::gauge!("runtime.control_jobs", "控制接口正在处理的任务", "count").set(jobs.len() as u64);
-                        astra_observe::gauge!("runtime.control_connections", "控制接口连接数", "count").set(connections.len() as u64);
-                        astra_observe::gauge!("runtime.control_queue", "控制接口等待队列", "count").set(commands.len() as u64);
-                        let value = astra_observe::snapshot(astra_platform::lifecycle::boot_id());
+                        astra_model::observe::gauge!("runtime.control_jobs", "控制接口正在处理的任务", "count").set(jobs.len() as u64);
+                        astra_model::observe::gauge!("runtime.control_connections", "控制接口连接数", "count").set(connections.len() as u64);
+                        astra_model::observe::gauge!("runtime.control_queue", "控制接口等待队列", "count").set(commands.len() as u64);
+                        let value = astra_model::observe::snapshot(astra_platform::lifecycle::boot_id());
                         Box::pin(async move { Response::Monitor(Ok(value)) })
                     }
                     Command::GetConfig => { let future = snapshot(); Box::pin(async move { Response::Config(future.await) }) }
@@ -195,6 +225,12 @@ fn failure(kind: u8, error: String, mut status: Status) -> Response {
         2 => Response::Explanation(Err(error)),
         3 => Response::Runtime(Err(error)),
         4 => Response::Monitor(Err(error)),
+        6 => Response::RuntimeTelemetry(Err(error)),
+        5 => Response::FakeIpLookup(FakeIpLookupResponse {
+            version: 1,
+            boot_id: astra_platform::lifecycle::boot_id().into(),
+            outcome: FakeIpLookupOutcome::Failed(error),
+        }),
         _ => {
             status.error = Some(error);
             Response::Status(status)
@@ -319,10 +355,12 @@ async fn write_response(
     }
     match response {
         Response::Identity(value) => send(stream, &value).await,
+        Response::FakeIpLookup(value) => send(stream, &value).await,
         Response::Status(value) => send(stream, &value).await,
         Response::Config(value) => send(stream, &value).await,
         Response::Explanation(value) => send(stream, &value).await,
         Response::Runtime(value) => send(stream, &value).await,
+        Response::RuntimeTelemetry(value) => send(stream, &value).await,
         Response::Monitor(value) => send(stream, &value).await,
     }
 }

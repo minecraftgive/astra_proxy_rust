@@ -509,41 +509,25 @@ fn legacy(node: &Table, tag: &str, kind: &str) -> Result<String> {
     let port = parsed
         .port()
         .ok_or_else(|| anyhow::anyhow!("invalid server endpoint"))?;
-    let scheme = if kind == "socks5" {
-        "socks5"
-    } else {
-        kind.strip_suffix("_tls").unwrap()
-    };
-    let mut url = endpoint(scheme, host, port.into())?;
-    match kind {
-        "socks5" => {
-            let user = string(node, "username")?;
-            let pass = string(node, "password")?;
-            ensure!(
-                user.is_none() == pass.is_none(),
-                "username and password must be paired"
-            );
-            if let (Some(u), Some(p)) = (user, pass) {
-                credential(&mut url, u, Some(p))?;
-            }
-        }
-        "vless_tls" => {
-            credential(&mut url, uuid(node, "uuid")?, None)?;
-            query(&mut url, "security", "tls");
-            query(&mut url, "sni", required(node, "sni")?);
-        }
-        "trojan_tls" => {
-            credential(&mut url, required(node, "password")?, None)?;
-            query(&mut url, "security", "tls");
-            query(&mut url, "sni", required(node, "sni")?);
-        }
-        _ => unreachable!(),
+    let mut url = endpoint(kind, host, port.into())?;
+    let user = string(node, "username")?;
+    let pass = string(node, "password")?;
+    ensure!(
+        user.is_none() == pass.is_none(),
+        "username and password must be paired"
+    );
+    if let (Some(u), Some(p)) = (user, pass) {
+        credential(&mut url, u, Some(p))?;
     }
     finish(url, tag)
 }
 
 /// Export one TOML `outbounds` node as a common share URI.
 pub fn export_node(node: &Value) -> Result<String> {
+    ensure!(
+        node.get("dialer_proxy").is_none() && node.get("dialer-proxy").is_none(),
+        "share links cannot preserve a proxy chain; export the full configuration"
+    );
     let node = node
         .as_table()
         .ok_or_else(|| anyhow::anyhow!("outbound node must be a table"))?;
@@ -552,8 +536,6 @@ pub fn export_node(node: &Value) -> Result<String> {
     match required(node, "kind")? {
         "native" => native(node, tag),
         "socks5" => legacy(node, tag, "socks5"),
-        "vless_tls" => legacy(node, tag, "vless_tls"),
-        "trojan_tls" => legacy(node, tag, "trojan_tls"),
         "http" => bail!("HTTP outbounds cannot be exported"),
         _ => bail!("unsupported outbound kind"),
     }

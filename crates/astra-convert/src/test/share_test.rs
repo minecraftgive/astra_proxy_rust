@@ -3,7 +3,7 @@ const LINK: &str = "vless://00000000-0000-4000-8000-000000000001@example.com:525
 #[test]
 fn vision_encryption_pin_and_xhttp_survive_import() {
     let converted = convert_links(LINK, &Options::default()).unwrap();
-    let doc: toml::Value = toml::from_str(&converted.proxy).unwrap();
+    let doc: toml::Value = toml::from_str(&converted.core).unwrap();
     let node = &doc["outbounds"][0];
     assert_eq!(node["tag"].as_str(), Some("TW 节点"));
     let config = &node["config"];
@@ -30,7 +30,7 @@ fn line_lists_ipv6_reality_and_errors_are_explicit() {
     let reality = "vless://00000000-0000-4000-8000-000000000002@[::1]:443?security=reality&sni=example.com&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=abcd&fp=chrome&type=grpc&serviceName=test#reality";
     let converted = convert_links(&format!("{LINK}\n\n{reality}"), &Options::default()).unwrap();
     assert_eq!(converted.nodes, 2);
-    let doc: toml::Value = toml::from_str(&converted.proxy).unwrap();
+    let doc: toml::Value = toml::from_str(&converted.core).unwrap();
     assert_eq!(
         doc["outbounds"][1]["config"]["server"].as_str(),
         Some("::1")
@@ -92,7 +92,7 @@ fn quoted_multiline_reality_links_keep_distinct_unicode_labels() {
         assert_eq!(converted.nodes, 3);
         assert_eq!(converted.warnings.len(), 1);
         assert!(converted.warnings[0].contains("spx=/"));
-        let doc: toml::Value = toml::from_str(&converted.proxy).unwrap();
+        let doc: toml::Value = toml::from_str(&converted.core).unwrap();
         for (node, label) in doc["outbounds"].as_array().unwrap().iter().zip(labels) {
             assert_eq!(node["tag"].as_str(), Some(label));
             assert_eq!(node["config"]["flow"].as_str(), Some("xtls-rprx-vision"));
@@ -125,7 +125,7 @@ fn default_share_options_are_compatible_but_unsupported_behavior_is_rejected() {
     }
     let quoted_label = LINK.replace("#TW%20%E8%8A%82%E7%82%B9", "#%22%E8%8A%82%E7%82%B9%22");
     let converted = convert_links(&format!("\"{quoted_label}\""), &Options::default()).unwrap();
-    let doc: toml::Value = toml::from_str(&converted.proxy).unwrap();
+    let doc: toml::Value = toml::from_str(&converted.core).unwrap();
     assert_eq!(doc["outbounds"][0]["tag"].as_str(), Some("\"节点\""));
 }
 
@@ -162,10 +162,10 @@ fn cli_link_and_stdin_only_write_proxy_config() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert!(output.join("proxy.toml").is_file());
+        assert!(output.join("core.toml").is_file());
         assert!(!output.join("rule.toml").exists());
         assert!(!String::from_utf8_lossy(&result.stderr).contains("00000000-0000"));
-        std::fs::remove_file(output.join("proxy.toml")).unwrap();
+        std::fs::remove_file(output.join("core.toml")).unwrap();
         std::fs::remove_dir(output).unwrap();
     }
     std::fs::remove_dir(directory).unwrap();
@@ -189,7 +189,7 @@ fn other_protocols_and_base64_subscription_lists() {
     let input = lines.join("\n");
     let converted = convert_links(&input, &Options::default()).unwrap();
     assert_eq!(converted.nodes, 6);
-    let doc: toml::Value = toml::from_str(&converted.proxy).unwrap();
+    let doc: toml::Value = toml::from_str(&converted.core).unwrap();
     assert_eq!(
         doc["outbounds"][0]["config"]["transport"]["path"].as_str(),
         Some("/ws")
@@ -218,8 +218,8 @@ fn other_protocols_and_base64_subscription_lists() {
     for encoded in [STANDARD.encode(&input), URL_SAFE_NO_PAD.encode(&input)] {
         assert!(astra_convert::share::is_share(&encoded));
         assert_eq!(
-            convert_links(&encoded, &Options::default()).unwrap().proxy,
-            converted.proxy
+            convert_links(&encoded, &Options::default()).unwrap().core,
+            converted.core
         );
         assert_eq!(
             astra_convert::subscription::convert_nodes(

@@ -4,7 +4,7 @@ use crate::{
     protocol::Inbound,
 };
 use anyhow::{ensure, Context, Result};
-use astra_management::server::{Action, Reply, Request, VERSION};
+use astra_ipc::management::server::{Action, Reply, Request, VERSION};
 use astra_platform::supervision::{transient_io, Task};
 use std::{
     collections::VecDeque,
@@ -32,7 +32,7 @@ fn internal_snapshot(
         Metric,
         MetricKind::{Counter, Gauge},
     };
-    let mut result = astra_observe::snapshot(astra_platform::lifecycle::boot_id());
+    let mut result = astra_model::observe::snapshot(astra_platform::lifecycle::boot_id());
     let sampled_at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -386,7 +386,7 @@ async fn run_supervised(
 }
 
 fn reload(config: &std::path::Path, path: Option<PathBuf>, current: &Current) -> Result<()> {
-    let operation = astra_observe::operation!("server.reload", "服务端配置热重载");
+    let operation = astra_model::observe::operation!("server.reload", "服务端配置热重载");
     let result = reload_inner(config, path, current);
     operation.finish(result.is_ok());
     result

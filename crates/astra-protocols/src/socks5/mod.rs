@@ -1,15 +1,42 @@
+#[cfg(feature = "client")]
 use crate::outbound::{append_socks_address, Stream};
-use anyhow::{bail, Result};
+#[cfg(feature = "client")]
+use anyhow::Context;
+#[cfg(any(feature = "client", feature = "server"))]
+use anyhow::{bail, ensure, Result};
+#[cfg(feature = "client")]
 use astra_model::Target;
+#[cfg(feature = "client")]
+use std::net::{Ipv4Addr, Ipv6Addr};
+#[cfg(any(feature = "client", feature = "server"))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(feature = "client")]
 pub async fn socks5(
     server: &str,
     username: Option<&str>,
     password: Option<&str>,
     target: &Target,
 ) -> Result<Stream> {
-    let mut tcp = crate::egress::connect(server).await?;
+    let tcp = crate::egress::connect(server).await?;
     tcp.set_nodelay(true)?;
+    socks5_on(tcp, username, password, target).await
+}
+/// Handshake on an already connected stream; no resolver or socket is opened here.
+#[cfg(feature = "client")]
+pub async fn socks5_on(
+    mut tcp: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    username: Option<&str>,
+    password: Option<&str>,
+    target: &Target,
+) -> Result<Stream> {
+    ensure!(
+        username.is_some() == password.is_some(),
+        "SOCKS credentials must include both username and password"
+    );
+    ensure!(
+        username.is_none_or(|v| v.len() <= 255) && password.is_none_or(|v| v.len() <= 255),
+        "SOCKS credentials exceed wire limit"
+    );
     let method = if username.is_some() { 2 } else { 0 };
     tcp.write_all(&[5, 1, method]).await?;
     let mut greeting = [0; 2];
@@ -33,8 +60,23 @@ pub async fn socks5(
     tcp.write_all(&request).await?;
     let mut reply = [0; 4];
     tcp.read_exact(&mut reply).await?;
-    if reply[0] != 5 || reply[1] != 0 || reply[2] != 0 {
-        bail!("upstream SOCKS5 CONNECT failed ({:?})", reply);
+    if reply[0] != 5 || reply[2] != 0 {
+        bail!("invalid upstream SOCKS5 CONNECT response");
+    }
+    if reply[1] != 0 {
+        use std::io::{Error, ErrorKind};
+        let kind = match reply[1] {
+            3 => ErrorKind::NetworkUnreachable,
+            4 => ErrorKind::HostUnreachable,
+            5 => ErrorKind::ConnectionRefused,
+            6 => ErrorKind::TimedOut,
+            2 => ErrorKind::PermissionDenied,
+            7 | 8 => ErrorKind::Unsupported,
+            _ => ErrorKind::Other,
+        };
+        return Err(
+            Error::new(kind, format!("upstream SOCKS5 CONNECT status {}", reply[1])).into(),
+        );
     }
     let size = match reply[3] {
         1 => 4,
@@ -50,11 +92,12 @@ pub async fn socks5(
     Ok(Box::new(tcp))
 }
 
+#[cfg(feature = "server")]
 use crate::{
     accept::{secret, Request as Route},
     wire,
 };
-use anyhow::ensure;
+#[cfg(feature = "server")]
 pub async fn accept<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     s: &mut S,
     users: &[crate::accept::User],
@@ -100,13 +143,13 @@ pub async fn accept<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     Ok(Route::Tcp(wire::address(s, 0, false).await?))
 }
 
-use anyhow::Context;
-use std::net::{Ipv4Addr, Ipv6Addr};
+#[cfg(feature = "client")]
 pub async fn read_socks_request<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     client: &mut S,
 ) -> Result<(u8, Target)> {
     read_socks_request_with_auth(client, &[]).await
 }
+#[cfg(feature = "client")]
 pub async fn read_socks_request_with_auth<
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 >(
@@ -139,11 +182,13 @@ pub async fn read_socks_request_with_auth<
         let count = client.read_u8().await? as usize;
         let mut password = vec![0; count];
         client.read_exact(&mut password).await?;
+        use subtle::ConstantTimeEq;
         let valid = users
             .iter()
             .filter_map(|user| user.split_once(':'))
             .any(|(user, pass)| {
-                secret(user.as_bytes(), &username) & secret(pass.as_bytes(), &password)
+                bool::from(user.as_bytes().ct_eq(&username))
+                    & bool::from(pass.as_bytes().ct_eq(&password))
             });
         client.write_all(&[1, if valid { 0 } else { 1 }]).await?;
         ensure!(valid, "SOCKS5 authentication failed");
@@ -186,6 +231,7 @@ pub async fn read_socks_request_with_auth<
     Ok((request[1], Target { host, port }))
 }
 
+#[cfg(feature = "client")]
 pub async fn reply_socks5<S: tokio::io::AsyncWrite + Unpin>(
     client: &mut S,
     reply: u8,

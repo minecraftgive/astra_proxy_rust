@@ -8,8 +8,6 @@ pub(super) enum Region {
     Main,
     Secondary,
     Controls,
-    Header,
-    Tabs,
     Tasks,
 }
 #[derive(Default)]
@@ -23,8 +21,6 @@ impl Region {
             Self::Main => "Content",
             Self::Secondary => "Details / members",
             Self::Controls => "Controls",
-            Self::Header => "Profile",
-            Self::Tabs => "Pages",
             Self::Tasks => "Tasks",
         }
     }
@@ -33,43 +29,41 @@ impl Ui {
     pub(super) fn focus_border(&self, region: Region, fallback: Color) -> Style {
         Style::default().fg(
             if self.focus.region == region && self.palette.is_none() && self.prompt.is_none() {
-                if self.animations.marquee().border {
-                    super::animation::FOCUS_MARK
-                } else {
-                    Color::Cyan
-                }
+                Color::Cyan
             } else {
                 fallback
             },
         )
     }
-    /// A healthy (green) connection indicator runs the marquee when it is on;
-    /// warnings and failures keep their color.
-    pub(super) fn indicator_color(&self, color: Color) -> Color {
-        if color == Color::Green && self.animations.marquee().indicator {
-            super::animation::STATUS_MARK
-        } else {
-            color
-        }
-    }
     pub(super) fn focused_card<'a>(&self, title: &'a str, region: Region) -> Block<'a> {
         super::dashboard::card(title).border_style(self.focus_border(region, Color::DarkGray))
     }
     pub(super) fn focus_key(&mut self, key: event::KeyEvent) -> Option<Input> {
-        if self.live_detail_open()
+        if (self.page == DNS
+            && (self.dns_state.detail
+                || self.dns_state.filtering
+                || self.dns_state.query_open
+                || self.dns_state.status_open))
+            || self.live_detail_open()
             || self.prompt.is_some()
-            || self.recovery.is_some()
-            || self.menu.is_some()
-            || self.binding_picker.is_some()
-            || self.diagnostics.is_some()
-            || self.explanation.is_some()
+            || self.overlays.diagnostics.is_some()
+            || self.overlays.explanation.is_some()
             || self.help_scroll.is_some()
             || self.palette.is_some()
-            || self.connection_filtering
-            || self.editor.as_ref().is_some_and(|e| !e.browsing())
+            || self.live_state.connection_filtering
+            || self.active_editor().is_some_and(|e| !e.browsing())
             || self.viewer.as_ref().is_some_and(|v| !v.browsing())
         {
             return None;
+        }
+        if self.page == OVERVIEW
+            && self.overview_input()
+            && self.active_editor().is_none()
+            && key.modifiers.is_empty()
+            && key.code == KeyCode::Char('b')
+        {
+            self.live_state.traffic_period = self.live_state.traffic_period.next();
+            return Some(Input::Idle);
         }
         let regions: &[Region] = if self.editor.is_some() {
             &[Region::Main, Region::Controls, Region::Tasks]
@@ -78,20 +72,10 @@ impl Ui {
                 Region::Main,
                 Region::Secondary,
                 Region::Controls,
-                Region::Header,
-                Region::Tabs,
-                Region::Tasks,
-            ]
-        } else if self.page == PROFILES {
-            &[
-                Region::Main,
-                Region::Controls,
-                Region::Header,
-                Region::Tabs,
                 Region::Tasks,
             ]
         } else {
-            &[Region::Main, Region::Header, Region::Tabs, Region::Tasks]
+            &[Region::Main, Region::Tasks]
         };
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
             let index = regions
@@ -104,11 +88,7 @@ impl Ui {
                 (index + 1) % regions.len()
             };
             self.focus.region = regions[next];
-            self.focus.cursor = if self.focus.region == Region::Tabs {
-                self.page
-            } else {
-                0
-            };
+            self.focus.cursor = 0;
             if self.page == PROXIES {
                 if self.focus.region == Region::Secondary {
                     self.open_runtime_group();
@@ -133,10 +113,8 @@ impl Ui {
             return self.live_secondary_key(key);
         }
         let count = match self.focus.region {
-            Region::Tabs => PAGES.len(),
             Region::Controls if self.editor.is_some() => 3,
-            Region::Controls if self.page == PROFILES => 3,
-            Region::Controls if self.page == OVERVIEW && self.active_proxy().is_some() => {
+            Region::Controls if self.page == OVERVIEW && self.active_core().is_some() => {
                 if self.live().is_some() {
                     8
                 } else {
@@ -148,22 +126,15 @@ impl Ui {
         };
         self.focus.cursor = self.focus.cursor.min(count - 1);
         match key.code {
-            KeyCode::Left | KeyCode::Up => {
+            KeyCode::Left | KeyCode::Up | KeyCode::Char('h' | 'k') => {
                 self.focus.cursor = self.focus.cursor.saturating_sub(1);
                 Some(Input::Idle)
             }
-            KeyCode::Right | KeyCode::Down => {
+            KeyCode::Right | KeyCode::Down | KeyCode::Char('l' | 'j') => {
                 self.focus.cursor = (self.focus.cursor + 1).min(count - 1);
                 Some(Input::Idle)
             }
             KeyCode::Enter | KeyCode::Char(' ') => Some(match self.focus.region {
-                Region::Tabs => {
-                    let page = self.focus.cursor;
-                    self.suspend_editor();
-                    self.focus = Default::default();
-                    self.navigate(page)
-                }
-                Region::Header => self.run_command(commands::Id::Profiles),
                 Region::Tasks => self.run_command(commands::Id::Tasks),
                 Region::Controls if self.editor.is_some() => {
                     self.run_command(match self.focus.cursor {
@@ -172,18 +143,12 @@ impl Ui {
                         _ => commands::Id::Discard,
                     })
                 }
-                Region::Controls if self.page == PROFILES => {
-                    self.switch_core(
-                        [Kind::Proxy, Kind::Rule, Kind::Server][self.focus.cursor.min(2)],
-                    );
-                    Input::Idle
-                }
                 Region::Controls => {
                     use astra_model::runtime::Command;
                     use astra_model::runtime::Mode;
                     let runtime_count = if self.live().is_some() { 6 } else { 0 };
                     if self.page == OVERVIEW
-                        && self.active_proxy().is_some()
+                        && self.active_core().is_some()
                         && self.focus.cursor >= runtime_count
                     {
                         return Some(if self.focus.cursor == runtime_count {
@@ -210,26 +175,18 @@ impl Ui {
     }
     pub(super) fn focus_label(&self) -> String {
         match self.focus.region {
-            Region::Tabs => format!(
-                "{}: {}",
-                t("Pages"),
-                t(PAGES[self.focus.cursor.min(PAGES.len() - 1)])
-            ),
             Region::Controls if self.editor.is_some() => {
                 t(["Save draft", "Import", "Discard draft"][self.focus.cursor.min(2)]).into()
             }
-            Region::Controls if self.page == PROFILES => {
-                t(["Proxy profiles", "Rule cores", "Servers"][self.focus.cursor.min(2)]).into()
-            }
             Region::Controls
                 if self.page == OVERVIEW
-                    && self.active_proxy().is_some()
+                    && self.active_core().is_some()
                     && (self.live().is_none() || self.focus.cursor >= 6) =>
             {
                 let runtime_count = if self.live().is_some() { 6 } else { 0 };
                 t(if self.focus.cursor == runtime_count {
                     "Network tools"
-                } else if self.active_proxy().is_some_and(|row| row.pid.is_some()) {
+                } else if self.active_core().is_some_and(|row| row.pid.is_some()) {
                     "Disconnect profile"
                 } else {
                     "Connect profile"

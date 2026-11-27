@@ -1,16 +1,33 @@
+#[cfg(feature = "client")]
 use crate::outbound::Stream;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use astra_model::Target;
+#[cfg(any(feature = "client", feature = "server"))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(feature = "client")]
 pub async fn http_connect(
     server: &str,
     username: Option<&str>,
     password: Option<&str>,
     target: &Target,
 ) -> Result<Stream> {
-    use base64::Engine;
-    let mut tcp = crate::egress::connect(server).await?;
+    let tcp = crate::egress::connect(server).await?;
     tcp.set_nodelay(true)?;
+    http_connect_on(tcp, username, password, target).await
+}
+/// Handshake on an already connected stream; no resolver or socket is opened here.
+#[cfg(feature = "client")]
+pub async fn http_connect_on(
+    mut tcp: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    username: Option<&str>,
+    password: Option<&str>,
+    target: &Target,
+) -> Result<Stream> {
+    use base64::Engine;
+    ensure!(
+        username.is_some() == password.is_some(),
+        "HTTP credentials must include both username and password"
+    );
     if target.host.bytes().any(|b| b <= 32 || b == 127) {
         bail!("invalid HTTP destination");
     }
@@ -46,13 +63,14 @@ pub async fn http_connect(
     let version = fields.next().unwrap_or("");
     let status = fields.next().unwrap_or("").parse::<u16>().unwrap_or(0);
     if !matches!(version, "HTTP/1.0" | "HTTP/1.1") || !(200..300).contains(&status) {
-        bail!("upstream HTTP CONNECT rejected: {line}");
+        bail!("upstream HTTP CONNECT rejected (status {status})");
     }
     Ok(Box::new(tcp))
 }
 
+#[cfg(feature = "server")]
 use crate::accept::secret;
-use anyhow::ensure;
+#[cfg(feature = "server")]
 pub async fn accept<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     s: &mut S,
     users: &[crate::accept::User],
@@ -120,6 +138,7 @@ pub fn authority_target(value: &str) -> Result<Target> {
     Ok(Target { host, port })
 }
 
+#[cfg(feature = "client")]
 pub async fn read_connect<S: tokio::io::AsyncRead + Unpin>(
     client: &mut S,
 ) -> Result<(Target, Vec<u8>)> {

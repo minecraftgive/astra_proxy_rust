@@ -121,44 +121,6 @@ fn test_tunnel_mode_from_str_invalid() {
 }
 
 // ============================================================
-// RuleType Display
-// ============================================================
-
-#[test]
-fn test_rule_type_display() {
-    let cases = vec![
-        (RuleType::Domain, "DOMAIN"),
-        (RuleType::DomainSuffix, "DOMAIN-SUFFIX"),
-        (RuleType::DomainKeyword, "DOMAIN-KEYWORD"),
-        (RuleType::DomainRegex, "DOMAIN-REGEX"),
-        (RuleType::GeoSite, "GEOSITE"),
-        (RuleType::GeoIp, "GEOIP"),
-        (RuleType::SrcGeoIp, "SRC-GEOIP"),
-        (RuleType::IpCidr, "IP-CIDR"),
-        (RuleType::SrcIpCidr, "SRC-IP-CIDR"),
-        (RuleType::IpSuffix, "IP-SUFFIX"),
-        (RuleType::SrcIpSuffix, "SRC-IP-SUFFIX"),
-        (RuleType::IpAsn, "IP-ASN"),
-        (RuleType::SrcIpAsn, "SRC-IP-ASN"),
-        (RuleType::SrcPort, "SRC-PORT"),
-        (RuleType::DstPort, "DST-PORT"),
-        (RuleType::InPort, "IN-PORT"),
-        (RuleType::Dscp, "DSCP"),
-        (RuleType::ProcessName, "PROCESS-NAME"),
-        (RuleType::ProcessPath, "PROCESS-PATH"),
-        (RuleType::Network, "NETWORK"),
-        (RuleType::Uid, "UID"),
-        (RuleType::Match, "MATCH"),
-        (RuleType::And, "AND"),
-        (RuleType::Or, "OR"),
-        (RuleType::Not, "NOT"),
-    ];
-    for (variant, expected) in cases {
-        assert_eq!(variant.to_string(), expected, "RuleType::{variant:?}");
-    }
-}
-
-// ============================================================
 // Metadata
 // ============================================================
 

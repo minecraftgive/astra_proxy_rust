@@ -1,31 +1,18 @@
-use crate::outbound::{tls_connect, Stream};
-use anyhow::{bail, Context, Result};
-use astra_model::Target;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use uuid::Uuid;
+#[cfg(feature = "server")]
+use anyhow::{bail, Result};
+#[cfg(feature = "server")]
+use tokio::io::AsyncReadExt;
+#[cfg(test)]
 mod stream;
-use stream::VlessStream;
-pub async fn vless_tls(server: &str, sni: &str, uuid: &str, target: &Target) -> Result<Stream> {
-    let mut tls = tls_connect(server, sni).await?;
-    let user = Uuid::parse_str(uuid).context("invalid VLESS UUID")?;
-    let mut header = Vec::with_capacity(320);
-    header.push(0); // protocol version
-    header.extend_from_slice(user.as_bytes());
-    header.push(0); // addons length: no Vision flow
-    header.push(1); // TCP
-    header.extend_from_slice(&target.port.to_be_bytes());
-    let address = crate::wire::encode(target, 1)?;
-    header.extend_from_slice(&address[..address.len() - 2]);
-    tls.write_all(&header).await?;
-    tls.flush().await?;
-    Ok(Box::new(VlessStream::new(tls)))
-}
 
+#[cfg(feature = "server")]
 use crate::{
     accept::{secret, Request as Route},
     wire,
 };
+#[cfg(feature = "server")]
 use anyhow::ensure;
+#[cfg(feature = "server")]
 pub async fn accept<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
     users: &[crate::accept::User],
@@ -77,6 +64,7 @@ pub async fn accept<S: tokio::io::AsyncRead + Unpin>(
     Ok((route, vision))
 }
 
+#[cfg(feature = "client")]
 mod adapter {
     use crate::native::*;
     use anyhow::{bail, Result};
@@ -86,7 +74,7 @@ mod adapter {
         tag: &str,
         cfg: &NodeConfig,
         base: &Path,
-        dialer: Arc<meow_proxy::dialer::DirectDialer>,
+        dialer: Arc<dyn meow_proxy::dialer::TcpDialer>,
         mux: Option<meow_proxy::mux::MuxOptions>,
     ) -> Result<Arc<dyn ProxyAdapter>> {
         let id = uuid::Uuid::parse_str(required(&cfg.uuid, "uuid")?)?;
@@ -131,4 +119,5 @@ mod adapter {
         Ok(Arc::new(adapter))
     }
 }
+#[cfg(feature = "client")]
 pub(crate) use adapter::build;

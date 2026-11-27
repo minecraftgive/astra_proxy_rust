@@ -37,9 +37,9 @@ use windows_sys::Win32::{
 
 mod client_io;
 mod host;
-mod security;
+pub(crate) mod security;
 
-const ASSETS: [&str; 3] = ["astra-service.exe", "astra-proxy.exe", "wintun.dll"];
+const ASSETS: [&str; 3] = ["astra-service.exe", "astra-core.exe", "wintun.dll"];
 const MAX_FRAME: usize = 64 * 1024;
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(30);
 const OWNER_SERVICE_ACCESS: u32 = READ_CONTROL
@@ -397,6 +397,10 @@ fn install(owner: &str) -> io::Result<()> {
     let source = source
         .parent()
         .ok_or_else(|| io::Error::other("service helper has no directory"))?;
+    install_from(owner, source)
+}
+fn install_from(owner: &str, source: &Path) -> io::Result<()> {
+    security::validate_owner_sid(owner)?;
     let directory = installation_dir(owner)?;
     security::prepare_install_directory(&directory)?;
     for asset in ASSETS {
@@ -535,16 +539,16 @@ fn same_contents(left: &Path, right: &Path) -> io::Result<bool> {
 pub fn spawn(exe: &Path, args: &[OsString]) -> io::Result<ElevatedChild> {
     if !exe.file_name().is_some_and(|name| {
         name.to_string_lossy()
-            .eq_ignore_ascii_case("astra-proxy.exe")
+            .eq_ignore_ascii_case("astra-core.exe")
     }) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Windows service only launches astra-proxy.exe",
+            "Windows service only launches astra-core.exe",
         ));
     }
     let owner = security::current_user_sid()?;
     let directory = installation_dir(&owner)?;
-    let proxy = security::pin_protected(&directory.join("astra-proxy.exe"))?;
+    let proxy = security::pin_protected(&directory.join("astra-core.exe"))?;
     if !same_contents(exe, proxy.path())? {
         return Err(io::Error::other("Installed Windows service uses a different proxy version; unregister and register it again after updating"));
     }
