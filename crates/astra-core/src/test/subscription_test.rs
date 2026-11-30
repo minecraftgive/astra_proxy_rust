@@ -103,19 +103,26 @@ async fn stopped_refresh_updates_cache_and_preserves_saved_config_and_last_good_
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        for body in [
-            "proxies: [{name: imported, type: http, server: 127.0.0.1, port: 1234}]",
-            "invalid yaml: [",
+        let valid = "proxies: [{name: imported, type: http, server: 127.0.0.1, port: 1234}]";
+        for (request_path, status, body) in [
+            ("/sub", 200, valid),
+            ("/sub", 200, valid),
+            ("/new", 503, ""),
+            ("/new", 200, "invalid yaml: ["),
+            ("/new", 200, "proxies: []"),
+            ("/new", 200, "proxies: [{name: imported, type: invalid}, {name: new, type: http, server: 127.0.0.1, port: 4567}]"),
+            ("/new", 200, "proxies: [{name: new, type: http, server: 127.0.0.1, port: 4567}]"),
         ] {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
             while !request.ends_with(b"\r\n\r\n") {
                 request.push(stream.read_u8().await.unwrap());
             }
+            assert!(String::from_utf8(request).unwrap().starts_with(&format!("GET {request_path} ")));
             stream
                 .write_all(
                     format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     )
                     .as_bytes(),
@@ -140,17 +147,59 @@ async fn stopped_refresh_updates_cache_and_preserves_saved_config_and_last_good_
         App::from_texts(&path, text.clone(), routing.clone()).unwrap(),
     );
     assert_eq!(cached.config.proxy_groups["remote"].members, ["imported"]);
+    let cache_path = super::path(&path).unwrap();
+    let timestamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&cache_path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(timestamp))
+        .unwrap();
     assert!(refresh_once(
         &path,
         App::from_texts(&path, text.clone(), routing.clone()).unwrap()
     )
     .await
-    .is_err());
-    assert!(
-        cached_app(&path, App::from_texts(&path, text, routing).unwrap())
-            .outbounds
-            .contains_key("imported")
+    .unwrap()
+    .contains("unchanged: 1"));
+    assert_eq!(
+        std::fs::metadata(&cache_path).unwrap().modified().unwrap(),
+        timestamp
     );
+    let changed = text.replace("/sub'", "/new'");
+    std::fs::write(&path, &changed).unwrap();
+    let mut rebased_bytes = None;
+    for _ in 0..4 {
+        assert!(refresh_once(
+            &path,
+            App::from_texts(&path, changed.clone(), routing.clone()).unwrap()
+        )
+        .await
+        .is_err());
+        let cached = cached_app(
+            &path,
+            App::from_texts(&path, changed.clone(), routing.clone()).unwrap(),
+        );
+        assert_eq!(cached.config.proxy_groups["remote"].members, ["imported"]);
+        assert!(cached.config.subscriptions["remote"].url.ends_with("/new"));
+        let bytes = std::fs::read(&cache_path).unwrap();
+        assert_eq!(read(&path).unwrap().base, changed);
+        assert_eq!(
+            rebased_bytes
+                .get_or_insert_with(|| bytes.clone())
+                .as_slice(),
+            bytes.as_slice()
+        );
+    }
+    assert!(refresh_once(
+        &path,
+        App::from_texts(&path, changed.clone(), routing.clone()).unwrap()
+    )
+    .await
+    .unwrap()
+    .contains("Updated 1"));
+    let cached = cached_app(&path, App::from_texts(&path, changed, routing).unwrap());
+    assert_eq!(cached.config.proxy_groups["remote"].members, ["new"]);
     server.await.unwrap();
     std::fs::remove_file(super::path(&path).unwrap()).unwrap();
     std::fs::remove_file(path).unwrap();
@@ -213,7 +262,7 @@ async fn protected_download_follows_relative_redirect_and_checks_status() {
     server.await.unwrap();
 }
 #[test]
-fn cache_survives_replacement_and_is_ignored_after_config_changes_or_corruption() {
+fn cache_survives_config_changes_and_is_ignored_after_corruption() {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -236,10 +285,11 @@ fn cache_survives_replacement_and_is_ignored_after_config_changes_or_corruption(
         base: base.into(),
         effective: effective.clone(),
         subscriptions: [("feed".into(), settings)].into_iter().collect(),
+        saved: false.into(),
     };
     save(&config, &cache).unwrap();
     save(&config, &cache).unwrap();
-    assert_eq!(read(&config, base).unwrap().effective, effective);
+    assert_eq!(read(&config).unwrap().effective, effective);
     let routing = Some("default_action='direct'\n".to_owned());
     let original = App::from_texts(&config, base.into(), routing.clone()).unwrap();
     let app = cached_app(&config, original);
@@ -247,7 +297,14 @@ fn cache_survives_replacement_and_is_ignored_after_config_changes_or_corruption(
     assert_eq!(app.config.proxy_groups["feed"].members, ["cached-node"]);
     assert_eq!(app.config.proxy_groups["PROXY"].members, ["feed"]);
     assert_eq!(app.source_text, base);
-    assert!(read(&config, &format!("{base}\n# changed")).is_none());
+    let changed =
+        format!("{base}\n[[outbounds]]\nkind='socks5'\ntag='local'\nserver='127.0.0.1:1234'\n");
+    let app = cached_app(
+        &config,
+        App::from_texts(&config, changed, routing.clone()).unwrap(),
+    );
+    assert_eq!(app.config.proxy_groups["feed"].members, ["cached-node"]);
+    assert!(app.outbounds.contains_key("local"));
     std::fs::write(path(&config).unwrap(), b"invalid").unwrap();
     let app = cached_app(
         &config,

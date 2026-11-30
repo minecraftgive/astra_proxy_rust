@@ -238,9 +238,10 @@ impl State {
             let path = self.path.clone();
             let text = self.text.clone();
             let routing_text = (!self.routing_text.is_empty()).then(|| self.routing_text.clone());
+            let previous = app.subscription_cache.clone();
             let mut candidate = tokio::task::spawn_blocking(move || {
                 App::from_texts(&path, text, routing_text)
-                    .map(|app| crate::subscription::cached_app(&path, app))
+                    .map(|app| crate::subscription::restore_app(&path, app, previous))
             })
             .await??;
             candidate.apply_runtime_modes(&next)?;

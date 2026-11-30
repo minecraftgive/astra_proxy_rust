@@ -68,6 +68,57 @@ fn named_refresh_preserves_group_controls_and_other_subscription_members() {
         .iter()
         .any(|v| v["tag"].as_str() == Some("a")));
 }
+
+#[test]
+fn named_refresh_changes_nodes_by_tag_and_leaves_identical_documents_intact() {
+    let base = "[subscriptions.first]\nurl='https://example.com/a'\n[subscriptions.second]\nurl='https://example.com/b'\n";
+    let outbounds = |nodes: &[(&str, u16)]| {
+        nodes
+            .iter()
+            .map(|(tag, port)| {
+                format!("[[outbounds]]\ntag='{tag}'\nkind='socks5'\nserver='localhost:{port}'\n")
+            })
+            .collect::<String>()
+    };
+    let first = outbounds(&[("keep", 1), ("remove", 2)]);
+    let second = outbounds(&[("other", 3)]);
+    let mut owned = Subscription::default();
+    let initial = merge_named(base, &first, &mut owned, "first").unwrap();
+    let mut other = Subscription::default();
+    let initial = merge_named(&initial, &second, &mut other, "second").unwrap();
+    assert_eq!(
+        merge_named(&initial, &first, &mut owned, "first").unwrap(),
+        initial
+    );
+
+    let next = outbounds(&[("keep", 4), ("new", 5)]);
+    let updated = merge_named(&initial, &next, &mut owned, "first").unwrap();
+    let doc: toml::Table = toml::from_str(&updated).unwrap();
+    let nodes: Vec<_> = doc["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| {
+            (
+                value["tag"].as_str().unwrap(),
+                value["server"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        nodes,
+        [
+            ("keep", "localhost:4"),
+            ("other", "localhost:3"),
+            ("new", "localhost:5")
+        ]
+    );
+    assert_eq!(owned.managed_nodes, ["keep", "new"]);
+    assert_eq!(other.managed_nodes, ["other"]);
+    assert!(merge_named(&updated, &second, &mut owned, "first").is_err());
+    assert_eq!(owned.managed_nodes, ["keep", "new"]);
+}
+
 fn source(name: &str) -> String {
     format!("proxies: [{{name: {name}, type: socks5, server: 127.0.0.1, port: 1234}}]\nproxy-groups: [{{name: PROXY, type: select, include-all: true}}]\nrules: ['MATCH,PROXY']")
 }

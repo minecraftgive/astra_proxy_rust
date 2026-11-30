@@ -461,6 +461,14 @@ fn native_groups(
 }
 
 pub fn convert(input: &str, options: &Options) -> Result<Converted> {
+    convert_with_subscription(input, options, None)
+}
+
+fn convert_with_subscription(
+    input: &str,
+    options: &Options,
+    previous: Option<&subscription::Subscription>,
+) -> Result<Converted> {
     let mut root: Y = serde_yaml::from_str(input).context("无法解析 mihomo YAML")?;
     root.apply_merge().context("无效 YAML 合并键")?;
     ensure!(root.is_mapping(), "配置根节点必须是映射");
@@ -578,7 +586,10 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
     let mut outbounds = Vec::new();
     let mut aliases = BTreeMap::new();
     for (i, v) in seq(&root, "proxies").iter().enumerate() {
-        let name = s(v, "name").unwrap_or_else(|| format!("proxies[{i}]"));
+        let configured_name = s(v, "name").filter(|name| !name.is_empty());
+        let name = configured_name
+            .clone()
+            .unwrap_or_else(|| format!("proxies[{i}]"));
         ensure!(names.insert(name.clone()), "重复名称 {name}");
         ensure!(
             !matches!(name.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP"),
@@ -603,7 +614,15 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
                 nodes.insert(name);
                 outbounds.push(T::Table(outbound));
             }
-            Err(err) => warnings.push(format!("跳过节点 {name}: {err}")),
+            Err(err) => {
+                let detail = format!("跳过节点 {name}: {err}");
+                ensure!(
+                    !previous.is_some_and(|source| source.managed_nodes.contains(&name)
+                        || (configured_name.is_none() && !source.managed_nodes.is_empty())),
+                    "{detail}"
+                );
+                warnings.push(detail);
+            }
         }
     }
     let mut groups = BTreeMap::new();
@@ -661,6 +680,10 @@ pub fn convert(input: &str, options: &Options) -> Result<Converted> {
         if resolver.preserved.contains(name) {
             continue;
         }
+        ensure!(
+            !previous.is_some_and(|source| source.managed_groups.contains(name)),
+            "无法转换已有代理组 {name}"
+        );
         warnings.push(match resolver.action(name) {
             Some(action) => {
                 format!("代理组 {name} 固定为 {action}，不保留测速/故障转移/负载均衡")

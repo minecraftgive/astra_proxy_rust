@@ -1,8 +1,12 @@
 //! Bounded Clash subscription and proxy-provider loading, shared with Proxy Core.
-use crate::{convert, get, required, s, seq, yes, Converted, Options};
+use crate::{convert_with_subscription, get, required, s, seq, yes, Converted, Options};
 use anyhow::{ensure, Context, Result};
 use serde_yaml::Value as Y;
-use std::{collections::HashSet, io::Read, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    io::Read,
+    path::Path,
+};
 
 const LIMIT: u64 = 8 * 1024 * 1024;
 pub mod diagnostics;
@@ -119,19 +123,26 @@ fn matches(spec: &Y, node: &Y) -> Result<bool> {
 }
 /// Expand provider membership before the ordinary converter validates protocols/groups.
 pub fn convert_clash(input: &str, options: &Options, user_agent: &str) -> Result<Converted> {
-    convert_clash_with(input, options, user_agent, &download)
+    convert_clash_with(input, options, user_agent, &download, None)
 }
 fn convert_clash_with(
     input: &str,
     options: &Options,
     user_agent: &str,
     download: &dyn Fn(&str, &str) -> Result<String>,
+    previous: Option<&Subscription>,
 ) -> Result<Converted> {
     let mut root: Y = serde_yaml::from_str(input).context("invalid Clash YAML")?;
     root.apply_merge()?;
     ensure!(root.is_mapping(), "Clash configuration must be a mapping");
     if get(&root, "proxy-providers").is_null() {
-        return convert(input, options);
+        return convert_with_subscription(input, options, previous);
+    }
+    for key in ["proxies", "proxy-groups"] {
+        ensure!(
+            get(&root, key).is_null() || get(&root, key).is_sequence(),
+            "{key} must be an array"
+        );
     }
     let providers = get(&root, "proxy-providers")
         .as_mapping()
@@ -259,7 +270,7 @@ fn convert_clash_with(
     mapping.remove(Y::String("proxy-providers".into()));
     mapping.insert(Y::String("proxies".into()), Y::Sequence(nodes));
     mapping.insert(Y::String("proxy-groups".into()), Y::Sequence(groups));
-    let mut result = convert(&serde_yaml::to_string(&root)?, options)?;
+    let mut result = convert_with_subscription(&serde_yaml::to_string(&root)?, options, previous)?;
     result.warnings.insert(0, "已展开 proxy-providers".into());
     Ok(result)
 }
@@ -270,7 +281,7 @@ pub fn convert_nodes(
     user_agent: &str,
     import_groups: bool,
 ) -> Result<Converted> {
-    convert_nodes_with(input, options, user_agent, import_groups, &download)
+    convert_nodes_with(input, options, user_agent, import_groups, &download, None)
 }
 fn convert_nodes_with(
     input: &str,
@@ -278,6 +289,7 @@ fn convert_nodes_with(
     user_agent: &str,
     import_groups: bool,
     download: &dyn Fn(&str, &str) -> Result<String>,
+    previous: Option<&Subscription>,
 ) -> Result<Converted> {
     if crate::share::is_share(input) {
         return crate::share::convert_links(input, options);
@@ -301,6 +313,7 @@ fn convert_nodes_with(
         options,
         user_agent,
         download,
+        previous,
     )
 }
 pub fn fetch(config: &Subscription, base_dir: &Path) -> Result<Converted> {
@@ -326,6 +339,7 @@ pub fn fetch_with(
         &config.user_agent,
         config.import_groups,
         download,
+        Some(config),
     )
     .context("parse/convert subscription nodes")?;
     ensure!(
@@ -341,12 +355,26 @@ pub fn fetch_with(
     );
     Ok(converted)
 }
-/// Replace only subscription-owned nodes/groups, preserving local runtime settings.
+/// Merge subscription-owned nodes and groups by tag, preserving local runtime settings.
 pub fn merge(current: &str, converted: &str, ownership: &mut Subscription) -> Result<String> {
-    let mut current: toml::Table = toml::from_str(current)?;
+    let mut document: toml::Table = toml::from_str(current)?;
     let remote: toml::Table = toml::from_str(converted)?;
-    // Only nodes and explicitly opted-in groups belong to a subscription.
-    // Even a full converted document must not add or replace local DNS/settings.
+    let mut managed = ownership.clone();
+    merge_document(&mut document, &remote, &mut managed)?;
+    let text = toml::to_string_pretty(&document)?;
+    *ownership = managed;
+    Ok(text)
+}
+
+fn tag(node: &toml::Value) -> Option<&str> {
+    node.get("tag")?.as_str()
+}
+
+fn merge_document(
+    current: &mut toml::Table,
+    remote: &toml::Table,
+    ownership: &mut Subscription,
+) -> Result<()> {
     let incoming = remote
         .get("outbounds")
         .and_then(|v| v.as_array())
@@ -360,64 +388,75 @@ pub fn merge(current: &str, converted: &str, ownership: &mut Subscription) -> Re
         .or_insert_with(|| toml::Value::Array(vec![]))
         .as_array_mut()
         .context("invalid outbounds")?;
-    local.retain(|v| {
-        !ownership
-            .managed_nodes
-            .iter()
-            .any(|n| v.get("tag").and_then(|v| v.as_str()) == Some(n))
-    });
-    let mut tags: HashSet<String> = local
+    let owned: HashSet<_> = ownership.managed_nodes.iter().map(String::as_str).collect();
+    let mut tags: HashSet<_> = local
         .iter()
-        .filter_map(|v| v.get("tag")?.as_str().map(str::to_owned))
+        .filter_map(tag)
+        .filter(|name| !owned.contains(name))
+        .map(str::to_owned)
         .collect();
-    let mut managed_nodes = vec![];
+    let mut incoming_by_tag = BTreeMap::new();
+    let mut managed_nodes: Vec<String> = Vec::with_capacity(incoming.len());
     for node in incoming {
-        let tag = node
-            .get("tag")
-            .and_then(|v| v.as_str())
-            .context("node has no tag")?;
+        let tag = tag(node).context("node has no tag")?;
         ensure!(
             tags.insert(tag.into()),
             "subscription conflicts with a local node"
         );
         managed_nodes.push(tag.into());
-        local.push(node.clone());
+        incoming_by_tag.insert(tag, node);
+    }
+    local.retain_mut(|node| {
+        let Some(name) = tag(node).filter(|name| owned.contains(name)) else {
+            return true;
+        };
+        let Some(next) = incoming_by_tag.remove(name) else {
+            return false;
+        };
+        if node != next {
+            *node = next.clone();
+        }
+        true
+    });
+    for name in &managed_nodes {
+        if let Some(node) = incoming_by_tag.remove(name.as_str()) {
+            local.push(node.clone());
+        }
     }
     let groups = current
         .entry("proxy_groups")
         .or_insert_with(|| toml::Value::Table(Default::default()))
         .as_table_mut()
         .context("invalid groups")?;
-    let old = groups.clone();
-    if ownership.import_groups {
-        for name in &ownership.managed_groups {
-            groups.remove(name);
-        }
-    }
     let mut managed_groups = vec![];
-    if let Some(remote) = remote
-        .get("proxy_groups")
-        .and_then(|v| v.as_table())
-        .filter(|_| ownership.import_groups)
-    {
-        for (name, group) in remote {
+    if ownership.import_groups {
+        let incoming = remote.get("proxy_groups").and_then(toml::Value::as_table);
+        let owned: HashSet<_> = ownership
+            .managed_groups
+            .iter()
+            .map(String::as_str)
+            .collect();
+        groups.retain(|name, _| {
+            !owned.contains(name) || incoming.is_some_and(|groups| groups.contains_key(name))
+        });
+        for (name, group) in incoming.into_iter().flatten() {
             // Explicit local groups take precedence over subscription groups.
-            if groups.contains_key(name) {
+            if groups.contains_key(name) && !owned.contains(name.as_str()) {
                 continue;
             }
-            let mut group = group.clone();
-            if let Some(previous) = old.get(name).and_then(|v| v.as_table()) {
+            let mut group = group
+                .as_table()
+                .context("invalid subscription group")?
+                .clone();
+            if let Some(previous) = groups.get(name).and_then(|v| v.as_table()) {
                 for (key, value) in previous {
                     if key.starts_with("disconnect_on_") {
-                        group
-                            .as_table_mut()
-                            .unwrap()
-                            .insert(key.clone(), value.clone());
+                        group.insert(key.clone(), value.clone());
                     }
                 }
             }
             // Preserve a manual selection while it remains a valid candidate.
-            if let Some(selected) = old
+            if let Some(selected) = groups
                 .get(name)
                 .and_then(|v| v.get("selected"))
                 .and_then(|v| v.as_str())
@@ -430,19 +469,18 @@ pub fn merge(current: &str, converted: &str, ownership: &mut Subscription) -> Re
                         || (group.get("include_all").and_then(|v| v.as_bool()) == Some(true)
                             && tags.contains(selected)))
                 {
-                    group
-                        .as_table_mut()
-                        .unwrap()
-                        .insert("selected".into(), selected.into());
+                    group.insert("selected".into(), selected.into());
                 }
             }
-            groups.insert(name.clone(), group);
+            if groups.get(name).and_then(toml::Value::as_table) != Some(&group) {
+                groups.insert(name.clone(), toml::Value::Table(group));
+            }
             managed_groups.push(name.clone());
         }
     }
     ownership.managed_nodes = managed_nodes;
     ownership.managed_groups = managed_groups;
-    Ok(toml::to_string_pretty(&current)?)
+    Ok(())
 }
 
 /// Materialize a stable group per subscription. Local group settings are retained.
@@ -524,8 +562,91 @@ pub fn merge_named(
     ownership: &mut Subscription,
     source: &str,
 ) -> Result<String> {
-    let text = merge(current, converted, ownership)?;
-    let mut document: toml::Table = toml::from_str(&text)?;
+    let previous: toml::Table = toml::from_str(current)?;
+    let mut document = previous.clone();
+    let remote = toml::from_str(converted)?;
+    let mut managed = ownership.clone();
+    merge_document(&mut document, &remote, &mut managed)?;
+    record_ownership(&mut document, source, &managed)?;
+    finalize_groups(&mut document)?;
+    let text = if document == previous {
+        current.to_owned()
+    } else {
+        toml::to_string_pretty(&document)?
+    };
+    *ownership = managed;
+    Ok(text)
+}
+
+/// Carry subscription-owned data forward when the saved local configuration changes.
+pub fn restore(current: &str, cached: &str) -> Result<String> {
+    let mut document: toml::Table = toml::from_str(current)?;
+    let cached: toml::Table = toml::from_str(cached)?;
+    let sources = |doc: &toml::Table| -> Result<BTreeMap<String, Subscription>> {
+        doc.get("subscriptions")
+            .map(|value| value.clone().try_into().map_err(Into::into))
+            .unwrap_or_else(|| Ok(BTreeMap::new()))
+    };
+    let previous = sources(&cached)?;
+    let current_sources = sources(&document)?;
+    let cached_nodes: BTreeMap<_, _> = cached
+        .get("outbounds")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|node| Some((tag(node)?, node)))
+        .collect();
+    let cached_groups = cached.get("proxy_groups").and_then(toml::Value::as_table);
+    for (name, mut managed) in current_sources {
+        let Some(old) = previous.get(&name) else {
+            continue;
+        };
+        let local_nodes: HashSet<_> = document
+            .get("outbounds")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(tag)
+            .collect();
+        let local_groups = document.get("proxy_groups").and_then(toml::Value::as_table);
+        let nodes: Vec<_> = old
+            .managed_nodes
+            .iter()
+            .filter(|tag| {
+                (!local_nodes.contains(tag.as_str()) || managed.managed_nodes.contains(tag))
+                    && !local_groups.is_some_and(|groups| groups.contains_key(tag.as_str()))
+            })
+            .filter_map(|name| cached_nodes.get(name.as_str()).map(|node| (*node).clone()))
+            .collect();
+        if nodes.is_empty() {
+            continue;
+        }
+        let groups: toml::Table = old
+            .managed_groups
+            .iter()
+            .filter(|name| !local_nodes.contains(name.as_str()))
+            .filter_map(|name| Some((name.clone(), cached_groups?.get(name)?.clone())))
+            .collect();
+        let remote = [
+            ("outbounds".into(), toml::Value::Array(nodes)),
+            ("proxy_groups".into(), toml::Value::Table(groups)),
+        ]
+        .into_iter()
+        .collect();
+        merge_document(&mut document, &remote, &mut managed)?;
+        record_ownership(&mut document, &name, &managed)?;
+    }
+    if document.get("subscriptions").is_some() {
+        finalize_groups(&mut document)?;
+    }
+    Ok(toml::to_string_pretty(&document)?)
+}
+
+fn record_ownership(
+    document: &mut toml::Table,
+    source: &str,
+    ownership: &Subscription,
+) -> Result<()> {
     let settings = document
         .get_mut("subscriptions")
         .and_then(|v| v.as_table_mut())
@@ -553,8 +674,12 @@ pub fn merge_named(
             .collect::<Vec<_>>()
             .into(),
     );
-    prepare_groups(&mut document)?;
-    let groups: std::collections::BTreeMap<String, astra_model::groups::Group> =
+    Ok(())
+}
+
+fn finalize_groups(document: &mut toml::Table) -> Result<()> {
+    prepare_groups(document)?;
+    let groups: BTreeMap<String, astra_model::groups::Group> =
         document["proxy_groups"].clone().try_into()?;
     let nodes = document
         .get("outbounds")
@@ -575,5 +700,5 @@ pub fn merge_named(
                 .remove("selected");
         }
     }
-    Ok(toml::to_string_pretty(&document)?)
+    Ok(())
 }

@@ -4,8 +4,13 @@ use anyhow::{ensure, Result};
 use astra_convert::subscription::Subscription;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     io::Read,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 /// HTTP(S) downloads follow the configured group or outbound, including redirects.
@@ -19,7 +24,6 @@ pub(crate) async fn download(
     use astra_convert::subscription::{diagnostics, http as subscription_http};
     use http_body_util::{BodyExt, Empty};
     use hyper_util::rt::TokioIo;
-    use std::sync::Arc;
     use tokio_rustls::{
         rustls::{self, pki_types::ServerName, RootCertStore},
         TlsConnector,
@@ -32,7 +36,6 @@ pub(crate) async fn download(
     }
     let phase = std::sync::atomic::AtomicUsize::new(0);
     let received = std::sync::atomic::AtomicUsize::new(0);
-    use std::sync::atomic::Ordering;
     let started = std::time::Instant::now();
     tokio::time::timeout(subscription_http::TIMEOUT, async {
         let mut url = url::Url::parse(url)?;
@@ -186,21 +189,42 @@ pub(crate) struct Cache {
     pub base: String,
     pub effective: String,
     #[serde(default)]
-    pub subscriptions: std::collections::BTreeMap<String, Subscription>,
+    pub subscriptions: BTreeMap<String, Subscription>,
+    #[serde(skip)]
+    saved: AtomicBool,
 }
+
+impl Cache {
+    fn new(base: String, effective: String, app: &App) -> Self {
+        Self {
+            base,
+            effective,
+            subscriptions: app.config.subscription_sources(),
+            saved: false.into(),
+        }
+    }
+
+    fn attach(self, app: &mut App) {
+        // Management snapshots expose the saved local configuration.
+        app.source_text.clone_from(&self.base);
+        app.subscription_cache = Some(Arc::new(self));
+    }
+}
+
 fn path(config: &Path) -> Result<PathBuf> {
     Ok(astra_platform::storage::runtime_path(
         config,
         "subscriptions",
     )?)
 }
-pub(crate) fn read(config: &Path, base: &str) -> Option<Cache> {
+
+fn read(config: &Path) -> Option<Cache> {
     let load = || -> Result<Cache> {
         let mut bytes = Vec::new();
-        std::fs::File::open(if path(config)?.exists() {
-            path(config)?
+        let runtime = path(config)?;
+        std::fs::File::open(if runtime.exists() {
+            runtime
         } else {
-            // Read old sidecar caches for compatibility, but never update them.
             config.with_extension("subscription-cache.json")
         })?
         .take(16 * 1024 * 1024 + 1)
@@ -210,144 +234,172 @@ pub(crate) fn read(config: &Path, base: &str) -> Option<Cache> {
             "subscription cache too large"
         );
         let cache: Cache = serde_json::from_slice(&bytes)?;
-        ensure!(
-            cache.base == base,
-            "subscription cache belongs to a different configuration"
-        );
+        cache.saved.store(true, Ordering::Relaxed);
         Ok(cache)
     };
     load().ok()
 }
-pub(crate) fn effective_text(cache: &Cache) -> Result<String> {
+
+fn effective_text(cache: &Cache) -> Result<String> {
+    // Older caches kept ownership separately from the effective document.
     let mut doc: toml::Table = toml::from_str(&cache.effective)?;
+    let mut changed = false;
     for (name, source) in &cache.subscriptions {
         let settings = doc
             .get_mut("subscriptions")
             .and_then(|v| v.as_table_mut())
-            .and_then(|s| s.get_mut(name));
-        if let Some(settings) = settings
+            .and_then(|s| s.get_mut(name))
             .and_then(|s| s.as_table_mut())
-            .filter(|s| s.get("url").and_then(|v| v.as_str()) == Some(source.url.as_str()))
-        {
-            settings.insert(
-                "managed_nodes".into(),
-                source
-                    .managed_nodes
-                    .iter()
-                    .cloned()
-                    .map(toml::Value::String)
-                    .collect::<Vec<_>>()
-                    .into(),
-            );
+            .filter(|s| s.get("url").and_then(|v| v.as_str()) == Some(source.url.as_str()));
+        if let Some(settings) = settings {
+            for (key, tags) in [
+                ("managed_nodes", &source.managed_nodes),
+                ("managed_groups", &source.managed_groups),
+            ] {
+                let value = toml::Value::try_from(tags)?;
+                if settings.get(key) != Some(&value) {
+                    settings.insert(key.into(), value);
+                    changed = true;
+                }
+            }
         }
     }
-    Ok(toml::to_string(&doc)?)
+    if changed {
+        Ok(toml::to_string_pretty(&doc)?)
+    } else {
+        Ok(cache.effective.clone())
+    }
 }
+
 pub(crate) fn cached_app(config: &Path, original: App) -> App {
-    if original.config.subscription_sources().is_empty() {
+    restore_app(config, original, read(config).map(Arc::new))
+}
+
+pub(crate) fn restore_app(config: &Path, original: App, previous: Option<Arc<Cache>>) -> App {
+    let Some(cache) = previous else {
         return original;
-    }
-    if let Some(cache) = read(config, &original.source_text) {
-        // Older caches kept ownership separately from the effective document.
-        // Restore it before generating per-subscription groups.
-        let effective = effective_text(&cache).unwrap_or(cache.effective);
-        let routing_override =
-            (!original.routing_text.is_empty()).then(|| original.routing_text.clone());
-        if let Ok(mut app) = App::from_texts(config, effective, routing_override) {
-            app.source_text = original.source_text;
+    };
+    let restore = || -> Result<App> {
+        let exact = cache.base == original.source_text;
+        let cached = effective_text(&cache)?;
+        let effective = if exact {
+            cached
+        } else {
+            astra_convert::subscription::restore(&original.source_text, &cached)?
+        };
+        let routing = (!original.routing_text.is_empty()).then(|| original.routing_text.clone());
+        let mut app = App::from_texts(config, effective.clone(), routing)?;
+        if exact && effective == cache.effective {
+            app.source_text = original.source_text.clone();
+            app.subscription_cache = Some(cache.clone());
+        } else {
+            Cache::new(original.source_text.clone(), effective, &app).attach(&mut app);
+        }
+        Ok(app)
+    };
+    match restore() {
+        Ok(app) => {
             tracing::info!("validated subscription cache loaded");
-            return app;
+            app
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = %astra_convert::subscription::diagnostics::error(&error),
+                "subscription cache validation failed"
+            );
+            original
         }
     }
-    original
 }
+
+pub(crate) async fn prepare_update(
+    config: &Path,
+    current: Arc<App>,
+    source: &str,
+    mut settings: Subscription,
+) -> Result<Option<App>> {
+    use anyhow::Context;
+    let config = config.to_owned();
+    let source = source.to_owned();
+    let runtime = tokio::runtime::Handle::current();
+    let span = tracing::info_span!("subscription_update", subscription = %source);
+    tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
+        let converted = astra_convert::subscription::fetch_with(
+            &settings,
+            config.parent().context("config has no parent")?,
+            &|url, agent| runtime.block_on(download(&current, url, agent, &settings.proxy)),
+        )
+        .context("fetch subscription nodes")?;
+        tracing::info!(subscription = %source, nodes = converted.nodes,
+            warnings = converted.warnings.len(), "subscription converted");
+        for warning in converted.warnings.iter().take(50) {
+            tracing::warn!(subscription = %source,
+                detail = %astra_convert::subscription::diagnostics::error(&anyhow::anyhow!(warning.clone())),
+                "subscription conversion warning");
+        }
+        if converted.warnings.len() > 50 {
+            tracing::warn!(subscription = %source, omitted = converted.warnings.len() - 50,
+                "additional subscription conversion warnings omitted");
+        }
+        let previous = current
+            .subscription_cache
+            .as_ref()
+            .map_or(current.source_text.as_str(), |cache| cache.effective.as_str());
+        let text = astra_convert::subscription::merge_named(
+            previous, &converted.core, &mut settings, &source,
+        )
+        .context("merge subscription with local configuration")?;
+        if text == previous {
+            return Ok(None);
+        }
+        let routing = (!current.routing_text.is_empty()).then(|| current.routing_text.clone());
+        let mut app = App::from_texts(&config, text.clone(), routing)
+            .context("validate merged subscription configuration")?;
+        Cache::new(current.source_text.clone(), text, &app).attach(&mut app);
+        Ok(Some(app))
+    })
+    .await
+    .context("subscription refresh worker failed")?
+}
+
 /// Refresh a stopped instance without starting listeners or changing OS settings.
 pub(crate) async fn refresh_once(config: &Path, original: App) -> Result<String> {
-    use anyhow::Context;
     let started = std::time::Instant::now();
-    let base = original.source_text.clone();
-    let routing_override =
-        (!original.routing_text.is_empty()).then(|| original.routing_text.clone());
-    let sources = original.config.subscription_sources();
-    ensure!(!sources.is_empty(), "No subscriptions configured");
+    ensure!(
+        !original.config.subscriptions.is_empty(),
+        "No subscriptions configured"
+    );
+    let mut app = Arc::new(cached_app(config, original));
     tracing::info!(
-        subscriptions = sources.len(),
+        subscriptions = app.config.subscriptions.len(),
         mode = "stopped",
         "subscription refresh started"
     );
-    let mut ownership = sources.clone();
-    let mut effective = base.clone();
-    if let Some(cache) = read(config, &base) {
-        let text = effective_text(&cache)?;
-        if App::from_texts(config, text.clone(), routing_override.clone()).is_ok() {
-            effective = text;
-            ownership.extend(cache.subscriptions);
-        }
-    }
     let mut updated = 0;
+    let mut unchanged = 0;
     let mut failed = Vec::new();
-    for (source, settings) in sources {
+    for source in app.config.subscriptions.keys().cloned().collect::<Vec<_>>() {
+        let settings = app.config.subscriptions[&source].clone();
         let source_started = std::time::Instant::now();
         let endpoint = astra_convert::subscription::diagnostics::endpoint(&settings.url);
-        let path = config.to_owned();
-        let previous = effective.clone();
-        let routing_override = routing_override.clone();
-        let mut managed = ownership.get(&source).cloned().unwrap_or(settings.clone());
-        let previous_nodes = managed.managed_nodes.len();
+        let previous_nodes = settings.managed_nodes.len();
         tracing::info!(subscription = %source, %endpoint,
             proxy = %settings.proxy, import_groups = settings.import_groups,
             previous_nodes, "subscription update started");
-        let name = source.clone();
-        let app = std::sync::Arc::new(App::from_texts(
-            config,
-            previous.clone(),
-            routing_override.clone(),
-        )?);
-        let runtime = tokio::runtime::Handle::current();
-        let span = tracing::info_span!("subscription_update", subscription = %source);
-        let result = tokio::task::spawn_blocking(move || -> Result<_> {
-            let _entered = span.enter();
-            let converted = astra_convert::subscription::fetch_with(
-                &settings,
-                path.parent().context("config has no parent")?,
-                &|url, agent| runtime.block_on(download(&app, url, agent, &settings.proxy)),
-            )
-            .context("fetch subscription nodes")?;
-            tracing::info!(subscription = %name, nodes = converted.nodes,
-                warnings = converted.warnings.len(), "subscription converted");
-            for warning in converted.warnings.iter().take(50) {
-                tracing::warn!(subscription = %name,
-                    detail = %astra_convert::subscription::diagnostics::error(&anyhow::anyhow!(warning.clone())),
-                    "subscription conversion warning");
-            }
-            if converted.warnings.len() > 50 {
-                tracing::warn!(subscription = %name,
-                    omitted = converted.warnings.len() - 50,
-                    "additional subscription conversion warnings omitted");
-            }
-            let text = astra_convert::subscription::merge_named(
-                &previous,
-                &converted.core,
-                &mut managed,
-                &name,
-            )
-            .context("merge subscription with local configuration")?;
-            App::from_texts(&path, text.clone(), routing_override)
-                .context("validate merged subscription configuration")?;
-            Ok((text, managed))
-        })
-        .await
-        .context("subscription refresh worker failed")
-        .and_then(|result| result);
-        match result {
-            Ok((text, managed)) => {
+        match prepare_update(config, app.clone(), &source, settings).await {
+            Ok(Some(candidate)) => {
+                let managed = &candidate.config.subscriptions[&source];
                 tracing::info!(subscription = %source, %endpoint, previous_nodes,
                     nodes = managed.managed_nodes.len(), groups = managed.managed_groups.len(),
                     elapsed_ms = source_started.elapsed().as_millis() as u64,
                     "subscription validated; awaiting cache save");
-                effective = text;
-                ownership.insert(source, managed);
+                app = Arc::new(candidate);
                 updated += 1;
+            }
+            Ok(None) => {
+                tracing::info!(subscription = %source, %endpoint, "subscription unchanged");
+                unchanged += 1;
             }
             Err(error) => {
                 let detail = astra_convert::subscription::diagnostics::error(&error);
@@ -359,39 +411,58 @@ pub(crate) async fn refresh_once(config: &Path, original: App) -> Result<String>
             }
         }
     }
+    let saved = save_pending(config, &app).await.inspect_err(|error| {
+        tracing::warn!(updated, error = %astra_convert::subscription::diagnostics::error(error),
+            "subscription cache save failed; previous cached nodes retained");
+    });
     ensure!(
-        updated > 0,
+        updated + unchanged > 0,
         "Subscription update failed; previous nodes retained: {}",
         failed.join("; ")
     );
-    save(
-        config,
-        &Cache {
-            base,
-            effective,
-            subscriptions: ownership,
-        },
-    )
-    .inspect_err(|error| {
-        tracing::warn!(updated, error = %astra_convert::subscription::diagnostics::error(error),
-            "subscription cache save failed; previous cached nodes retained");
-    })?;
+    let saved = saved?;
     tracing::info!(
         updated,
+        unchanged,
         failed = failed.len(),
         elapsed_ms = started.elapsed().as_millis() as u64,
-        "subscription refresh finished; node cache saved"
+        "{}",
+        if saved {
+            "subscription refresh finished; node cache saved"
+        } else {
+            "subscription refresh finished"
+        }
     );
-    if failed.is_empty() {
-        Ok(format!("Updated {updated} subscriptions"))
-    } else {
-        Ok(format!(
-            "Updated {updated} subscriptions; failed (previous nodes retained): {}",
-            failed.join(", ")
-        ))
+    let mut message = format!("Updated {updated} subscriptions");
+    if unchanged > 0 {
+        message.push_str(&format!("; unchanged: {unchanged}"));
     }
+    if !failed.is_empty() {
+        message.push_str(&format!(
+            "; failed (previous nodes retained): {}",
+            failed.join(", ")
+        ));
+    }
+    Ok(message)
 }
-pub(crate) fn save(config: &Path, cache: &Cache) -> Result<()> {
+
+pub(crate) async fn save_pending(config: &Path, app: &App) -> Result<bool> {
+    use anyhow::Context;
+    let Some(cache) = app.subscription_cache.as_ref() else {
+        return Ok(false);
+    };
+    if cache.saved.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    let config = config.to_owned();
+    let cache = cache.clone();
+    tokio::task::spawn_blocking(move || save(&config, &cache))
+        .await
+        .context("subscription cache worker failed")??;
+    Ok(true)
+}
+
+fn save(config: &Path, cache: &Cache) -> Result<()> {
     let data = serde_json::to_vec(cache)?;
     ensure!(
         data.len() <= 16 * 1024 * 1024,
@@ -403,6 +474,7 @@ pub(crate) fn save(config: &Path, cache: &Cache) -> Result<()> {
         &data,
         astra_platform::storage::WritePolicy::runtime(),
     )?;
+    cache.saved.store(true, Ordering::Relaxed);
     Ok(())
 }
 

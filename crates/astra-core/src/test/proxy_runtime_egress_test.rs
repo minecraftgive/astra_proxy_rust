@@ -157,15 +157,10 @@ async fn unchanged_subscription_keeps_generation_and_connections() {
     };
     let sessions = original.groups.sessions.clone();
     let lease = sessions.lease(&["direct".into()]);
-    state
-        .apply_subscription(
-            state.path.clone(),
-            "same merged text",
-            "same merged text",
-            app(),
-        )
+    assert!(!state
+        .apply_subscription(state.path.clone(), None)
         .await
-        .unwrap();
+        .unwrap());
     assert_eq!(state.generation, 7);
     assert!(Arc::ptr_eq(&state.current.load_full(), &original));
     assert!(

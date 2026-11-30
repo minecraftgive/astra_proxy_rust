@@ -53,6 +53,7 @@ pub struct App {
     // admitted UDP association which may need to route additional targets.
     source_text: String,
     routing_text: String,
+    subscription_cache: Option<Arc<subscription::Cache>>,
     runtime_chains: std::collections::BTreeMap<String, Vec<String>>,
     cache: Option<routing::DecisionCache>,
     routing: Arc<RoutingContext>,
@@ -107,6 +108,7 @@ impl App {
         Self {
             source_text: String::new(),
             routing_text: String::new(),
+            subscription_cache: None,
             runtime_chains: Default::default(),
             cache: None,
             routing,
@@ -232,6 +234,7 @@ impl App {
             runtime_chains: Default::default(),
             source_text,
             routing_text,
+            subscription_cache: None,
             cache: routing::decision_cache(config.decision_cache_ttl_secs),
             routing: Arc::new(RoutingContext {
                 metrics: Arc::default(),
