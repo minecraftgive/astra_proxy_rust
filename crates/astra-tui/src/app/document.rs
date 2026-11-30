@@ -4,7 +4,7 @@ use toml_edit::DocumentMut;
 
 pub const DOCUMENT_LIMIT: usize = config::DOCUMENT_LIMIT;
 
-/// A pure transactional draft wrapper around validated configuration text.
+/// A transactional draft containing the current configuration format.
 pub struct Document {
     kind: CoreKind,
     text: String,
@@ -12,10 +12,15 @@ pub struct Document {
 impl Document {
     pub fn parse(kind: CoreKind, text: &str) -> Result<Self> {
         ensure!(text.len() <= DOCUMENT_LIMIT, "configuration exceeds 1 MiB");
+        let text = if kind == CoreKind::Core {
+            astra_platform::config_migration::core(text)?
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
         let _: DocumentMut = text.parse().context("invalid TOML configuration")?;
         Ok(Self {
             kind,
-            text: text.into(),
+            text: text.into_owned(),
         })
     }
     pub fn text(&self) -> &str {

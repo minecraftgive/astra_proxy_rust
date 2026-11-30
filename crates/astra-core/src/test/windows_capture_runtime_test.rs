@@ -5,7 +5,7 @@ fn group_app(socks: SocketAddr) -> App {
     let config =
         format!("socks5_listen='127.0.0.1:1081'\n{nodes}\n[proxy_groups.work]\nmembers=['node']");
     App::from_texts(
-        Path::new("wfp-test.toml"),
+        Path::new("netfilter-test.toml"),
         config,
         Some("default_action='block'\n".into()),
     )
@@ -13,8 +13,7 @@ fn group_app(socks: SocketAddr) -> App {
 }
 
 #[tokio::test]
-async fn captured_tcp_sets_up_the_physical_socket_before_dialing_each_exit() -> Result<()> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+async fn captured_tcp_reaches_original_target_through_each_exit() -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use windows_sys::Win32::NetworkManagement::IpHelper::GetBestInterface;
 
@@ -43,20 +42,7 @@ async fn captured_tcp_sets_up_the_physical_socket_before_dialing_each_exit() -> 
                     TcpStream::connect(listener.local_addr()?),
                     listener.accept()
                 )?;
-                let calls = Arc::new(AtomicUsize::new(0));
-                let count = calls.clone();
-                let forward = forward_tcp(
-                    stream,
-                    source,
-                    app.clone(),
-                    binding,
-                    original,
-                    move |socket| {
-                        assert!(socket2::SockRef::from(socket).peer_addr().is_err());
-                        count.fetch_add(1, Ordering::SeqCst);
-                        Ok(())
-                    },
-                );
+                let forward = forward_tcp(stream, source, app.clone(), binding, original);
                 let request = async {
                     client.write_all(b"request").await?;
                     client.shutdown().await?;
@@ -75,7 +61,6 @@ async fn captured_tcp_sets_up_the_physical_socket_before_dialing_each_exit() -> 
                     Ok::<_, anyhow::Error>(())
                 };
                 tokio::try_join!(forward, request, response).with_context(|| route.clone())?;
-                assert_eq!(calls.load(Ordering::SeqCst), 1, "{route}");
                 let targets = socks.targets.lock().unwrap();
                 assert_eq!(targets.len() - before, usize::from(proxied));
                 if proxied {
@@ -91,33 +76,9 @@ async fn captured_tcp_sets_up_the_physical_socket_before_dialing_each_exit() -> 
 }
 
 #[tokio::test]
-async fn captured_tcp_stops_before_connect_when_redirect_records_are_unavailable() -> Result<()> {
-    let peer = TcpListener::bind("127.0.0.1:0").await?;
-    let original = peer.local_addr()?;
-    let app = Arc::new(group_app(original));
-    let ingress = TcpListener::bind("127.0.0.1:0").await?;
-    for binding in [Binding::Direct, Binding::Proxy { tag: "work".into() }] {
-        let (_client, (stream, source)) =
-            tokio::try_join!(TcpStream::connect(ingress.local_addr()?), ingress.accept())?;
-        let error = forward_tcp(stream, source, app.clone(), binding, original, |_| {
-            Err(io::Error::other("test redirect record unavailable"))
-        });
-        let error = tokio::time::timeout(Duration::from_secs(2), error)
-            .await?
-            .unwrap_err();
-        ensure!(
-            format!("{error:#}").contains("test redirect record unavailable"),
-            "{error:#}"
-        );
-    }
-    // Both the direct destination and the configured SOCKS server are this
-    // listener. A successful physical connect would already be in its backlog.
-    ensure!(
-        tokio::time::timeout(Duration::from_millis(100), peer.accept())
-            .await
-            .is_err()
-    );
-    Ok(())
+async fn empty_process_bindings_open_without_driver_files() {
+    let capture = Capture::open(&BTreeMap::new()).await.unwrap();
+    assert!(capture.paths.is_empty() && capture.listeners.is_empty());
 }
 
 #[tokio::test]

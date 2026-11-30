@@ -119,6 +119,68 @@ fn named_refresh_changes_nodes_by_tag_and_leaves_identical_documents_intact() {
     assert_eq!(owned.managed_nodes, ["keep", "new"]);
 }
 
+#[test]
+fn legacy_source_keeps_its_group_and_cache_after_refresh_or_reload() {
+    let old = "[subscription]\nurl='https://example.com/old'\n[subscriptions.primary]\nurl='https://example.com/new'\n";
+    let migrate = |text: &str| {
+        let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+        astra_convert::normalize_core_fields(&mut doc).unwrap();
+        doc.to_string()
+    };
+    let base = migrate(old);
+    let nodes = convert_nodes(&source("cached"), &Options::default(), "test", false).unwrap();
+    let mut owned = Subscription::default();
+    assert!(merge_named(old, &nodes.core, &mut owned, "__legacy__").is_err());
+    let merged = merge_named(&base, &nodes.core, &mut owned, "__legacy__").unwrap();
+    let reloaded = restore(&base, &merged).unwrap();
+    let doc: toml::Table = toml::from_str(&reloaded).unwrap();
+    assert_eq!(
+        doc["proxy_groups"]["subscription"]["subscription"].as_str(),
+        Some("__legacy__")
+    );
+    assert_eq!(
+        doc["proxy_groups"]["subscription"]["members"][0].as_str(),
+        Some("cached")
+    );
+    assert_eq!(
+        doc["proxy_groups"]["primary"]["members"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let legacy_cache = merged.replace("[subscriptions.__legacy__]", "[subscription]");
+    assert_eq!(
+        toml::from_str::<toml::Table>(&restore(&base, &migrate(&legacy_cache)).unwrap()).unwrap(),
+        doc
+    );
+    let named = old.replace("[subscription]", "[subscriptions.__legacy__]");
+    let mut named: toml::Table = toml::from_str(&named).unwrap();
+    prepare_groups(&mut named).unwrap();
+    assert!(named["proxy_groups"].get("__legacy__").is_some());
+    assert!(named["proxy_groups"].get("subscription").is_none());
+}
+
+#[test]
+fn explicit_migration_preserves_a_local_group_collision_and_source_comments() {
+    let old = "subscriptions = { home = { url = 'https://example.org/home' } }\n[subscription]\nurl='https://example.org/old' # keep\n[proxy_groups.subscription]\nmembers=['DIRECT']\n";
+    let mut doc: toml_edit::DocumentMut = old.parse().unwrap();
+    migrate_legacy_source(&mut doc).unwrap();
+    let saved = doc.to_string();
+    assert!(saved.contains("# keep"));
+    let migrated: toml::Table = toml::from_str(&saved).unwrap();
+    assert!(migrated["subscriptions"].get("home").is_some());
+    assert!(migrated["subscriptions"].get("__legacy__").is_some());
+    assert_eq!(
+        migrated["proxy_groups"]["subscription"]["members"][0].as_str(),
+        Some("DIRECT")
+    );
+    assert_eq!(
+        migrated["proxy_groups"]["subscription-subscription-1"]["subscription"].as_str(),
+        Some("__legacy__")
+    );
+}
+
 fn source(name: &str) -> String {
     format!("proxies: [{{name: {name}, type: socks5, server: 127.0.0.1, port: 1234}}]\nproxy-groups: [{{name: PROXY, type: select, include-all: true}}]\nrules: ['MATCH,PROXY']")
 }

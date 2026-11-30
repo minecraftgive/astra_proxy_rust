@@ -15,18 +15,17 @@ handshake_timeout_secs = 10 # >0
 connect_timeout_secs = 8 # >0
 idle_timeout_secs = 120 # >0
 shutdown_timeout_secs = 10 # 0..300
- deny_cidrs = ["169.254.0.0/16", "fe80::/10"] # 始终优先拒绝
+deny_cidrs = ["169.254.0.0/16", "fe80::/10"] # 始终优先拒绝
 
-# 每个 tag 和监听地址唯一；可重复 users 表添加用户。
+# 每个 tag 和监听地址唯一，可重复 users 表添加用户。
+# 监听默认 transport="tcp"、udp=true、multiplex=false、allow_plaintext=false。
+# 回环 SOCKS5/HTTP 允许无 TLS，HTTP 仅支持带认证的 CONNECT。
 # 公网明文需显式 allow_plaintext=true；协议认证不替代 TLS。
 
 [[listeners]]
 tag = "socks5-auth"
 protocol = "socks5"
 listen = "127.0.0.1:21080"
-transport = "tcp"
-udp = true
-allow_plaintext = false # 回环 SOCKS5/HTTP 允许无 TLS；HTTP 仅带认证 CONNECT
 [[listeners.users]]
 name = "replace-user"
 password = "replace-socks5-password"
@@ -35,9 +34,7 @@ password = "replace-socks5-password"
 tag = "http-connect"
 protocol = "http"
 listen = "127.0.0.1:28080"
-transport = "tcp"
 udp = false
-allow_plaintext = false # 回环 SOCKS5/HTTP 允许无 TLS；HTTP 仅带认证 CONNECT
 [[listeners.users]]
 name = "replace-user"
 password = "replace-http-password"
@@ -46,11 +43,9 @@ password = "replace-http-password"
 tag = "shadowsocks"
 protocol = "shadowsocks"
 listen = "0.0.0.0:28388"
-transport = "tcp"
-udp = true
 cipher = "aes-256-gcm"
 password = "replace-ss-password"
-multiplex = false # 当前 Astra 客户端不暴露 SS Mux
+# 当前 Astra 客户端不暴露 SS Mux。
 # 其他 cipher：aes-128-gcm / chacha20-ietf-poly1305 /
 # 2022-blake3-aes-128-gcm / 2022-blake3-aes-256-gcm / 2022-blake3-chacha20-poly1305
 # SS2022 password 是标准 Base64 随机密钥：AES128 为 16 字节，其他 32 字节。
@@ -61,9 +56,8 @@ tag = "vmess-grpc-mux"
 protocol = "vmess"
 listen = "0.0.0.0:24444"
 transport = "grpc"
-udp = true
 service_name = "astra-service" # gRPC 专用
-multiplex = true # 接受 sing-mux smux/yamux/h2mux；VLESS 还接受 Mux.Cool TCP/UDP/XUDP
+multiplex = true # 接受 sing-mux smux/yamux/h2mux
 [listeners.tls]
 certificate = "tls/cert.pem"
 private_key = "tls/key.pem"
@@ -76,10 +70,8 @@ uuid = "11111111-2222-4333-8444-555555555555"
 tag = "vless-vision"
 protocol = "vless"
 listen = "0.0.0.0:24443"
-transport = "tcp"
-udp = true
 flow = "xtls-rprx-vision" # 与客户端一致；普通 VLESS 删除此行
-multiplex = false # 当前 Astra 客户端不支持 Vision + Mux
+# 当前 Astra 客户端不支持 Vision + Mux。
 [listeners.tls]
 certificate = "tls/cert.pem"
 private_key = "tls/key.pem"
@@ -103,9 +95,8 @@ tag = "vless-xhttp-mux"
 protocol = "vless"
 listen = "0.0.0.0:24445"
 transport = "xhttp"
-udp = true
 path = "/astra-path"
-multiplex = true # 接受 sing-mux smux/yamux/h2mux；VLESS 还接受 Mux.Cool TCP/UDP/XUDP
+multiplex = true # VLESS 还接受 Mux.Cool TCP/UDP/XUDP
 [listeners.tls]
 certificate = "tls/cert.pem"
 private_key = "tls/key.pem"
@@ -121,7 +112,6 @@ tag = "trojan-ws"
 protocol = "trojan"
 listen = "0.0.0.0:24446"
 transport = "ws"
-udp = true
 path = "/astra-path"
 [listeners.tls]
 certificate = "tls/cert.pem"
@@ -135,8 +125,6 @@ password = "replace-trojan-password"
 tag = "hysteria2-salamander"
 protocol = "hysteria2"
 listen = "0.0.0.0:24447"
-transport = "tcp"
-udp = true
 obfs_password = "replace-salamander-password" # 删除此行使用普通 HY2
 [listeners.tls]
 certificate = "tls/cert.pem"
@@ -144,14 +132,11 @@ private_key = "tls/key.pem"
 [[listeners.users]]
 name = "replace-user"
 password = "replace-hysteria2-password"
-# 实际使用 QUIC/UDP，transport 保持 tcp；TLS 必填。TUIC 自动接受 native/quic UDP。
 
 [[listeners]]
 tag = "tuic-v5"
 protocol = "tuic"
 listen = "0.0.0.0:24448"
-transport = "tcp"
-udp = true
 [listeners.tls]
 certificate = "tls/cert.pem"
 private_key = "tls/key.pem"
@@ -159,7 +144,7 @@ private_key = "tls/key.pem"
 name = "replace-user"
 uuid = "11111111-2222-4333-8444-555555555555"
 password = "replace-tuic-password"
-# 实际使用 QUIC/UDP，transport 保持 tcp；TLS 必填。TUIC 自动接受 native/quic UDP。
+# Hysteria2 与 TUIC 使用 QUIC/UDP，须配置 TLS，可省略 transport。TUIC 自动接受 native/quic UDP。
 
 # ---------- VLESS / VMess / Trojan 传输替换方式 ----------
 # 替换监听的 transport，删除无关 path / service_name，勿重复定义同名键。

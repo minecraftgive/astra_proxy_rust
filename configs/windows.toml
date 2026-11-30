@@ -1,5 +1,4 @@
 # Windows template. Replace the upstream before use. Both system modes start disabled.
-auto_start = false
 watch_config = true
 socks5_listen = "127.0.0.1:1080"
 http_listen = "127.0.0.1:8080"
@@ -14,6 +13,7 @@ http_listen = "127.0.0.1:8080"
 # prefix = 30
 # mtu = 1500
 # interface = "Ethernet" # Actual physical adapter alias or numeric interface index.
+# auto_gateway = false # Use the static gateway below.
 # gateway = "192.168.1.1" # Actual original IPv4 gateway.
 # routes = ["0.0.0.0/1", "128.0.0.0/1"]
 # bypass = ["203.0.113.8/32", "8.8.8.8/32"] # Actual node IPs and original DNS.

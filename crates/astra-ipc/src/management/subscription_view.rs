@@ -12,7 +12,7 @@ pub fn read(path: &Path) -> Result<BTreeMap<String, SubscriptionNodes>> {
 pub fn read_in(root: &Path, path: &Path) -> Result<BTreeMap<String, SubscriptionNodes>> {
     let base = std::fs::read_to_string(path)?;
     ensure!(base.len() <= 480 * 1024, "Configuration exceeds 480 KiB");
-    let doc: toml::Value = toml::from_str(&base)?;
+    let doc: toml::Table = toml::from_str(&astra_platform::config_migration::core(&base)?)?;
     let mut result = BTreeMap::new();
     let sources = doc
         .get("subscriptions")
@@ -71,7 +71,14 @@ pub fn read_in(root: &Path, path: &Path) -> Result<BTreeMap<String, Subscription
             .filter_map(|v| v.get("tag")?.as_str())
             .collect();
         for (name, view) in &mut result {
-            let owned = cache.get("subscriptions").and_then(|v| v.get(name));
+            let owned = cache
+                .get("subscriptions")
+                .and_then(|v| v.get(name))
+                .or_else(|| {
+                    (name == "__legacy__")
+                        .then(|| cache.get("ownership"))
+                        .flatten()
+                });
             if let Some(owned) =
                 owned.filter(|v| v.get("url").and_then(|v| v.as_str()) == Some(view.url.as_str()))
             {

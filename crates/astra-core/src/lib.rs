@@ -130,7 +130,9 @@ impl App {
         source_text: String,
         routing_override: Option<String>,
     ) -> Result<Self> {
-        let mut config: ProxyConfig = toml::from_str(&source_text)?;
+        // Keep source_text for watch/digest comparisons; only the migrated profile is executed.
+        let effective = astra_platform::config_migration::core(&source_text)?;
+        let mut config: ProxyConfig = toml::from_str(&effective)?;
         let mut dns = config
             .dns
             .clone()
@@ -140,8 +142,8 @@ impl App {
         if let (Some(resolver), Some(tun)) = (&mut dns, &mut config.tun) {
             inbound::configure_tun(resolver, tun)?;
         }
-        if !config.subscription_sources().is_empty() {
-            let mut document: toml::Table = toml::from_str(&source_text)?;
+        if !config.subscriptions.is_empty() {
+            let mut document: toml::Table = toml::from_str(&effective)?;
             astra_convert::subscription::prepare_groups(&mut document)?;
             config.proxy_groups = document["proxy_groups"].clone().try_into()?;
         }
@@ -222,7 +224,7 @@ impl App {
             for domain in &proxy_domains {
                 dns.exclude_domain(domain);
             }
-            for subscription in config.subscription_sources().values() {
+            for subscription in config.subscriptions.values() {
                 if let Ok(uri) = url::Url::parse(&subscription.url) {
                     if let Some(host) = uri.host_str() {
                         dns.exclude_domain(host);
@@ -447,7 +449,7 @@ pub async fn run() -> Result<()> {
             .context("configuration has no TUN")?;
         egress::prepare_interface(tun)?;
         egress::cache_interface(&path, tun)?;
-        println!("TUN physical egress: {}", tun.interface.as_deref().unwrap());
+        println!("TUN physical egress: {}", tun.egress_interface().unwrap());
         return Ok(());
     }
     if first.as_deref() == Some("--stop") {
@@ -539,8 +541,7 @@ pub async fn run() -> Result<()> {
     }
     if platform::privilege::delegate(
         std::path::Path::new(&path),
-        astra_platform::runtime::load_overrides(std::path::Path::new(&path))?.tun == Some(true)
-            || (platform::PROCESS_BINDINGS_SUPPORTED && !app.config.process_bindings.is_empty()),
+        astra_platform::runtime::load_overrides(std::path::Path::new(&path))?.tun == Some(true),
     )
     .await?
     {

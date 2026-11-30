@@ -184,7 +184,6 @@ name={json.dumps(base["name"], ensure_ascii=False)}
 address="198.18.252.1"
 prefix=30
 interface="{args.egress_index}"
-auto_interface=false
 auto_gateway=false
 gateway="{args.gateway}"
 routes=["{CAPTURE}"]

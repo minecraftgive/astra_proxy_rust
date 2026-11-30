@@ -381,7 +381,7 @@ pub async fn prepare(config: Tun, previous: Option<&Guard>) -> Result<Prepared> 
     let (device, adapter) = device;
     let name = device.name()?;
     #[cfg(windows)]
-    if let Some(interface) = &config.interface {
+    if let Some(interface) = config.egress_interface() {
         ensure!(
             super::windows_network::interface_index(interface)? != device.if_index()?,
             "tun.interface must be the original physical egress, not the TUN adapter"
@@ -391,7 +391,7 @@ pub async fn prepare(config: Tun, previous: Option<&Guard>) -> Result<Prepared> 
     for cidr in &config.bypass {
         routes.add(
             cidr,
-            config.interface.as_deref(),
+            config.egress_interface(),
             config.gateway_for(cidr),
             previous,
         )?;
@@ -423,7 +423,7 @@ impl Prepared {
                         owned.spec
                             == RouteSpec {
                                 cidr: net.trunc().to_string(),
-                                interface: self.config.interface.clone(),
+                                interface: self.config.egress_interface().map(str::to_owned),
                                 gateway: self.config.gateway_for(cidr),
                             }
                     })
@@ -518,7 +518,7 @@ async fn run(device: Arc<tun_rs::AsyncDevice>, mtu: u16, current: Current) -> Re
                 .config
                 .tun
                 .as_ref()
-                .is_some_and(|tun| tun.interface.is_some());
+                .is_some_and(|tun| tun.egress_interface().is_some());
             if !super::tun_ingress::accepts(&packet[..count], has_egress_interface) {
                 if !warned_scope {
                     tracing::warn!("TUN dropped invalid or unscoped IPv6 link-local traffic; configure tun.interface with the physical egress to forward link-local traffic safely");

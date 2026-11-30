@@ -14,7 +14,7 @@
 auto_start = false
 watch_config = false              # true：每秒监测当前核心配置与对应 .routing.toml，校验/资源准备成功后热重载；支持原子替换
 socks5_listen = "127.0.0.1:1080"    # TCP CONNECT + UDP ASSOCIATE；无入站认证
-http_listen = "127.0.0.1:8080"      # 仅 HTTP CONNECT；无普通 HTTP 转发
+http_listen = "127.0.0.1:8080"      # HTTP CONNECT + 普通 HTTP 转发
 # 可只保留一个监听；也可移除两个监听，仅启用 TUN/TPROXY/REDIRECT 中至少一种。
 # 所有 TCP 监听地址必须不同，端口非零；IPv6 例：[::1]:1080。系统代理额外要求 SOCKS5 loopback 监听。
 connect_timeout_secs = 8           # >0；出站连接/握手期限
@@ -41,8 +41,6 @@ decision_cache_ttl_secs = 5
 
 # 原生 TUN：Linux/macOS/Windows；Unix 需 root/CAP_NET_ADMIN，Windows 需管理员及官方 Wintun DLL。
 # [tun]
-# auto_interface = true # 运行时跟随物理默认出口；false 时使用 interface
-# auto_gateway = true   # 跟随所选接口的网关；静态 gateway 配置请设 false
 # sniff = true # 从 TLS SNI/HTTP Host 补充域名规则；真实目标 IP 保持不变
 # name = "utun20" # macOS；Linux 示例 astra0；省略自动分配；多实例不可重名
 # address = "198.18.0.1" # 默认 IPv4 接口地址
@@ -52,9 +50,10 @@ decision_cache_ttl_secs = 5
 # mtu = 1500 # 默认 1500；1280..9000
 # routes = [] # 默认 []：只创建设备，由外部管理路由；列表项必须为 IPv4/IPv6 CIDR
 # bypass = [] # 默认 []：经原网关/物理接口绕过的 CIDR；不可覆盖已有冲突路由
+# auto_gateway = false # 固定下列网关；省略时自动检测
 # gateway = "192.168.1.1" # 可选：接管前的网关，按真实网络替换
 # gateway6 = "fe80::1" # 可选：接管前 IPv6 网关；Windows scope 根据 interface 推断
-# interface = "en0" # 接管前物理接口；Linux eth0；Windows Ethernet/中文别名/索引；托管 routes 时必填
+# interface = "en0" # 固定出口网卡；省略时跟随系统出口。Linux 示例 eth0，Windows 可填别名或索引。
 # 全局 IPv4 接管变体：将上方 routes/bypass 两行替换为下面两行，不能重复定义同名键：
 # routes = ["0.0.0.0/1", "128.0.0.0/1"]
 # bypass = ["203.0.113.8/32", "8.8.8.8/32"] # 必须替换为实际节点 IP / 被接管范围内的 DNS
@@ -107,7 +106,7 @@ decision_cache_ttl_secs = 5
 # Mihomo YAML 离线导入（转换不自动接管系统代理/TUN；检查输出与跳过提示后再应用）：
 # ./target/release/astra-convert configs/mihomo-example.yaml --check
 # ./target/release/astra-convert configs/mihomo-example.yaml -o converted --select Proxy=vless-reality
-# 转换输出 converted/core.toml 与 converted/core.routing.toml；已有文件不覆盖，代理组支持 select / auto / fallback / load_balance。
+# 默认生成 converted/core.toml；加 --include-config 同时导入规则与代理组。
 # 完整模式操作见 docs/PROXY_MODES.md；转换见 docs/MIHOMO_CONVERTER.md。
 
 # ---------- 配置语法与协议公共字段 ----------
@@ -181,7 +180,7 @@ server = "node.example.com"
 port = 443
 uuid = "00000000-0000-0000-0000-000000000001"
 [outbounds.config.transport]
-kind = "tcp"
+kind = "tcp" # 默认传输，后续 TCP 节点省略此表
 
 # ---------- vless-tls ----------
 [[outbounds]]
@@ -196,8 +195,6 @@ uuid = "00000000-0000-0000-0000-000000000001"
 server_name = "node.example.com"
 # ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
 # fingerprint = "chrome" # 可选；所有支持值见文件顶部
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- vless-tls-ws ----------
 [[outbounds]]
@@ -210,8 +207,6 @@ port = 443
 uuid = "00000000-0000-0000-0000-000000000001"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
 [outbounds.config.transport]
 kind = "ws"
 host = "node.example.com"
@@ -230,8 +225,6 @@ port = 443
 uuid = "00000000-0000-0000-0000-000000000001"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
 [outbounds.config.transport]
 kind = "grpc"
 host = "node.example.com"
@@ -248,8 +241,6 @@ port = 443
 uuid = "00000000-0000-0000-0000-000000000001"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
 [outbounds.config.transport]
 kind = "http_upgrade"
 host = "node.example.com"
@@ -268,8 +259,6 @@ port = 443
 uuid = "00000000-0000-0000-0000-000000000001"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
 [outbounds.config.transport]
 kind = "xhttp"
 host = "node.example.com"
@@ -289,8 +278,6 @@ port = 443
 uuid = "00000000-0000-0000-0000-000000000001"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
 [outbounds.config.transport]
 kind = "xhttp"
 host = "node.example.com"
@@ -310,8 +297,6 @@ port = 443
 uuid = "00000000-0000-0000-0000-000000000001"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
 [outbounds.config.transport]
 kind = "xhttp"
 host = "node.example.com"
@@ -334,8 +319,6 @@ server_name = "node.example.com"
 fingerprint = "chrome"
 reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
 reality_short_id = "0123456789abcdef"
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- vless-reality-grpc ----------
 [[outbounds]]
@@ -431,8 +414,6 @@ protocol = "vmess"
 server = "node.example.com"
 port = 443
 uuid = "00000000-0000-0000-0000-000000000001"
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- vmess-tls ----------
 [[outbounds]]
@@ -446,10 +427,6 @@ uuid = "00000000-0000-0000-0000-000000000001"
 cipher = "auto"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- vmess-tls-ws ----------
 [[outbounds]]
@@ -462,8 +439,6 @@ port = 443
 uuid = "00000000-0000-0000-0000-000000000001"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
 [outbounds.config.transport]
 kind = "ws"
 host = "node.example.com"
@@ -482,8 +457,6 @@ port = 443
 uuid = "00000000-0000-0000-0000-000000000001"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
 [outbounds.config.transport]
 kind = "grpc"
 host = "node.example.com"
@@ -500,8 +473,6 @@ port = 443
 uuid = "00000000-0000-0000-0000-000000000001"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
 [outbounds.config.transport]
 kind = "http_upgrade"
 host = "node.example.com"
@@ -520,8 +491,6 @@ port = 443
 uuid = "00000000-0000-0000-0000-000000000001"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
 [outbounds.config.transport]
 kind = "xhttp"
 host = "node.example.com"
@@ -541,8 +510,6 @@ port = 443
 uuid = "00000000-0000-0000-0000-000000000001"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
 [outbounds.config.transport]
 kind = "xhttp"
 host = "node.example.com"
@@ -562,8 +529,6 @@ port = 443
 uuid = "00000000-0000-0000-0000-000000000001"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
 [outbounds.config.transport]
 kind = "xhttp"
 host = "node.example.com"
@@ -572,7 +537,7 @@ mode = "packet-up"
 [outbounds.config.transport.headers]
 "X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
 
-# 下项是代码可组合配置；本版 REALITY 互通记录以 VLESS 为主，需确认服务端支持。
+# 以下非 VLESS 的 REALITY 组合需确认服务端支持，互通记录见 docs/COMPATIBILITY.md。
 
 # ---------- vmess-reality-tcp ----------
 [[outbounds]]
@@ -588,10 +553,7 @@ server_name = "node.example.com"
 fingerprint = "chrome"
 reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
 reality_short_id = "0123456789abcdef"
-[outbounds.config.transport]
-kind = "tcp"
 
-# 下项是代码可组合配置；本版 REALITY 互通记录以 VLESS 为主，需确认服务端支持。
 
 # ---------- vmess-reality-grpc ----------
 [[outbounds]]
@@ -612,7 +574,6 @@ kind = "grpc"
 host = "node.example.com"
 service_name = "astra-service"
 
-# 下项是代码可组合配置；本版 REALITY 互通记录以 VLESS 为主，需确认服务端支持。
 
 # ---------- vmess-reality-xhttp-stream-one ----------
 [[outbounds]]
@@ -636,7 +597,6 @@ mode = "stream-one"
 [outbounds.config.transport.headers]
 "X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
 
-# 下项是代码可组合配置；本版 REALITY 互通记录以 VLESS 为主，需确认服务端支持。
 
 # ---------- vmess-reality-xhttp-stream-up ----------
 [[outbounds]]
@@ -660,7 +620,6 @@ mode = "stream-up"
 [outbounds.config.transport.headers]
 "X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
 
-# 下项是代码可组合配置；本版 REALITY 互通记录以 VLESS 为主，需确认服务端支持。
 
 # ---------- vmess-reality-xhttp-packet-up ----------
 [[outbounds]]
@@ -695,10 +654,6 @@ port = 443
 password = "replace-password"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- trojan-tls-ws ----------
 [[outbounds]]
@@ -711,8 +666,6 @@ port = 443
 password = "replace-password"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
 [outbounds.config.transport]
 kind = "ws"
 host = "node.example.com"
@@ -731,8 +684,6 @@ port = 443
 password = "replace-password"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
 [outbounds.config.transport]
 kind = "grpc"
 host = "node.example.com"
@@ -749,8 +700,6 @@ port = 443
 password = "replace-password"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
 [outbounds.config.transport]
 kind = "http_upgrade"
 host = "node.example.com"
@@ -769,8 +718,6 @@ port = 443
 password = "replace-password"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
 [outbounds.config.transport]
 kind = "xhttp"
 host = "node.example.com"
@@ -790,8 +737,6 @@ port = 443
 password = "replace-password"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
 [outbounds.config.transport]
 kind = "xhttp"
 host = "node.example.com"
@@ -811,8 +756,6 @@ port = 443
 password = "replace-password"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
 [outbounds.config.transport]
 kind = "xhttp"
 host = "node.example.com"
@@ -821,7 +764,6 @@ mode = "packet-up"
 [outbounds.config.transport.headers]
 "X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
 
-# 下项是代码可组合配置；本版 REALITY 互通记录以 VLESS 为主，需确认服务端支持。
 
 # ---------- trojan-reality-tcp ----------
 [[outbounds]]
@@ -837,10 +779,7 @@ server_name = "node.example.com"
 fingerprint = "chrome"
 reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
 reality_short_id = "0123456789abcdef"
-[outbounds.config.transport]
-kind = "tcp"
 
-# 下项是代码可组合配置；本版 REALITY 互通记录以 VLESS 为主，需确认服务端支持。
 
 # ---------- trojan-reality-grpc ----------
 [[outbounds]]
@@ -861,7 +800,6 @@ kind = "grpc"
 host = "node.example.com"
 service_name = "astra-service"
 
-# 下项是代码可组合配置；本版 REALITY 互通记录以 VLESS 为主，需确认服务端支持。
 
 # ---------- trojan-reality-xhttp-stream-one ----------
 [[outbounds]]
@@ -885,7 +823,6 @@ mode = "stream-one"
 [outbounds.config.transport.headers]
 "X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
 
-# 下项是代码可组合配置；本版 REALITY 互通记录以 VLESS 为主，需确认服务端支持。
 
 # ---------- trojan-reality-xhttp-stream-up ----------
 [[outbounds]]
@@ -909,7 +846,6 @@ mode = "stream-up"
 [outbounds.config.transport.headers]
 "X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
 
-# 下项是代码可组合配置；本版 REALITY 互通记录以 VLESS 为主，需确认服务端支持。
 
 # ---------- trojan-reality-xhttp-packet-up ----------
 [[outbounds]]
@@ -945,10 +881,6 @@ uuid = "00000000-0000-0000-0000-000000000001"
 cipher = "aes-128-gcm"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- vmess-chacha20-poly1305 ----------
 [[outbounds]]
@@ -962,10 +894,6 @@ uuid = "00000000-0000-0000-0000-000000000001"
 cipher = "chacha20-poly1305"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
-[outbounds.config.transport]
-kind = "tcp"
 
 # 下项是 Vision TLS/REALITY + TCP；HTTP 隧道 + Encryption 示例见文件末尾。Vision 不能与 mux 叠加。
 
@@ -981,10 +909,6 @@ uuid = "00000000-0000-0000-0000-000000000001"
 flow = "xtls-rprx-vision"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
-[outbounds.config.transport]
-kind = "tcp"
 
 # 下项是 Vision TLS/REALITY + TCP；HTTP 隧道 + Encryption 示例见文件末尾。Vision 不能与 mux 叠加。
 
@@ -1003,8 +927,6 @@ server_name = "node.example.com"
 fingerprint = "chrome"
 reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
 reality_short_id = "0123456789abcdef"
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- vless-mux-smux ----------
 [[outbounds]]
@@ -1018,10 +940,6 @@ uuid = "00000000-0000-0000-0000-000000000001"
 mux = "smux"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- vless-mux-yamux ----------
 [[outbounds]]
@@ -1035,10 +953,6 @@ uuid = "00000000-0000-0000-0000-000000000001"
 mux = "yamux"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- vless-mux-h2mux ----------
 [[outbounds]]
@@ -1052,10 +966,6 @@ uuid = "00000000-0000-0000-0000-000000000001"
 mux = "h2mux"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- vless-mux-muxcool ----------
 [[outbounds]]
@@ -1069,10 +979,6 @@ uuid = "00000000-0000-0000-0000-000000000001"
 mux = "muxcool"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- vmess-mux-smux ----------
 [[outbounds]]
@@ -1086,10 +992,6 @@ uuid = "00000000-0000-0000-0000-000000000001"
 mux = "smux"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- vmess-mux-yamux ----------
 [[outbounds]]
@@ -1103,10 +1005,6 @@ uuid = "00000000-0000-0000-0000-000000000001"
 mux = "yamux"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- vmess-mux-h2mux ----------
 [[outbounds]]
@@ -1120,10 +1018,6 @@ uuid = "00000000-0000-0000-0000-000000000001"
 mux = "h2mux"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- vmess-mux-muxcool ----------
 [[outbounds]]
@@ -1137,10 +1031,6 @@ uuid = "00000000-0000-0000-0000-000000000001"
 mux = "muxcool"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-# fingerprint = "chrome" # 可选；所有支持值见文件顶部
-[outbounds.config.transport]
-kind = "tcp"
 
 # SS 只支持自身 TCP/UDP；不能叠加本配置的 TLS/HTTP 传输/mux。
 # SS2022 密码为 base64 PSK：AES128 16 字节，其余下面两种 32 字节。
@@ -1155,8 +1045,6 @@ server = "node.example.com"
 port = 443
 password = "replace-password"
 cipher = "aes-128-gcm"
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- ss-aes-256-gcm ----------
 [[outbounds]]
@@ -1168,8 +1056,6 @@ server = "node.example.com"
 port = 443
 password = "replace-password"
 cipher = "aes-256-gcm"
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- ss-chacha20-ietf-poly1305 ----------
 [[outbounds]]
@@ -1181,8 +1067,6 @@ server = "node.example.com"
 port = 443
 password = "replace-password"
 cipher = "chacha20-ietf-poly1305"
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- ss-2022-blake3-aes-128-gcm ----------
 [[outbounds]]
@@ -1194,8 +1078,6 @@ server = "node.example.com"
 port = 443
 password = "AAECAwQFBgcICQoLDA0ODw=="
 cipher = "2022-blake3-aes-128-gcm"
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- ss-2022-blake3-aes-256-gcm ----------
 [[outbounds]]
@@ -1207,8 +1089,6 @@ server = "node.example.com"
 port = 443
 password = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
 cipher = "2022-blake3-aes-256-gcm"
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- ss-2022-blake3-chacha20-poly1305 ----------
 [[outbounds]]
@@ -1220,8 +1100,6 @@ server = "node.example.com"
 port = 443
 password = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
 cipher = "2022-blake3-chacha20-poly1305"
-[outbounds.config.transport]
-kind = "tcp"
 
 # 旧 SS stream-cipher 兼容（未逐一做真实服务端验收，不建议新部署）：
 # 在任意 SS 节点只替换 cipher，password 使用普通字符串；无需新增其他字段。
@@ -1244,8 +1122,6 @@ port = 443
 password = "replace-password"
 [outbounds.config.tls]
 server_name = "node.example.com"
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- hysteria2-pin ----------
 [[outbounds]]
@@ -1259,8 +1135,6 @@ password = "replace-password"
 pin_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 [outbounds.config.tls]
 server_name = "node.example.com"
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- hysteria2-salamander ----------
 [[outbounds]]
@@ -1274,8 +1148,6 @@ password = "replace-password"
 obfs_password = "replace-obfs-password"
 [outbounds.config.tls]
 server_name = "node.example.com"
-[outbounds.config.transport]
-kind = "tcp"
 # pin_sha256 可与 obfs_password 同时使用；pin 是服务端叶证书 DER 的 SHA-256 十六进制，非公钥指纹。
 
 # TUIC v5 自带 QUIC + TLS；必须设置 TLS。禁止 TLS fingerprint/REALITY/mux/HTTP 传输。
@@ -1297,9 +1169,6 @@ tuic_idle_timeout_secs = 15
 congestion_control = "cubic"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- tuic-native-bbr ----------
 [[outbounds]]
@@ -1316,9 +1185,6 @@ tuic_idle_timeout_secs = 15
 congestion_control = "bbr"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- tuic-native-new_reno ----------
 [[outbounds]]
@@ -1335,9 +1201,6 @@ tuic_idle_timeout_secs = 15
 congestion_control = "new_reno"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- tuic-quic-cubic ----------
 [[outbounds]]
@@ -1354,9 +1217,6 @@ tuic_idle_timeout_secs = 15
 congestion_control = "cubic"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- tuic-quic-bbr ----------
 [[outbounds]]
@@ -1373,9 +1233,6 @@ tuic_idle_timeout_secs = 15
 congestion_control = "bbr"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-[outbounds.config.transport]
-kind = "tcp"
 
 # ---------- tuic-quic-new_reno ----------
 [[outbounds]]
@@ -1392,12 +1249,7 @@ tuic_idle_timeout_secs = 15
 congestion_control = "new_reno"
 [outbounds.config.tls]
 server_name = "node.example.com"
-# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
-[outbounds.config.transport]
-kind = "tcp"
 
-# 尚未暴露的 TOML 配置：入站账号、自动故障切换、全局 UDP 开关、
-# ALPN、TLS insecure/skip_verify、HY2 带宽/端口跳跃、mux 池大小/填充等未向本版 TOML 暴露。
 # 不要将其他项目同名字段直接复制到这里，未知字段会被拒绝。
 # XHTTP packet-up 无独立上传 EOF；Xray 空包/大包与半关闭边界见兼容性说明。
 
@@ -1456,17 +1308,14 @@ include_all = true
 
 
 # Clash/Mihomo 节点订阅（使用 astra-convert URL 自动生成管理范围）。
-# [subscription]
+# [subscriptions.primary]
 # url = "https://example.com/clash"
 # interval = 3600
 # user_agent = "mihomo/1.19.0"
 # import_groups = false
 # 核心自动维护下载节点缓存；已有手动节点保留。
 
-# 多订阅可替代上面的单订阅段；每个名称对应一个独立更新来源。
-# [subscriptions.primary]
-# url = "https://example.com/clash"
-# interval = 3600
+# 每个附加来源使用独立名称。
 # [subscriptions.backup]
 # url = "https://example.net/clash"
 # interval = 7200

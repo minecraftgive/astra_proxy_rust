@@ -39,7 +39,12 @@ mod client_io;
 mod host;
 pub(crate) mod security;
 
-const ASSETS: [&str; 3] = ["astra-service.exe", "astra-core.exe", "wintun.dll"];
+const ASSETS: [&str; 4] = [
+    "astra-service.exe",
+    "astra-core.exe",
+    "astra-convert.exe",
+    "wintun.dll",
+];
 const MAX_FRAME: usize = 64 * 1024;
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(30);
 const OWNER_SERVICE_ACCESS: u32 = READ_CONTROL
@@ -406,6 +411,16 @@ fn install_from(owner: &str, source: &Path) -> io::Result<()> {
     for asset in ASSETS {
         security::copy_protected(&source.join(asset), &directory.join(asset))?;
     }
+    // Process capture loads this optional runtime beside the protected core.
+    // Reinstalling from a package without it must also retire the old copy.
+    let nfapi_source = source.join("nfapi.dll");
+    let nfapi_snapshot = directory.join("nfapi.dll");
+    if nfapi_source.try_exists()? {
+        security::copy_protected(&nfapi_source, &nfapi_snapshot)?;
+    } else if nfapi_snapshot.try_exists()? {
+        security::validate_protected(&nfapi_snapshot)?;
+        std::fs::remove_file(nfapi_snapshot)?;
+    }
     let executable = security::validate_protected(&directory.join("astra-service.exe"))?;
     let name = wide(OsStr::new(&service_name(owner)))?;
     let display = wide(OsStr::new(&format!("Astra Privilege Service ({owner})")))?;
@@ -551,6 +566,10 @@ pub fn spawn(exe: &Path, args: &[OsString]) -> io::Result<ElevatedChild> {
     let proxy = security::pin_protected(&directory.join("astra-core.exe"))?;
     if !same_contents(exe, proxy.path())? {
         return Err(io::Error::other("Installed Windows service uses a different proxy version; unregister and register it again after updating"));
+    }
+    let converter = security::pin_protected(&directory.join("astra-convert.exe"))?;
+    if !same_contents(&exe.with_file_name("astra-convert.exe"), converter.path())? {
+        return Err(io::Error::other("Installed Windows service uses a different converter version; unregister and register it again after updating"));
     }
     let service = service(&owner, SERVICE_QUERY_STATUS | SERVICE_START)?.ok_or_else(|| {
         io::Error::new(

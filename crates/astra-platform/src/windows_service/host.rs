@@ -202,7 +202,12 @@ async fn serve(owner: &str) -> io::Result<()> {
         .to_owned();
     let _service = super::security::pin_protected(&executable)?;
     let _proxy = super::security::pin_protected(&installation.join("astra-core.exe"))?;
+    let _converter = super::security::pin_protected(&installation.join("astra-convert.exe"))?;
     let _driver = super::security::pin_protected(&installation.join("wintun.dll"))?;
+    let _nfapi = match super::security::pin_protected(&installation.join("nfapi.dll")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        result => Some(result?),
+    };
     let mut current = listener(owner, true)?;
     report(SERVICE_RUNNING, 0);
     let mut tasks = tokio::task::JoinSet::new();
@@ -606,6 +611,7 @@ fn spawn(
     installation: &Path,
 ) -> io::Result<Spawned> {
     let proxy = super::security::pin_protected(&installation.join("astra-core.exe"))?;
+    let _converter = super::security::pin_protected(&installation.join("astra-convert.exe"))?;
     let _driver = super::security::pin_protected(&installation.join("wintun.dll"))?;
     let args = validated_args(request.args, owner, installation, &peer.identity)?;
     let executable = wide(proxy.path().as_os_str())?;

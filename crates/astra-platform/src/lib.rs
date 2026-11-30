@@ -16,6 +16,7 @@ pub mod unix_handoff;
 pub mod windows_service;
 
 pub mod command;
+pub mod config_migration;
 pub mod diagnostic_path;
 pub mod monitor;
 pub mod network_snapshot;

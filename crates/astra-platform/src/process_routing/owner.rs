@@ -118,6 +118,16 @@ fn info(pid: u32, path: String) -> Option<ProcessInfo> {
 }
 
 #[cfg(windows)]
+pub(super) fn tcp_owner_pid(source: SocketAddr, destination: SocketAddr) -> Option<u32> {
+    windows::owner_pid_in(Network::Tcp, source, destination, true)
+}
+
+#[cfg(windows)]
+pub(super) fn image_path(pid: u32) -> std::io::Result<std::path::PathBuf> {
+    windows::image_path(pid)
+}
+
+#[cfg(windows)]
 fn resolve(network: Network, source: SocketAddr, destination: SocketAddr) -> Option<ProcessInfo> {
     windows::resolve(network, source, destination)
 }
@@ -142,7 +152,7 @@ mod windows {
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
     };
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER},
+        Foundation::ERROR_INSUFFICIENT_BUFFER,
         NetworkManagement::IpHelper::*,
         Networking::WinSock::{AF_INET, AF_INET6},
         System::Threading::{
@@ -253,7 +263,7 @@ mod windows {
     ) -> Option<u32> {
         owner_pid_in(network, source, destination, false)
     }
-    fn owner_pid_in(
+    pub(super) fn owner_pid_in(
         network: Network,
         source: SocketAddr,
         destination: SocketAddr,
@@ -328,20 +338,7 @@ mod windows {
                 return info(pid, path.clone());
             }
         }
-        let path = unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if handle.is_null() {
-                return None;
-            }
-            let mut path = vec![0u16; 32768];
-            let mut length = path.len() as u32;
-            let result = QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut length);
-            CloseHandle(handle);
-            if result == 0 {
-                return None;
-            }
-            String::from_utf16(&path[..length as usize]).ok()?
-        };
+        let path = image_path(pid).ok()?.to_str()?.to_owned();
         if let Ok(mut paths) = PATHS.lock() {
             let paths = paths.get_or_insert_with(Default::default);
             if paths.len() >= 1024 {
@@ -350,6 +347,24 @@ mod windows {
             paths.insert(pid, (std::time::Instant::now(), path.clone()));
         }
         info(pid, path)
+    }
+    pub(super) fn image_path(pid: u32) -> std::io::Result<std::path::PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut name = vec![0u16; 32768];
+        let mut len = name.len() as u32;
+        if unsafe {
+            QueryFullProcessImageNameW(handle.as_raw_handle(), 0, name.as_mut_ptr(), &mut len)
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(std::ffi::OsString::from_wide(&name[..len as usize]).into())
     }
 }
 

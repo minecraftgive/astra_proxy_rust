@@ -1,7 +1,5 @@
-//! Pure, non-executing export helpers for native TOML configuration.
-//!
-//! The functions in this module only parse and format text. In particular,
-//! shell snippets are returned as data and are never passed to a shell.
+//! Export helpers for native TOML. A full core export migrates legacy fields
+//! through the installed converter. Shell snippets are returned as text.
 
 use anyhow::{bail, ensure, Context, Result};
 use astra_platform::client_os::{fish_quote, shell_quote};
@@ -32,7 +30,7 @@ pub struct ShellProxyCommands {
     pub cmd: String,
 }
 
-/// Validate and return a complete native TOML configuration unchanged.
+/// Validate a complete native TOML configuration and migrate retired core fields.
 ///
 /// Keeping the source text means comments and formatting survive a full
 /// export. The returned text is independent of the input and is bounded to
@@ -40,7 +38,12 @@ pub struct ShellProxyCommands {
 pub fn full_config(text: &str) -> Result<String> {
     let source = without_bom(text);
     ensure_size(source)?;
-    let _: toml_edit::DocumentMut = source.parse().context("Invalid TOML configuration")?;
+    let doc: toml_edit::DocumentMut = source.parse().context("Invalid TOML configuration")?;
+    if !doc.contains_key("listeners") {
+        let effective = astra_platform::config_migration::core(source)?;
+        ensure_size(&effective)?;
+        return Ok(effective.into_owned());
+    }
     Ok(source.to_owned())
 }
 

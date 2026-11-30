@@ -41,7 +41,7 @@ astra-tui / astra-server-tui（前端界面）
 
 | 职责 | 所有者 |
 |---|---|
-| 应用接入 | `astra-core::inbound` 接收 SOCKS5、HTTP、Mixed、TUN、TPROXY/REDIRECT 及 Windows WFP 分应用流量，保留原始目标、来源和可用的进程身份。 |
+| 应用接入 | `astra-core::inbound` 接收 SOCKS5、HTTP、Mixed、TUN、TPROXY/REDIRECT 及 Windows netfilter2 分应用流量，保留原始目标、来源和可用的进程身份。 |
 | DNS 与 Fake-IP | `astra-dns` 负责解析、上游策略与映射；`astra-core::dns` 接管监听与出站查询；TUN 启动时按需挂载 Fake-IP 路由与系统 DNS 接管。 |
 | 规则决策 | `astra-core::routing` 在同进程内根据运行模式（Rule / Global / Direct）、`self_routed_inbounds()`、版本隔离决策缓存与伴随 `<stem>.routing.toml` 规则表输出路由动作。 |
 | 代理出站 | `astra-core::proxy` 管理代理组（`select`/`auto` 等）、链式前置（`dialer_proxy`）与会话配额，并通过 `astra-protocols`（`client`）建立 TCP/UDP 出站。 |

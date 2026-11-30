@@ -103,7 +103,11 @@ impl Editor {
             table["kind"] = value("domain_suffix");
             table["value"] = value("example.com");
             table["action"] = value("direct");
-            self.append(table)?;
+            let before = match selected {
+                Some(FlatRow::RuleGroup { start, .. }) => Some(start),
+                _ => item_index(&path).map(|(_, index)| index),
+            };
+            self.insert_entry(table, before)?;
         } else if self.is_core(&doc) {
             self.form.path = vec![Part::Key("outbounds".into())];
             self.form.mode = Mode::NewOutbound(0);
@@ -260,37 +264,38 @@ impl Editor {
         Ok(())
     }
     pub fn move_selected(&mut self, down: bool) -> Result<()> {
-        let doc = self.document()?;
-        let selected = self.visible_rows(&doc).get(self.form.selected).cloned();
-        let path = selected.as_ref().map(FlatRow::path).unwrap_or_default();
+        let mut doc = self.document()?;
+        let rows = self.visible_rows(&doc);
+        let path = rows
+            .get(self.form.selected)
+            .map(FlatRow::path)
+            .unwrap_or_default();
         let (kind, index) = item_index(&path).context(t("请先选择要调整顺序的规则或节点"))?;
-        if kind == "rules" && !self.form.marked_rules.is_empty() {
-            self.move_marked_rules(None, down)?;
-            return Ok(());
+        if kind == "rules" {
+            return self.move_rules(doc, index, if down { RuleMove::Down } else { RuleMove::Up });
         }
         let array_path = collection_path(kind);
-        let mut doc = self.document()?;
         let array = collection_mut(&mut doc, &array_path)?;
         let next = if !down {
             index.saturating_sub(1)
         } else {
             (index + 1).min(array.len().saturating_sub(1))
         };
-        let mut tables: Vec<Table> = array.iter().cloned().collect();
+        if index == next {
+            return Ok(());
+        }
+        let mut tables: Vec<Table> = std::mem::take(array).into_iter().collect();
         tables.swap(index, next);
         *array = tables.into_iter().collect();
-        if kind == "outbounds" {
-            for expanded in &mut self.form.expanded_nodes {
-                if *expanded == index {
-                    *expanded = next;
-                } else if *expanded == next {
-                    *expanded = index;
-                }
+        for expanded in &mut self.form.expanded_nodes {
+            if *expanded == index {
+                *expanded = next;
+            } else if *expanded == next {
+                *expanded = index;
             }
         }
-        self.update(doc);
-        let doc = self.document()?;
         self.focus_item(&doc, kind, next);
+        self.update(doc);
         Ok(())
     }
     pub fn commit_header(&mut self) -> Result<()> {

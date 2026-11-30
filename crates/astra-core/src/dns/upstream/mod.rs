@@ -97,14 +97,8 @@ async fn bootstrap_from(
 }
 
 fn interface(app: &App) -> Option<std::sync::Arc<str>> {
-    meow_common::outbound_iface::outbound_interface().or_else(|| {
-        app.config
-            .tun
-            .as_ref()?
-            .interface
-            .as_deref()
-            .map(Into::into)
-    })
+    meow_common::outbound_iface::outbound_interface()
+        .or_else(|| app.config.tun.as_ref()?.egress_interface().map(Into::into))
 }
 pub(super) async fn exchange(
     app: &App,

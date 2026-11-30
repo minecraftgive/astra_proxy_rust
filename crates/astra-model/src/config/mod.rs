@@ -49,25 +49,25 @@ pub const DOCUMENT_LIMIT: usize = 1024 * 1024;
 pub fn template(kind: crate::CoreKind) -> String {
     match kind {
         crate::CoreKind::Core => "auto_start = false\nsocks5_listen = \"127.0.0.1:1080\"\n\n[[outbounds]]\ntag = \"node\"\nkind = \"socks5\"\nserver = \"127.0.0.1:7890\"\n",
-        crate::CoreKind::Server => "auto_start = false\nmax_connections = 1024\nmax_udp_flows = 512\nallow_private_targets = false\n\n[[listeners]]\ntag = \"socks\"\nprotocol = \"socks5\"\nlisten = \"127.0.0.1:1080\"\n[[listeners.users]]\nname = \"user\"\npassword = \"change-me\"\n",
+        crate::CoreKind::Server => "auto_start = false\n\n[[listeners]]\ntag = \"socks\"\nprotocol = \"socks5\"\nlisten = \"127.0.0.1:1080\"\n[[listeners.users]]\nname = \"user\"\npassword = \"change-me\"\n",
     }
     .into()
 }
 
 pub fn routing_template() -> String {
-    "default_action = \"proxy:PROXY\"\ndirect_local = true\nrules = []\n".into()
+    "default_action = \"proxy:PROXY\"\n".into()
 }
 
 pub fn routing_template_for(core_text: &str) -> String {
-    let default_action = toml::from_str::<proxy::ProxyConfig>(core_text)
-        .ok()
-        .filter(|config| {
-            config.outbounds.is_empty()
-                && config.proxy_groups.is_empty()
-                && config.subscriptions.is_empty()
-        })
-        .map_or("proxy:PROXY", |_| "direct");
-    format!("default_action = \"{default_action}\"\ndirect_local = true\nrules = []\n")
+    if toml::from_str::<proxy::ProxyConfig>(core_text).is_ok_and(|config| {
+        config.outbounds.is_empty()
+            && config.proxy_groups.is_empty()
+            && config.subscriptions.is_empty()
+    }) {
+        "default_action = \"direct\"\n".into()
+    } else {
+        routing_template()
+    }
 }
 
 pub fn validate_core_text(kind: crate::CoreKind, text: &str) -> anyhow::Result<()> {

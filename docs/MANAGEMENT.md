@@ -38,9 +38,11 @@ astra-tui --manager --config manager.toml --shutdown
 
 常用配置文件字段（示例模板见 [configs/manager-agent.example.toml](../configs/manager-agent.example.toml)）：
 - `[storage]`：`state_dir`、`config_dir`、`bin_dir`、`runtime_dir`（可选）。`state_dir` 与 `config_dir` 必须分离且不得互相嵌套，路径相对配置文件解析。
-- `[agent]`：`id`（默认 `"local"`）、`name`（默认 `"Local host"`）。
+- 省略 `[agent]` 时节点 ID 为 `"local"`，可通过 `agent.id` 指定稳定标识。
 - `[local_ipc]`：`endpoint`（可选；未设置时使用 `runtime_dir/management.sock` 或 `state_dir/management.sock`；Windows 上自动映射为当前用户命名管道）。
-- `[limits]`：`concurrent_tasks`、`event_buffer`、`upload_bytes`、`ipc_connections`。
+- `[limits]` 支持 `concurrent_tasks`、`event_buffer` 和 `ipc_connections`。事件缓冲区默认保留 1024 条，最多保留 2048 条。
+
+加载含旧字段的管理配置时，管理器调用同目录下的 `astra-convert migrate-config --kind manager --stdin`，通过标准输入和输出转换 TOML，源文件保持原样。转换器移除 `agent.name` 和 `limits.upload_bytes`，并将旧本地 Agent 模板的 `upstream.agent_id` 转为 `agent.id`。启用控制器、上游或 Web 服务的配置须另行处理。
 
 `runtime_dir` 会显式传递给由 Agent 启动、校验与诊断的 `astra-core` / 诊断子进程；独立运行 `astra-core` 时应设置相同的 `ASTRA_RUNTIME_DIR`。
 

@@ -1,5 +1,18 @@
 use super::*;
 
+#[cfg(windows)]
+#[test]
+fn automatic_gateway_family_is_checked_after_interface_discovery() {
+    let mut config: crate::config::ProxyConfig =
+        toml::from_str("[tun]\nbypass=['fd00::1/128']\ngateway='192.0.2.1'").unwrap();
+    validate(&config).unwrap();
+    config.tun.as_mut().unwrap().resolved_interface = Some("Ethernet".into());
+    assert!(validate(&config)
+        .unwrap_err()
+        .to_string()
+        .contains("tun.gateway6"));
+}
+
 #[test]
 fn wildcard_listeners_use_matching_loopback_family_for_os_proxy() {
     for (bind, expected) in [

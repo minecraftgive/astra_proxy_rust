@@ -88,7 +88,6 @@ name="audit0"
 address="198.18.22.1"
 prefix=30
 interface="egress0"
-auto_interface=false
 auto_gateway=false
 gateway="192.0.2.254"
 routes=["198.51.100.43/32"]

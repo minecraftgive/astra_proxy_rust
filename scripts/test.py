@@ -23,7 +23,7 @@ from astra_tools.artifacts import ROLES, ArtifactIndex, discover_index
 from astra_tools.runner import Step, run_steps, timestamped_report
 
 SCRIPTS = ROOT/'scripts'
-CLIENT = ['subscription_diagnostics_regression', 'dns_regression', 'route_logging_regression',
+CLIENT = ['config_migration_regression', 'subscription_diagnostics_regression', 'dns_regression', 'route_logging_regression',
           'ruleset_regression', 'proxy_groups_regression', 'subscription_regression',
           'multi_subscription_regression']
 # This fixture specifically covers Windows IPC and long/Unicode state paths.

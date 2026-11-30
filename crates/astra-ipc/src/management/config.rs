@@ -1,9 +1,9 @@
-//! Pure deployment declarations shared by the service and provisioning tools.
+//! Deployment configuration shared by the service and provisioning tools.
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "Deployment", into = "Deployment")]
+#[serde(from = "Deployment", into = "Deployment")]
 pub struct ManagerConfig {
     pub state_dir: PathBuf,
     pub config_dir: PathBuf,
@@ -40,14 +40,10 @@ struct Storage {
 #[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
     pub id: String,
-    pub name: String,
 }
 
 fn default_agent() -> AgentConfig {
-    AgentConfig {
-        id: "local".into(),
-        name: "Local host".into(),
-    }
+    AgentConfig { id: "local".into() }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -61,15 +57,14 @@ pub struct LocalIpc {
 pub struct Limits {
     pub concurrent_tasks: usize,
     pub event_buffer: usize,
-    pub upload_bytes: u64,
     pub ipc_connections: usize,
 }
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
             concurrent_tasks: 16,
             event_buffer: 1024,
-            upload_bytes: 256 * 1024 * 1024,
             ipc_connections: 64,
         }
     }
@@ -90,10 +85,9 @@ impl Default for ManagerConfig {
     }
 }
 
-impl TryFrom<Deployment> for ManagerConfig {
-    type Error = String;
-    fn try_from(value: Deployment) -> Result<Self, String> {
-        Ok(Self {
+impl From<Deployment> for ManagerConfig {
+    fn from(value: Deployment) -> Self {
+        Self {
             state_dir: value.storage.state_dir,
             config_dir: value.storage.config_dir,
             bin_dir: value.storage.bin_dir,
@@ -102,7 +96,7 @@ impl TryFrom<Deployment> for ManagerConfig {
             local_ipc: value.local_ipc,
             limits: value.limits,
             config_file: None,
-        })
+        }
     }
 }
 
@@ -124,7 +118,9 @@ impl From<ManagerConfig> for Deployment {
 
 impl ManagerConfig {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let mut result: Self = toml::from_str(&std::fs::read_to_string(path)?)?;
+        let source = std::fs::read_to_string(path)?;
+        let migrated = astra_platform::config_migration::manager(&source)?;
+        let mut result: Self = toml::from_str(&migrated)?;
         result.resolve_paths(path.parent().unwrap_or(Path::new(".")));
         result.validate()?;
         result.config_file = Some(std::fs::canonicalize(path)?);
@@ -165,9 +161,8 @@ impl ManagerConfig {
             "task and IPC concurrency must be 1..1024"
         );
         anyhow::ensure!(
-            (16..=100_000).contains(&self.limits.event_buffer)
-                && (1..=4 * 1024 * 1024 * 1024u64).contains(&self.limits.upload_bytes),
-            "invalid event or upload limit"
+            (16..=100_000).contains(&self.limits.event_buffer),
+            "invalid event limit"
         );
         anyhow::ensure!(
             !self.agent.id.trim().is_empty() && self.agent.id.len() <= 80,

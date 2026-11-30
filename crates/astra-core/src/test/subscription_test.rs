@@ -285,6 +285,7 @@ fn cache_survives_config_changes_and_is_ignored_after_corruption() {
         base: base.into(),
         effective: effective.clone(),
         subscriptions: [("feed".into(), settings)].into_iter().collect(),
+        legacy_ownership: None,
         saved: false.into(),
     };
     save(&config, &cache).unwrap();
@@ -305,6 +306,22 @@ fn cache_survives_config_changes_and_is_ignored_after_corruption() {
     );
     assert_eq!(app.config.proxy_groups["feed"].members, ["cached-node"]);
     assert!(app.outbounds.contains_key("local"));
+    let legacy_base = base.replace("[subscriptions.feed]", "[subscription]");
+    let legacy_cache = serde_json::json!({
+        "base": legacy_base,
+        "effective": effective.replace("[subscriptions.feed]", "[subscription]"),
+        "ownership": cache.subscriptions["feed"],
+    });
+    std::fs::write(path(&config).unwrap(), legacy_cache.to_string()).unwrap();
+    let app = cached_app(
+        &config,
+        App::from_texts(&config, legacy_base.clone(), routing.clone()).unwrap(),
+    );
+    assert_eq!(app.source_text, legacy_base);
+    assert_eq!(
+        app.config.proxy_groups["subscription"].members,
+        ["cached-node"]
+    );
     std::fs::write(path(&config).unwrap(), b"invalid").unwrap();
     let app = cached_app(
         &config,

@@ -19,7 +19,6 @@ mod tests;
 #[derive(Debug, Clone)]
 pub struct AgentIdentity {
     pub id: String,
-    pub name: String,
     pub boot_id: String,
 }
 
@@ -205,7 +204,6 @@ impl AgentService {
         crate::private_dir(&config.config_dir)?;
         let identity = AgentIdentity {
             id: config.agent.id.clone(),
-            name: config.agent.name.clone(),
             boot_id: uuid::Uuid::new_v4().to_string(),
         };
         let registry =
@@ -556,7 +554,7 @@ impl AgentService {
             };
             let config_path = config.clone();
             let auto_start = tokio::task::spawn_blocking(move || {
-                crate::manager::read_config_auto_start(&config_path)
+                crate::manager::read_config_auto_start(&config_path, astra_model::CoreKind::Server)
             })
             .await
             .unwrap_or_else(|error| Err(error.into()));

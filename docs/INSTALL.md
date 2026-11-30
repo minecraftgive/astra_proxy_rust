@@ -11,9 +11,9 @@
 解压 `astra-client-<版本>-<target>.tar.gz` 后进入 `client/` 目录：
 - `astra-core`：单进程客户端核心（内置代理入站、出站、伴随 `.routing.toml` 分流与 DNS）
 - `astra-tui`：终端管理界面（内置 `--manager` 本地管理守护模式及隔离网络诊断执行器）
-- `astra-convert`：Mihomo YAML / 订阅 / 分享链接转换与 `merge-legacy` 工具
+- `astra-convert`：Mihomo YAML、订阅和分享链接导入，以及旧配置迁移工具
 - `client.example.toml`、`client.example.routing.toml`、`manifest.json`
-- Windows 另附 `astra-service.exe`（TUN 权限服务）及（若已准备）`wintun.dll`
+- Windows 另附 `astra-service.exe`（TUN 权限服务）及（若已准备）`wintun.dll`。Windows x64 的分应用绑定另需在目标机器准备 NetFilter SDK 运行库和驱动，见[分应用代理部署步骤](PROCESS_ROUTING.md#windows)
 
 直接运行 `astra-tui` 启动管理界面；也可以命令行直接校验与运行核心（需确保同目录存在伴随 `client.example.routing.toml`）：
 
@@ -33,6 +33,7 @@
 解压 `astra-server-<版本>-<target>.tar.gz` 后进入 `server/` 目录：
 - `astra-server-core`：独立多用户认证服务端核心
 - `astra-server-tui`：独立服务端终端管理入口（内置 `--manager` 本地管理守护模式，默认打开服务端配置档视图）
+- `astra-convert`：将旧管理配置转换为当前格式，须与管理程序放在同一目录
 - `server.example.toml`、`manifest.json`
 
 按注释替换域名、凭据与证书后运行 `astra-server-core --config server.example.toml --check`，或直接启动 `astra-server-tui`。详情见 [服务端说明](SERVER.md) 与 [服务端扩展](SERVER_EXTENSIONS.md)。
@@ -47,7 +48,7 @@
 平台特性与登录自启动（已移除内置安装器与 `astra-update`，请直接从解压目录或自选部署路径启动）：
 - **静默后台启动**：`astra-tui --silent`（或 `astra-server-tui --silent`）不打开终端窗口，在后台拉起自身 `--manager` 守护模式并启动配置了 `auto_start = true` 的实例，错误记录到 `STATE_DIR/startup.log`。
 - **外部终端宿主与登录自启动**：在 TUI **8 设置 → 启动** 中可选择用于打开界面窗口的外部终端宿主（如 Windows Terminal / WezTerm / Alacritty / 原生控制台、macOS Terminal、Linux 桌面终端），并生成 Windows 登录快捷方式、macOS LaunchAgent 或 Linux systemd 用户服务文件（要求 systemd 242+，均支持 `--silent` 后台自启动），详见 [TUI 使用指南](TUI.md)。
-- **Windows TUN 权限服务**：在本地 TUI **8 设置 → 启动 → Windows 权限服务** 完成一次 UAC 注册后，受保护的 `astra-service.exe`、`astra-core.exe` 与 `wintun.dll` 副本会用于后续手动、自动及静默 TUN 启动，无需每次弹出 UAC。替换程序文件后需先停止 TUN 实例，再在设置中关闭并重新开启服务以更新受保护副本。
+- **Windows TUN 权限服务**：在本地 TUI **8 设置 → 启动 → Windows 权限服务** 完成一次 UAC 注册后，受保护的 `astra-service.exe`、`astra-core.exe`、`astra-convert.exe`、`wintun.dll` 和可选的 `nfapi.dll` 副本会用于后续手动、自动及静默 TUN 启动（包括同时启用分应用代理的实例），无需每次弹出 UAC。替换程序文件或 DLL 后需先停止使用权限服务的实例，再在设置中关闭并重新开启服务以更新受保护副本。
 
 ## 从源码构建与打包
 

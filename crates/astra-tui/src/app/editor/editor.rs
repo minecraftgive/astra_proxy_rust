@@ -66,6 +66,14 @@ pub enum EditorScope {
     Routing,
 }
 
+#[derive(Clone, Copy)]
+enum RuleMove {
+    Up,
+    Down,
+    /// Insert immediately before this original index (len denotes the end).
+    Before(usize),
+}
+
 #[derive(Default, Clone)]
 pub struct Editor {
     pub interfaces: Vec<String>,
@@ -73,6 +81,10 @@ pub struct Editor {
     pub row: usize,
     pub col: usize,
     pub original: String,
+    /// Parsed comparison baseline; the raw original is kept for conflict detection.
+    pub(crate) saved_document: Option<std::sync::Arc<DocumentMut>>,
+    // Remember a failed load rather than retrying the converter on every render.
+    pub(crate) migration_error: Option<String>,
     /// Uncommitted source input is part of the draft, including invalid TOML.
     pub source_buffer: Option<String>,
     pub name: String,
@@ -96,21 +108,6 @@ fn remember(history: &mut Vec<String>, future: &mut Vec<String>, previous: Strin
     future.clear();
 }
 
-fn restore(
-    history: &mut Vec<String>,
-    future: &mut Vec<String>,
-    current: String,
-    redo: bool,
-) -> Option<String> {
-    let (from, to) = if redo {
-        (future, history)
-    } else {
-        (history, future)
-    };
-    let text = from.pop()?;
-    to.push(current);
-    Some(text)
-}
 // Template values of a new entry; guided filling stops on each of them.
 pub const PLACEHOLDERS: &[&str] = &[
     "node.example.com",
@@ -329,7 +326,10 @@ impl Editor {
     }
     #[cfg(test)]
     pub fn subscription_page(&self) -> bool {
-        self.document().ok().and_then(|doc|self.visible_rows(&doc).get(self.form.selected).map(FlatRow::path)).is_some_and(|path|matches!(path.first(),Some(Part::Key(key)) if matches!(key.as_str(),"subscription"|"subscriptions")))
+        self.document()
+            .ok()
+            .and_then(|doc| self.visible_rows(&doc).get(self.form.selected).map(FlatRow::path))
+            .is_some_and(|path| matches!(path.first(), Some(Part::Key(key)) if key == "subscriptions"))
     }
     pub fn set_node_tags(&mut self, tags: Vec<String>) {
         self.node_tags = tags;
@@ -358,8 +358,7 @@ impl Editor {
             return Some(values);
         }
         if key == "proxy"
-            && (last_key(path) == Some("subscription")
-                || (path.len() == 2 && path.first() == Some(&Part::Key("subscriptions".into()))))
+            && matches!(path, [Part::Key(root), Part::Key(_)] if root == "subscriptions")
         {
             let mut values = vec!["PROXY".into(), "DIRECT".into()];
             for target in proxy_targets(doc) {
@@ -405,13 +404,15 @@ impl Editor {
         if (key == "default_action" && self.scope == EditorScope::Routing && path.is_empty())
             || (key == "action" && last_key(path) == Some("rules"))
         {
-            let mut tags = std::collections::BTreeSet::new();
-            tags.extend(self.node_tags.iter().cloned());
             let mut values = vec!["direct".into(), "block".into()];
+            let tags: std::collections::BTreeSet<_> =
+                self.node_tags.iter().map(String::as_str).collect();
+            if tags.contains("PROXY") {
+                values.push("proxy:PROXY".into());
+            }
             values.extend(
                 tags.into_iter()
-                    // direct / block already stand for the built-in DIRECT / REJECT groups.
-                    .filter(|tag| !astra_model::groups::builtin(tag))
+                    .filter(|tag| !astra_model::groups::reserved(tag))
                     .map(|tag| format!("proxy:{tag}")),
             );
             return Some(values);
@@ -465,6 +466,27 @@ impl Editor {
         Some(matches)
     }
     pub fn new(name: String, text: String) -> Self {
+        Self::new_config(name, text, None)
+    }
+    pub(crate) fn new_config(name: String, text: String, kind: Option<CoreKind>) -> Self {
+        let mut editor = Self::from_source(name, text);
+        editor.kind = kind;
+        if kind != Some(CoreKind::Server) {
+            match astra_platform::config_migration::core(&editor.original) {
+                Ok(std::borrow::Cow::Owned(migrated)) => {
+                    editor.lines = migrated.split('\n').map(str::to_owned).collect();
+                }
+                Ok(std::borrow::Cow::Borrowed(_)) => {}
+                Err(error) => {
+                    editor.migration_error = Some(error.to_string());
+                    editor.banner_error.clone_from(&editor.migration_error);
+                }
+            }
+        }
+        editor.saved_document = editor.document().ok().map(std::sync::Arc::new);
+        editor
+    }
+    fn from_source(name: String, text: String) -> Self {
         Self {
             lines: text.split('\n').map(str::to_owned).collect(),
             original: text,
@@ -477,7 +499,7 @@ impl Editor {
         }
     }
     pub fn new_routing(name: String, text: String) -> Self {
-        let mut editor = Self::new(name, text).with_kind(CoreKind::Core);
+        let mut editor = Self::from_source(name, text).with_kind(CoreKind::Core);
         editor.scope = EditorScope::Routing;
         editor.form.expanded_collections = vec!["rules".into()];
         if let Ok(doc) = editor.document() {
@@ -487,8 +509,21 @@ impl Editor {
                     .map(|group| group.0)
                     .collect();
             }
+            editor.saved_document = Some(std::sync::Arc::new(doc));
         }
         editor
+    }
+    pub(crate) fn set_original(&mut self, text: String) {
+        if text == self.original {
+            return;
+        }
+        let base = if self.scope == EditorScope::Routing {
+            Self::new_routing(String::new(), text)
+        } else {
+            Self::new_config(String::new(), text, self.kind)
+        };
+        self.original = base.original;
+        self.saved_document = base.saved_document;
     }
     pub fn text(&self) -> String {
         self.lines.join("\n")
@@ -504,6 +539,11 @@ impl Editor {
     }
     pub fn document(&self) -> Result<DocumentMut> {
         let text = self.text();
+        if let Some(error) = &self.migration_error {
+            if self.original == text {
+                bail!("{error}");
+            }
+        }
         let parsed: DocumentMut = text
             .parse()
             .context(t("配置格式无法解析。原草稿已保留，请修复配置后重新打开"))?;
@@ -530,8 +570,13 @@ impl Editor {
     }
     /// Steps the draft back (or forward) one edit; fold state is clamped to what still exists.
     pub fn restore(&mut self, redo: bool) -> Result<()> {
-        let previous = self.lines.join("\n");
-        let Some(text) = restore(&mut self.history, &mut self.future, previous, redo) else {
+        let previous = self.text();
+        let (from, to) = if redo {
+            (&mut self.future, &mut self.history)
+        } else {
+            (&mut self.history, &mut self.future)
+        };
+        let Some(text) = from.last() else {
             self.notice = Some(
                 t(if redo {
                     "Nothing to redo"
@@ -542,8 +587,16 @@ impl Editor {
             );
             return Ok(());
         };
-        self.banner_error = None;
+        let text = if self.scope != EditorScope::Routing && self.kind != Some(CoreKind::Server) {
+            astra_platform::config_migration::core(text)?
+        } else {
+            std::borrow::Cow::Borrowed(text.as_str())
+        };
         self.lines = text.split('\n').map(str::to_owned).collect();
+        from.pop();
+        to.push(previous);
+        self.migration_error = None;
+        self.banner_error = None;
         self.source_buffer = None;
         self.form.marked_rules.clear();
         self.form.marked_nodes.clear();
@@ -674,7 +727,7 @@ impl Editor {
         let mut candidate = if self.scope == EditorScope::Routing {
             Self::new_routing(self.name.clone(), text)
         } else {
-            Self::new(self.name.clone(), text)
+            Self::new_config(self.name.clone(), text, self.kind)
         };
         candidate.kind = self.kind;
         candidate.scope = self.scope;
@@ -697,6 +750,7 @@ impl Editor {
         }
         candidate.document()?;
         candidate.original = self.original.clone();
+        candidate.saved_document.clone_from(&self.saved_document);
         candidate.history = std::mem::take(&mut self.history);
         candidate.remember(self.text());
         *self = candidate;
@@ -844,8 +898,7 @@ impl Editor {
         if path.len() > 32 {
             return;
         }
-        if matches!(path, [Part::Key(key)] if matches!(key.as_str(), "subscriptions" | "subscription"))
-        {
+        if matches!(path, [Part::Key(key)] if key == "subscriptions") {
             output.push(FlatRow::UpdateSubscriptions);
         }
         for row in self.schema_rows(doc, path) {
@@ -1314,17 +1367,27 @@ impl Editor {
                     .is_some_and(|values| values.contains(candidate))
             })
             .unwrap_or_else(|| input.text.clone());
-        // Accept a complete known tag without requiring the proxy: prefix.
-        if matches!(key.as_str(), "action" | "default_action") {
-            let candidate = format!("proxy:{text}");
-            if text != "direct"
-                && text != "block"
-                && !text.starts_with("proxy:")
-                && self
-                    .reference_values(&doc, &key)
-                    .is_some_and(|v| v.contains(&candidate))
-            {
-                text = candidate;
+        if self.scope == EditorScope::Routing {
+            if matches!(key.as_str(), "action" | "default_action") {
+                text = match text.as_str() {
+                    "DIRECT" | "proxy:DIRECT" => "direct".into(),
+                    "REJECT" | "proxy:REJECT" => "block".into(),
+                    "PROXY" => "proxy:PROXY".into(),
+                    tag if !matches!(tag, "direct" | "block")
+                        && !tag.starts_with("proxy:")
+                        && self.node_tags.iter().any(|known| known == tag) =>
+                    {
+                        format!("proxy:{tag}")
+                    }
+                    _ => text,
+                };
+                astra_model::config::routing::parse_action(&text)?;
+            } else if key == "value" && last_key(&self.form.path) == Some("rules") {
+                let kind = table_at(doc.as_table(), &self.form.path)
+                    .and_then(|rule| rule.get("kind"))
+                    .and_then(Item::as_str)
+                    .context(t("匹配类型"))?;
+                astra_model::config::routing::RuleSpec::validate_value(kind, &text)?;
             }
         }
         let input = text;
@@ -1399,9 +1462,6 @@ impl Editor {
                 None
             };
         let table = table_at_mut(doc.as_table_mut(), &self.form.path)?;
-        if interface_selection {
-            replace_field(table, "auto_interface", value(input.is_empty()));
-        }
         if remove {
             table.remove(&key);
         } else {
@@ -1437,12 +1497,22 @@ impl Editor {
                 Self::replace_native_fields(table, &input);
             } else {
                 replace_field(table, &key, item);
-                if key == "kind" && last_key(&self.form.path) == Some("transport") {
+                if key == "kind"
+                    && last_key(&self.form.path) == Some("transport")
+                    && previous != input
+                {
                     if input != "xhttp" {
                         table.remove("mode");
                     }
                     if matches!(input.as_str(), "tcp" | "grpc") {
                         table.remove("headers");
+                        table.remove("path");
+                    }
+                    if input == "tcp" {
+                        table.remove("host");
+                    }
+                    if input != "grpc" {
+                        table.remove("service_name");
                     }
                 }
                 if key == "kind"
@@ -1837,6 +1907,7 @@ impl Editor {
                         .and_then(|t| t.get(&spec.key))
                         .map(scalar);
                     matches!(spec.key.as_str(), "tag" | "port" | "action")
+                        || (last_key(&root) == Some("rules") && spec.key == "value")
                         || current
                             .as_deref()
                             .is_some_and(|v| PLACEHOLDERS.contains(&v))
@@ -1923,7 +1994,10 @@ impl Editor {
         self.notice = Some(t("Deleted · u / Ctrl-Z undo").into());
         Ok(())
     }
-    pub fn append(&mut self, mut table: Table) -> Result<()> {
+    pub fn append(&mut self, table: Table) -> Result<()> {
+        self.insert_entry(table, None)
+    }
+    fn insert_entry(&mut self, mut table: Table, before: Option<usize>) -> Result<()> {
         let mut doc = self.document()?;
         let array = collection_mut(&mut doc, &self.form.path)?;
         if last_key(&self.form.path) == Some("outbounds") {
@@ -1936,8 +2010,14 @@ impl Editor {
             }
             table["tag"] = value(format!("edge-{n}"));
         }
-        let index = array.len();
-        array.push(table);
+        let index = before.unwrap_or(array.len());
+        if index == array.len() {
+            array.push(table);
+        } else {
+            let mut tables: Vec<_> = std::mem::take(array).into_iter().collect();
+            tables.insert(index, table);
+            *array = tables.into_iter().collect();
+        }
         self.update(doc);
         self.form.mode = Mode::Browse;
         self.form.path.push(Part::Index(index));
@@ -2055,9 +2135,7 @@ impl Editor {
                             chosen.swap(index, next);
                         }
                     }
-                    KeyCode::Down => {
-                        *cursor = (*cursor + 1).min(options.len().saturating_sub(1))
-                    }
+                    KeyCode::Down => *cursor = (*cursor + 1).min(options.len().saturating_sub(1)),
                     KeyCode::Char('j') if key.modifiers.is_empty() => {
                         *cursor = (*cursor + 1).min(options.len().saturating_sub(1))
                     }
@@ -2227,7 +2305,10 @@ impl Editor {
             let mut code = key.code;
             if std::mem::take(&mut self.form.vim_z) {
                 self.form.vim_g = false;
-                if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
                     return Ok(());
                 }
                 match code {
@@ -2286,6 +2367,9 @@ impl Editor {
                     KeyCode::Char('h') if key.modifiers.is_empty() => code = KeyCode::Left,
                     KeyCode::Char('l') if key.modifiers.is_empty() => code = KeyCode::Right,
                     KeyCode::Char('G') => code = KeyCode::End,
+                    KeyCode::Char('K') | KeyCode::Char('J') => {
+                        return self.move_selected(code == KeyCode::Char('J'));
+                    }
                     KeyCode::Char('d') if ctrl => code = KeyCode::PageDown,
                     KeyCode::Char('u') if ctrl => code = KeyCode::PageUp,
                     _ => {}
@@ -2309,8 +2393,24 @@ impl Editor {
                 KeyCode::PageDown => {
                     self.form.selected = (self.form.selected + 10).min(rows.len().saturating_sub(1))
                 }
-                KeyCode::Home => self.form.selected = 0,
-                KeyCode::End => self.form.selected = rows.len().saturating_sub(1),
+                KeyCode::Home | KeyCode::End => {
+                    let path = selected.as_ref().map(FlatRow::path).unwrap_or_default();
+                    if let (true, Some(("rules", cursor))) = (ctrl, item_index(&path)) {
+                        let boundary = if code == KeyCode::Home {
+                            0
+                        } else {
+                            collection(&doc, &collection_path("rules"))
+                                .map_or(0, |rules| rules.len())
+                        };
+                        self.move_rules(doc, cursor, RuleMove::Before(boundary))?;
+                    } else {
+                        self.form.selected = if code == KeyCode::Home {
+                            0
+                        } else {
+                            rows.len().saturating_sub(1)
+                        };
+                    }
+                }
                 KeyCode::Enter | KeyCode::Right => self.enter(code == KeyCode::Right)?,
                 KeyCode::Left => {
                     if let Some(row) = &selected {
@@ -2343,11 +2443,10 @@ impl Editor {
                 KeyCode::Char('m') if !self.form.marked_rules.is_empty() => {
                     let path = selected.as_ref().map(FlatRow::path).unwrap_or_default();
                     if let Some(("rules", target)) = item_index(&path) {
-                        self.move_marked_rules(Some(target), false)?;
+                        if !self.form.marked_rules.contains(&target) {
+                            self.move_rules(doc, target, RuleMove::Before(target))?;
+                        }
                     }
-                }
-                KeyCode::Char('K') | KeyCode::Char('J') => {
-                    self.move_selected(code == KeyCode::Char('J'))?;
                 }
                 _ => {}
             }
@@ -2355,53 +2454,81 @@ impl Editor {
         }
         Ok(())
     }
-    /// Reorder by original indices so non-adjacent selections keep their relative order.
     pub fn move_marked_rules(&mut self, target: Option<usize>, down: bool) -> Result<()> {
-        let mut doc = self.document()?;
+        let Some(&first) = self.form.marked_rules.iter().min() else {
+            return Ok(());
+        };
+        let movement = match target {
+            Some(index) if self.form.marked_rules.contains(&index) => return Ok(()),
+            Some(index) => RuleMove::Before(index),
+            None if down => RuleMove::Down,
+            None => RuleMove::Up,
+        };
+        self.move_rules(self.document()?, first, movement)
+    }
+    /// Reorder by original indices so non-adjacent selections keep their relative order.
+    fn move_rules(
+        &mut self,
+        mut doc: DocumentMut,
+        cursor: usize,
+        movement: RuleMove,
+    ) -> Result<()> {
         let array = collection_mut(&mut doc, &[Part::Key("rules".into())])?;
-        let marked = self.form.marked_rules.clone();
-        let mut order: Vec<usize> = (0..array.len()).collect();
-        if let Some(target) = target {
-            // Dropping on the selection itself is a no-op.
-            if marked.contains(&target) {
-                return Ok(());
-            }
-            let picked: Vec<_> = order
-                .iter()
-                .copied()
-                .filter(|i| marked.contains(i))
-                .collect();
-            order.retain(|i| !marked.contains(i));
-            let at = order
-                .iter()
-                .position(|i| *i == target)
-                .unwrap_or(order.len());
-            order.splice(at..at, picked);
-        } else if down {
-            for i in (0..order.len().saturating_sub(1)).rev() {
-                if marked.contains(&order[i]) && !marked.contains(&order[i + 1]) {
-                    order.swap(i, i + 1);
+        let multi = !self.form.marked_rules.is_empty();
+        let mut picked = vec![false; array.len()];
+        if multi {
+            for &index in &self.form.marked_rules {
+                if let Some(mark) = picked.get_mut(index) {
+                    *mark = true;
                 }
             }
         } else {
-            for i in 1..order.len() {
-                if marked.contains(&order[i]) && !marked.contains(&order[i - 1]) {
-                    order.swap(i, i - 1);
+            picked[cursor] = true;
+        }
+        let mut order: Vec<usize> = (0..array.len()).collect();
+        match movement {
+            RuleMove::Before(target) => {
+                let selected: Vec<_> = order.iter().copied().filter(|&i| picked[i]).collect();
+                order.retain(|&i| !picked[i]);
+                let at = order.partition_point(|&i| i < target);
+                order.splice(at..at, selected);
+            }
+            RuleMove::Down => {
+                for i in (0..order.len().saturating_sub(1)).rev() {
+                    if picked[order[i]] && !picked[order[i + 1]] {
+                        order.swap(i, i + 1);
+                    }
+                }
+            }
+            RuleMove::Up => {
+                for i in 1..order.len() {
+                    if picked[order[i]] && !picked[order[i - 1]] {
+                        order.swap(i, i - 1);
+                    }
                 }
             }
         }
-        let tables: Vec<_> = array.iter().cloned().collect();
-        *array = order.iter().map(|i| tables[*i].clone()).collect();
+        if order.iter().copied().eq(0..array.len()) {
+            return Ok(());
+        }
         let next: Vec<_> = order
             .iter()
             .enumerate()
-            .filter_map(|(i, old)| marked.contains(old).then_some(i))
+            .filter_map(|(i, &old)| picked[old].then_some(i))
             .collect();
+        let focus = if picked.get(cursor) == Some(&true) {
+            order.iter().position(|&old| old == cursor).unwrap()
+        } else {
+            next[0]
+        };
+        *array = order
+            .into_iter()
+            .map(|old| std::mem::take(array.get_mut(old).unwrap()))
+            .collect();
+        self.focus_item(&doc, "rules", focus);
         self.update(doc);
-        self.form.marked_rules = next;
-        let doc = self.document()?;
-        if let Some(index) = self.form.marked_rules.first().copied() {
-            self.focus_item(&doc, "rules", index);
+        if multi {
+            self.form.marked_rules = next;
         }
         Ok(())
     }
@@ -2455,9 +2582,8 @@ impl Editor {
             {
                 t("Enter edit/fold · n new group · r rename · d delete").into()
             }
-            Some(FlatRow::RuleGroup { .. }) | Some(FlatRow::Collection { .. }) => {
-                t("Enter / ←→ fold · n add").into()
-            }
+            Some(FlatRow::RuleGroup { .. }) => t("Enter fold · n insert before group").into(),
+            Some(FlatRow::Collection { .. }) => t("Enter / ←→ fold · n add").into(),
             Some(row) if rule_set_name(&row.path()).is_some() => {
                 t("Enter expand/collapse · r rename · e enable/disable · d delete").into()
             }
@@ -2466,7 +2592,7 @@ impl Editor {
                 t("Enter fold · v select · V all/clear · y duplicate · d delete · K/J move").into()
             }
             Some(FlatRow::Rule { .. }) => {
-                t("v select · V all/clear · K/J move · m move selection here").into()
+                t("n insert before · v/V mark · K/J move · Ctrl-Home/End first/last").into()
             }
             Some(FlatRow::Section { path, .. }) if last_key(path) == Some("tls") => {
                 t("Enter 启用/关闭 TLS；字段始终平铺；d 删除本分组参数").into()

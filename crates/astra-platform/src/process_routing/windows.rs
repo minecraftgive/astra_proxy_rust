@@ -147,6 +147,7 @@ impl BlockLease {
     }
 }
 
+pub mod netfilter;
 pub mod udp;
 
 /// A dynamic sublayer acts as a system-wide ownership claim on the WFP app ID.

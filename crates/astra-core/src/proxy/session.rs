@@ -277,7 +277,7 @@ impl App {
             self.config
                 .tun
                 .as_ref()
-                .and_then(|tun| tun.interface.as_deref())
+                .and_then(|tun| tun.egress_interface())
         });
         meow_common::outbound_iface::with_outbound_interface(interface, async {
             if matches!(action, RouteAction::Proxy(_)) {

@@ -99,7 +99,7 @@ pub(crate) async fn open_planned(
         app.config
             .tun
             .as_ref()
-            .and_then(|tun| tun.interface.as_deref())
+            .and_then(|tun| tun.egress_interface())
     });
     let traffic = super::traffic::Traffic::new(
         &app.metrics,

@@ -143,24 +143,7 @@ async fn silent_start_rejects_tun_for_core_before_spawning() {
     );
     assert!(manager.running.is_empty());
     assert!(astra_platform::log_sessions::current(&manager.home, "proxy").is_none());
-    // A WFP-only instance needs the same preflight with the TUN switch off.
-    fs::remove_file(&overrides).unwrap();
-    fs::write(
-        temp.0.join("proxy.toml"),
-        r"[process_bindings.'C:\Apps\example.exe']
-kind='block'
-",
-    )
-    .unwrap();
-    let error = manager
-        .execute(SupervisorCommand::StartSilent("proxy".into()))
-        .await
-        .unwrap_err();
-    assert!(
-        format!("{error:#}").contains("needs administrator permission"),
-        "{error:#}"
-    );
-    // Also guard the final spawn path independently of plan preflight.
+    // The final spawn path also enforces the TUN elevation policy.
     let error = manager
         .start_with_options("proxy", None, false, false)
         .await
@@ -168,6 +151,42 @@ kind='block'
     assert!(
         format!("{error:#}").contains("needs administrator permission"),
         "{error:#}"
+    );
+    assert!(manager.running.is_empty());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn silent_start_process_capture_proceeds_without_elevation() {
+    let temp = Temp::new();
+    let mut manager = Manager::load(temp.0.clone(), temp.0.join("no-binaries"))
+        .await
+        .unwrap();
+    let config = temp.0.join("proxy.toml");
+    fs::write(
+        &config,
+        r"[process_bindings.'C:\Apps\example.exe']
+kind='block'
+",
+    )
+    .unwrap();
+    let instance = SupervisedInstance {
+        name: "proxy".into(),
+        kind: CoreKind::Core,
+        config,
+    };
+    assert!(!manager.needs_elevation(&instance).unwrap());
+    manager.insert_test_instance(instance).await.unwrap();
+    let error = manager
+        .execute(SupervisorCommand::StartSilent("proxy".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::NotFound),
+        "expected missing validation executable, got {error:#}"
     );
     assert!(manager.running.is_empty());
 }
@@ -242,6 +261,13 @@ async fn node_suggestions_use_full_tags_from_core_and_never_include_credentials(
     fs::write(&path, text).unwrap();
     assert!(manager.node_tags("p1").unwrap().contains(&"choose".into()));
 
+    let old = "[subscription]\nurl='https://example.test/sub'\n";
+    fs::write(&path, old).unwrap();
+    assert!(manager
+        .node_tags("p1")
+        .unwrap()
+        .contains(&"subscription".into()));
+    assert_eq!(fs::read_to_string(path).unwrap(), old);
     fs::write(temp.0.join("p2.toml"), "invalid TOML").unwrap();
     assert!(manager.node_tags("p2").unwrap().is_empty());
 }
@@ -399,9 +425,8 @@ async fn live_stopped_subscription_update_keeps_manager_responsive() {
             .unwrap();
     });
     let source = temp.0.join("proxy.toml");
-    // This fixture has no proxy nodes. Use DIRECT so the delayed server is
-    // reached and the assertions actually exercise an in-flight refresh.
-    let text = format!("socks5_listen='127.0.0.1:1080'\n[subscriptions.remote]\nurl='http://{address}/sub'\nproxy='DIRECT'\n");
+    // Exercise a stopped instance with an unmigrated profile on disk.
+    let text = format!("socks5_listen='127.0.0.1:1080'\n[subscription]\nurl='http://{address}/sub'\nproxy='DIRECT'\n");
     fs::write(&source, &text).unwrap();
     fs::write(
         temp.0.join("proxy.routing.toml"),
@@ -456,7 +481,8 @@ async fn live_stopped_subscription_update_keeps_manager_responsive() {
         panic!("expected Done from subscription update");
     };
     assert!(update_text.contains("Updated 1"), "{update_text}");
-    let refresh_log = fs::read_to_string(home.join("proxy.log")).unwrap();
+    let refresh_log =
+        fs::read_to_string(astra_platform::log_sessions::current(&home, "proxy").unwrap()).unwrap();
     for expected in [
         "subscription update started",
         "subscription converted",
@@ -628,12 +654,23 @@ async fn auto_start_summary_requires_an_explicit_top_level_boolean_in_readable_t
         ("auto_start = 1\n", false, false),
         ("auto_start = [true]\n", false, false),
         ("[nested]\nauto_start = true\n", false, false),
+        ("auto_start=true\n[tun]\nauto_interface=true\n", true, false),
+        (
+            "auto_start=true\n[tun]\nauto_interface='bad'\n",
+            false,
+            true,
+        ),
         ("auto_start = true\ninvalid = [\n", false, true),
     ] {
         fs::write(&instance.config, text).unwrap();
         let details = manager.details(&instance);
         assert_eq!(details.auto_start, expected, "{text}");
         assert_eq!(details.config_unavailable, unavailable, "{text}");
+        assert_eq!(
+            read_config_auto_start(&instance.config, instance.kind).ok(),
+            (!unavailable).then_some(expected),
+            "{text}"
+        );
     }
     fs::remove_file(&instance.config).unwrap();
     let details = manager.details(&instance);
@@ -779,14 +816,11 @@ fn defaults_create_parents_are_private_and_preserve_existing_files() {
     assert!(document.get("routing").is_none());
     assert!(document.get("outbounds").is_some());
     let routing_path = astra_model::config::routing::routing_path_for(&path);
-    let routing_doc: toml::Value = toml::from_str(&read_config(&routing_path).unwrap()).unwrap();
-    assert_eq!(
-        routing_doc
-            .get("default_action")
-            .and_then(toml::Value::as_str),
-        Some("proxy:PROXY")
-    );
-    assert!(routing_doc.get("rules").is_some());
+    let routing: astra_model::config::routing::RoutingConfig =
+        toml::from_str(&read_config(&routing_path).unwrap()).unwrap();
+    assert_eq!(routing.default_action, "proxy:PROXY");
+    assert!(routing.direct_local);
+    assert!(routing.rules.is_empty());
     #[cfg(unix)]
     {
         assert_eq!(
@@ -866,18 +900,18 @@ async fn live_core_config_streaming_and_runtime_log_level() {
         rows[0].instance.config,
         canonical_home.join("config/configs/core.toml")
     );
-    let core_config: toml::Value =
+    let mut core_config: toml::Value =
         toml::from_str(&fs::read_to_string(&rows[0].instance.config).unwrap()).unwrap();
     assert!(core_config.get("routing").is_none());
     assert!(core_config.get("rule_socket").is_none());
-    let routing_config: toml::Value = toml::from_str(
+    let routing_config: astra_model::config::routing::RoutingConfig = toml::from_str(
         &fs::read_to_string(astra_model::config::routing::routing_path_for(
             &rows[0].instance.config,
         ))
         .unwrap(),
     )
     .unwrap();
-    assert!(routing_config.get("rules").is_some());
+    assert!(routing_config.rules.is_empty());
     assert!(supervisor
         .execute(SupervisorCommand::Create {
             name: "core".into(),
@@ -886,6 +920,15 @@ async fn live_core_config_streaming_and_runtime_log_level() {
         .await
         .is_err());
     assert!(supervisor.logs("core").await.is_err());
+    let reserve = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let socks = reserve.local_addr().unwrap();
+    core_config["socks5_listen"] = socks.to_string().into();
+    fs::write(
+        &rows[0].instance.config,
+        toml::to_string(&core_config).unwrap(),
+    )
+    .unwrap();
+    drop(reserve);
     supervisor
         .execute(SupervisorCommand::Start("core".into()))
         .await
@@ -923,7 +966,8 @@ async fn live_core_config_streaming_and_runtime_log_level() {
         .await
         .unwrap();
     assert_eq!(pid, supervisor.list().await.unwrap()[0].pid);
-    let _ = until(&supervisor, "listening").await;
+    drop(tokio::net::TcpStream::connect(socks).await.unwrap());
+    until(&supervisor, "session ended").await;
     supervisor
         .execute(SupervisorCommand::SetLogLevel {
             name: "core".into(),
@@ -931,9 +975,11 @@ async fn live_core_config_streaming_and_runtime_log_level() {
         })
         .await
         .unwrap();
-    let previous = fs::metadata(home.join("core.log")).unwrap().len();
+    let log = astra_platform::log_sessions::current(&home, "core").unwrap();
+    let previous = fs::metadata(&log).unwrap().len();
+    drop(tokio::net::TcpStream::connect(socks).await.unwrap());
     sleep(Duration::from_millis(250)).await;
-    assert_eq!(fs::metadata(home.join("core.log")).unwrap().len(), previous);
+    assert_eq!(fs::metadata(log).unwrap().len(), previous);
     supervisor.shutdown().await.unwrap();
     task.await.unwrap().unwrap();
     let manager = Manager::load(home.clone(), PathBuf::new()).await.unwrap();

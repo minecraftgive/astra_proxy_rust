@@ -682,6 +682,16 @@ fn read_config(path: &Path) -> Result<String> {
     Ok(text)
 }
 
+fn read_effective_config(path: &Path, kind: CoreKind) -> Result<String> {
+    let text = read_config(path)?;
+    if kind == CoreKind::Core {
+        if let std::borrow::Cow::Owned(converted) = astra_platform::config_migration::core(&text)? {
+            return Ok(converted);
+        }
+    }
+    Ok(text)
+}
+
 fn config_auto_start(config: &toml::Value) -> bool {
     config
         .get("auto_start")
@@ -689,8 +699,8 @@ fn config_auto_start(config: &toml::Value) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn read_config_auto_start(path: &Path) -> Result<bool> {
-    let config: toml::Value = toml::from_str(&read_config(path)?)?;
+pub(crate) fn read_config_auto_start(path: &Path, kind: CoreKind) -> Result<bool> {
+    let config: toml::Value = toml::from_str(&read_effective_config(path, kind)?)?;
     Ok(config_auto_start(&config))
 }
 
@@ -764,6 +774,12 @@ pub(crate) fn ensure_routing_config(core_path: &Path) -> Result<PathBuf> {
     let parent = routing_path
         .parent()
         .context("Routing configuration needs a parent directory")?;
+    let template = match read_config(core_path) {
+        Ok(core_text) => astra_model::config::routing_template_for(
+            &astra_platform::config_migration::core(&core_text)?,
+        ),
+        Err(_) => astra_model::config::routing_template(),
+    };
     let parent_existed = parent.exists();
     fs::DirBuilder::new()
         .recursive(true)
@@ -791,10 +807,6 @@ pub(crate) fn ensure_routing_config(core_path: &Path) -> Result<PathBuf> {
         set_private(parent, 0o700)?;
     }
     set_private(&routing_path, 0o600)?;
-    let template = match read_config(core_path) {
-        Ok(core_text) => astra_model::config::routing_template_for(&core_text),
-        Err(_) => astra_model::config::routing_template(),
-    };
     if let Err(error) = file
         .write_all(template.as_bytes())
         .and_then(|()| file.sync_all())
@@ -809,7 +821,8 @@ pub(crate) fn read_routing_text_if_needed(
     core_path: &Path,
     core_text: &str,
 ) -> Result<Option<String>> {
-    let config: astra_model::config::proxy::ProxyConfig = toml::from_str(core_text)?;
+    let config: astra_model::config::proxy::ProxyConfig =
+        toml::from_str(&astra_platform::config_migration::core(core_text)?)?;
     if config.needs_routing() {
         Ok(Some(read_config(
             &astra_model::config::routing::routing_path_for(core_path),
@@ -873,8 +886,8 @@ impl Manager {
         let instance = self.instance(name)?;
         anyhow::ensure!(instance.kind == CoreKind::Core, "Select a core instance");
         let mut tags = std::collections::BTreeSet::new();
-        if let Ok(config) =
-            read_config(&instance.config).and_then(|text| Ok(toml::from_str::<toml::Value>(&text)?))
+        if let Ok(config) = read_effective_config(&instance.config, instance.kind)
+            .and_then(|text| Ok(toml::from_str::<toml::Value>(&text)?))
         {
             if let Some(nodes) = config.get("outbounds").and_then(toml::Value::as_array) {
                 tags.extend(
@@ -1148,7 +1161,7 @@ impl Manager {
         // Recheck at spawn as well so silent starts can never reach UAC.
         anyhow::ensure!(
             allow_uac || !self.needs_elevation(&instance)? || Self::elevation_service_installed()?,
-            "Silent startup requires manual action: {name} needs administrator permission for TUN or application routing; register the Windows privilege service or start it in the TUI"
+            "Silent startup requires manual action: {name} needs administrator permission for TUN; register the Windows privilege service or start it in the TUI"
         );
         self.validate(instance.kind, &instance.config).await?;
         astra_ipc::progress::counted("Start instance", name.to_owned(), 0, 1);
@@ -1160,13 +1173,9 @@ impl Manager {
     fn needs_elevation(&self, instance: &SupervisedInstance) -> Result<bool> {
         #[cfg(windows)]
         return Ok(instance.kind == CoreKind::Core
-            && (astra_platform::runtime::load_overrides_in(&self.runtime_dir, &instance.config)?
+            && astra_platform::runtime::load_overrides_in(&self.runtime_dir, &instance.config)?
                 .tun
                 == Some(true)
-                || toml::from_str::<toml::Table>(&read_config(&instance.config)?)?
-                    .get("process_bindings")
-                    .and_then(toml::Value::as_table)
-                    .is_some_and(|bindings| !bindings.is_empty()))
             && !astra_platform::elevation::is_elevated()?);
         #[cfg(not(windows))]
         {
@@ -1283,7 +1292,7 @@ impl Manager {
         let elevate = false;
         anyhow::ensure!(
             !elevate || adopted || allow_uac || Self::elevation_service_installed()?,
-            "Silent startup requires manual action: {name} needs administrator permission for TUN or application routing; register the Windows privilege service or start it in the TUI"
+            "Silent startup requires manual action: {name} needs administrator permission for TUN; register the Windows privilege service or start it in the TUI"
         );
         #[cfg(windows)]
         let elevated = match prepared {
@@ -1723,6 +1732,12 @@ impl Manager {
                 "Conflict: file changed on disk; reopen before editing"
             )
         );
+        let text = if instance.kind == CoreKind::Core {
+            astra_platform::config_migration::core(&text)?
+        } else {
+            std::borrow::Cow::Borrowed(text.as_str())
+        };
+        anyhow::ensure!(text.len() <= CONFIG_LIMIT, "Configuration exceeds 480 KiB");
         astra_model::config::validate_core_text(instance.kind, &text)?;
         self.validate_text(instance.kind, &instance.config, &text)
             .await?;
@@ -2305,7 +2320,7 @@ impl Manager {
                 .and_then(|run| run.boot_id.clone()),
             ..InstanceDetails::default()
         };
-        let Ok(config_text) = read_config(&instance.config) else {
+        let Ok(config_text) = read_effective_config(&instance.config, instance.kind) else {
             details.config_unavailable = true;
             return details;
         };

@@ -1,5 +1,4 @@
 # CLIENT ONLY. Insert the matching client_public_key, never the server private key.
-auto_start = false
 socks5_listen = "127.0.0.1:1080"
 
 [[outbounds]]

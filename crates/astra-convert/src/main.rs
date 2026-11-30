@@ -10,6 +10,7 @@ const HELP: &str = "astra-convert — 转换 Clash/Mihomo YAML 或订阅为 Astr
 
 用法:
   astra-convert INPUT.yaml|URL|vless://... [选项]
+  astra-convert migrate-config --kind core|manager --stdin
   astra-convert merge-legacy PROXY.toml RULE.toml -o OUT.toml [--check]
   astra-convert migrate-legacy PROXY.toml RULE.toml -o OUT.toml [--check]
 
@@ -47,6 +48,10 @@ fn main() {
 }
 fn run() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "migrate-config") {
+        args.next();
+        return migrate_config(args);
+    }
     if matches!(
         args.peek().map(String::as_str),
         Some("merge-legacy" | "migrate-legacy")
@@ -211,7 +216,14 @@ fn run() -> Result<()> {
                     .collect()
             },
         };
-        core.insert("subscription".into(), toml::Value::try_from(settings)?);
+        core.insert(
+            "subscriptions".into(),
+            toml::Value::Table(
+                [("primary".into(), toml::Value::try_from(settings)?)]
+                    .into_iter()
+                    .collect(),
+            ),
+        );
         subscription::prepare_groups(&mut core)?;
         result.core = toml::to_string_pretty(&core)?;
     }
@@ -252,6 +264,58 @@ fn run() -> Result<()> {
         result.rule_count,
         result.warnings.len()
     );
+    Ok(())
+}
+
+fn migrate_config(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let mut kind = None;
+    let mut stdin = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--kind" if kind.is_none() => {
+                let value = args.next().context("missing --kind core|manager")?;
+                ensure!(
+                    matches!(value.as_str(), "core" | "manager"),
+                    "expected --kind core|manager"
+                );
+                kind = Some(value);
+            }
+            "--stdin" if !stdin => stdin = true,
+            "-h" | "--help" => {
+                println!("astra-convert migrate-config --kind core|manager --stdin");
+                return Ok(());
+            }
+            _ => bail!("expected migrate-config --kind core|manager --stdin"),
+        }
+    }
+    let kind = kind.context("missing --kind core|manager")?;
+    ensure!(stdin, "migrate-config requires --stdin");
+    const LIMIT: usize = astra_model::config::DOCUMENT_LIMIT;
+    let mut source = String::new();
+    std::io::stdin()
+        .lock()
+        .take(LIMIT as u64 + 1)
+        .read_to_string(&mut source)
+        .map_err(|_| anyhow::anyhow!("cannot read UTF-8 configuration"))?;
+    ensure!(source.len() <= LIMIT, "configuration exceeds 1 MiB");
+    let mut doc: toml_edit::DocumentMut = source.parse().map_err(|err: toml_edit::TomlError| {
+        // A TOML diagnostic can contain the profile's credentials or other raw input.
+        match err.span() {
+            Some(range) => anyhow::anyhow!("invalid TOML at bytes {}..{}", range.start, range.end),
+            None => anyhow::anyhow!("invalid TOML configuration"),
+        }
+    })?;
+    let changed = if kind == "core" {
+        astra_convert::normalize_core_fields(&mut doc)?
+    } else {
+        astra_convert::normalize_manager_fields(&mut doc)?
+    };
+    let output = if changed { doc.to_string() } else { source };
+    ensure!(
+        output.len() <= LIMIT,
+        "migrated configuration exceeds 1 MiB"
+    );
+    std::io::stdout().lock().write_all(output.as_bytes())?;
     Ok(())
 }
 

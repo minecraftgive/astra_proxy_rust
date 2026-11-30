@@ -12,6 +12,9 @@ const LIMIT: u64 = 8 * 1024 * 1024;
 pub mod diagnostics;
 pub mod http;
 pub use astra_model::config::subscription::Subscription;
+pub const LEGACY_SOURCE: &str = "__legacy__";
+const SOURCE_CONFLICT: &str = "[subscription] conflicts with [subscriptions.__legacy__]";
+
 pub fn validate_url(value: &str) -> Result<()> {
     astra_model::config::validate_remote_url(value)
         .map(|_| ())
@@ -485,6 +488,13 @@ fn merge_document(
 
 /// Materialize a stable group per subscription. Local group settings are retained.
 pub fn prepare_groups(document: &mut toml::Table) -> Result<()> {
+    prepare_groups_named_by(document, |source| source)
+}
+
+fn prepare_groups_named_by(
+    document: &mut toml::Table,
+    default_name: fn(&str) -> &str,
+) -> Result<()> {
     let sources = document
         .get("subscriptions")
         .and_then(|v| v.as_table())
@@ -510,7 +520,7 @@ pub fn prepare_groups(document: &mut toml::Table) -> Result<()> {
         let name = if let Some(name) = existing {
             name
         } else {
-            let stem: String = source
+            let stem: String = default_name(&source)
                 .chars()
                 .scan(0usize, |len, c| {
                     *len += c.len_utf8();
@@ -551,6 +561,64 @@ pub fn prepare_groups(document: &mut toml::Table) -> Result<()> {
             group.remove("selected");
         }
         group.insert("members".into(), members.into());
+    }
+    Ok(())
+}
+
+/// Migrate only the legacy source and materialize its old group identity, preserving local edits.
+pub fn migrate_legacy_source(doc: &mut toml_edit::DocumentMut) -> Result<()> {
+    use toml_edit::{DocumentMut, Item, Table};
+    if !doc.contains_key("subscription") {
+        return Ok(());
+    }
+    let mut data: toml::Table = toml::from_str(&doc.to_string())?;
+    let legacy = data.remove("subscription").unwrap();
+    ensure!(legacy.is_table(), "subscription must be a table");
+    let sources = data
+        .entry("subscriptions")
+        .or_insert_with(|| toml::Value::Table(Default::default()))
+        .as_table_mut()
+        .context("subscriptions must be a table")?;
+    ensure!(!sources.contains_key(LEGACY_SOURCE), SOURCE_CONFLICT);
+    sources.insert(LEGACY_SOURCE.into(), legacy);
+    prepare_groups_named_by(&mut data, |source| {
+        if source == LEGACY_SOURCE {
+            "subscription"
+        } else {
+            source
+        }
+    })?;
+    let (group_name, group) = data["proxy_groups"]
+        .as_table()
+        .unwrap()
+        .iter()
+        .find(|(_, g)| g.get("subscription").and_then(|v| v.as_str()) == Some(LEGACY_SOURCE))
+        .context("legacy subscription has no proxy group")?;
+    let legacy = doc.remove("subscription").unwrap();
+    let sources = doc
+        .entry("subscriptions")
+        .or_insert(Item::Table(Table::new()));
+    // Keep a block source as a block so inline-table formatting cannot strip its comments.
+    if legacy.is_table() {
+        if let Some(inline) = sources.as_inline_table_mut() {
+            let decor = inline.decor().clone();
+            let mut table = std::mem::take(inline).into_table();
+            *table.decor_mut() = decor;
+            *sources = Item::Table(table);
+        }
+    }
+    sources
+        .as_table_like_mut()
+        .context("subscriptions must be a table")?
+        .insert(LEGACY_SOURCE, legacy);
+    let groups = doc
+        .entry("proxy_groups")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .context("proxy_groups must be a table")?;
+    if !groups.contains_key(group_name) {
+        let group: DocumentMut = toml::to_string(group)?.parse()?;
+        groups.insert(group_name, Item::Table(group.into_table()));
     }
     Ok(())
 }

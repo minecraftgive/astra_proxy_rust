@@ -184,4 +184,4 @@ cargo test -p astra-core platform::tun::tests
 
 系统代理支持回环监听及通配监听：`0.0.0.0:PORT` 自动使用 `127.0.0.1:PORT` 作为系统代理目标，`[::]:PORT` 自动使用 `[::1]:PORT`。监听绑定不变；零端口及仅绑定非回环具体 IP 的配置仍会被拒绝。Windows 使用 HTTP 监听，macOS/Linux 使用 SOCKS5 监听。
 
-出口网卡可设 `auto_interface=true` 在运行时跟随物理默认出口；`auto_gateway=true`（默认）跟随所选接口的网关。手动固定 Wi-Fi 时设 `auto_interface=false`、`interface="Wi-Fi"`；完全静态网关还需 `auto_gateway=false`。旧版写入的 interface 不再代表自动模式，需显式开启。详见 [出口切换](EGRESS_SWITCHING.md)。
+省略 `tun.interface` 时，TUN 会跟随物理默认出口。设置 `interface="Wi-Fi"` 可固定出口网卡，默认仍跟随该网卡的网关。使用静态网关时设置 `auto_gateway=false`。旧配置的兼容规则见[出口切换](EGRESS_SWITCHING.md)。

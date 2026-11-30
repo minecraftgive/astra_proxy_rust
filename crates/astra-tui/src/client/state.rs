@@ -922,7 +922,7 @@ impl Client {
         if let Some(previous) = &self.external_draft {
             if previous.name == name
                 && previous.scope == scope
-                && previous.base != text
+                && previous.editor_base() != text
                 && previous.path.is_file()
             {
                 anyhow::ensure!(
@@ -937,7 +937,7 @@ impl Client {
             Some(draft)
                 if draft.name == name
                     && draft.scope == scope
-                    && draft.base == text
+                    && draft.editor_base() == text
                     && draft.path.is_file() =>
             {
                 draft.clone()
@@ -976,15 +976,19 @@ impl Client {
             editor.name == draft.name && editor.scope == draft.scope,
             t("External draft belongs to another instance")
         );
+        let current = editor.text();
         anyhow::ensure!(
-            editor.text() == draft.base || editor.text() == text,
+            current == draft.editor_base() || current == text,
             t("TUI draft changed; external file is kept for manual import")
         );
         let path = draft.path.clone();
-        if editor.text() != text {
+        if current != text && text != draft.base {
             editor.import(text.clone())?;
         }
-        self.external_draft.as_mut().unwrap().base = text;
+        let effective = editor.text();
+        let draft = self.external_draft.as_mut().unwrap();
+        draft.migrated_base = (effective != text).then_some(effective);
+        draft.base = text;
         self.message = tr!(
             "External draft: {} · F2 → Read external draft · Ctrl-S save",
             path.display()
@@ -1011,10 +1015,10 @@ impl Client {
             {
                 if let Some(draft) = self.routing_drafts.get_mut(&key) {
                     draft.conflict = false;
-                    draft.editor.original = observed_disk.clone();
+                    draft.editor.set_original(observed_disk.clone());
                 }
                 if let Some(editor) = self.rule_editor.as_mut() {
-                    editor.original = observed_disk;
+                    editor.set_original(observed_disk);
                 }
             }
             let editor = self.rule_editor.as_mut().context(t("Open a configuration first"))?;
@@ -1033,10 +1037,10 @@ impl Client {
             {
                 if let Some(draft) = self.drafts.get_mut(&key) {
                     draft.conflict = false;
-                    draft.editor.original = observed_disk.clone();
+                    draft.editor.set_original(observed_disk.clone());
                 }
                 if let Some(editor) = self.editor.as_mut() {
-                    editor.original = observed_disk;
+                    editor.set_original(observed_disk);
                 }
             }
             let editor = self.editor.as_mut().context(t("Open a configuration first"))?;

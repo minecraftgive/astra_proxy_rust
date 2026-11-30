@@ -855,7 +855,7 @@ pub(super) async fn run(
 
 fn refresh_startup_details(mut rows: Vec<SupervisedRow>) -> Result<Vec<SupervisedRow>> {
     for row in &mut rows {
-        let auto_start = read_config_auto_start(&row.instance.config);
+        let auto_start = read_config_auto_start(&row.instance.config, row.instance.kind);
         row.details.config_unavailable = auto_start.is_err();
         row.details.auto_start = auto_start.unwrap_or(false);
     }

@@ -6,6 +6,25 @@ use astra_model::document::DocumentPath as Path;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{backend::TestBackend, Terminal};
 
+#[test]
+fn migration_error_screen_explains_the_failure_without_showing_input() {
+    let editor = Editor::new(
+        "proxy".into(),
+        "tun.auto_interface='private-value'\n".into(),
+    );
+    let mut terminal = Terminal::new(TestBackend::new(140, 12)).unwrap();
+    terminal.draw(|f| render(&editor, f, f.area())).unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(screen.contains("tun.auto_interface must be a boolean"));
+    assert!(!screen.contains("private-value"));
+}
+
 mod node_selection_tests {
     use super::*;
 
@@ -408,9 +427,14 @@ fn path(keys: &[&str]) -> Path {
 
 #[test]
 fn egress_adapter_picker_selects_physical_virtual_and_automatic() {
-    let mut editor = native();
+    let mut editor = Editor::new(
+        "core".into(),
+        "[tun]\nauto_interface=true\ninterface='previously detected'\n".into(),
+    );
     editor.form.path = path(&["tun"]);
     let doc = editor.document().unwrap();
+    assert!(doc["tun"].get("auto_interface").is_none());
+    assert!(doc["tun"].get("interface").is_none());
     editor.focus_field(&doc, &path(&["tun"]), "interface");
     press(&mut editor, KeyCode::Enter);
     // Use deterministic names to exercise both physical and virtual adapters.
@@ -426,7 +450,7 @@ fn egress_adapter_picker_selects_physical_virtual_and_automatic() {
     press(&mut editor, KeyCode::Enter);
     let doc = editor.document().unwrap();
     assert_eq!(doc["tun"]["interface"].as_str(), Some("虚拟网卡 VPN"));
-    assert_eq!(doc["tun"]["auto_interface"].as_bool(), Some(false));
+    assert!(doc["tun"].get("auto_interface").is_none());
 
     editor.focus_field(&doc, &path(&["tun"]), "interface");
     press(&mut editor, KeyCode::Enter);
@@ -471,7 +495,7 @@ fn egress_adapter_picker_selects_physical_virtual_and_automatic() {
     press(&mut editor, KeyCode::Enter);
     let doc = editor.document().unwrap();
     assert!(doc["tun"].get("interface").is_none());
-    assert_eq!(doc["tun"]["auto_interface"].as_bool(), Some(true));
+    assert!(doc["tun"].get("auto_interface").is_none());
 }
 
 #[test]

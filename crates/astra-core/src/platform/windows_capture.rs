@@ -1,14 +1,11 @@
-//! Native WFP session. Only paths selected by this instance receive listeners.
+//! Per-executable netfilter2 capture, with Astra routing each new flow.
 use crate::inbound::{Flow, FlowPolicy};
 use crate::{proxy::session::Binding, runtime::Current, App};
 use anyhow::{ensure, Context, Result};
 use astra_model::{Inbound, Network, Target};
-use astra_platform::process_routing::windows::{
-    udp, AppClaim, BlockLease, RedirectContext, TcpRedirector,
-};
+use astra_platform::process_routing::windows::netfilter::{self, Datagram, Rule};
 use std::{
     collections::{BTreeMap, HashMap},
-    fs::File,
     io,
     net::SocketAddr,
     path::Path,
@@ -22,68 +19,43 @@ use tokio::{
 };
 
 pub(crate) struct Capture {
-    // Release filters before releasing path claims.
-    _redirect: Option<TcpRedirector>,
-    _udp: Option<udp::UdpCapture>,
-    _blocks: Vec<BlockLease>,
-    listeners: Vec<(String, TcpListener)>,
-    channel: Option<(File, Arc<std::os::windows::io::OwnedHandle>)>,
+    driver: netfilter::Capture,
+    datagrams: mpsc::Receiver<Datagram>,
+    listeners: Vec<(u32, TcpListener)>,
     paths: Vec<String>,
-    _claims: Vec<AppClaim>,
 }
 impl Capture {
     pub(crate) async fn open(bindings: &BTreeMap<String, Binding>) -> Result<Self> {
-        let mut capture = Self {
-            _redirect: None,
-            _udp: None,
-            _blocks: vec![],
-            listeners: vec![],
-            channel: None,
-            paths: vec![],
-            _claims: vec![],
-        };
+        let mut rules = Vec::with_capacity(bindings.len());
+        let mut listeners = Vec::new();
+        let mut paths = Vec::new();
         for (path, binding) in bindings {
             let executable = Path::new(path);
-            capture
-                ._claims
-                .push(AppClaim::acquire(executable).with_context(|| {
-                    format!(
-                    "claim application {path} (check elevation and ownership by another instance)"
-                )
-                })?);
-            if matches!(binding, Binding::Block) {
-                capture._blocks.push(BlockLease::acquire(executable)?);
-                continue;
-            }
-            let v4 = TcpListener::bind("127.0.0.1:0").await?;
-            let port = v4.local_addr()?.port();
-            let v6 = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).await?;
-            if capture._redirect.is_none() {
-                capture._redirect = Some(TcpRedirector::open()?);
-            }
-            capture._redirect.as_mut().unwrap().set(
-                executable,
-                std::process::id().try_into()?,
-                port.try_into()?,
-            )?;
-            capture.paths.push(path.clone());
-            capture
-                .listeners
-                .extend([(path.clone(), v4), (path.clone(), v6)]);
+            let index = u32::try_from(paths.len())?;
+            let tcp_port = if matches!(binding, Binding::Block) {
+                None
+            } else {
+                let v4 = TcpListener::bind("127.0.0.1:0").await?;
+                let port = v4.local_addr()?.port();
+                let v6 = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).await?;
+                listeners.extend([(index, v4), (index, v6)]);
+                Some(port)
+            };
+            rules.push(Rule {
+                path: executable.into(),
+                binding: index,
+                tcp_port,
+            });
+            paths.push(path.clone());
         }
-        if !capture.paths.is_empty() {
-            let selected = capture
-                .paths
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (Path::new(p), i as u32))
-                .collect::<Vec<_>>();
-            let channel =
-                udp::UdpCapture::open(&selected).context("install AstraRoute UDP capture")?;
-            capture.channel = Some(channel.channel()?);
-            capture._udp = Some(channel);
-        }
-        Ok(capture)
+        let (driver, datagrams) =
+            netfilter::Capture::open(rules).context("start netfilter2 per-application capture")?;
+        Ok(Self {
+            driver,
+            datagrams,
+            listeners,
+            paths,
+        })
     }
 
     pub(crate) async fn serve(
@@ -93,35 +65,45 @@ impl Capture {
     ) -> io::Result<()> {
         let mut inputs = JoinSet::new();
         let (send, mut receive) = mpsc::channel(128);
-        for (path, listener) in self.listeners.drain(..) {
+        for (index, listener) in self.listeners.drain(..) {
             let send = send.clone();
             inputs.spawn(async move {
                 loop {
                     let (socket, source) = listener.accept().await?;
-                    if send.send((socket, source, path.clone())).await.is_err() {
+                    if send.send((socket, source, index)).await.is_err() {
                         return Ok(());
                     }
                 }
             });
         }
-        if let Some(channel) = self.channel.take() {
-            let current = current.clone();
-            let paths = std::mem::take(&mut self.paths);
-            inputs.spawn(serve_udp(channel, paths, current));
+        if !self.paths.is_empty() {
+            inputs.spawn(serve_udp(
+                self.datagrams,
+                self.paths.clone(),
+                current.clone(),
+            ));
         }
         // Keep the sender open, including in a block-only or empty configuration.
         let _sender = send;
         loop {
             tokio::select! {
-                Some(done)=inputs.join_next()=>return done?,
-                Some(_)=sessions.join_next()=>{},
-                Some((stream,source,path))=receive.recv()=>{
-                    let app=current.load_full();
-                    let Some(binding)=app.config.process_bindings.get(&path).cloned() else {continue};
-                    let Ok(permit)=app.permits.clone().try_acquire_owned() else {continue};
+                Some(done) = inputs.join_next() => return done?,
+                Some(_) = sessions.join_next() => {},
+                Some((stream, source, index)) = receive.recv() => {
+                    let Ok(listener_addr) = stream.local_addr() else { continue };
+                    let Some(ctx) = self.driver.take_tcp(index, source, listener_addr) else { continue };
+                    if ctx.source_pid == 0 || astra_platform::process_routing::owner::own_process(ctx.source_pid) {
+                        continue;
+                    }
+                    let app = current.load_full();
+                    let path = &self.paths[index as usize];
+                    let Some(binding) = app.config.process_bindings.get(path).cloned() else { continue };
+                    let Ok(permit) = app.permits.clone().try_acquire_owned() else { continue };
                     sessions.spawn(async move {
-                        let _permit=permit;
-                        if let Err(error)=tcp(stream,source,app,binding).await {tracing::debug!(%error,"WFP TCP session ended");}
+                        let _permit = permit;
+                        if let Err(error) = forward_tcp(stream, source, app, binding, ctx.destination).await {
+                            tracing::debug!(%error, "netfilter2 TCP session ended");
+                        }
                     });
                 }
             }
@@ -149,30 +131,12 @@ fn scoped_binding(destination: SocketAddr, binding: Binding) -> Result<Binding> 
     Ok(binding)
 }
 
-async fn tcp(stream: TcpStream, source: SocketAddr, app: Arc<App>, binding: Binding) -> Result<()> {
-    let ctx = RedirectContext::read(&stream)?;
-    ensure!(
-        ctx.source_pid != 0 && !astra_platform::process_routing::owner::own_process(ctx.source_pid),
-        "invalid WFP source PID"
-    );
-    forward_tcp(
-        stream,
-        source,
-        app,
-        binding,
-        ctx.destination,
-        move |socket| ctx.apply_to_outgoing(socket),
-    )
-    .await
-}
-
 async fn forward_tcp(
     mut stream: TcpStream,
     source: SocketAddr,
     app: Arc<App>,
     binding: Binding,
     destination: SocketAddr,
-    setup: impl Fn(&tokio::net::TcpSocket) -> io::Result<()> + Send + Sync + 'static,
 ) -> Result<()> {
     let target = Target {
         host: destination.ip().to_string(),
@@ -190,9 +154,7 @@ async fn forward_tcp(
         FlowPolicy::Bound(scoped_binding(destination, binding)?),
     )
     .await?;
-    let mut remote = meow_common::WINDOWS_TCP_SETUP
-        .scope(Box::new(setup), session.connect_tcp(&app))
-        .await?;
+    let mut remote = session.connect_tcp(&app).await?;
     let signal = app.egress_signal.clone();
     let _routes = app.route_leases.clone();
     drop(app);
@@ -201,24 +163,21 @@ async fn forward_tcp(
 }
 
 async fn serve_udp(
-    (channel, ready): (File, Arc<std::os::windows::io::OwnedHandle>),
+    mut datagrams: mpsc::Receiver<Datagram>,
     paths: Vec<String>,
     current: Current,
 ) -> io::Result<()> {
-    let channel = Arc::new(channel);
-    let mut buffer = vec![0; udp::RECEIVE_SIZE];
     let mut workers = JoinSet::new();
-    let mut flows = HashMap::<u64, mpsc::Sender<Vec<u8>>>::new();
-    loop {
+    let mut flows = HashMap::<(u64, usize, SocketAddr), mpsc::Sender<Vec<u8>>>::new();
+    while let Some(packet) = datagrams.recv().await {
         while workers.try_join_next().is_some() {}
-        let Some(packet) = udp::read_datagram(&channel, &mut buffer)? else {
-            udp::wait_readable(ready.clone()).await?;
-            continue;
-        };
-        if flows
-            .get(&packet.flow)
-            .is_none_or(|sender| sender.is_closed())
-        {
+        // A single UDP socket can send to multiple peers via sendto.
+        let key = (
+            packet.endpoint,
+            packet.reply.generation(),
+            packet.destination,
+        );
+        if flows.get(&key).is_none_or(|sender| sender.is_closed()) {
             flows.retain(|_, sender| !sender.is_closed());
             let app = current.load_full();
             let Ok(permit) = app.udp_permits.clone().try_acquire_owned() else {
@@ -232,23 +191,26 @@ async fn serve_udp(
                 continue;
             };
             let (sender, receiver) = mpsc::channel(8);
-            flows.insert(packet.flow, sender);
-            let (flow, source, destination) = (packet.flow, packet.source, packet.destination);
-            let channel = channel.clone();
+            flows.insert(key, sender);
+            let (reply, source, destination) = (packet.reply, packet.source, packet.destination);
             workers.spawn(async move {
                 let _permit = permit;
                 if let Err(error) = udp_flow(app, binding, source, destination, receiver, |bytes| {
-                    udp::reply_datagram(&channel, flow, bytes)
+                    reply.send(bytes)
                 })
                 .await
                 {
-                    tracing::debug!(%error,%destination,"WFP UDP session ended");
+                    tracing::debug!(%error,%destination,"netfilter2 UDP session ended");
                 }
             });
         }
-        let _ = flows[&packet.flow].try_send(packet.bytes.to_vec());
+        let _ = flows[&key].try_send(packet.bytes);
         tokio::task::yield_now().await;
     }
+    Err(io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "netfilter2 datagram channel closed",
+    ))
 }
 async fn udp_flow(
     app: Arc<App>,
@@ -305,6 +267,8 @@ async fn udp_flow(
                 let (n, from) = received?;
                 if from == peer || from.ip().is_unspecified() {
                     reply_to_app(&reply[..n])?;
+                } else {
+                    tracing::debug!(%from,%peer,"unexpected captured UDP reply peer");
                 }
             }
         }

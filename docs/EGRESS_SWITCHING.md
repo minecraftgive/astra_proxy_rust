@@ -6,12 +6,11 @@
 
 ```toml
 [tun]
-auto_interface = true
-auto_gateway = true
-# 其他 TUN 地址、接管路由、bypass 等设置保持按实际网络配置。
+# 省略 interface 时自动跟随物理默认出口。
+# 其他 TUN 地址、接管路由、bypass 等设置按实际网络配置。
 ```
 
-自动网卡模式忽略 interface 中的旧提示，每两秒检查物理默认出口，连续两次观察到相同变化后
+自动模式每两秒检查物理默认出口，连续两次观察到相同变化后
 重新准备出口。Windows 选择工作中的硬件网卡，排除 TUN/虚拟网卡，按默认路由与接口 metric
 之和选择；优先 IPv4 默认出口，IPv6-only 网络可选择 IPv6 默认出口。auto_gateway=true
 从同一网卡读取 IPv4/IPv6 默认网关，覆盖有效运行配置中的 gateway/gateway6。
@@ -20,25 +19,22 @@ auto_gateway = true
 
 ```toml
 [tun]
-auto_interface = false
 interface = "Wi-Fi" # Windows 支持接口别名或索引
-auto_gateway = true
 ```
 
 完全手动设置出口和网关：
 
 ```toml
 [tun]
-auto_interface = false
 interface = "Wi-Fi"
 auto_gateway = false
 gateway = "192.168.1.1" # 替换为该网卡实际网关
 # gateway6 = "fe80::1"
 ```
 
-interface 省略、为空字符串或仅含空白时会自动探测，即使旧配置仍有 auto_interface=false。填写接口名称并省略 auto_interface 时按手动绑定处理。
-因此旧版自动识别后曾补写 interface 的文件，需要显式设置 auto_interface=true 才会重新跟随
-网络。auto_gateway 默认 true；使用自定义静态网关时显式关闭它。
+`interface` 省略、为空或只含空白时自动探测。`auto_gateway` 默认开启，静态网关需要显式关闭它。
+
+加载含 `auto_interface` 的旧配置时，程序会调用同目录的 `astra-convert` 转换副本。旧值为 `true` 时同时移除已记录的网卡名，继续自动选择；旧值为 `false` 时保留手动填写的网卡名。也可运行 `astra-convert migrate-config --kind core --stdin`，通过标准输入和输出获取新版配置。
 
 自动检测不依赖 watch_config。网络临时断开或新出口准备失败时保留当前配置并继续重试，
 相同错误不会每两秒重复刷屏。成功切换后关闭旧出口上的 TCP/UDP 会话，让应用重连；

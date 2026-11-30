@@ -80,52 +80,64 @@ tag = "edge"
 server = "127.0.0.1:1080"
 ~~~
 
-出口还可选 direct 和 block。在本机安装并启动 AstraRoute 后启动该实例，或使用实例的自动启动设置。运行时需要管理员权限，无人值守启动沿用现有 Windows 权限服务。两个实例争用同一应用时后启动的实例会报错。修改已绑定路径的转发出口可以热重载，新建流使用新出口。新增、删除路径或切换阻断与转发时，先停止实例、保存配置再启动。
+出口还可选 `direct` 和 `block`。修改已绑定路径的转发出口可以热重载，新建连接使用新的出口。新增、删除路径或在阻断与转发之间切换时，停止实例、保存配置再启动。启用策略后让选定应用重新连接。
 
-- **TCP** 在双栈回环监听器上读取 WFP 提供的原始目的地址、端口、IPv6 作用域和源 PID，按该路径的绑定选择出口。在新建出站 TCP socket 连接前写入 WFP 重定向记录。
-- **UDP** 在 ALE 层按应用标识关联新流，在数据报层接收选中流的出站数据。启用策略前已经建立的会话需要重新连接。核心按绑定打开 UDP 会话。驱动仅接受该核心持有的活动流的回包，按原对端地址、端口及接口送回应用。使用代理节点时出口必须支持 UDP。[Microsoft WFP 的 UDP 层顺序](https://learn.microsoft.com/en-us/windows/win32/fwp/udp-packet-flows)
-- **阻断** 使用系统 WFP 的双栈 TCP/UDP 过滤器，无需安装 AstraRoute。绑定由运行该配置的核心持有，核心停止或退出时 WFP 释放动态策略。若开启自动启动，下次启动会重新安装。
+**UDP 回环限制。** 在 Windows 11（内部版本 29712）和 WFP 驱动 1.7.3.0 上，以 `127.0.0.1` 或 `::1` 为原始目标的 UDP 流量可以送到出口，但向应用注入的回包会超时。这个限制指的是应用访问的目的地址。Astra 的 SOCKS5 上游仍可监听在本机回环地址。仅需要本机应用间 UDP 通信时，可使用本机网卡的单播地址。
 
-驱动工程位于 `crates/astra-platform/native/windows`，面向 Windows 10 2004 及以后版本的 x64。在安装了匹配版本 Visual Studio、SDK 和 WDK 的开发命令行构建。
+### 准备 netfilter2
 
-```powershell
-$build = Join-Path $PWD 'target\AstraRoute'
-msbuild crates\astra-platform\native\windows\AstraRoute.vcxproj /p:Configuration=Release /p:Platform=x64 "/p:OutDir=$build/"
-```
+Windows x64 的分应用绑定通过 NetFilter SDK 的 `nfapi.dll` 连接服务名为 `netfilter2` 的驱动。Astra 按完整可执行文件路径匹配应用。TCP 回调保留原目标和 PID，将连接送到该绑定的回环监听端口。UDP 回调按端点接收数据报，核心按绑定转发，再通过驱动把回包送回同一端点。选择 `block` 的路径也使用同一驱动。
 
-本次构建使用 x64 MSBuild。若使用 Visual Studio 18 搭配仅提供 `Microsoft.DriverKit.Build.Tasks.17.0.dll` 的 WDK 10.0.26100，给上述命令附加 `/p:VisualStudioVersion=17.0`。
+准备兼容的 x64 C API 版本 `nfapi.dll` 和已签名的 x64 WFP 驱动。SDK 二进制由部署方提供。使用 Netch 源码树中的对应版本时，DLL 在 `Redirector\static\nfapi.dll`，驱动在 `Storage\nfdriver.sys`。构建 Astra 本身只需要常规 Windows Rust 构建环境。分发 SDK 文件时请参考供应商条款。[NetFilter SDK 许可协议](https://www.netfiltersdk.com/license.html)
 
-在仓库根目录可生成用于测试场景的 attestation 提交包。打包器运行 WDK 的 INF、Universal API 和符号匹配检查，把 INF、SYS、CAT 和 PDB 放在 CAB 的同一子目录，再解包逐一核对内容。输出路径须为新文件。组织使用已关联的证书签署 CAB 后，可通过 Partner Center 提交。[Microsoft 测试场景 attestation 签名说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/code-signing-attestation)
-
-```powershell
-python scripts/package_windows_driver.py --build-dir target/AstraRoute --output target/AstraRoute/AstraRoute-x64-attestation-unsigned.cab
-```
-
-正式发布使用组织的 Windows Hardware Developer Program 帐户。在目标 Windows 版本完成适用的 HLK 测试，用关联的签名证书签署 HLK 提交包，通过 Hardware Dashboard 提交认证。安装前，在返回的 Microsoft 签名包中验证 SYS 和 INF 都属于该签名目录。[Microsoft 硬件认证提交流程](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/hardware-submission-create)
-
-```powershell
-signtool verify /kp /c AstraRoute.cat AstraRoute.sys
-signtool verify /kp /c AstraRoute.cat AstraRoute.inf
-.\manage-driver.ps1 -PackageDirectory C:\Astra\signed-driver
-```
-
-以管理员身份在原生 Windows 运行以下回归。测试只拦截临时目录里的程序副本。
-
-```powershell
-cargo test --locked -p astra-platform --lib -- --ignored --exact process_routing::windows::tests::native_block_lease --nocapture
-cargo test --locked -p astra-platform --lib -- --ignored --exact process_routing::windows::tests::native_tcp_redirect --nocapture
-```
-
-正式核心的端到端回归还需要 Python、aioquic、OpenSSL 和 rustc。脚本使用两个同名可执行文件和两个回环 SOCKS 出口，核对双栈 TCP、connected UDP、多目标 sendto、回包来源和热重载后的出口。QUIC 用独立的程序路径，通过选定的 SOCKS 出口完成 TLS 握手和 64 KiB 回传。
+在仓库根目录运行以下命令。将 `$sdkDll`、`$sdkDriver` 替换为实际文件路径，`$bin` 指向包含 `astra-core.exe` 的目录。
 
 ~~~powershell
-python scripts/process_capture_windows_regression.py --bin-dir target/x86_64-pc-windows-msvc/debug --output-dir target/wfp-native-run
+$bin = 'target\x86_64-pc-windows-msvc\debug'
+$sdkDll = 'C:\SDK\nfapi.dll'
+$sdkDriver = 'C:\SDK\netfilter2.sys'
+python scripts/setup_netfilter.py --dll $sdkDll --bin-dir $bin
+sc.exe query netfilter2
 ~~~
 
-2026-11-19 在 Windows x64 使用 WDK 10.0.26100 构建了 SYS、INF 和 CAT，Inf2Cat 的可签名性检查为零错误、零警告。InfVerif 的 WHQL 规则检查、Universal DDI 检查和 SYS/PDB 匹配检查均通过，测试提交 CAB 的解包校验通过。CAB 和目录文件均未签名。
+如果服务已存在，核对 DLL 与已安装驱动的兼容性。已停止的服务可在管理员终端用 `sc.exe start netfilter2` 启动。如果服务尚未安装，在管理员终端使用 64 位 Python 执行一次以下命令。脚本将驱动复制到系统驱动目录并调用 SDK 注册和启动服务。已安装服务由原安装程序管理。[驱动安装说明](https://netfiltersdk.com/help/nfsdk_wfp/installation.html)
 
-同日在 Windows 上运行分应用用户态回归。IPv4 和 IPv6 的 TCP 连接分别经直连、指定回环网卡、指定 SOCKS 节点和代理组传输。每条路径都在出站 socket 连接前执行一次重定向记录设置回调，代理收到原目标，客户端半关闭后仍收到完整响应。回调返回错误时直连和代理组均未建立出站连接。UDP 经指定代理组回传空包与二进制数据，并完成真实 QUIC 握手和 64 KiB 双向回传。TCP 回调与 UDP 通道在这些测试中替代驱动接口。
+~~~powershell
+python scripts/setup_netfilter.py --dll $sdkDll --bin-dir $bin --install-driver $sdkDriver
+~~~
 
-2026-11-19，在 Windows 11 x64（10.0.26340）的管理员会话通过了 `native_block_lease`。IPv4 与 IPv6 上，已绑定程序的 TCP 建连返回拒绝访问，两个 UDP 接收端均未收到该程序的 connected UDP 或 sendto 数据。同名未绑定程序能正常通信，释放策略后原程序恢复通信。验收以接收端观察的数据为准，因为 Winsock 的 UDP 发送调用可以先返回成功。TCP 重定向和 UDP 截获回注的内核测试仍需要已签名的 AstraRoute。
+每个名为 `netfilter2` 的驱动同一时间只接受一个捕获客户端。请把需要同时生效的绑定放在同一个 Astra 实例中。使用同名驱动的 Netch 或另一个 Astra 实例正在捕获时，先停止其代理会话，再启动当前实例。停止实例会释放捕获会话。驱动运行且当前账户有访问权限时，仅启用分应用绑定的实例可在普通用户会话中启动。若同一实例还启用 TUN 并通过 Astra 权限服务启动，先将 `nfapi.dll` 放在核心旁，再安装或重新安装 Astra 权限服务，以更新其受保护的副本。[NetFilter SDK 客户端说明](https://www.netfiltersdk.com/help/nfsdk_wfp/using_api.html)
 
-卸载前关闭使用该驱动的接管会话，从 `pnputil /enum-drivers` 确认其发布名称。例如 `.\manage-driver.ps1 -RemovePublishedInf oem42.inf`，脚本会核对原始 INF 文件名和提供商，并通过 Windows 的 primitive driver API 卸载该包。[Microsoft primitive driver 安装接口](https://learn.microsoft.com/en-us/windows-hardware/drivers/develop/creating-a-primitive-driver)
+### 原生 Windows 验证
+
+驱动启动并空闲后，在能够访问该驱动的 Windows 会话中顺序执行。测试进程从测试可执行文件所在的目录加载 DLL，以下命令从 Cargo 的构建输出取得该目录。
+
+~~~powershell
+cargo build --locked -p astra-core
+$testExe = cargo test --locked -p astra-platform --lib --no-run --message-format=json |
+    ForEach-Object { $_ | ConvertFrom-Json } |
+    Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.target.name -eq 'astra_platform' } |
+    Select-Object -ExpandProperty executable
+python scripts/setup_netfilter.py --dll $sdkDll --bin-dir (Split-Path $testExe)
+cargo test --locked -p astra-platform --lib -- --ignored --exact process_routing::windows::tests::native_netfilter_block --nocapture
+cargo test --locked -p astra-platform --lib -- --ignored --exact process_routing::windows::tests::native_netfilter_tcp_redirect --nocapture
+cargo test --locked -p astra-platform --lib -- --ignored --exact process_routing::windows::tests::native_netfilter_udp_reply --nocapture
+~~~
+
+正式核心的端到端回归还需要 Python、aioquic、OpenSSL 和 rustc。在已运行且空闲的驱动上，选择本机一块网卡的非回环地址进行验证。下面的示例中将 `Wi-Fi` 改为实际接口名。两个 SOCKS 出口和目标地址都在本机。测试覆盖双栈 TCP、connected UDP、多目标 sendto、回包来源、同名程序区分、热重载后的出口和驱动占用冲突，并对每个地址族执行 QUIC 握手及 64 KiB 回传。
+
+~~~powershell
+$adapterName = 'Wi-Fi'
+$ipv4 = Get-NetIPAddress -InterfaceAlias $adapterName -AddressFamily IPv4 -AddressState Preferred |
+    Select-Object -First 1 -ExpandProperty IPAddress
+$ipv6 = Get-NetIPAddress -InterfaceAlias $adapterName -AddressFamily IPv6 -AddressState Preferred |
+    Where-Object { -not ([ipaddress]$_.IPAddress).IsIPv6LinkLocal } |
+    Select-Object -First 1 -ExpandProperty IPAddress
+foreach ($selector in 'alias','index') {
+    $reportDir = Join-Path 'target' ("netfilter-{0}-{1}" -f $selector, [guid]::NewGuid())
+    python scripts/process_capture_windows_regression.py --bin-dir $bin --output-dir $reportDir --ipv4 $ipv4 --ipv6 $ipv6 --interface-selector $selector
+    if ($LASTEXITCODE) { break }
+}
+~~~
+
+`--interface-selector alias` 和 `index` 分别验证按名称和按索引选择同一出口网卡。只有本机 IPv4 时省略 `--ipv6 $ipv6`。省略两个地址参数会选择 `127.0.0.1` 与 `::1`，可单独定位回环问题。实测当前驱动能向本机网卡的非回环地址回注 UDP，回环目标的 UDP 回包未交付给应用。每次运行的结果在新输出目录的 `result.json` 中。

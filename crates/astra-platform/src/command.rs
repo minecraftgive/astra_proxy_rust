@@ -13,13 +13,23 @@ pub fn output(command: &mut Command) -> io::Result<Output> {
     output_with_timeout(command, SYSTEM_COMMAND_TIMEOUT)
 }
 fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<Output> {
-    output_with_input(command, timeout, Stdio::null())
+    output_with_input(command, timeout, Stdio::null(), 1024 * 1024)
 }
 #[cfg(windows)]
 pub fn output_holding_marker(command: &mut Command, marker: &std::fs::File) -> io::Result<Output> {
-    output_with_input(command, SYSTEM_COMMAND_TIMEOUT, marker.try_clone()?.into())
+    output_with_input(
+        command,
+        SYSTEM_COMMAND_TIMEOUT,
+        marker.try_clone()?.into(),
+        1024 * 1024,
+    )
 }
-fn output_with_input(command: &mut Command, timeout: Duration, input: Stdio) -> io::Result<Output> {
+pub(crate) fn output_with_input(
+    command: &mut Command,
+    timeout: Duration,
+    input: Stdio,
+    limit: u64,
+) -> io::Result<Output> {
     use io::{Read, Seek};
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
@@ -55,8 +65,8 @@ fn output_with_input(command: &mut Command, timeout: Duration, input: Stdio) -> 
     stderr.rewind()?;
     let mut out = Vec::new();
     let mut err = Vec::new();
-    stdout.take(1024 * 1024).read_to_end(&mut out)?;
-    stderr.take(1024 * 1024).read_to_end(&mut err)?;
+    stdout.take(limit).read_to_end(&mut out)?;
+    stderr.take(limit).read_to_end(&mut err)?;
     Ok(Output {
         status,
         stdout: out,

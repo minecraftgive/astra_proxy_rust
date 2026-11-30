@@ -1,8 +1,5 @@
 use anyhow::{Context, Result};
-use astra_ipc::management::{
-    config::{AgentConfig, ManagerConfig},
-    v2::*,
-};
+use astra_ipc::management::{config::ManagerConfig, v2::*};
 use std::{sync::Arc, time::Duration};
 
 pub async fn run() -> Result<()> {
@@ -46,10 +43,6 @@ pub async fn run() -> Result<()> {
             .parent()
             .context("executable directory")?
             .to_path_buf(),
-        agent: AgentConfig {
-            id: "local".into(),
-            name: "Local host".into(),
-        },
         ..ManagerConfig::default()
     };
     while let Some(arg) = args.next() {

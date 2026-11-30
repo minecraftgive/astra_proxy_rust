@@ -1,5 +1,7 @@
 //! Offline mihomo YAML -> Astra TOML conversion, independent of the proxy core.
 mod dns;
+mod manager_migration;
+pub use manager_migration::normalize_manager_fields;
 pub mod share;
 pub mod subscription;
 use anyhow::{bail, ensure, Context, Result};
@@ -949,7 +951,17 @@ fn convert_with_subscription(
     let rule_count = routing.rules.len();
     core.insert("outbounds".into(), T::Array(outbounds));
     if !proxy_groups.is_empty() {
-        core.insert("proxy_groups".into(), T::try_from(&proxy_groups)?);
+        let defaults = Table::try_from(astra_model::groups::Group::default())?;
+        let mut tables = Table::new();
+        for (name, group) in proxy_groups {
+            let mut fields = Table::try_from(group)?;
+            // Keep the group definition readable, including an intentionally empty member list.
+            fields.retain(|key, value| {
+                matches!(key, "mode" | "members") || defaults.get(key) != Some(value)
+            });
+            tables.insert(name, T::Table(fields));
+        }
+        core.insert("proxy_groups".into(), T::Table(tables));
     }
     let core_toml = toml::to_string_pretty(&core)?;
     let routing_toml = toml::to_string_pretty(&routing)?;
@@ -966,9 +978,46 @@ fn convert_with_subscription(
     })
 }
 
+/// Migrate legacy profile fields in place; return whether the source needs rewriting.
+pub fn normalize_core_fields(doc: &mut toml_edit::DocumentMut) -> Result<bool> {
+    use toml_edit::Item;
+    let subscription = doc.contains_key("subscription");
+    subscription::migrate_legacy_source(doc)?;
+    let Some(tun) = doc.get_mut("tun").and_then(Item::as_table_like_mut) else {
+        return Ok(subscription);
+    };
+    let Some(legacy) = tun.get("auto_interface") else {
+        return Ok(subscription);
+    };
+    let automatic = legacy
+        .as_bool()
+        .context("tun.auto_interface must be a boolean")?;
+    if let Some(interface) = tun.get("interface") {
+        let name = interface
+            .as_str()
+            .context("tun.interface must be a string")?;
+        // Old automatic profiles could store the last observed adapter.
+        if automatic || name.trim().is_empty() {
+            tun.remove("interface");
+        }
+    }
+    tun.remove("auto_interface");
+    if let Some(table) = doc
+        .get_mut("tun")
+        .and_then(Item::as_table_mut)
+        .filter(|t| t.is_empty())
+    {
+        // An empty dotted table has no keys to print. Keep the configured TUN section.
+        table.set_dotted(false);
+        table.set_implicit(false);
+    }
+    Ok(true)
+}
+
 /// Migrate legacy `proxy.toml` + `rule.toml` into `(core_toml, routing_toml)` while preserving comments.
 pub fn merge_legacy(proxy_toml: &str, rule_toml: &str) -> Result<(String, String)> {
     let mut core: toml_edit::DocumentMut = proxy_toml.parse().context("解析 proxy TOML 失败")?;
+    normalize_core_fields(&mut core)?;
     ensure!(
         !core.contains_key("routing"),
         "proxy 配置已包含 [routing]，请先移除后再迁移"

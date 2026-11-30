@@ -62,19 +62,19 @@ def main():
         subprocess.run([str(binaries / executable('astra-convert')), url, '--interval', '60', '-o', str(directory)], check=True, capture_output=True)
         config = directory / 'core.toml'
         parsed = tomllib.loads(config.read_text(encoding='utf-8'))
-        assert parsed['subscription']['managed_nodes'] == ['node-0']
-        assert parsed['subscription']['interval'] == 60
-        assert parsed['subscription']['import_groups'] is False
-        assert parsed['subscription']['managed_groups'] == []
+        assert parsed['subscriptions']['primary']['managed_nodes'] == ['node-0']
+        assert parsed['subscriptions']['primary']['interval'] == 60
+        assert parsed['subscriptions']['primary']['import_groups'] is False
+        assert parsed['subscriptions']['primary']['managed_groups'] == []
         assert 'routing' not in parsed, 'node subscription embedded inline [routing]'
         assert not (directory / 'core.routing.toml').exists(), 'node subscription generated routing file'
         groups = parsed['proxy_groups']
         owned_groups = [(name, group) for name, group in groups.items()
-                        if group.get('subscription') == '__legacy__']
+                        if group.get('subscription') == 'primary']
         assert len(owned_groups) == 1, 'node subscription must generate one local subscription group'
         subscription_group_name, subscription_group = owned_groups[0]
         assert set(groups) == {'PROXY', 'DIRECT', 'REJECT', subscription_group_name}, 'node subscription imported remote groups'
-        assert subscription_group['members'] == parsed['subscription']['managed_nodes'], 'subscription group membership differs from owned nodes'
+        assert subscription_group['members'] == parsed['subscriptions']['primary']['managed_nodes'], 'subscription group membership differs from owned nodes'
         assert subscription_group['include_in_proxy'] is True, 'subscription group must join PROXY by default'
         assert 'remote-only' not in groups, 'nodes-only import must exclude remote groups'
         full = directory / 'full'
@@ -93,7 +93,7 @@ def main():
         if re.search(r'(?m)^proxy\s*=', original):
             original = re.sub(r'(?m)^proxy\s*=.*$', 'proxy = "DIRECT"', original)
         else:
-            original = original.replace('[subscription]', '[subscription]\nproxy = "DIRECT"')
+            original = original.replace('[subscriptions.primary]', '[subscriptions.primary]\nproxy = "DIRECT"')
         original = re.sub(r'(?m)^socks5_listen\s*=.*$', f'socks5_listen = "127.0.0.1:{port}"', original)
         config.write_text('shutdown_timeout_secs=1\n' + original, encoding='utf-8')
         config.with_name(f'{config.stem}.routing.toml').write_text('default_action="proxy:PROXY"\n', encoding='utf-8')

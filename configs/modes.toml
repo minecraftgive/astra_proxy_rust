@@ -1,5 +1,4 @@
 # 代理模式与热重载示例。先替换出站地址；系统代理/TUN 的启停使用独立运行状态，由 TUI S/T 切换。
-auto_start = false
 watch_config = true
 socks5_listen = "127.0.0.1:1080"
 http_listen = "127.0.0.1:8080"
@@ -18,6 +17,7 @@ http_listen = "127.0.0.1:8080"
 # 全局 IPv4 接管示例：以下网关、物理接口、节点 IP、DNS 必须替换。
 # routes = ["0.0.0.0/1", "128.0.0.0/1"]
 # bypass = ["203.0.113.8/32", "8.8.8.8/32"]
+# auto_gateway = false # 使用下方静态网关
 # gateway = "192.168.1.1"
 # interface = "en0" # Linux 示例 eth0；直连规则也绑定此物理接口
 

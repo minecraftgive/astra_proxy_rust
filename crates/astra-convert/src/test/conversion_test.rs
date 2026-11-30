@@ -10,6 +10,85 @@ fn routing(text: &str) -> toml::Value {
     toml(text)
 }
 
+#[test]
+fn native_migration_cli_uses_only_stdio_and_redacts_invalid_input() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let migrate = |kind: &str, text: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_astra-convert"))
+            .args(["migrate-config", "--kind", kind, "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let canonical = "# keep\r\nsocks5_listen = '127.0.0.1:1080'";
+    let unchanged = migrate("core", canonical);
+    assert!(unchanged.status.success() && unchanged.stderr.is_empty());
+    assert_eq!(unchanged.stdout, canonical.as_bytes());
+
+    for empty_tun in [
+        "tun.auto_interface=true\n",
+        "tun.auto_interface=true\ntun.interface='observed'\n",
+        "tun.auto_interface=false\ntun.interface='  '\n",
+        "tun={auto_interface=true}\n",
+        "[tun]\nauto_interface=false\n",
+    ] {
+        let converted = migrate("core", empty_tun);
+        assert!(converted.status.success() && converted.stderr.is_empty());
+        let text = String::from_utf8(converted.stdout).unwrap();
+        assert!(toml(&text)["tun"].as_table().unwrap().is_empty(), "{text}");
+        let model: astra_model::config::proxy::ProxyConfig = toml::from_str(&text).unwrap();
+        assert!(model.tun.is_some());
+        assert_eq!(migrate("core", &text).stdout, text.as_bytes());
+    }
+
+    let old = format!("{canonical}\n[subscription]\nurl='https://example.test/feed' # keep URL\n[tun]\nauto_interface=true\ninterface='observed'\n");
+    assert!(toml::from_str::<astra_model::config::proxy::ProxyConfig>(&old).is_err());
+    let converted = migrate("core", &old);
+    assert!(converted.status.success() && converted.stderr.is_empty());
+    let core = String::from_utf8(converted.stdout).unwrap();
+    let model: astra_model::config::proxy::ProxyConfig = toml::from_str(&core).unwrap();
+    assert!(model.subscriptions.contains_key("__legacy__"));
+    assert_eq!(
+        model.proxy_groups["subscription"].subscription.as_deref(),
+        Some("__legacy__")
+    );
+    assert!(core.contains("# keep URL") && !core.contains("observed"));
+    assert_eq!(migrate("core", &core).stdout, core.as_bytes());
+
+    let old_manager = "[agent]\nid='node' # keep id\nname='old'\n[limits]\nupload_bytes=256\n";
+    let converted = migrate("manager", old_manager);
+    assert!(converted.status.success() && converted.stderr.is_empty());
+    let manager = String::from_utf8(converted.stdout).unwrap();
+    assert!(manager.contains("# keep id") && !manager.contains("upload_bytes"));
+    assert!(toml(&manager)["agent"].get("name").is_none());
+    for (kind, invalid) in [
+        ("core", "password='private-marker' invalid"),
+        (
+            "core",
+            "[subscription]\nurl='private-marker'\n[subscriptions.__legacy__]\n",
+        ),
+        ("manager", "[limits]\nupload_bytes='private-marker'"),
+    ] {
+        let output = migrate(kind, invalid);
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!error.is_empty() && !error.contains("private-marker"));
+    }
+    let oversized = "#".repeat(astra_model::config::DOCUMENT_LIMIT + 1);
+    let output = migrate("core", &oversized);
+    assert!(!output.status.success() && output.stdout.is_empty());
+}
+
 fn has_warning(warnings: &[String], text: &str) {
     assert!(
         warnings.iter().any(|s| s.contains(text)),
@@ -440,9 +519,13 @@ fn cli_defaults_to_nodes_only_for_files_stdin_and_bound_subscriptions() {
             assert!(core.get("mixed_listen").is_none());
             assert!(core["proxy_groups"].get("Proxy").is_none());
             if mode == "subscription" {
-                assert_eq!(core["subscription"]["import_groups"].as_bool(), Some(false));
+                assert!(core.get("subscription").is_none());
                 assert_eq!(
-                    core["subscription"]["user_agent"].as_str(),
+                    core["subscriptions"]["primary"]["import_groups"].as_bool(),
+                    Some(false)
+                );
+                assert_eq!(
+                    core["subscriptions"]["primary"]["user_agent"].as_str(),
                     Some("mihomo/1.19.0")
                 );
             }
@@ -711,6 +794,14 @@ fn select_and_url_test_groups_preserve_members_nesting_and_explicit_choice() {
     assert_eq!(groups["speed"].interval, 60);
     assert_eq!(groups["speed"].tolerance_ms, 25);
     assert_eq!(groups["choose"].members, ["speed", "DIRECT"]);
+    assert!(core["proxy_groups"]["choose"]
+        .get("disconnect_on_manual")
+        .is_none());
+    assert!(core["proxy_groups"]["choose"].get("timeout_ms").is_none());
+    assert_eq!(
+        groups["choose"].timeout_ms,
+        astra_model::groups::Group::default().timeout_ms
+    );
     let mut options = Options::default();
     options.selections.insert("speed".into(), "b".into());
     let converted = convert(source, &options).unwrap();
@@ -828,6 +919,10 @@ ipc_connections = 8
 decision_timeout_ms = 2000
 mixed_listen = "127.0.0.1:7890" # inline listen comment
 
+[tun]
+auto_interface = true
+interface = "last observed adapter"
+
 [dns]
 enable = true
 listen = ["127.0.0.1:1053"]
@@ -875,6 +970,8 @@ action = "block"
     assert!(routing.rule_sets.contains_key("ads"));
 
     let raw_core = toml(&core_out);
+    assert!(raw_core["tun"].get("auto_interface").is_none());
+    assert!(raw_core["tun"].get("interface").is_none());
     for removed in [
         "rule_socket",
         "rule_file",

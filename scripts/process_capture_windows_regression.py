@@ -2,8 +2,8 @@
 import argparse
 import asyncio
 import contextlib
-import ctypes
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -29,10 +29,11 @@ class EchoServer6(EchoServer):
 
 
 @contextlib.contextmanager
-def direct_peers():
+def direct_peers(hosts):
     with contextlib.ExitStack() as stack:
         families = []
-        for host, tcp, udp in (("127.0.0.1", EchoServer, UdpEchoServer), ("::1", EchoServer6, UdpEchoServer6)):
+        for host in hosts:
+            tcp, udp = (EchoServer6, UdpEchoServer6) if ":" in host else (EchoServer, UdpEchoServer)
             peers = []
             for _ in range(2):
                 port = free_port()
@@ -46,9 +47,25 @@ def direct_peers():
 
 
 def exercise(args, report):
-    if os.name != "nt" or not ctypes.windll.shell32.IsUserAnAdmin():
-        raise PermissionError("requires elevated native Windows and an installed signed AstraRoute driver")
+    if os.name != "nt":
+        raise OSError("requires native Windows with the netfilter2 driver installed and running")
     binary = args.bin_dir / "astra-core.exe"
+    dll = binary.with_name("nfapi.dll")
+    if not dll.is_file():
+        raise FileNotFoundError(f"missing {dll}; stage a compatible x64 NetFilter SDK DLL beside the core")
+    status = powershell("(Get-Service -Name netfilter2 -ErrorAction Stop).Status.ToString()")
+    if status != "Running":
+        raise RuntimeError(f"netfilter2 service status is {status}; start it before running the regression")
+    interfaces = {}
+    interface_field = "InterfaceIndex" if args.interface_selector == "index" else "InterfaceAlias"
+    for host in args.hosts:
+        family = "IPv6" if ":" in host else "IPv4"
+        # Get-NetIPAddress also ensures all probe destinations belong to this host.
+        interfaces[host] = powershell(
+            f"(Get-NetIPAddress -AddressFamily {family} -IPAddress '{host}' -ErrorAction Stop).{interface_field}")
+    report["local_destinations"] = args.hosts
+    report["interface_selector"] = args.interface_selector
+    report["nfapi_sha256"] = hashlib.sha256(dll.read_bytes()).hexdigest()
     report["proxy_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
     with tempfile.TemporaryDirectory() as tmp, upstream(True) as first, upstream(True) as second:
         directory = Path(tmp)
@@ -62,7 +79,8 @@ def exercise(args, report):
         with contextlib.ExitStack() as stack:
             # Reserve destinations without listening. Only the mock upstream can echo.
             families = []
-            for host, family in (("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6)):
+            for host in args.hosts:
+                family = socket.AF_INET6 if ":" in host else socket.AF_INET
                 peers = []
                 for _ in range(2):
                     tcp = stack.enter_context(socket.socket(family, socket.SOCK_STREAM))
@@ -91,34 +109,38 @@ kind="proxy"
 tag="route"
 """
             from astra_tools.fixtures.windows_quic import copied_interpreter, exchange
+            contender_config = config.replace(json.dumps(str(selected), ensure_ascii=False),
+                                              json.dumps(str(control), ensure_ascii=False))
             quic_client = copied_interpreter(directory / "quic")
             config += f'\n[process_bindings.{json.dumps(str(quic_client))}]\nkind="proxy"\ntag="b"\n'
-            (args.output_dir / "wfp.routing.toml").write_text('default_action="proxy:a"\n', encoding="utf-8")
+            (args.output_dir / "netfilter.routing.toml").write_text('default_action="proxy:a"\n', encoding="utf-8")
             (args.output_dir / "contender.routing.toml").write_text('default_action="proxy:a"\n', encoding="utf-8")
-            core = Core(args, args.output_dir, config, "wfp")
+            core = Core(args, args.output_dir, config, "netfilter")
             try:
                 core.ready()
                 subprocess.run([core.binary, "--runtime", core.control, "snapshot"], check=True, timeout=30,
                                stdout=subprocess.DEVNULL)
-                contender = Core(args, args.output_dir, config.replace(f":{listener_port}", f":{free_port()}", 1), "contender")
+                contender_config = contender_config.replace(f":{listener_port}", f":{free_port()}", 1)
+                contender = Core(args, args.output_dir, contender_config, "contender")
                 try:
-                    if contender.child.wait(timeout=20) == 0 or "claim application" not in contender.log_path.read_text(encoding="utf-8"):
-                        raise AssertionError("second instance did not reject the executable claim")
+                    if contender.child.wait(timeout=20) == 0 or "start netfilter2 per-application capture" not in contender.log_path.read_text(encoding="utf-8"):
+                        raise AssertionError("second capture-enabled instance did not report a netfilter2 attachment failure")
                 finally:
                     contender.close()
-                report["checks"].append("second instance cannot take over the active binding")
+                report["checks"].append("netfilter2 rejects a second capture client")
                 for peers in families:
                     probe(selected, "allow", peers)
                 if first.hits or not any(h[0] == 1 for h in second.hits) or not any(h[0] == 3 for h in second.hits):
                     raise AssertionError("TCP/UDP did not use the bound group")
-                asyncio.run(exchange(directory, quic_client, second))
+                for host in args.hosts:
+                    asyncio.run(exchange(directory, quic_client, second, host=host))
                 report["checks"].append("QUIC TLS handshake and 64 KiB echo through the selected SOCKS UDP exit")
                 counts = len(second.hits)
                 for peers in families:
                     probe(control, "block", peers)
                 if len(second.hits) != counts or first.hits:
                     raise AssertionError("unselected path entered a bound upstream")
-                report["checks"].append("dual-stack group, connected UDP, sendto to two ports, original reply peers, same-name control")
+                report["checks"].append("group, connected UDP, sendto to two ports, original reply peers, same-name control")
                 core.config.write_text(config.replace('tag="route"', 'tag="a"'), encoding="utf-8")
                 core.command("--reload").check_returncode()
                 for peers in families:
@@ -126,18 +148,17 @@ tag="route"
                 if not any(h[0] == 1 for h in first.hits) or not any(h[0] == 3 for h in first.hits) or len(second.hits) != counts:
                     raise AssertionError("new TCP and UDP sessions did not switch to the bound node")
                 report["checks"].append("runtime binding reload selects second exit")
-                index = int(powershell("(Get-NetIPAddress -AddressFamily IPv4 -IPAddress 127.0.0.1).InterfaceIndex"))
-                with direct_peers() as direct:
-                    for name, expected in (("AstraMissing-" + str(os.getpid()), "block"), (str(index), "allow")):
-                        bound = config.replace('kind="proxy"\ntag="route"', f'kind="interface"\nname="{name}"')
-                        core.config.write_text(bound, encoding="utf-8")
-                        core.command("--reload").check_returncode()
-                        for peers in direct:
+                with direct_peers(args.hosts) as direct:
+                    for host, peers in zip(args.hosts, direct):
+                        for name, expected in (("AstraMissing-" + str(os.getpid()), "block"), (interfaces[host], "allow")):
+                            bound = config.replace('kind="proxy"\ntag="route"', f'kind="interface"\nname={json.dumps(name, ensure_ascii=False)}')
+                            core.config.write_text(bound, encoding="utf-8")
+                            core.command("--reload").check_returncode()
                             probe(selected, expected, peers)
-                report["checks"].append("strict interface forwards on loopback and drops when the named interface is missing")
+                report["checks"].append("strict interface forwards on the selected local interface and drops for a missing interface")
             finally:
                 core.close()
-            with direct_peers() as direct:
+            with direct_peers(args.hosts) as direct:
                 for peers in direct:
                     probe(selected, "allow", peers)
             report["checks"].append("native direct echo works after core exit")
@@ -147,7 +168,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--ipv4", type=ipaddress.IPv4Address, help="local IPv4 probe destination")
+    parser.add_argument("--ipv6", type=ipaddress.IPv6Address, help="local unscoped IPv6 probe destination")
+    parser.add_argument("--interface-selector", choices=("alias", "index"), default="alias",
+                        help="select the destination interface by its Windows alias or numeric index")
     args = parser.parse_args()
+    if args.ipv6 and (args.ipv6.scope_id or args.ipv6.is_link_local):
+        parser.error("SOCKS5 cannot carry an IPv6 zone; choose an unscoped local IPv6 address")
+    args.hosts = [str(ip) for ip in (args.ipv4, args.ipv6) if ip] or ["127.0.0.1", "::1"]
     args.bin_dir = args.bin_dir.resolve()
     args.output_dir = args.output_dir.resolve()
     args.output_dir.mkdir(parents=True, exist_ok=False)

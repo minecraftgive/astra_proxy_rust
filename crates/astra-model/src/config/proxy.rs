@@ -34,11 +34,15 @@ pub struct Tun {
     pub bypass: Vec<String>,
     pub gateway: Option<IpAddr>,
     pub gateway6: Option<Ipv6Addr>,
-    #[serde(default, deserialize_with = "super::optional_interface")]
+    /// The saved selection stays independent of discovery and alias resolution.
+    #[serde(
+        default,
+        deserialize_with = "super::optional_interface",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub interface: Option<String>,
-    /// None infers auto when no interface is supplied; an explicit interface
-    /// remains a manual choice unless auto_interface=true is requested.
-    pub auto_interface: Option<bool>,
+    #[serde(skip)]
+    pub resolved_interface: Option<String>,
     #[serde(default = "auto_gateway")]
     pub auto_gateway: bool,
     #[serde(default = "auto_gateway")]
@@ -58,7 +62,7 @@ impl Default for Tun {
             gateway: None,
             gateway6: None,
             interface: None,
-            auto_interface: Some(true),
+            resolved_interface: None,
             auto_gateway: true,
             sniff: true,
         }
@@ -104,7 +108,12 @@ pub struct Transparent {
 
 impl Tun {
     pub fn detects_interface(&self) -> bool {
-        self.interface.is_none() || self.auto_interface == Some(true)
+        self.interface.is_none()
+    }
+    pub fn egress_interface(&self) -> Option<&str> {
+        self.resolved_interface
+            .as_deref()
+            .or(self.interface.as_deref())
     }
     pub fn gateway_for(&self, cidr: &str) -> Option<IpAddr> {
         if cidr.contains(':') {
@@ -465,6 +474,32 @@ impl ProxyConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tun_serializes_the_configured_interface_only() {
+        for (source, configured) in [
+            ("", None),
+            ("interface=' '", None),
+            ("interface='7'", Some("7")),
+        ] {
+            let mut tun: Tun = toml::from_str(source).unwrap();
+            assert_eq!(tun.egress_interface(), configured);
+            tun.resolved_interface = Some("Ethernet".into());
+            assert_eq!(tun.detects_interface(), configured.is_none());
+            assert_eq!(tun.egress_interface(), Some("Ethernet"));
+            let value = toml::Value::try_from(&tun).unwrap();
+            assert_eq!(
+                value.get("interface").and_then(toml::Value::as_str),
+                configured
+            );
+            assert!(value.get("auto_interface").is_none());
+            assert!(value.get("resolved_interface").is_none());
+            let restored: Tun = value.try_into().unwrap();
+            assert_eq!(restored.egress_interface(), configured);
+        }
+        assert!(toml::from_str::<Tun>("auto_interface=true").is_err());
+        assert!(toml::from_str::<Tun>("resolved_interface='internal'").is_err());
+    }
 
     fn minimal_proxy_json() -> serde_json::Value {
         serde_json::json!({

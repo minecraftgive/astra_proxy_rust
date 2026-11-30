@@ -1,5 +1,4 @@
-//! Pure reconstruction of a diagnostic path. Never creates an App, reads a
-//! subscription cache, tests a group, or chooses a fallback member.
+//! Reconstruct the diagnostic path from the migrated profile and runtime snapshot.
 use anyhow::{Context, Result};
 use astra_model::{
     config::proxy::ProxyConfig,
@@ -15,7 +14,8 @@ pub(super) fn rebuild(
     runtime: Option<&Snapshot>,
 ) -> Result<PinnedEgress> {
     // TOML decoder diagnostics may quote source lines containing credentials.
-    let mut config: ProxyConfig = toml::from_str(text).map_err(|_| {
+    let effective = astra_platform::config_migration::core(text)?;
+    let mut config: ProxyConfig = toml::from_str(&effective).map_err(|_| {
         anyhow::anyhow!(
             "Diagnostic configuration cannot be parsed; choose a confirmed concrete node"
         )
@@ -145,7 +145,7 @@ pub(super) fn rebuild(
         }
         name = path.last().unwrap().clone();
     }
-    let sources = config.subscription_sources();
+    let sources = &config.subscriptions;
     anyhow::ensure!(!sources.values().any(|source| source.managed_nodes.contains(&name)
         || chain.iter().any(|hop| source.managed_groups.contains(&hop.group)))
         && !chain.iter().any(|hop| config.proxy_groups[&hop.group].subscription.is_some()),

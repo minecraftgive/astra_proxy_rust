@@ -1,4 +1,4 @@
-//! Shared document, schema, i18n, and editor engine. Terminal, transport, and process-free.
+//! Shared document, schema, i18n, and editor engine.
 mod document;
 pub mod edit;
 pub mod editor;

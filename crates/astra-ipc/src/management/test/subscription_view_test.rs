@@ -26,6 +26,19 @@ fn sources_are_separate_and_stale_or_invalid_caches_are_ignored() {
     assert!(read(&path).unwrap()["a"].tags.is_empty());
     std::fs::write(&cache_path, "invalid").unwrap();
     assert_eq!(read(&path).unwrap()["b"].tags, ["old"]);
+    let old_base = base.replace("[subscriptions.a]", "[subscription]");
+    std::fs::write(&path, &old_base).unwrap();
+    let mut old_cache = cache.clone();
+    old_cache["base"] = old_base.into();
+    old_cache["ownership"] = old_cache["subscriptions"]
+        .as_object_mut()
+        .unwrap()
+        .remove("a")
+        .unwrap();
+    std::fs::write(&cache_path, old_cache.to_string()).unwrap();
+    let views = read(&path).unwrap();
+    assert_eq!(views["__legacy__"].tags, ["one"]);
+    assert_eq!(views["b"].tags, ["two"]);
     std::fs::remove_file(cache_path).unwrap();
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(directory).unwrap();

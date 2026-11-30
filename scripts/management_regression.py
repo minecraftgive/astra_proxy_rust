@@ -35,7 +35,7 @@ def write_config(path, text):
     return path
 
 
-def manager_toml(directory, bins, *, agent_id, agent_name, endpoint):
+def manager_toml(directory, bins, *, agent_id, endpoint):
     return (
         '[storage]\n'
         f'state_dir={quoted(directory / "state")}\n'
@@ -43,8 +43,7 @@ def manager_toml(directory, bins, *, agent_id, agent_name, endpoint):
         f'bin_dir={quoted(bins)}\n'
         f'runtime_dir={quoted(directory / "runtime")}\n\n'
         '[agent]\n'
-        f'id={json.dumps(agent_id)}\n'
-        f'name={json.dumps(agent_name)}\n\n'
+        f'id={json.dumps(agent_id)}\n\n'
         '[local_ipc]\n'
         f'endpoint={quoted(endpoint)}\n'
     )
@@ -78,7 +77,7 @@ def verify_manager_lifecycle(manager, directory, bin_dir, agent_id, passed):
     endpoint = directory / 'state/management.sock'
     config = write_config(
         directory / 'management.toml',
-        manager_toml(directory, bin_dir, agent_id=agent_id, agent_name=f'Local {agent_id}', endpoint=endpoint),
+        manager_toml(directory, bin_dir, agent_id=agent_id, endpoint=endpoint),
     )
     stop = StopPolicy(mode='control', timeout=20, command=(str(manager), '--manager', '--config', str(config), '--shutdown'))
 
@@ -101,8 +100,7 @@ def verify_manager_lifecycle(manager, directory, bin_dir, agent_id, passed):
         contender_dir.mkdir()
         contender_cfg = write_config(
             contender_dir / 'management.toml',
-            manager_toml(contender_dir, bin_dir, agent_id=f'{agent_id}-contender',
-                         agent_name='Contender', endpoint=endpoint),
+            manager_toml(contender_dir, bin_dir, agent_id=f'{agent_id}-contender', endpoint=endpoint),
         )
         contender = subprocess.run([str(manager), '--manager', '--config', str(contender_cfg)],
                                    capture_output=True, text=True, timeout=15)

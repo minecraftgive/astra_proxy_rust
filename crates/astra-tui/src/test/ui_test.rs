@@ -1084,6 +1084,16 @@ fn external_editor_roundtrip_keeps_original_and_recovers_invalid_or_conflicting_
     assert!(
         matches!(ui.key(event::KeyEvent::new(KeyCode::Char('s'),KeyModifiers::CONTROL)),Input::Run(Action::Save{original:base,text,..},_) if base==original && text==changed)
     );
+    // The external file may keep the old syntax across multiple edits.
+    let legacy = format!("{changed}[subscription]\nurl='https://example.com/first'\n");
+    std::fs::write(&draft.path, &legacy).unwrap();
+    ui.read_external().unwrap();
+    assert!(!ui.editor.as_ref().unwrap().text().contains("[subscription]"));
+    std::fs::write(&draft.path, legacy.replace("/first", "/second")).unwrap();
+    ui.read_external().unwrap();
+    assert!(ui.editor.as_ref().unwrap().text().contains("/second"));
+    std::fs::write(&draft.path, &changed).unwrap();
+    ui.read_external().unwrap();
     std::fs::write(&draft.path, "bad = [").unwrap();
     assert!(ui.read_external().is_err());
     assert_eq!(ui.editor.as_ref().unwrap().text(), changed);
@@ -1551,6 +1561,11 @@ fn rules_page_renders_rule_editor_edits_reorders_searches_tests_and_saves_routin
     ));
     let doc = ui.rule_editor.as_ref().unwrap().document().unwrap();
     assert_eq!(doc["rules"][2]["value"].as_str(), Some("added.test"));
+    for (key, index) in [(KeyCode::Home, 0), (KeyCode::End, 2)] {
+        ui.key(event::KeyEvent::new(key, KeyModifiers::CONTROL));
+        let doc = ui.rule_editor.as_ref().unwrap().document().unwrap();
+        assert_eq!(doc["rules"][index]["value"].as_str(), Some("added.test"));
+    }
 
     // Delete added rule with `d`, then toggle rule_set `ads` with `e`.
     press(&mut ui, KeyCode::Char('d'));

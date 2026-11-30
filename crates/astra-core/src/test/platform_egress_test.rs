@@ -109,14 +109,14 @@ fn automatic_mode_stays_automatic_and_cache_is_only_diagnostic() {
         std::env::temp_dir().join(format!("astra-egress-auto-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&directory).unwrap();
     let path = directory.join("client.toml");
-    let source = "# preserve\n[tun]\nauto_interface=true\n";
+    let source = "# preserve\n[tun]\n";
     std::fs::write(&path, source).unwrap();
-    let mut tun: crate::mode_config::Tun = toml::from_str("auto_interface=true").unwrap();
-    tun.interface = Some("Ethernet".into());
+    let mut tun: crate::mode_config::Tun = toml::from_str("").unwrap();
+    tun.resolved_interface = Some("Ethernet".into());
     tun.gateway = Some("192.0.2.1".parse().unwrap());
 
     cache_interface(&path, &tun).unwrap();
-    tun.interface = Some("Wi-Fi".into());
+    tun.resolved_interface = Some("Wi-Fi".into());
     tun.gateway = Some("192.0.2.254".parse().unwrap());
     cache_interface(&path, &tun).unwrap();
     let cache: serde_json::Value = serde_json::from_slice(
@@ -124,6 +124,7 @@ fn automatic_mode_stays_automatic_and_cache_is_only_diagnostic() {
     )
     .unwrap();
     assert_eq!(cache["interface"], "Wi-Fi");
+    assert_eq!(cache["auto_interface"], true);
     assert_eq!(cache["gateway"], "192.0.2.254");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     std::fs::remove_file(astra_platform::storage::runtime_path(&path, "egress").unwrap()).unwrap();
@@ -132,11 +133,11 @@ fn automatic_mode_stays_automatic_and_cache_is_only_diagnostic() {
 }
 #[test]
 fn automatic_discovery_is_debounced_and_manual_selection_is_explicit() {
-    let mut previous: crate::mode_config::Tun =
-        toml::from_str("auto_interface=true\ninterface='Ethernet'").unwrap();
+    let mut previous: crate::mode_config::Tun = toml::from_str("").unwrap();
     assert!(previous.detects_interface());
+    previous.resolved_interface = Some("Ethernet".into());
     let mut detected = previous.clone();
-    detected.interface = Some("Wi-Fi".into());
+    detected.resolved_interface = Some("Wi-Fi".into());
     detected.gateway = Some("192.0.2.254".parse().unwrap());
     let mut pending = None;
     assert!(!settled_update(&previous, detected.clone(), &mut pending));
@@ -144,8 +145,6 @@ fn automatic_discovery_is_debounced_and_manual_selection_is_explicit() {
     assert!(!settled_update(&previous, previous.clone(), &mut pending));
     assert!(pending.is_none());
     assert!(!settled_update(&previous, detected, &mut pending));
-    previous.auto_interface = Some(false);
-    assert!(!previous.detects_interface());
     let explicit: crate::mode_config::Tun = toml::from_str("interface='Wi-Fi'").unwrap();
     assert!(!explicit.detects_interface());
     let automatic: crate::mode_config::Tun = toml::from_str("").unwrap();
@@ -160,12 +159,12 @@ fn runtime_egress_does_not_rewrite_source_or_subscription_cache() {
     let source = "# user comment\n[tun]\nname = 'astra-test' # keep\n";
     std::fs::write(&path, source).unwrap();
     let mut tun: crate::mode_config::Tun = toml::from_str("name='astra-test'").unwrap();
-    tun.interface = Some("Ethernet 2".into());
+    tun.resolved_interface = Some("Ethernet 2".into());
     cache_interface(&path, &tun).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
     std::fs::write(&path, "# edited meanwhile\n").unwrap();
-    tun.interface = Some("Wi-Fi".into());
+    tun.resolved_interface = Some("Wi-Fi".into());
     cache_interface(&path, &tun).unwrap();
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),

@@ -98,7 +98,7 @@ impl OperationInput {
             let mut saved = saved.clone();
             saved.path = target.path;
             if !saved.editor.is_dirty() && !saved.conflict {
-                saved.editor = Editor::new(name, disk).with_kind(saved.kind);
+                saved.editor = Editor::new_config(name, disk, Some(saved.kind));
                 saved.conflict = false;
                 saved.observed_disk = None;
                 return DocumentReady {
@@ -125,7 +125,7 @@ impl OperationInput {
             }
         } else {
             DocumentReady {
-                editor: Editor::new(name, disk).with_kind(target.kind),
+                editor: Editor::new_config(name, disk, Some(target.kind)),
                 observation: None,
                 kind: target.kind,
                 message: String::new(),
@@ -958,7 +958,7 @@ pub fn apply_operation<H: OperationHost>(
                 .values_mut()
                 .filter(|d| d.editor.name == *name && d.editor.original == *original)
             {
-                draft.editor.original = text.clone();
+                draft.editor.set_original(text.clone());
                 draft.conflict = false;
                 draft.observed_disk = None;
             }
@@ -967,7 +967,7 @@ pub fn apply_operation<H: OperationHost>(
                 .as_mut()
                 .filter(|e| e.name == *name && (e.original == *original || e.original == *text))
             {
-                editor.original = text.clone();
+                editor.set_original(text.clone());
                 editor.banner_error = None;
             }
             if connect.as_deref() == Some(name.as_str()) {
@@ -999,7 +999,7 @@ pub fn apply_operation<H: OperationHost>(
                 .values_mut()
                 .filter(|d| d.editor.name == *name && d.editor.original == *original)
             {
-                draft.editor.original = text.clone();
+                draft.editor.set_original(text.clone());
                 draft.conflict = false;
                 draft.observed_disk = None;
             }
@@ -1008,7 +1008,7 @@ pub fn apply_operation<H: OperationHost>(
                 .as_mut()
                 .filter(|e| e.name == *name && (e.original == *original || e.original == *text))
             {
-                editor.original = text.clone();
+                editor.set_original(text.clone());
                 editor.banner_error = None;
             }
             if connect.as_deref() == Some(name.as_str()) {

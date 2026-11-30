@@ -4,7 +4,7 @@ port: 7891
 allow-lan: false
 mode: rule
 dns:
-  enable: true # 无对应配置，忽略
+  enable: true # 使用 --include-config 时导入 DNS 设置
 proxies:
   - name: vless-reality
     type: vless

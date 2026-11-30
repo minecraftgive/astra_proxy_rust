@@ -509,7 +509,6 @@ address="198.18.253.1"
 prefix=30
 ipv6_address="fd00:198:18:253::1"
 ipv6_prefix=126
-auto_interface=true
 auto_gateway=true
 routes={json.dumps(list(GLOBAL_PREFIXES))}
 [dns]

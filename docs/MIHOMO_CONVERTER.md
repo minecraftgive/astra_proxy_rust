@@ -28,6 +28,21 @@ target/<本机 Rust target>/release/astra-core converted/core.toml
 
 完整转换中跳过节点、代理组、规则和规则集的提示附带输入 YAML 中条目的原始行号。CLI 以 `── 完整输入路径 ──` 作为分隔，只显示一次源文件路径；下面逐条显示 `提示: [第 42 行] 跳过节点 example: 不支持的协议 ssr`。行号从 1 开始，按原文计算，保留注释、空行、CRLF、行内列表及锚点引用的位置；多行字符串定位到内容起始行。独立条目使用别名时定位到引用行，整个列表通过合并/别名继承时定位到定义中的条目。默认节点提取和 provider 展开后的行号对应提取/展开后的 YAML。标准输入以 `── <stdin> ──` 分隔。`--include-config --strict` 的规则/规则集错误也带行号；TUI 导入使用同样的提示。
 
+## 迁移原生 TOML
+
+`astra-convert migrate-config --kind core --stdin` 从标准输入读取客户端配置，`--kind manager` 用于管理器部署配置。成功时，标准输出返回迁移后的 UTF-8 TOML；已有规范配置按原文返回。输入和输出上限均为 1 MiB。失败时进程返回非零状态，诊断写到标准错误。源文件由调用方管理。
+
+```sh
+astra-convert migrate-config --kind core --stdin < old-core.toml > migrated-core.toml
+astra-convert migrate-config --kind manager --stdin < old-manager.toml > migrated-manager.toml
+```
+
+客户端迁移识别旧 `[subscription]` 和 `tun.auto_interface`。管理器迁移识别旧的本地 Agent 部署声明（`role`、`[upstream]`、`[web]`）以及已停用的 `agent.name`、`limits.upload_bytes`。有冲突的订阅名称、错误的字段类型或仍启用的远程管理设置会导致迁移失败。
+
+更早的双核心配置仍需用 `astra-convert merge-legacy` 显式指定代理文件和规则文件。
+
+`astra-core` 加载规范配置时可以独立运行。加载或重载包含上述旧字段的客户端配置时，核心调用同目录的 `astra-convert`（Windows 为 `astra-convert.exe`）。迁移结果仅用于本次加载，源文件保留原文。转换器缺失或拒绝旧配置时，检查会报告失败；运行中的实例在重载失败后继续使用原配置。
+
 ## 转换范围
 
 | Mihomo | Astra |
@@ -122,7 +137,7 @@ astra-convert mihomo.yaml --include-config -o converted --geoip-db /path/to/Coun
 订阅链接保存在核心实例自己的 `core.toml`。`astra-core` 负责获取、定时更新以及持久化上次成功的节点列表，无需 converter 常驻。TUI 的核心配置「订阅」中可填写链接、更新间隔和 User-Agent。
 
 ```toml
-[subscription]
+[subscriptions.primary]
 url = "https://example.com/clash?token=YOUR_TOKEN"
 interval = 3600
 user_agent = "mihomo/1.19.0"
@@ -172,7 +187,7 @@ url = "https://example.net/backup-clash"
 interval = 7200
 ```
 
-旧的 `[subscription]` 继续兼容，也可以与具名订阅同时使用；`__legacy__` 为内部保留名称。默认仍仅导入节点。各来源按自己的周期检查。成功校验后按标签新增、修改或移除该来源的节点，内容相同时跳过运行时切换和缓存重写。单个来源失败时，其他来源仍可更新。
+转换器统一生成 `[subscriptions.primary]`。读取旧配置时由独立转换器把 `[subscription]` 映射为 `[subscriptions.__legacy__]`，以沿用原缓存和组名。TUI 显式保存或导出时才在输出中使用具名表。旧表可与其他名称并存，同时声明旧表和 `[subscriptions.__legacy__]` 会报名称冲突。默认仍仅导入节点。各来源按自己的周期检查。成功校验后按标签新增、修改或移除该来源的节点，内容相同时跳过运行时切换和缓存重写。单个来源失败时，其他来源仍可更新。
 
 TUI 编辑核心配置中的「订阅列表」，选中后按 `n` 输入订阅名称，再填写 URL；选中订阅后按 `d` 可删除，Ctrl+S 保存。保存运行中实例会热重载，并触发新增或修改链接的首次检查；停止的实例在下次启动时检查。外部直接修改文件时，启用 `watch_config = true` 可自动检测，否则手动热重载。
 

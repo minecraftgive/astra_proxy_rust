@@ -72,7 +72,7 @@ pub fn validate(config: &crate::config::ProxyConfig) -> Result<()> {
                 "Windows IPv6 TUN routes require tun.ipv6_address"
             );
             ensure!(tun.routes.iter().all(|v| v.parse::<ipnet::IpNet>().is_ok_and(|net| net.prefix_len() != 0)), "Use split default routes (0.0.0.0/1, 128.0.0.0/1 or ::/1, 8000::/1) on Windows to retain the physical default route");
-            let pending_gateway = tun.auto_gateway && tun.interface.is_none();
+            let pending_gateway = tun.auto_gateway && tun.egress_interface().is_none();
             for cidr in &tun.bypass {
                 ensure!(
                     !cidr.contains(':')

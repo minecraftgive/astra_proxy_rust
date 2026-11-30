@@ -100,6 +100,48 @@ fn instance_auto_start_can_be_toggled_saved_and_reset_in_every_config_editor() {
     }
 }
 #[test]
+fn legacy_subscription_opens_as_named_with_cached_group_identity() {
+    let base = "# existing profile\n[subscription]\nurl='https://example.com/old' # keep\n[subscriptions.primary]\nurl='https://example.com/new'\n";
+    let mut editor = Editor::new("proxy".into(), base.into());
+    let doc = editor.document().unwrap();
+    assert_eq!(editor.original, base);
+    assert!(doc.get("subscription").is_none());
+    assert_eq!(
+        doc["subscriptions"]["__legacy__"]["url"].as_str(),
+        Some("https://example.com/old")
+    );
+    assert_eq!(
+        doc["proxy_groups"]["subscription"]["subscription"].as_str(),
+        Some("__legacy__")
+    );
+    assert!(doc.to_string().contains("# keep"));
+    let baseline = editor.saved_document.clone().unwrap();
+    assert!(baseline.contains_key("subscriptions") && !baseline.contains_key("subscription"));
+    let saved = editor.prepare_save().unwrap();
+    assert_eq!(editor.original, base);
+    assert_eq!(
+        saved,
+        crate::app::editor::export::full_config(base).unwrap()
+    );
+    assert_eq!(editor.prepare_save().unwrap(), saved);
+    editor
+        .import(saved.replace("example.com/new", "example.com/edited"))
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &baseline,
+        editor.saved_document.as_ref().unwrap()
+    ));
+    editor.set_original(editor.text());
+    assert_eq!(
+        editor.saved_document.as_ref().unwrap()["subscriptions"]["primary"]["url"].as_str(),
+        Some("https://example.com/edited")
+    );
+    let saved: toml::Table = toml::from_str(&saved).unwrap();
+    assert!(saved.get("subscription").is_none());
+    assert!(saved["proxy_groups"].get("PROXY").is_none());
+}
+
+#[test]
 fn subscription_update_proxy_offers_groups_nodes_and_direct() {
     let mut editor = Editor::new("proxy".into(), "[[outbounds]]\ntag='node'\nkind='http'\nserver='127.0.0.1:1234'\n[subscriptions.remote]\nurl='https://example.com/sub'\n[proxy_groups.custom]\nmembers=['node']\n".into());
     editor.form.path = vec![
@@ -564,12 +606,36 @@ fn direct_and_reject_groups_are_built_in_editable_and_protected() {
     );
     // Rule actions keep direct / block rather than repeating proxy:DIRECT.
     let mut r = rules();
-    r.set_node_tags(vec!["DIRECT".into(), "edge".into()]);
+    r.set_node_tags(
+        ["edge", "DIRECT", "Alpha", "REJECT", "PROXY", "edge"]
+            .map(String::from)
+            .into(),
+    );
     r.form.path = vec![Part::Key("rules".into()), Part::Index(0)];
     let values = r
         .reference_values(&r.document().unwrap(), "action")
         .unwrap();
-    assert!(values.contains(&"proxy:edge".into()) && !values.contains(&"proxy:DIRECT".into()));
+    assert_eq!(
+        values,
+        [
+            "direct",
+            "block",
+            "proxy:PROXY",
+            "proxy:Alpha",
+            "proxy:edge"
+        ]
+    );
+    for (input, expected) in [
+        ("DIRECT", "direct"),
+        ("proxy:REJECT", "block"),
+        ("PROXY", "proxy:PROXY"),
+    ] {
+        field(&mut r, "action", input);
+        assert_eq!(
+            r.document().unwrap()["rules"][0]["action"].as_str(),
+            Some(expected)
+        );
+    }
 }
 #[test]
 fn changing_rule_kind_uses_real_references_and_resets_incompatible_values() {
@@ -658,7 +724,8 @@ fn each_proxy_group_saves_its_own_adapter_without_changing_tun() {
         Some("虚拟网卡 VPN")
     );
     assert!(doc["proxy_groups"]["one"].get("auto_interface").is_none());
-    assert_eq!(doc["tun"]["auto_interface"].as_bool(), Some(true));
+    assert!(doc["tun"].get("interface").is_none());
+    assert!(doc["tun"].get("auto_interface").is_none());
     editor.form.path = path(&["proxy_groups", "one"]);
     field(&mut editor, "interface", "");
     let doc = editor.document().unwrap();
@@ -743,6 +810,67 @@ fn core_schema_excludes_legacy_routing_fields() {
     assert_eq!(parsed["auto_start"].as_bool(), Some(true));
     assert!(parsed.get("rule_socket").is_none());
 }
+#[test]
+fn quic_node_forms_offer_only_their_supported_tls_settings() {
+    for (protocol, expected) in [
+        ("tuic", vec!["server_name", "ca_file"]),
+        ("hysteria2", vec!["server_name"]),
+    ] {
+        let mut editor = Editor::new(
+            "proxy".into(),
+            format!(
+            "[[outbounds]]\nkind='native'\ntag='node'\n[outbounds.config]\nprotocol='{protocol}'\n"
+        ),
+        );
+        editor.form.path = node_path();
+        editor.form.path.extend(path(&["config"]));
+        let doc = editor.document().unwrap();
+        assert!(!editor
+            .rows(&doc)
+            .iter()
+            .any(|row| matches!(row, Row::Group { key, .. } if key == "transport")));
+        editor.form.path.extend(path(&["tls"]));
+        let fields: Vec<_> = editor
+            .rows(&doc)
+            .into_iter()
+            .filter_map(|row| match row {
+                Row::Field(field) => Some(field.key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fields, expected);
+    }
+}
+
+#[test]
+fn transport_editor_offers_options_for_the_selected_kind() {
+    let mut editor = native();
+    editor.form.path = node_path();
+    editor.form.path.extend(path(&["config", "transport"]));
+    field(&mut editor, "host", "upstream.test");
+    field(&mut editor, "kind", "grpc");
+    let doc = editor.document().unwrap();
+    let transport = table_at(doc.as_table(), &editor.form.path).unwrap();
+    assert_eq!(
+        transport.get("host").and_then(Item::as_str),
+        Some("upstream.test")
+    );
+    assert!(transport.get("path").is_none());
+    assert!(transport.get("mode").is_none());
+    assert!(!editor
+        .rows(&doc)
+        .iter()
+        .any(|row| matches!(row, Row::Group { key, .. } if key == "headers")));
+    field(&mut editor, "service_name", "EdgeService");
+    field(&mut editor, "kind", "tcp");
+    let doc = editor.document().unwrap();
+    assert_eq!(
+        table_at(doc.as_table(), &editor.form.path).unwrap().len(),
+        1
+    );
+    assert!(matches!(editor.rows(&doc).as_slice(), [Row::Field(spec)] if spec.key == "kind"));
+}
+
 #[test]
 fn vless_encryption_and_distinct_tls_pins_are_editable_and_round_trip() {
     let mut e = native();
@@ -853,7 +981,8 @@ fn multi_rule_moves_preserve_order_and_undo() {
     );
     let original = e.text();
     e.form.marked_rules = vec![1, 3];
-    e.move_marked_rules(None, false).unwrap();
+    e.focus_item(&e.document().unwrap(), "rules", 1);
+    press(&mut e, KeyCode::Char('K'));
     let values = |e: &Editor| {
         e.document().unwrap()["rules"]
             .as_array_of_tables()
@@ -873,7 +1002,8 @@ fn multi_rule_moves_preserve_order_and_undo() {
         ]
     );
     assert_eq!(e.form.marked_rules, vec![0, 2]);
-    e.move_marked_rules(Some(4), false).unwrap();
+    e.focus_item(&e.document().unwrap(), "rules", 4);
+    press(&mut e, KeyCode::Char('m'));
     assert_eq!(
         values(&e),
         [
@@ -901,6 +1031,99 @@ fn multi_rule_moves_preserve_order_and_undo() {
         ]
     );
 }
+#[test]
+fn new_process_rule_is_inserted_before_the_selected_rule_and_checks_each_field() {
+    let mut e = rules();
+    let path = vec![Part::Key("rules".into()), Part::Index(0)];
+    e.focus_field(&e.document().unwrap(), &path, "action");
+    press(&mut e, KeyCode::Char('n'));
+    e.paste("process_path");
+    press(&mut e, KeyCode::Enter);
+    assert!(matches!(&e.form.mode, Mode::Field { key, .. } if key == "value"));
+    let before = e.text();
+    e.paste("relative.exe");
+    press(&mut e, KeyCode::Enter);
+    assert!(matches!(&e.form.mode, Mode::Field { key, error: Some(_), .. } if key == "value"));
+    assert_eq!(e.text(), before);
+    e.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+        .unwrap();
+    e.paste("C:/Apps/Test App/program.exe");
+    press(&mut e, KeyCode::Enter);
+    assert!(matches!(&e.form.mode, Mode::Field { key, .. } if key == "action"));
+    e.paste("proxy:");
+    press(&mut e, KeyCode::Enter);
+    assert!(matches!(&e.form.mode, Mode::Field { key, error: Some(_), .. } if key == "action"));
+    e.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+        .unwrap();
+    e.paste("edge");
+    press(&mut e, KeyCode::Enter);
+    let saved: astra_model::config::routing::RoutingConfig =
+        toml::from_str(&e.prepare_save().unwrap()).unwrap();
+    saved.validate_structure().unwrap();
+    assert_eq!(saved.rules[0].kind, "process_path");
+    assert_eq!(saved.rules[0].value, "C:/Apps/Test App/program.exe");
+    assert_eq!(saved.rules[0].action, "proxy:edge");
+    assert_eq!(saved.rules[1].value, "example.com");
+    assert_eq!(saved.rules[2].value, "CN");
+}
+
+#[test]
+fn adding_from_a_collapsed_rule_group_inserts_before_its_first_rule() {
+    let mut e = rules();
+    e.form.expanded_rule_groups.clear();
+    e.form.selected = e
+        .visible_rows(&e.document().unwrap())
+        .iter()
+        .position(|row| matches!(row, FlatRow::RuleGroup { start: 1, .. }))
+        .unwrap();
+    press(&mut e, KeyCode::Char('n'));
+    assert!(matches!(&e.form.mode, Mode::Field { key, .. } if key == "kind"));
+    press(&mut e, KeyCode::Enter);
+    e.paste("before-geoip.test");
+    press(&mut e, KeyCode::Enter);
+    press(&mut e, KeyCode::Enter);
+    let saved: astra_model::config::routing::RoutingConfig =
+        toml::from_str(&e.prepare_save().unwrap()).unwrap();
+    let values: Vec<_> = saved.rules.iter().map(|rule| rule.value.as_str()).collect();
+    assert_eq!(values, ["example.com", "before-geoip.test", "CN"]);
+}
+
+#[test]
+fn moving_rules_to_the_ends_preserves_order_focus_and_noop_history() {
+    let mut e = Editor::new_routing("rules".into(), "default_action='block'\nrules=[{kind='port',value='1',action='block'},{kind='port',value='2',action='block'},{kind='port',value='3',action='block'},{kind='port',value='4',action='block'}]\n".into());
+    let order = |e: &Editor| {
+        let saved: astra_model::config::routing::RoutingConfig = toml::from_str(&e.text()).unwrap();
+        saved.rules.into_iter().map(|r| r.value).collect::<Vec<_>>()
+    };
+    let first = KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL);
+    let last = KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL);
+    e.focus_item(&e.document().unwrap(), "rules", 0);
+    let original = e.text();
+    e.key(first).unwrap();
+    assert_eq!(e.text(), original);
+    assert!(e.history.is_empty());
+    press(&mut e, KeyCode::Char('v'));
+    e.focus_item(&e.document().unwrap(), "rules", 2);
+    press(&mut e, KeyCode::Char('v'));
+    e.key(first).unwrap();
+    assert_eq!(order(&e), ["1", "3", "2", "4"]);
+    assert_eq!(e.selected_rule_index().unwrap(), 1);
+    assert_eq!(e.form.marked_rules, [0, 1]);
+    e.key(last).unwrap();
+    assert_eq!(order(&e), ["2", "4", "1", "3"]);
+    assert_eq!(e.form.marked_rules, [2, 3]);
+    let edits = e.history.len();
+    e.key(last).unwrap();
+    assert_eq!(e.history.len(), edits);
+    e.restore(false).unwrap();
+    e.restore(false).unwrap();
+    assert_eq!(e.text(), original);
+    e.focus_item(&e.document().unwrap(), "rules", 0);
+    e.key(last).unwrap();
+    assert_eq!(order(&e), ["2", "3", "4", "1"]);
+    assert!(e.form.marked_rules.is_empty());
+}
+
 #[test]
 fn rule_add_edit_reorder_and_confirm_delete_keep_matching_order() {
     let mut e = rules();

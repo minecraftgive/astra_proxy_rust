@@ -150,9 +150,12 @@ impl RoutingConfig {
 impl RuleSpec {
     /// Validate a matcher without opening its referenced resource.
     pub fn validate_match(&self) -> anyhow::Result<()> {
+        Self::validate_value(&self.kind, &self.value)
+    }
+
+    pub fn validate_value(kind: &str, input: &str) -> anyhow::Result<()> {
         use anyhow::{ensure, Context};
-        let input = &self.value;
-        match self.kind.as_str() {
+        match kind {
             "domain_exact" | "domain_suffix" | "domain_subdomain" => {
                 ensure!(!input.contains('*'), "use domain_pattern for wildcards");
                 normalize_domain(input)?;
@@ -185,13 +188,13 @@ impl RuleSpec {
                 input.parse::<u16>().is_ok_and(|p| p > 0),
                 "invalid destination port"
             ),
-            "network" => ensure!(matches!(input.as_str(), "tcp" | "udp"), "invalid network"),
+            "network" => ensure!(matches!(input, "tcp" | "udp"), "invalid network"),
             "process_name" | "process_path" => {
                 ensure!(
                     !input.trim().is_empty() && input.len() <= 4096 && !input.contains('\0'),
                     "invalid process rule"
                 );
-                if self.kind == "process_name" {
+                if kind == "process_name" {
                     ensure!(
                         !input.contains(['/', '\\']),
                         "process_name expects a file name"

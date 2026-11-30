@@ -168,7 +168,6 @@ address="{LOCAL}"
 prefix=30
 mtu=1500
 interface={json.dumps(args.interface)}
-auto_interface=false
 auto_gateway=false
 sniff=false
 routes={json.dumps(explicit_routes)}

@@ -1,7 +1,7 @@
 //! Proxy Core owns the subscription's last validated runtime snapshot.
 use crate::App;
 use anyhow::{ensure, Result};
-use astra_convert::subscription::Subscription;
+use astra_convert::subscription::{Subscription, LEGACY_SOURCE};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -190,6 +190,8 @@ pub(crate) struct Cache {
     pub effective: String,
     #[serde(default)]
     pub subscriptions: BTreeMap<String, Subscription>,
+    #[serde(rename = "ownership", skip_serializing)]
+    legacy_ownership: Option<Subscription>,
     #[serde(skip)]
     saved: AtomicBool,
 }
@@ -200,6 +202,7 @@ impl Cache {
             base,
             effective,
             subscriptions: app.config.subscription_sources(),
+            legacy_ownership: None,
             saved: false.into(),
         }
     }
@@ -233,7 +236,13 @@ fn read(config: &Path) -> Option<Cache> {
             bytes.len() <= 16 * 1024 * 1024,
             "subscription cache too large"
         );
-        let cache: Cache = serde_json::from_slice(&bytes)?;
+        let mut cache: Cache = serde_json::from_slice(&bytes)?;
+        if let Some(old) = cache.legacy_ownership.take().filter(|s| !s.url.is_empty()) {
+            cache
+                .subscriptions
+                .entry(LEGACY_SOURCE.into())
+                .or_insert(old);
+        }
         cache.saved.store(true, Ordering::Relaxed);
         Ok(cache)
     };
@@ -242,7 +251,8 @@ fn read(config: &Path) -> Option<Cache> {
 
 fn effective_text(cache: &Cache) -> Result<String> {
     // Older caches kept ownership separately from the effective document.
-    let mut doc: toml::Table = toml::from_str(&cache.effective)?;
+    let effective = astra_platform::config_migration::core(&cache.effective)?;
+    let mut doc: toml::Table = toml::from_str(&effective)?;
     let mut changed = false;
     for (name, source) in &cache.subscriptions {
         let settings = doc
@@ -267,7 +277,7 @@ fn effective_text(cache: &Cache) -> Result<String> {
     if changed {
         Ok(toml::to_string_pretty(&doc)?)
     } else {
-        Ok(cache.effective.clone())
+        Ok(effective.into_owned())
     }
 }
 
@@ -285,7 +295,8 @@ pub(crate) fn restore_app(config: &Path, original: App, previous: Option<Arc<Cac
         let effective = if exact {
             cached
         } else {
-            astra_convert::subscription::restore(&original.source_text, &cached)?
+            let base = astra_platform::config_migration::core(&original.source_text)?;
+            astra_convert::subscription::restore(&base, &cached)?
         };
         let routing = (!original.routing_text.is_empty()).then(|| original.routing_text.clone());
         let mut app = App::from_texts(config, effective.clone(), routing)?;
@@ -346,8 +357,9 @@ pub(crate) async fn prepare_update(
             .subscription_cache
             .as_ref()
             .map_or(current.source_text.as_str(), |cache| cache.effective.as_str());
+        let effective = astra_platform::config_migration::core(previous)?;
         let text = astra_convert::subscription::merge_named(
-            previous, &converted.core, &mut settings, &source,
+            &effective, &converted.core, &mut settings, &source,
         )
         .context("merge subscription with local configuration")?;
         if text == previous {

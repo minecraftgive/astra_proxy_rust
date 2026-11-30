@@ -157,8 +157,8 @@ impl Drop for OutboundIfaceGuard {
 /// socket binds to, superseding (not discarding) any current owner; the
 /// binding lasts as long as the returned guard. Validates that the
 /// interface exists by resolving its index (`if_nametoindex` on Linux and
-/// macOS; on Windows `name` is the interface *alias*, e.g. `Ethernet` or
-/// `Wi-Fi`). Errors with `Unsupported` on platforms where per-socket
+/// macOS; on Windows `name` is an interface index or alias, e.g. `Wi-Fi`).
+/// Errors with `Unsupported` on platforms where per-socket
 /// binding is not implemented — callers must treat that as fatal for
 /// global-route mode, not a warning. On error the registry is left
 /// untouched.
@@ -195,8 +195,7 @@ fn interface_index(name: &str) -> io::Result<Option<u32>> {
     Ok((index != 0).then_some(index))
 }
 
-/// Resolve an interface alias (`Ethernet`, `Wi-Fi`, …) to its index;
-/// `None` = no such interface.
+/// Resolve an interface index or alias to a currently installed interface.
 #[cfg(target_os = "windows")]
 #[allow(
     clippy::unnecessary_wraps,
@@ -204,13 +203,18 @@ fn interface_index(name: &str) -> io::Result<Option<u32>> {
 )]
 fn interface_index(name: &str) -> io::Result<Option<u32>> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex,
+        ConvertInterfaceAliasToLuid, ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToIndex,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 
-    let alias: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `NET_LUID_LH` is a plain 64-bit union; all-zero is valid.
     let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
+    if let Ok(index) = name.parse::<u32>() {
+        // SAFETY: `luid` is a valid out-pointer for the call.
+        let status = unsafe { ConvertInterfaceIndexToLuid(index, &raw mut luid) };
+        return Ok((index != 0 && status == 0).then_some(index));
+    }
+    let alias: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `alias` is NUL-terminated UTF-16 and `luid` a valid out-pointer.
     if unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), &raw mut luid) } != 0 {
         return Ok(None);

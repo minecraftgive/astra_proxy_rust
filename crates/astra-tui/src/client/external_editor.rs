@@ -13,6 +13,8 @@ pub struct Draft {
     pub name: String,
     pub path: PathBuf,
     pub base: String,
+    // The imported editor text can differ from the last observed file after migration.
+    pub(crate) migrated_base: Option<String>,
     pub scope: crate::client::editor::EditorScope,
 }
 impl Draft {
@@ -50,8 +52,12 @@ impl Draft {
             name,
             path,
             base: text,
+            migrated_base: None,
             scope,
         })
+    }
+    pub(crate) fn editor_base(&self) -> &str {
+        self.migrated_base.as_deref().unwrap_or(&self.base)
     }
     pub fn read(&self) -> Result<String> {
         let mut data = Vec::new();

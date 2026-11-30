@@ -44,7 +44,7 @@ astra-tui / astra-server-tui (前端界面)
 
 ## 协议、模式与测试
 
-- **入站与出站**：SOCKS5（CONNECT / UDP ASSOCIATE）、HTTP CONNECT、Mixed、原生 TUN（Windows Wintun / macOS utun / Linux tun）、Linux TPROXY/REDIRECT、Windows WFP 分应用绑定；出站支持 Direct、SOCKS5、HTTP CONNECT、Shadowsocks/SS2022、VMess、Trojan、VLESS（TLS / REALITY / Vision / Encryption / Mux / WS / gRPC / HTTPUpgrade / XHTTP）、Hysteria2（Salamander）与 TUIC v5。
+- **入站与出站**：SOCKS5（CONNECT / UDP ASSOCIATE）、HTTP CONNECT、Mixed、原生 TUN（Windows Wintun / macOS utun / Linux tun）、Linux TPROXY/REDIRECT、Windows netfilter2 分应用绑定；出站支持 Direct、SOCKS5、HTTP CONNECT、Shadowsocks/SS2022、VMess、Trojan、VLESS（TLS / REALITY / Vision / Encryption / Mux / WS / gRPC / HTTPUpgrade / XHTTP）、Hysteria2（Salamander）与 TUIC v5。
 - **测试套件**：构建与测试分离，使用 `python3 scripts/test.py --debug` 运行（可选套件：`tools`、`architecture`、`check`、`unit`、`live`、`client`、`server`、`management`、`package`、`release`）。架构依赖检查：`python3 scripts/check_architecture.py`。
 
 ## 工作区 11 个 Crate

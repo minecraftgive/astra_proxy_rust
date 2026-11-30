@@ -45,12 +45,15 @@ pub(crate) fn render(editor: &Editor, frame: &mut Frame<'_>, area: Rect) {
     }
     let title = Line::from(title);
     let Ok(doc) = editor.document() else {
+        let help = t("配置格式无法解析，草稿已保留。请修复配置文件后重新打开。Esc 返回。");
+        let message = match &editor.migration_error {
+            Some(error) => format!("{error}\n{help}"),
+            None => help.to_owned(),
+        };
         frame.render_widget(
-            Paragraph::new(t(
-                "配置格式无法解析，草稿已保留。请修复配置文件后重新打开。Esc 返回。",
-            ))
-            .wrap(Wrap { trim: false })
-            .block(Block::default().title(title).borders(Borders::ALL)),
+            Paragraph::new(message)
+                .wrap(Wrap { trim: false })
+                .block(Block::default().title(title).borders(Borders::ALL)),
             area,
         );
         return;
@@ -95,10 +98,7 @@ fn render_rows(
     title: Line<'_>,
 ) -> (ListState, usize, bool) {
     // Fields changed since the last save carry a marker in the left gutter.
-    let mut saved = Editor::new(String::new(), editor.original.clone());
-    saved.kind = editor.kind;
-    saved.scope = editor.scope;
-    let saved = saved.document().ok();
+    let saved = editor.saved_document.as_deref();
     let expanded_groups = if editor.scope == EditorScope::Config && editor.is_core(doc) {
         expanded_proxy_groups(doc, &editor.subscription_nodes).ok()
     } else {
@@ -129,7 +129,7 @@ fn render_rows(
                     FlatRow::Field { path, spec, .. } => {
                         let table = table_at(doc.as_table(), path);
                         let current = table.and_then(|t| t.get(&spec.key));
-                        changed = saved.as_ref().is_some_and(|saved| {
+                        changed = saved.is_some_and(|saved| {
                             table_at(saved.as_table(), path)
                                 .and_then(|t| t.get(&spec.key))
                                 .map(scalar)

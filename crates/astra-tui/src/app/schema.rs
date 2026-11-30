@@ -519,6 +519,10 @@ pub fn rows(
     let number = Spec::number;
     let choice = Spec::choice;
     let max = u32::MAX as i64;
+    let auto_group = matches!(get("mode"), "auto" | "url-test" | "url_test");
+    let probing_group =
+        auto_group || matches!(get("mode"), "fallback" | "load_balance" | "load-balance");
+    let http_transport = matches!(get("kind"), "ws" | "http_upgrade" | "xhttp");
     let mut fields = if path.is_empty() {
         let _ = is_proxy;
         vec![
@@ -679,7 +683,7 @@ pub fn rows(
                 },
             );
         }
-        if matches!(get("mode"), "auto" | "fallback" | "load_balance") {
+        if probing_group {
             fields.extend([
                 text(
                     "url",
@@ -689,8 +693,16 @@ pub fn rows(
                 ),
                 number("interval", t("Test interval (seconds)"), 300, 1, 86400),
                 number("timeout_ms", t("Test timeout (ms)"), 5000, 100, 30000),
-                number("tolerance_ms", t("Switch tolerance (ms)"), 50, 0, 10000),
             ]);
+            if auto_group {
+                fields.push(number(
+                    "tolerance_ms",
+                    t("Switch tolerance (ms)"),
+                    50,
+                    0,
+                    10000,
+                ));
+            }
         } else if get("mode") != "relay" {
             fields.push(text("selected", t("Selected member"), "", false));
         }
@@ -899,19 +911,6 @@ pub fn rows(
         vec![
             Spec {
                 kind: Type::Boolean,
-                ..text(
-                    "auto_interface",
-                    "自动跟随出口网卡（运行时检测）",
-                    if get("interface").is_empty() {
-                        "true"
-                    } else {
-                        "false"
-                    },
-                    false,
-                )
-            },
-            Spec {
-                kind: Type::Boolean,
                 ..text("auto_gateway", "自动跟随所选网卡的网关", "true", false)
             },
             Spec {
@@ -1053,50 +1052,67 @@ pub fn rows(
             ]),
             _ => {}
         }
-        if matches!(protocol, "vless" | "vmess" | "shadowsocks") {
+        if matches!(protocol, "vless" | "vmess") {
             f.push(text("mux", t("多路复用协议（可选）"), "", false));
         }
         f
     } else if last_key(path) == Some("tls") {
-        vec![
-            text("server_name", t("TLS 服务器名"), "node.example.com", true),
-            text("ca_file", t("自定义 CA 文件"), "", false),
-            choice(
-                "fingerprint",
-                t("客户端 TLS 指纹"),
-                "",
-                &[
+        let protocol = table_at(doc.as_table(), &path[..path.len() - 1])
+            .and_then(|config| config.get("protocol"))
+            .and_then(Item::as_str);
+        let mut fields = vec![text(
+            "server_name",
+            t("TLS 服务器名"),
+            "node.example.com",
+            true,
+        )];
+        if protocol != Some("hysteria2") {
+            fields.push(text("ca_file", t("自定义 CA 文件"), "", false));
+        }
+        if !matches!(protocol, Some("tuic" | "hysteria2")) {
+            fields.extend([
+                choice(
+                    "fingerprint",
+                    t("客户端 TLS 指纹"),
                     "",
-                    "chrome",
-                    "chrome120",
-                    "firefox",
-                    "firefox120",
-                    "safari",
-                    "safari16",
-                    "ios",
-                    "android",
-                    "edge",
-                    "random",
-                ],
-                false,
-            ),
-            text("cert_pin_sha256", t("服务端证书 SHA-256 指纹"), "", false),
-            text("reality_public_key", t("REALITY 公钥"), "", false),
-            text("reality_short_id", "REALITY Short ID", "", false),
-        ]
+                    &[
+                        "",
+                        "chrome",
+                        "chrome120",
+                        "firefox",
+                        "firefox120",
+                        "safari",
+                        "safari16",
+                        "ios",
+                        "android",
+                        "edge",
+                        "random",
+                    ],
+                    false,
+                ),
+                text("cert_pin_sha256", t("服务端证书 SHA-256 指纹"), "", false),
+                text("reality_public_key", t("REALITY 公钥"), "", false),
+                text("reality_short_id", "REALITY Short ID", "", false),
+            ]);
+        }
+        fields
     } else if last_key(path) == Some("transport") {
-        let mut f = vec![
-            choice(
-                "kind",
-                t("传输方式"),
-                "tcp",
-                &["tcp", "ws", "grpc", "http_upgrade", "xhttp"],
-                false,
-            ),
-            text("path", t("请求路径"), "/", false),
-            text("host", "Host / Authority", "", false),
-            text("service_name", t("gRPC 服务名"), "GunService", false),
-        ];
+        let mut f = vec![choice(
+            "kind",
+            t("传输方式"),
+            "tcp",
+            &["tcp", "ws", "grpc", "http_upgrade", "xhttp"],
+            false,
+        )];
+        if http_transport {
+            f.push(text("path", t("请求路径"), "/", false));
+        }
+        if http_transport || get("kind") == "grpc" {
+            f.push(text("host", "Host / Authority", "", false));
+        }
+        if get("kind") == "grpc" {
+            f.push(text("service_name", t("gRPC 服务名"), "GunService", false));
+        }
         if get("kind") == "xhttp" {
             f.push(choice(
                 "mode",
@@ -1133,7 +1149,7 @@ pub fn rows(
                 t("↑↓ 选择匹配类型；更改类型后请检查匹配内容；规则按列表顺序生效").into()
             }
             "kind" if last_key(path) == Some("transport") => {
-                t("↑↓ 选择传输方式；切换方式会移除不适用的模式和请求头").into()
+                t("↑↓ 选择传输方式；切换时清理不适用的传输字段").into()
             }
             "kind" => t("↑↓ 选择；切换节点类型会重置专用字段并保留标签，保存前检查凭据").into(),
             "protocol" => t("↑↓ 选择；保留可复用参数，重置不适用的协议字段，保存前检查凭据").into(),
@@ -1185,8 +1201,12 @@ pub fn rows(
     } else if get("kind") == "native" && matches!(path.last(), Some(Part::Index(_))) {
         vec![("config", t("协议参数"))]
     } else if last_key(path) == Some("config") {
-        vec![("tls", "TLS / REALITY"), ("transport", t("传输参数"))]
-    } else if last_key(path) == Some("transport") {
+        match get("protocol") {
+            "shadowsocks" => vec![],
+            "hysteria2" | "tuic" => vec![("tls", "TLS")],
+            _ => vec![("tls", "TLS / REALITY"), ("transport", t("传输参数"))],
+        }
+    } else if last_key(path) == Some("transport") && http_transport {
         vec![("headers", t("自定义请求头"))]
     } else {
         vec![]
@@ -1208,10 +1228,9 @@ pub fn rows(
                 continue;
             }
             if proxy_group_name(path).is_some()
-                && ((matches!(get("mode"), "auto" | "fallback" | "load_balance")
-                    && key == "selected")
-                    || (!matches!(get("mode"), "auto" | "fallback" | "load_balance")
-                        && matches!(key, "url" | "interval" | "timeout_ms" | "tolerance_ms")))
+                && ((probing_group && key == "selected")
+                    || (!probing_group && matches!(key, "url" | "interval" | "timeout_ms"))
+                    || (!auto_group && key == "tolerance_ms"))
             {
                 continue;
             }

@@ -24,14 +24,8 @@ pub(crate) fn settled_update(
 /// Resolve a generation before installing routes. Automatic selection remains
 /// automatic across reloads; discovery results never turn into a user override.
 pub fn prepare_interface(tun: &mut crate::mode_config::Tun) -> Result<()> {
-    let automatic = tun.detects_interface();
-    tun.auto_interface = Some(automatic);
-    if automatic || tun.auto_gateway {
-        let selected = if automatic {
-            None
-        } else {
-            tun.interface.as_deref()
-        };
+    let selected = tun.interface.as_deref();
+    if selected.is_none() || tun.auto_gateway {
         #[cfg(windows)]
         let detected = super::windows_network::physical_egress(selected, tun.name.as_deref())?;
         #[cfg(not(windows))]
@@ -40,19 +34,16 @@ pub fn prepare_interface(tun: &mut crate::mode_config::Tun) -> Result<()> {
             tun.name.as_deref() != Some(&detected.interface),
             "TUN cannot be its own egress"
         );
-        tun.interface = Some(detected.interface);
+        tun.resolved_interface = Some(detected.interface);
         if tun.auto_gateway {
             tun.gateway = detected.gateway.map(std::net::IpAddr::V4);
             tun.gateway6 = detected.gateway6;
         }
     } else {
-        let interface = tun
-            .interface
-            .as_deref()
-            .context("manual egress requires tun.interface")?;
+        let interface = selected.context("manual egress requires tun.interface")?;
         #[cfg(windows)]
         {
-            tun.interface = Some(super::windows_network::interface_alias(interface)?);
+            tun.resolved_interface = Some(super::windows_network::interface_alias(interface)?);
         }
         #[cfg(not(windows))]
         {
@@ -71,7 +62,7 @@ pub(crate) fn cache_interface(path: &std::path::Path, tun: &crate::mode_config::
     astra_platform::storage::prepare_parent(&cache)?;
     let temporary = cache.with_file_name(format!(".astra-egress-{}.tmp", uuid::Uuid::new_v4()));
     let text = serde_json::to_vec_pretty(
-        &serde_json::json!({"version":1,"interface":tun.interface,"gateway":tun.gateway,"gateway6":tun.gateway6,"auto_interface":tun.detects_interface(),"auto_gateway":tun.auto_gateway}),
+        &serde_json::json!({"version":1,"interface":tun.egress_interface(),"gateway":tun.gateway,"gateway6":tun.gateway6,"auto_interface":tun.detects_interface(),"auto_gateway":tun.auto_gateway}),
     )?;
     let result = (|| -> Result<()> {
         let mut options = std::fs::OpenOptions::new();

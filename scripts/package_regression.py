@@ -12,7 +12,7 @@ import tempfile
 import threading
 
 from astra_tools.net import Echo, EchoServer, exact, free_port, socks
-from astra_tools.package_checks import verify_manifest
+from astra_tools.package_checks import verify_legacy_manager, verify_manifest
 from astra_tools.platform import executable, interrupt
 from astra_tools.processes import process, wait_port, wait_socket
 
@@ -55,15 +55,7 @@ def main():
         core_bin = str(root / executable('astra-core'))
         subprocess.run([core_bin, '--check', str(root / 'client.example.toml')], check=True, timeout=15)
 
-        tui = str(root / executable('astra-tui'))
-        # A short state path fits macOS UDS limits even when extraction uses /var/folders.
-        with tempfile.TemporaryDirectory(prefix='astra-tui-package-', dir=None if os.name == 'nt' else '/tmp') as state:
-            state = pathlib.Path(state)
-            with process([tui, '--manager', '--state-dir', str(state / 'state'), '--config-dir', str(state / 'config'), '--bin-dir', str(root)], directory, 'manager') as (child, log):
-                wait_socket(state / 'state/management.sock', child, log, timeout=20)
-                subprocess.run([tui, '--shutdown', '--state-dir', str(state / 'state')], check=True, cwd=directory, timeout=10)
-                assert child.wait(timeout=5) == 0, log.read_text()
-                assert not (state / 'state/management.sock').exists(), 'Manager left a stale socket'
+        verify_legacy_manager(root, 'astra-tui')
 
         port = free_port()
         ctl = directory / 'core.ctl'

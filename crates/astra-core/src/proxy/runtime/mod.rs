@@ -97,7 +97,7 @@ impl State {
         self.apply(self.path.clone(), candidate).await?;
         *pending = None;
         if let Some(tun) = &self.current.load().config.tun {
-            tracing::info!(interface=?tun.interface,gateway=?tun.gateway,gateway6=?tun.gateway6,"physical egress changed; new connections use the updated interface");
+            tracing::info!(interface=?tun.egress_interface(),gateway=?tun.gateway,gateway6=?tun.gateway6,"physical egress changed; new connections use the updated interface");
         }
         Ok(true)
     }
@@ -279,7 +279,7 @@ impl State {
             .config
             .tun
             .as_ref()
-            .and_then(|tun| tun.interface.as_deref())
+            .and_then(|tun| tun.egress_interface())
             .map(meow_common::outbound_iface::install_outbound_interface)
             .transpose()?;
         if replace_system {
@@ -311,7 +311,13 @@ impl State {
             astra_model::observe::gauge!("rule.revision", "当前规则版本", "count").set(revision);
         }
         let egress_key = |tun: Option<&crate::mode_config::Tun>| {
-            tun.map(|tun| (tun.interface.clone(), tun.gateway, tun.gateway6))
+            tun.map(|tun| {
+                (
+                    tun.egress_interface().map(str::to_owned),
+                    tun.gateway,
+                    tun.gateway6,
+                )
+            })
         };
         if egress_key(candidate.config.tun.as_ref()) == egress_key(old.config.tun.as_ref()) {
             candidate.egress_signal = old.egress_signal.clone();
@@ -455,12 +461,12 @@ async fn run_inner(
     let current = Arc::new(ArcSwap::from_pointee(app));
     // Node hostnames resolved inside protocol adapters follow the current
     // generation's encrypted resolver instead of the system resolver.
-    let mut wfp_sessions = tokio::task::JoinSet::new();
-    let wfp_ingress = {
+    let mut capture_sessions = tokio::task::JoinSet::new();
+    let capture_ingress = {
         let bindings = current.load().config.process_bindings.clone();
         crate::platform::ProcessCapture::open(&bindings)
             .await?
-            .serve(current.clone(), &mut wfp_sessions)
+            .serve(current.clone(), &mut capture_sessions)
     };
     let process_listener = crate::inbound::process::listener()?;
     let mut process_sessions = tokio::task::JoinSet::new();
@@ -801,7 +807,7 @@ async fn run_inner(
                     .current
                     .load()
                     .config
-                    .subscription_sources()
+                    .subscriptions
                     .is_empty()
                 {
                     return Err("No subscriptions configured".into());
@@ -831,7 +837,7 @@ async fn run_inner(
         reason = fatal.recv() => Err(std::io::Error::other(reason.unwrap_or_else(|| "runtime watchdog channel closed".into()))),
         result = service => result,
         result = process_ingress => result,
-        result = wfp_ingress => result,
+        result = capture_ingress => result,
         reason = watch.failure() => Err(std::io::Error::other(reason)),
         reason = subscription_worker.failure() => Err(std::io::Error::other(reason)),
         _ = lifeline_closed(&mut lifeline) => {
@@ -863,7 +869,7 @@ async fn run_inner(
         app.egress_signal.send_replace(true);
     }
     process_sessions.shutdown().await;
-    wfp_sessions.shutdown().await;
+    capture_sessions.shutdown().await;
     state.takeover = Default::default();
     state.dns.take();
     // Both entry points drop the runtime (joining any remaining cancelled
