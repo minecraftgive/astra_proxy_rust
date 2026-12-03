@@ -1,15 +1,21 @@
-use super::{layout::RenderedRows, theme::MUTED};
+use super::{
+    layout::RenderedRows,
+    text,
+    theme::{self, Tone},
+};
 use ratatui::{
-    layout::Rect,
-    style::{Color, Style},
-    text::Line,
-    widgets::{Block, BorderType, Borders, List, ListState},
+    layout::{Margin, Rect},
+    style::Style,
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, List, ListState, Paragraph, Wrap},
     Frame,
 };
 
 pub struct Panel<'a> {
     title: Line<'a>,
     focused: bool,
+    tone: Option<Tone>,
+    hints: Option<Line<'a>>,
 }
 
 impl<'a> Panel<'a> {
@@ -17,23 +23,37 @@ impl<'a> Panel<'a> {
         Self {
             title: title.into(),
             focused: false,
+            tone: None,
+            hints: None,
         }
     }
     pub fn focused(mut self, focused: bool) -> Self {
         self.focused = focused;
         self
     }
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = Some(tone);
+        self
+    }
+    pub fn hints(mut self, line: Line<'a>) -> Self {
+        self.hints = Some(line);
+        self
+    }
     pub fn block(self) -> Block<'a> {
-        Block::default()
+        let border_style = match self.tone {
+            Some(tone) => Style::default().fg(tone.color()),
+            None => theme::border(self.focused),
+        };
+        let mut block = Block::default()
             .title(self.title)
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .title_style(Style::default().fg(MUTED))
-            .border_style(Style::default().fg(if self.focused {
-                Color::Cyan
-            } else {
-                Color::DarkGray
-            }))
+            .title_style(theme::panel_title(self.focused))
+            .border_style(border_style);
+        if let Some(hints) = self.hints {
+            block = block.title_bottom(hints);
+        }
+        block
     }
     pub fn render(self, frame: &mut Frame<'_>, area: Rect) -> Rect {
         let block = self.block();
@@ -41,6 +61,56 @@ impl<'a> Panel<'a> {
         frame.render_widget(block, area);
         inner
     }
+}
+
+/// Inline status badge padded with a single space on each side.
+pub fn badge(text: &str, tone: Tone) -> Span<'static> {
+    Span::styled(format!(" {text} "), theme::badge(tone))
+}
+
+/// Label/value line with a cell-accurate label column in muted label style.
+pub fn key_value(label: &str, value: Vec<Span<'static>>, label_width: usize) -> Line<'static> {
+    let padded = if !label.is_empty() && !value.is_empty() && text::width(label) >= label_width {
+        format!("{label} ")
+    } else {
+        text::pad_cells(label, label_width)
+    };
+    let mut spans = Vec::with_capacity(value.len() + 1);
+    spans.push(Span::styled(padded, theme::label()));
+    spans.extend(value);
+    Line::from(spans)
+}
+
+/// Renders a muted empty-state sentence and optional key-hint line inside `area`.
+pub fn empty_state(frame: &mut Frame<'_>, area: Rect, message: &str, hint: Option<&str>) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let target = if area.width > 2 {
+        area.inner(Margin::new(1, 0))
+    } else {
+        area
+    };
+    let mut lines = vec![Line::styled(message.to_owned(), theme::description())];
+    if let Some(hint) = hint.filter(|h| !h.is_empty()) {
+        lines.push(Line::from(theme::key_hints(hint)));
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), target);
+}
+
+/// Renders a horizontal bar meter (`█`/`░`) in the faint token color.
+pub fn meter(value: usize, min: usize, max: usize, cells: usize) -> Span<'static> {
+    let span = max.saturating_sub(min);
+    let filled = if cells == 0 || span == 0 {
+        0
+    } else {
+        let clamped = value.clamp(min, max) - min;
+        ((clamped as u128 * cells as u128) / span as u128) as usize
+    };
+    Span::styled(
+        format!("{}{}", "█".repeat(filled), "░".repeat(cells - filled)),
+        Style::default().fg(theme::FAINT),
+    )
 }
 
 pub struct SelectableList;

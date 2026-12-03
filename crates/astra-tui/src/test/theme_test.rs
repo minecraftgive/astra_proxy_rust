@@ -110,3 +110,32 @@ fn matches_keep_the_base_style_around_them() {
     assert_eq!(mark_matches("节点 abc", "ABC", base).len(), 2);
     assert_eq!(mark_matches("none", "", base)[0].style, base);
 }
+
+#[test]
+fn state_and_outcome_tones_align_with_colors() {
+    for (state, expected) in [
+        ("Running", Tone::Success),
+        ("Starting", Tone::Warning),
+        ("Stopping", Tone::Warning),
+        ("Unresponsive", Tone::Danger),
+        ("Exited (1)", Tone::Danger),
+        ("Failed to bind", Tone::Danger),
+        ("Stopped", Tone::Neutral),
+    ] {
+        assert_eq!(state_tone(state), expected, "state={state}");
+        assert_eq!(state_color(state), expected.color(), "state={state}");
+    }
+
+    for (msg, expected) in [
+        ("Failed to reload", Tone::Danger),
+        ("错误: 无法连接", Tone::Danger),
+        ("Starting core…", Tone::Warning),
+        ("正在启动", Tone::Warning),
+        ("Configuration saved", Tone::Success),
+        ("已套用設定", Tone::Success),
+        ("Connected to manager", Tone::Info),
+    ] {
+        assert_eq!(outcome_tone(msg), expected, "msg={msg}");
+        assert_eq!(outcome_color(msg), expected.color(), "msg={msg}");
+    }
+}

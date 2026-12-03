@@ -832,13 +832,14 @@ fn instance_overview_and_overlays_render_in_all_languages_and_small_windows() {
                 .iter()
                 .map(|cell| cell.symbol())
                 .collect();
+            let uptime_text = crate::client::format::duration(610);
             for value in [
                 "proxy",
                 "TUN",
                 "127.0.0.1:1080",
                 "12",
                 "PID 42",
-                "00:10:10",
+                uptime_text.as_str(),
                 "ROUTE",
                 "edge",
             ] {
@@ -897,7 +898,10 @@ fn invalid_prompt_displays_error_inline_and_preserves_input() {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(screen.contains(&error), "missing inline prompt error in {screen}");
+        assert!(
+            screen.contains(&error),
+            "missing inline prompt error in {screen}"
+        );
 
         ui.key(key('x'));
         assert_eq!(ui.input, "x");
@@ -1088,7 +1092,12 @@ fn external_editor_roundtrip_keeps_original_and_recovers_invalid_or_conflicting_
     let legacy = format!("{changed}[subscription]\nurl='https://example.com/first'\n");
     std::fs::write(&draft.path, &legacy).unwrap();
     ui.read_external().unwrap();
-    assert!(!ui.editor.as_ref().unwrap().text().contains("[subscription]"));
+    assert!(!ui
+        .editor
+        .as_ref()
+        .unwrap()
+        .text()
+        .contains("[subscription]"));
     std::fs::write(&draft.path, legacy.replace("/first", "/second")).unwrap();
     ui.read_external().unwrap();
     assert!(ui.editor.as_ref().unwrap().text().contains("/second"));
@@ -1141,10 +1150,7 @@ fn layer_stack_precedence_consumes_closes_and_passes_globals() {
 
     // Mode::Field owns digits, q, ?, and F2 before global/page shortcuts.
     press(&mut ui, KeyCode::Enter);
-    assert!(matches!(
-        ui.key(key('1')),
-        Input::Idle
-    ));
+    assert!(matches!(ui.key(key('1')), Input::Idle));
     assert_eq!(ui.page, PROFILES);
     assert!(matches!(ui.key(key('q')), Input::Idle));
     assert!(matches!(ui.key(key('?')), Input::Idle));
@@ -1269,17 +1275,20 @@ async fn start_outcome_handles_started_config_regenerated_and_stale_session() {
     });
 
     let mut ui = sample_ui(false);
-    ui.execute(&socket, Action::Start("proxy".into()), None).await;
+    ui.execute(&socket, Action::Start("proxy".into()), None)
+        .await;
     assert!(!ui.overlays.operation_failed);
     assert!(ui.prompt.is_none());
 
-    ui.execute(&socket, Action::Start("proxy".into()), None).await;
+    ui.execute(&socket, Action::Start("proxy".into()), None)
+        .await;
     assert!(!ui.overlays.operation_failed);
     assert!(ui.editor.is_some());
     assert_eq!(ui.editor.as_ref().unwrap().text(), "auto_start=true\n");
     ui.editor = None;
 
-    ui.execute(&socket, Action::Start("proxy".into()), None).await;
+    ui.execute(&socket, Action::Start("proxy".into()), None)
+        .await;
     assert!(matches!(&ui.prompt, Some(Prompt::ForceStart(name)) if name == "proxy"));
     assert!(matches!(
         ui.key(key('y')),
@@ -1311,7 +1320,9 @@ fn editor_single_esc_suspends_and_c_saves_dirty_draft_before_starting() {
     let Input::Run(save, None) = ui.key(key('c')) else {
         panic!("expected save before start")
     };
-    assert!(matches!(&save, Action::Save { name, text, .. } if name == "proxy" && text == "auto_start=false\n"));
+    assert!(
+        matches!(&save, Action::Save { name, text, .. } if name == "proxy" && text == "auto_start=false\n")
+    );
     assert_eq!(ui.pending_connect.as_deref(), Some("proxy"));
 
     ui.apply_operation(
@@ -1655,7 +1666,10 @@ fn vim_chords_palette_and_editor_fold_never_conflict_with_connect_or_inputs() {
     assert!(ui.help_scroll.is_none());
 
     // `:` opens the Command Palette from LogViewer browse.
-    ui.viewer = Some(crate::client::logs::Viewer::new("proxy".into(), Default::default()));
+    ui.viewer = Some(crate::client::logs::Viewer::new(
+        "proxy".into(),
+        Default::default(),
+    ));
     assert!(matches!(ui.key(key(':')), Input::Idle));
     assert!(ui.palette.is_some());
     press(&mut ui, KeyCode::Esc);
@@ -1706,4 +1720,228 @@ fn vim_chords_palette_and_editor_fold_never_conflict_with_connect_or_inputs() {
         ui.key(key('l')),
         Input::Run(Action::Read(ref name), _) if name == "proxy"
     ));
+}
+
+#[test]
+fn no_color_env_only_disables_color_when_non_empty() {
+    use std::ffi::OsStr;
+    assert!(no_color_disabled(None));
+    assert!(no_color_disabled(Some(OsStr::new(""))));
+    assert!(!no_color_disabled(Some(OsStr::new("1"))));
+    assert!(!no_color_disabled(Some(OsStr::new("0"))));
+}
+
+#[test]
+fn profiles_monochrome_and_ansi16_preserve_selection_and_tab_visibility() {
+    use crate::i18n::{with_language, Language};
+    use ratatui::{backend::TestBackend, style::Modifier};
+
+    for language in [Language::English, Language::Simplified] {
+        with_language(language, || {
+            for (width, height) in [(70, 24), (80, 24), (120, 36), (140, 40), (20, 6)] {
+                let ui = sample_ui(true);
+                ui.set_palette(crate::theme::BLUE, settings::ColorDepth::Monochrome);
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| {
+                        ui.render(frame);
+                        ui.apply_palette(frame);
+                    })
+                    .unwrap();
+                let buf = terminal.backend().buffer();
+                for cell in &buf.content {
+                    assert_eq!(
+                        cell.fg,
+                        Color::Reset,
+                        "monochrome fg must be Reset at {width}x{height}"
+                    );
+                    assert_eq!(
+                        cell.bg,
+                        Color::Reset,
+                        "monochrome bg must be Reset at {width}x{height}"
+                    );
+                }
+                if width >= 70 && height >= 24 {
+                    let hits = ui.hits.borrow();
+                    let row_rect = hits
+                        .iter()
+                        .find_map(|(rect, target)| {
+                            matches!(target, dashboard::Target::Row(0)).then_some(*rect)
+                        })
+                        .expect("selected profile row hit rect");
+                    for y in row_rect.top()..row_rect.bottom() {
+                        let mut x = row_rect.left();
+                        while x < row_rect.right() {
+                            let cell = &buf[(x, y)];
+                            assert!(
+                                cell.modifier.contains(Modifier::REVERSED),
+                                "selected row cell ({x},{y}) missing REVERSED at {width}x{height} lang={language:?}"
+                            );
+                            x += crate::kit::text::width(cell.symbol()).max(1) as u16;
+                        }
+                    }
+                    let tab_rect = hits
+                        .iter()
+                        .find_map(|(rect, target)| {
+                            matches!(target, dashboard::Target::Page(p) if *p == PROFILES)
+                                .then_some(*rect)
+                        })
+                        .expect("active page tab hit rect");
+                    let mut x = tab_rect.left();
+                    while x < tab_rect.right() {
+                        let cell = &buf[(x, tab_rect.y)];
+                        let m = cell.modifier;
+                        assert!(
+                            m.contains(Modifier::REVERSED | Modifier::BOLD),
+                            "active tab cell ({x},{}) missing REVERSED|BOLD at {width}x{height} lang={language:?}: {m:?}",
+                            tab_rect.y
+                        );
+                        x += crate::kit::text::width(cell.symbol()).max(1) as u16;
+                    }
+                }
+            }
+
+            // Same Profiles scene in Ansi16: selected row remains distinguishable and no Rgb/Indexed remain.
+            for (width, height) in [(80, 24), (120, 36)] {
+                let ui = sample_ui(true);
+                ui.set_palette(crate::theme::BLUE, settings::ColorDepth::Ansi16);
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| {
+                        ui.render(frame);
+                        ui.apply_palette(frame);
+                    })
+                    .unwrap();
+                let buf = terminal.backend().buffer();
+                for cell in &buf.content {
+                    assert!(
+                        !matches!(cell.fg, Color::Rgb(..) | Color::Indexed(_)),
+                        "ansi16 fg leaked {:?}",
+                        cell.fg
+                    );
+                    assert!(
+                        !matches!(cell.bg, Color::Rgb(..) | Color::Indexed(_)),
+                        "ansi16 bg leaked {:?}",
+                        cell.bg
+                    );
+                }
+                let row_rect = ui
+                    .hits
+                    .borrow()
+                    .iter()
+                    .find_map(|(rect, target)| {
+                        matches!(target, dashboard::Target::Row(0)).then_some(*rect)
+                    })
+                    .expect("selected profile row hit rect");
+                for y in row_rect.top()..row_rect.bottom() {
+                    let mut x = row_rect.left();
+                    while x < row_rect.right() {
+                        let cell = &buf[(x, y)];
+                        assert!(
+                            cell.bg != Color::Reset || cell.modifier.contains(Modifier::REVERSED),
+                            "ansi16 selected row cell ({x},{y}) not distinguishable"
+                        );
+                        x += crate::kit::text::width(cell.symbol()).max(1) as u16;
+                    }
+                }
+            }
+
+            // Ansi256 leaves no Color::Rgb cells; custom accent remaps only BLUE.
+            let ui = sample_ui(true);
+            ui.set_palette(crate::theme::BLUE, settings::ColorDepth::Ansi256);
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal
+                .draw(|frame| {
+                    ui.render(frame);
+                    ui.apply_palette(frame);
+                })
+                .unwrap();
+            for cell in &terminal.backend().buffer().content {
+                assert!(!matches!(cell.fg, Color::Rgb(..)));
+                assert!(!matches!(cell.bg, Color::Rgb(..)));
+            }
+
+            let teal = Color::Rgb(15, 118, 110);
+            ui.set_palette(teal, settings::ColorDepth::TrueColor);
+            terminal
+                .draw(|frame| {
+                    ui.render(frame);
+                    ui.apply_palette(frame);
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let tab_rect = ui
+                .hits
+                .borrow()
+                .iter()
+                .find_map(|(rect, target)| {
+                    matches!(target, dashboard::Target::Page(p) if *p == PROFILES).then_some(*rect)
+                })
+                .expect("active page tab hit rect");
+            assert_eq!(buf[(tab_rect.x, tab_rect.y)].bg, teal);
+        });
+    }
+}
+
+#[test]
+fn prompt_strip_selection_status_and_page_help_use_track_a_styling() {
+    use crate::i18n::{with_language, Language};
+    use ratatui::{backend::TestBackend, style::Modifier};
+
+    with_language(Language::English, || {
+        // Selection status preserves "State: Running" with Green Running and uses client::format::duration.
+        let mut ui = sample_ui(true);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| ui.render(frame)).unwrap();
+        let buf = terminal.backend().buffer();
+        let screen: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("State: Running"));
+        assert!(screen.contains(&crate::client::format::duration(610)));
+        let running_cell = (0..24)
+            .find_map(|y| {
+                let row: String = (0..80).map(|x| buf[(x, y)].symbol()).collect();
+                row.find("State: Running")
+                    .map(|idx| &buf[(idx as u16 + 7, y)])
+            })
+            .expect("State: Running row");
+        assert_eq!(running_cell.fg, Color::Green);
+
+        // Prompt strip: BOLD+Yellow title, FOCUS › prefix, Red ✗ error.
+        ui.prompt(Prompt::Config("proxy".into()));
+        ui.input = "foo.toml".into();
+        ui.input_cursor = 3;
+        ui.prompt_error = Some("invalid path".into());
+        terminal.draw(|frame| ui.render(frame)).unwrap();
+        let buf = terminal.backend().buffer();
+        let prompt_y = (0..24)
+            .find(|&y| {
+                let row: String = (0..80).map(|x| buf[(x, y)].symbol()).collect();
+                row.contains("› foo▏.toml")
+            })
+            .expect("prompt input line with ›");
+        assert_eq!(buf[(0, prompt_y)].symbol(), "›");
+        assert_eq!(buf[(0, prompt_y)].fg, crate::kit::theme::FOCUS);
+        assert_eq!(buf[(0, prompt_y - 1)].fg, Color::Yellow);
+        assert!(buf[(0, prompt_y - 1)].modifier.contains(Modifier::BOLD));
+        let err_row: String = (0..80).map(|x| buf[(x, prompt_y + 1)].symbol()).collect();
+        assert!(err_row.starts_with("✗ invalid path"), "err_row={err_row}");
+        assert_eq!(buf[(0, prompt_y + 1)].fg, Color::Red);
+
+        // Page help popup renders with rounded focused Panel.
+        ui.prompt = None;
+        ui.prompt_error = None;
+        press(&mut ui, KeyCode::F(1));
+        terminal.draw(|frame| ui.render(frame)).unwrap();
+        let buf = terminal.backend().buffer();
+        let corner = (0..24)
+            .find_map(|y| {
+                (0..80)
+                    .find(|&x| buf[(x, y)].symbol() == "╭" && buf[(x + 2, y)].symbol() == "P")
+                    .map(|x| (x, y))
+            })
+            .expect("rounded page help popup border");
+        assert_eq!(buf[corner].fg, crate::kit::theme::FOCUS);
+        let title_row: String = (0..80).map(|x| buf[(x, corner.1)].symbol()).collect();
+        assert!(title_row.contains(" Page operations "));
+    });
 }

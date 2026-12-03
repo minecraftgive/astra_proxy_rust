@@ -86,27 +86,94 @@ impl<A> std::ops::Deref for HitMap<A> {
     }
 }
 
-pub fn content_popup(area: Rect, text: &str) -> Rect {
-    let preferred = (ratatui::text::Text::from(text).width() + 4).clamp(28, 76) as u16;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Width {
+    Narrow,
+    Medium,
+    Wide,
+}
+
+impl Width {
+    pub fn of(columns: u16) -> Self {
+        if columns < 80 {
+            Self::Narrow
+        } else if columns < 120 {
+            Self::Medium
+        } else {
+            Self::Wide
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Height {
+    Short,
+    Regular,
+    Tall,
+}
+
+impl Height {
+    pub fn of(rows: u16) -> Self {
+        if rows < 24 {
+            Self::Short
+        } else if rows < 36 {
+            Self::Regular
+        } else {
+            Self::Tall
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    Center,
+    UpperThird,
+}
+
+pub fn popup(area: Rect, content_width: u16, content_height: u16, anchor: Anchor) -> Rect {
+    let preferred_width = content_width.saturating_add(4).clamp(28, 76);
     let width = area
         .width
         .saturating_sub(4)
-        .min(preferred)
+        .min(preferred_width)
         .max(1)
         .min(area.width);
-    let height = (Paragraph::new(text)
+    let max_height = area.height.saturating_sub(2).max(1).min(area.height);
+    let height = content_height
+        .saturating_add(2)
+        .min(max_height)
+        .max(1)
+        .min(area.height);
+    let slack_x = area.width.saturating_sub(width);
+    let slack_y = area.height.saturating_sub(height);
+    let y_offset = match anchor {
+        Anchor::Center => slack_y / 2,
+        Anchor::UpperThird => {
+            if slack_y >= 2 {
+                (slack_y / 3).max(1)
+            } else {
+                slack_y / 3
+            }
+        }
+    };
+    Rect::new(area.x + slack_x / 2, area.y + y_offset, width, height)
+}
+
+pub fn content_popup(area: Rect, text: &str) -> Rect {
+    let content_width = ratatui::text::Text::from(text)
+        .width()
+        .min(u16::MAX as usize) as u16;
+    let width = area
+        .width
+        .saturating_sub(4)
+        .min(content_width.saturating_add(4).clamp(28, 76))
+        .max(1)
+        .min(area.width);
+    let content_height = (Paragraph::new(text)
         .wrap(Wrap { trim: false })
-        .line_count(width.saturating_sub(2).max(1)) as u16
-        + 2)
-    .min(19)
-    .min(area.height.saturating_sub(2).max(1))
-    .min(area.height);
-    Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    )
+        .line_count(width.saturating_sub(2).max(1)) as u16)
+        .min(17);
+    popup(area, content_width, content_height, Anchor::Center)
 }
 
 #[cfg(test)]

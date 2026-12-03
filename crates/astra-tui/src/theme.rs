@@ -1,24 +1,30 @@
 //! Application state mapping; visual styles live in `crate::kit::theme`.
 pub use crate::kit::theme::{
     key_hints, key_hints_fit, mark_matches, matched, selected, selected_inactive,
-    selected_keep_colors, BLUE, MUTED,
+    selected_keep_colors, Tone, BLUE, MUTED,
 };
+use crate::kit::theme::{FRESH_BG, FRESH_SELECTED_BG};
 use ratatui::style::{Color, Modifier, Style};
 
-pub fn state_color(state: &str) -> Color {
+pub fn state_tone(state: &str) -> Tone {
     if state == "Running" {
-        Color::Green
+        Tone::Success
     } else if state == "Unresponsive" || state.starts_with("Exited") || state.starts_with("Failed")
     {
-        Color::Red
+        Tone::Danger
     } else if state == "Starting" || state == "Stopping" {
-        Color::Yellow
+        Tone::Warning
     } else {
-        MUTED
+        Tone::Neutral
     }
 }
-/// Tone of an operation message: failures red, finished work green, anything else neutral.
-pub fn outcome_color(message: &str) -> Color {
+
+pub fn state_color(state: &str) -> Color {
+    state_tone(state).color()
+}
+
+/// Tone of an operation message: failures danger, in-progress warning, finished success, else info.
+pub fn outcome_tone(message: &str) -> Tone {
     let lower = message.to_lowercase();
     let any = |words: &[&str]| words.iter().any(|w| lower.contains(w));
     if any(&[
@@ -35,9 +41,9 @@ pub fn outcome_color(message: &str) -> Color {
         "失敗",
         "錯誤",
     ]) {
-        Color::Red
+        Tone::Danger
     } else if any(&["…", "...", "running", "waiting", "正在", "等待"]) {
-        Color::Yellow
+        Tone::Warning
     } else if any(&[
         "completed",
         "saved",
@@ -59,10 +65,15 @@ pub fn outcome_color(message: &str) -> Color {
         "已儲存",
         "已套用",
     ]) {
-        Color::Green
+        Tone::Success
     } else {
-        Color::Cyan
+        Tone::Info
     }
+}
+
+/// Color of an operation message, derived from `outcome_tone`.
+pub fn outcome_color(message: &str) -> Color {
+    outcome_tone(message).color()
 }
 /// Where a connection leaves: direct, rejected or through a proxy node/group.
 pub fn exit_color(outbound: &str) -> Color {
@@ -84,9 +95,9 @@ pub fn connection_row_style(selected: bool, fresh: bool) -> Style {
     match (selected, fresh) {
         (false, false) => Style::default(),
         (true, false) => selected_keep_colors(),
-        (false, true) => Style::default().bg(Color::Rgb(10, 36, 32)),
+        (false, true) => Style::default().bg(FRESH_BG),
         (true, true) => Style::default()
-            .bg(Color::Rgb(16, 48, 42))
+            .bg(FRESH_SELECTED_BG)
             .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
     }
 }

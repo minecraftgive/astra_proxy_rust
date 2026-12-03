@@ -59,55 +59,29 @@ use crate::client::{preferences::MotionMode, state::*};
 #[derive(Clone, Copy)]
 struct Palette {
     accent: Option<Color>,
-    no_color: bool,
-    color_count: u16,
+    depth: crate::kit::theme::Depth,
+}
+
+fn no_color_disabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v.is_empty())
+}
+
+fn depth_from_count(detected: Option<u16>) -> crate::kit::theme::Depth {
+    use crate::kit::theme::Depth;
+    match detected {
+        None | Some(0..=1) => Depth::Monochrome,
+        Some(2..=255) => Depth::Ansi16,
+        Some(256..=65534) => Depth::Ansi256,
+        Some(u16::MAX) => Depth::TrueColor,
+    }
 }
 
 fn detect_colors() -> Option<u16> {
     if cfg!(test) {
         Some(u16::MAX)
     } else {
-        std::env::var_os("NO_COLOR")
-            .is_none()
+        no_color_disabled(std::env::var_os("NO_COLOR").as_deref())
             .then(crossterm::style::available_color_count)
-    }
-}
-
-fn terminal_color(color: Color, count: u16) -> Color {
-    let Color::Rgb(r, g, b) = color else {
-        return color;
-    };
-    let dist = |c: (u8, u8, u8)| {
-        (r as i32 - c.0 as i32).pow(2)
-            + (g as i32 - c.1 as i32).pow(2)
-            + (b as i32 - c.2 as i32).pow(2)
-    };
-    if count < 256 {
-        const ANSI: [(Color, (u8, u8, u8)); 8] = [
-            (Color::Black, (0, 0, 0)),
-            (Color::Red, (205, 0, 0)),
-            (Color::Green, (0, 205, 0)),
-            (Color::Yellow, (205, 205, 0)),
-            (Color::Blue, (0, 0, 238)),
-            (Color::Magenta, (205, 0, 205)),
-            (Color::Cyan, (0, 205, 205)),
-            (Color::Gray, (229, 229, 229)),
-        ];
-        return ANSI.iter().min_by_key(|(_, c)| dist(*c)).unwrap().0;
-    }
-    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
-    let near = |v: u8| {
-        (0..6)
-            .min_by_key(|&i| (v as i32 - LEVELS[i] as i32).abs())
-            .unwrap()
-    };
-    let (ri, gi, bi) = (near(r), near(g), near(b));
-    let gray = (((r as i32 + g as i32 + b as i32) / 3 - 8 + 5) / 10).clamp(0, 23) as u8;
-    let lv = 8 + gray * 10;
-    if dist((lv, lv, lv)) < dist((LEVELS[ri], LEVELS[gi], LEVELS[bi])) {
-        Color::Indexed(232 + gray)
-    } else {
-        Color::Indexed((16 + 36 * ri + 6 * gi + bi) as u8)
     }
 }
 
@@ -209,8 +183,7 @@ impl Ui {
         let detected_colors = detect_colors();
         let theme_palette = Palette {
             accent: None,
-            no_color: detected_colors.is_none(),
-            color_count: detected_colors.unwrap_or(u16::MAX),
+            depth: depth_from_count(detected_colors),
         };
         let client = Client::new(default_kind);
         let motion = Cell::new(client.preferences.motion);
@@ -266,44 +239,35 @@ impl Ui {
         FRAMES[step % FRAMES.len()]
     }
     pub(super) fn set_palette(&self, accent: Color, depth: settings::ColorDepth) {
-        let (no_color, color_count) = match depth {
-            settings::ColorDepth::Auto => (
-                self.detected_colors.is_none(),
-                self.detected_colors.unwrap_or(u16::MAX),
-            ),
-            settings::ColorDepth::TrueColor => (false, u16::MAX),
-            settings::ColorDepth::Ansi256 => (false, 256),
-            settings::ColorDepth::Ansi16 => (false, 16),
-            settings::ColorDepth::Monochrome => (true, 0),
+        use crate::kit::theme::Depth;
+        let depth = match depth {
+            settings::ColorDepth::Auto => depth_from_count(self.detected_colors),
+            settings::ColorDepth::TrueColor => Depth::TrueColor,
+            settings::ColorDepth::Ansi256 => Depth::Ansi256,
+            settings::ColorDepth::Ansi16 => Depth::Ansi16,
+            settings::ColorDepth::Monochrome => Depth::Monochrome,
         };
         self.theme_palette.set(Palette {
             accent: (accent != crate::theme::BLUE).then_some(accent),
-            no_color,
-            color_count,
+            depth,
         });
     }
     fn apply_palette(&self, f: &mut Frame<'_>) {
         let palette = self.theme_palette.get();
-        let downsample = palette.no_color || palette.color_count < u16::MAX;
-        if palette.accent.is_none() && !downsample {
+        if palette.accent.is_none() && palette.depth == crate::kit::theme::Depth::TrueColor {
             return;
         }
-        let map = |c: Color| -> Color {
-            let c = match palette.accent {
-                Some(accent) if c == crate::theme::BLUE => accent,
-                _ => c,
-            };
-            if palette.no_color {
-                Color::Reset
-            } else if palette.color_count < u16::MAX {
-                terminal_color(c, palette.color_count)
-            } else {
-                c
-            }
-        };
         for cell in &mut f.buffer_mut().content {
-            cell.fg = map(cell.fg);
-            cell.bg = map(cell.bg);
+            let (fg, bg, modifier) = crate::kit::theme::degrade(
+                cell.fg,
+                cell.bg,
+                cell.modifier,
+                palette.depth,
+                palette.accent,
+            );
+            cell.fg = fg;
+            cell.bg = bg;
+            cell.modifier = modifier;
         }
     }
     /// Switches the Profiles list between proxy instances and rule cores.
@@ -469,11 +433,7 @@ impl Ui {
         let no_ctrl_alt = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        if ctrl
-            && key.code == KeyCode::Char('t')
-            && self.kind == Kind::Core
-            && editor.browsing()
-        {
+        if ctrl && key.code == KeyCode::Char('t') && self.kind == Kind::Core && editor.browsing() {
             if let Some(editor) = &self.editor {
                 let name = editor.name.clone();
                 self.prompt(Prompt::Explain(name));
@@ -481,10 +441,7 @@ impl Ui {
             }
             return self.explain_active_route();
         }
-        if editor.browsing()
-            && no_ctrl_alt
-            && key.code == KeyCode::Char('c')
-            && !editor.form.vim_z
+        if editor.browsing() && no_ctrl_alt && key.code == KeyCode::Char('c') && !editor.form.vim_z
         {
             return self.editor_toggle_connect();
         }
@@ -557,9 +514,7 @@ impl Ui {
             }
             KeyCode::Home => self.selected_profile = 0,
             KeyCode::End => self.selected_profile = count.saturating_sub(1),
-            KeyCode::Char('G') if no_ctrl_alt => {
-                self.selected_profile = count.saturating_sub(1)
-            }
+            KeyCode::Char('G') if no_ctrl_alt => self.selected_profile = count.saturating_sub(1),
             KeyCode::PageDown => {
                 self.selected_profile = (self.selected_profile + self.profile_viewport.get().max(1))
                     .min(count.saturating_sub(1))
@@ -646,25 +601,25 @@ impl Ui {
         let Some(row) = self.selected() else {
             return Text::default();
         };
-        let muted = Style::default().fg(dashboard::MUTED);
+        let label = crate::kit::theme::label();
         let mut text = Text::from(vec![
-            Line::styled(row.instance.config.display().to_string(), muted),
+            Line::styled(row.instance.config.display().to_string(), label),
             Line::from(vec![
-                Span::styled(format!("{}: ", t("State")), muted),
+                Span::styled(format!("{}: ", t("State")), label),
                 Span::styled(
                     t(&row.state).to_owned(),
                     Style::default().fg(crate::theme::state_color(&row.state)),
                 ),
             ]),
             Line::from(vec![
-                Span::styled("PID ", muted),
+                Span::styled("PID ", label),
                 Span::raw(
                     row.pid
                         .map(|pid| pid.to_string())
                         .unwrap_or_else(|| "—".into()),
                 ),
-                Span::styled(format!(" · {} ", t("Uptime")), muted),
-                Span::raw(uptime(row.uptime)),
+                Span::styled(format!(" · {} ", t("Uptime")), label),
+                Span::raw(crate::client::format::duration(row.uptime)),
             ]),
         ]);
         let mut lines: Vec<String> = Vec::new();
@@ -715,7 +670,9 @@ impl Ui {
                     area,
                     &text,
                     scroll,
-                    Block::default().borders(Borders::ALL).title(t("Help")),
+                    crate::kit::Panel::new(format!(" {} ", t("Help")))
+                        .focused(true)
+                        .block(),
                     true,
                 );
             }
@@ -723,8 +680,7 @@ impl Ui {
             return;
         }
         let content_area = self.render_frame(f);
-        let list_page =
-            self.page == PROFILES && self.editor.is_none() && self.viewer.is_none();
+        let list_page = self.page == PROFILES && self.editor.is_none() && self.viewer.is_none();
         let detail_height = if let Some(prompt) = &self.prompt {
             if !prompt.confirmation() && !prompt.picker() && self.prompt_error.is_some() {
                 4
@@ -786,25 +742,24 @@ impl Ui {
             if prompt.picker() {
                 prompt.title().into()
             } else if prompt.confirmation() {
-                format!(
-                    "{}\n{}",
-                    prompt.title(),
-                    Self::confirm_footer(prompt)
-                )
-                .into()
+                format!("{}\n{}", prompt.title(), Self::confirm_footer(prompt)).into()
             } else {
                 let byte = self.prompt_byte();
                 let mut lines = vec![
-                    Line::raw(prompt.title().to_owned()),
-                    Line::raw(format!(
-                        "> {}▏{}",
-                        &self.input[..byte],
-                        &self.input[byte..]
-                    )),
+                    Line::styled(
+                        prompt.title().to_owned(),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(ratatui::style::Modifier::BOLD),
+                    ),
+                    Line::from(vec![
+                        Span::styled("› ", Style::default().fg(crate::kit::theme::FOCUS)),
+                        Span::raw(format!("{}▏{}", &self.input[..byte], &self.input[byte..])),
+                    ]),
                 ];
                 if let Some(error) = &self.prompt_error {
                     lines.push(Line::styled(
-                        error.clone(),
+                        format!("{} {error}", crate::kit::theme::Tone::Danger.icon()),
                         Style::default().fg(Color::Red),
                     ));
                 }
@@ -836,12 +791,12 @@ impl Ui {
                 popup,
                 &text,
                 scroll,
-                Block::default()
-                    .title(t("Page operations"))
-                    .title_bottom(Line::from(crate::theme::key_hints(t(
+                crate::kit::Panel::new(format!(" {} ", t("Page operations")))
+                    .focused(true)
+                    .hints(Line::from(crate::theme::key_hints(t(
                         "↑↓ scroll · ? / Esc close",
                     ))))
-                    .borders(Borders::ALL),
+                    .block(),
                 true,
             );
         }
@@ -849,15 +804,6 @@ impl Ui {
 }
 
 pub use crate::client::operations::action_description;
-
-fn uptime(seconds: u64) -> String {
-    format!(
-        "{:02}:{:02}:{:02}",
-        seconds / 3600,
-        seconds / 60 % 60,
-        seconds % 60
-    )
-}
 
 pub async fn run(
     socket: PathBuf,
