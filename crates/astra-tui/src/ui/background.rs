@@ -393,7 +393,11 @@ impl Ui {
                 Some(false) => Tone::Success,
                 None => crate::theme::outcome_tone(&message),
             };
-            let icon = tone.icon();
+            let icon = if tone == Tone::Warning {
+                "⟳"
+            } else {
+                tone.icon()
+            };
             // Results older than a few seconds recede so a new one draws the eye.
             let color = if age.is_some_and(|age| age > 6000) && tone != Tone::Danger {
                 MUTED

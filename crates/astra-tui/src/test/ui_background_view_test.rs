@@ -159,6 +159,16 @@ fn status_line_truncates_cjk_emoji_on_grapheme_boundaries_and_styles_f6() {
                 assert_eq!(f6_span.style.fg, Some(crate::kit::theme::FOCUS));
             }
         }
+        // In-progress (Warning tone) messages keep the `⟳` icon rather than `!`.
+        ui.message = "Waiting for runtime…".into();
+        ui.client.tasks.verdict = None;
+        let waiting: String = ui
+            .status_line(80)
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(waiting.starts_with(" ⟳ "), "{waiting}");
     });
 }
 
