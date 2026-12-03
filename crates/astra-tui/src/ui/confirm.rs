@@ -138,8 +138,16 @@ impl Ui {
     }
 
     pub(super) fn render_confirm_popup(&self, f: &mut Frame<'_>) {
-        let Some(prompt) = &self.prompt else {
+        let Some(prompt) = self.prompt.as_ref().filter(|p| p.confirmation()) else {
             return;
+        };
+        let tone = match prompt {
+            Prompt::Remove(_)
+            | Prompt::CloseAll { .. }
+            | Prompt::Shutdown
+            | Prompt::Discard
+            | Prompt::QuitUnsaved => crate::kit::theme::Tone::Danger,
+            _ => crate::kit::theme::Tone::Warning,
         };
         let (title, body) = match prompt {
             Prompt::ImportConfirm { notices, .. } => (t("Replace editor draft?"), notices.clone()),
@@ -155,23 +163,62 @@ impl Ui {
                 t("Unsaved changes"),
                 t("You have unsaved configuration drafts.\ny save and quit · d / n discard and quit · Esc cancel").into(),
             ),
-            _ => return,
+            _ => (prompt.title(), prompt.body().unwrap_or_default()),
         };
+        let area = f.area();
+        let title_text = format!(" {title} ");
         let bottom = Self::confirm_footer(prompt);
-        let measure = format!("{title}\n{body}\n{bottom}");
-        let popup = crate::help::popup(f.area(), &measure);
-        f.render_widget(Clear, popup);
-        f.render_widget(
-            Paragraph::new(body)
+        let body_width = body.lines().map(crate::kit::text::width).max().unwrap_or(0);
+        let content_width = crate::kit::text::width(&title_text)
+            .max(crate::kit::text::width(bottom) + 2)
+            .max(body_width + 2)
+            .min(u16::MAX as usize) as u16;
+        let preview_width = area
+            .width
+            .saturating_sub(4)
+            .min(content_width.saturating_add(4).clamp(28, 76))
+            .max(1)
+            .min(area.width);
+        let text_width = preview_width.saturating_sub(4).max(1);
+        let content_height = if body.is_empty() {
+            1
+        } else {
+            (Paragraph::new(body.as_str())
                 .wrap(Wrap { trim: false })
-                .scroll((self.scroll, 0))
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(title)
-                        .title_bottom(bottom),
-                ),
-            popup,
+                .line_count(text_width) as u16)
+                .clamp(1, 17)
+        };
+        let popup = crate::kit::layout::popup(
+            area,
+            content_width,
+            content_height,
+            crate::kit::layout::Anchor::Center,
         );
+        let mut bottom_spans = vec![Span::raw(" ")];
+        bottom_spans.extend(crate::theme::key_hints_fit(
+            bottom,
+            popup.width.saturating_sub(4) as usize,
+            t("F1 more"),
+        ));
+        bottom_spans.push(Span::raw(" "));
+        f.render_widget(Clear, popup);
+        let inner = crate::kit::Panel::new(title_text)
+            .focused(true)
+            .tone(tone)
+            .hints(Line::from(bottom_spans))
+            .render(f, popup);
+        if !body.is_empty() && inner.width > 0 && inner.height > 0 {
+            let target = if inner.width > 2 {
+                inner.inner(ratatui::layout::Margin::new(1, 0))
+            } else {
+                inner
+            };
+            f.render_widget(
+                Paragraph::new(body)
+                    .wrap(Wrap { trim: false })
+                    .scroll((self.scroll, 0)),
+                target,
+            );
+        }
     }
 }

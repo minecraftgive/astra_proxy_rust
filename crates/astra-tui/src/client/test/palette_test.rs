@@ -223,3 +223,19 @@ fn palette_supports_multi_token_bilingual_queries_and_ranks_available_first() {
             .any(|entry| matches!(entry.run, Intent::Page(SETTINGS))));
     });
 }
+
+#[test]
+fn command_help_header_mentions_ctrl_k_and_translates() {
+    crate::client::i18n::with_language(Language::English, || {
+        let ui = Ui::new();
+        assert!(ui
+            .command_help()
+            .contains("Page and profile actions · F2 / Ctrl-K opens these commands"));
+    });
+    crate::client::i18n::with_language(Language::Simplified, || {
+        let ui = Ui::new();
+        assert!(ui
+            .command_help()
+            .contains("页面与配置档操作 · F2 / Ctrl-K 打开这些命令"));
+    });
+}

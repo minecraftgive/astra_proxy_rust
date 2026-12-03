@@ -134,3 +134,66 @@ fn details_and_tui_log_capture_input_without_touching_editor() {
         Input::Quit
     ));
 }
+
+#[test]
+fn status_line_truncates_cjk_emoji_on_grapheme_boundaries_and_styles_f6() {
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut ui = Ui::new(Kind::Core);
+        ui.message = "🚀 代理配置已成功保存：🇯🇵 东京节点测试完成 👨‍👩‍👧‍👦 超长状态提示信息".into();
+        ui.client.tasks.notice_message(&ui.client.message);
+        for width in [20, 32, 48, 80, 120] {
+            let line = ui.status_line(width);
+            assert!(
+                line.width() <= width as usize,
+                "status_line width {} exceeded {width}",
+                line.width()
+            );
+            let joined: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            if width >= 48 {
+                assert!(joined.contains("F6 details"), "{width}: {joined}");
+                let f6_span = line
+                    .spans
+                    .iter()
+                    .find(|s| s.content.contains("F6"))
+                    .expect("F6 key span");
+                assert_eq!(f6_span.style.fg, Some(crate::kit::theme::FOCUS));
+            }
+        }
+    });
+}
+
+#[test]
+fn task_details_overlay_uses_panel_badges_and_muted_timestamps() {
+    use ratatui::backend::TestBackend;
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut ui = Ui::new(Kind::Core);
+        ui.tasks.records.push_back(Record {
+            id: 1,
+            title: "Save draft".into(),
+            started: Instant::now(),
+            finished: Some(Instant::now()),
+            events: std::collections::VecDeque::from(["12:34:56.789 Completed · Saved".to_owned()]),
+        });
+        ui.tasks.records.push_back(Record {
+            id: 2,
+            title: "Reload core".into(),
+            started: Instant::now(),
+            finished: None,
+            events: std::collections::VecDeque::from(["12:35:00.123 Reloading · proxy".to_owned()]),
+        });
+        ui.tasks.details = Some(0);
+        for (width, height) in [(70, 24), (80, 24), (120, 36), (140, 40), (20, 6)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|f| ui.render(f)).unwrap();
+            if width >= 70 {
+                let buf = terminal.backend().buffer();
+                let screen: String = buf.content.iter().map(|c| c.symbol()).collect();
+                assert!(screen.contains("Task details"), "{screen}");
+                assert!(screen.contains("F6 / Esc back"), "{screen}");
+                assert!(screen.contains("Finished"), "{screen}");
+                assert!(screen.contains("Running"), "{screen}");
+                assert_eq!(buf[(0, 0)].symbol(), "╭");
+            }
+        }
+    });
+}

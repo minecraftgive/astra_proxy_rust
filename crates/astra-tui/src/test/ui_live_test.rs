@@ -591,26 +591,28 @@ fn same_host_reconnect_and_worker_generation_change_preserve_frozen_view() {
 }
 #[test]
 fn selection_survives_reorder_and_missing_sample_never_closes_another_flow() {
-    let mut ui = sample();
-    ui.page = CONNECTIONS;
-    let mut snapshot = ui.live().unwrap().clone();
-    let mut newer = snapshot.connections[0].clone();
-    newer.id = 99;
-    newer.host = "newer.test".into();
-    newer.download = u64::MAX / 2;
-    snapshot.connections.insert(0, newer);
-    ui.accept_runtime("proxy".into(), snapshot.clone());
-    assert_eq!(ui.selected_connection().unwrap().id, 7);
-    assert_eq!(ui.live_state.connection_selection, 1);
-    snapshot.connections.retain(|c| c.id != 7);
-    snapshot.truncated = true;
-    ui.accept_runtime("proxy".into(), snapshot);
-    assert!(ui.selected_connection().is_none());
-    assert!(matches!(
-        ui.live_key(event::KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
-        Some(Input::Idle)
-    ));
-    assert!(ui.message.contains("not present"));
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut ui = sample();
+        ui.page = CONNECTIONS;
+        let mut snapshot = ui.live().unwrap().clone();
+        let mut newer = snapshot.connections[0].clone();
+        newer.id = 99;
+        newer.host = "newer.test".into();
+        newer.download = u64::MAX / 2;
+        snapshot.connections.insert(0, newer);
+        ui.accept_runtime("proxy".into(), snapshot.clone());
+        assert_eq!(ui.selected_connection().unwrap().id, 7);
+        assert_eq!(ui.live_state.connection_selection, 1);
+        snapshot.connections.retain(|c| c.id != 7);
+        snapshot.truncated = true;
+        ui.accept_runtime("proxy".into(), snapshot);
+        assert!(ui.selected_connection().is_none());
+        assert!(matches!(
+            ui.live_key(event::KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            Some(Input::Idle)
+        ));
+        assert!(ui.message.contains("not present"));
+    });
 }
 #[test]
 fn overview_selection_is_revealed_on_connections_despite_an_old_filter() {

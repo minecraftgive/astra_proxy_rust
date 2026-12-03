@@ -52,8 +52,8 @@ fn notify_error_preserves_current_draft_and_sets_editor_banner() {
 #[test]
 fn overwrite_conflict_and_quit_unsaved_prompts_handle_confirmation_and_reload() {
     let mut client = Client::new(Kind::Core);
-    let mut editor = crate::client::editor::Editor::new("proxy".into(), "old=1\n".into())
-        .with_kind(Kind::Core);
+    let mut editor =
+        crate::client::editor::Editor::new("proxy".into(), "old=1\n".into()).with_kind(Kind::Core);
     editor.import("new=2\n".into()).unwrap();
     client.editor = Some(editor);
     let (key, path) = client.draft_key("proxy");
@@ -186,4 +186,15 @@ fn save_routing_error_preserves_rule_draft_and_editor_error() {
         client.rule_editor.as_ref().unwrap().text(),
         "default_action='block'\n"
     );
+}
+
+#[test]
+fn overwrite_conflict_body_mentions_only_bound_o_key() {
+    crate::client::i18n::with_language(crate::client::i18n::Language::English, || {
+        let body = Prompt::OverwriteConflict { routing: false }
+            .body()
+            .expect("overwrite conflict body");
+        assert!(body.contains("o overwrite"), "{body}");
+        assert!(!body.contains("y/o overwrite"), "{body}");
+    });
 }

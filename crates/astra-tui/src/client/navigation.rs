@@ -25,14 +25,11 @@ pub const PAGES: [(usize, &str); 8] = [
 ];
 
 pub const PAGE_NAMES: [&str; 8] = [
-    PAGES[0].1,
-    PAGES[1].1,
-    PAGES[2].1,
-    PAGES[3].1,
-    PAGES[4].1,
-    PAGES[5].1,
-    PAGES[6].1,
-    PAGES[7].1,
+    PAGES[0].1, PAGES[1].1, PAGES[2].1, PAGES[3].1, PAGES[4].1, PAGES[5].1, PAGES[6].1, PAGES[7].1,
+];
+
+pub const PAGE_SHORT_NAMES: [&str; 8] = [
+    "Overview", "Proxies", "Conns", "DNS", "Rules", "Logs", "Profiles", "Settings",
 ];
 
 impl Client {

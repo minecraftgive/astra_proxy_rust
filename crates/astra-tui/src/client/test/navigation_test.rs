@@ -164,3 +164,10 @@ fn rules_page_stashes_routing_drafts_detects_conflicts_and_applies_metadata() {
     assert_eq!(client.rule_editor.as_ref().unwrap().original, edited);
     assert!(!client.routing_drafts[&key].conflict);
 }
+
+#[test]
+fn page_short_names_align_with_pages() {
+    assert_eq!(PAGE_SHORT_NAMES.len(), PAGES.len());
+    assert_eq!(PAGE_SHORT_NAMES[CONNECTIONS], "Conns");
+    assert_eq!(PAGE_SHORT_NAMES[DNS], "DNS");
+}

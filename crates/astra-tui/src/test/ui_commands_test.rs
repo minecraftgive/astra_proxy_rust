@@ -115,7 +115,11 @@ fn global_overlay_keys_replace_visible_layers_and_preserve_underlying_input() {
         assert!(rendered(&ui).contains("Commands"));
         press(&mut ui, KeyCode::F(6));
         assert!(ui.palette.is_none());
-        assert!(rendered(&ui).contains("Task details · F6"));
+        let tasks_screen = rendered(&ui);
+        assert!(
+            tasks_screen.contains("Task details") && tasks_screen.contains("F6 / Esc back"),
+            "{tasks_screen}"
+        );
         press(&mut ui, KeyCode::F(1));
         assert!(!ui.tasks.showing_details());
         assert!(rendered(&ui).contains("Page operations"));

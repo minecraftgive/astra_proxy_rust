@@ -265,7 +265,7 @@ impl Prompt {
                 t("Replace previous session records for this instance. An unreachable previous process may still be running."),
                 t("Active or inaccessible control endpoints still prevent replacement."))),
             Self::OverwriteConflict { .. } => Some(
-                t("File changed on disk. y/o overwrite with draft · l reload from disk · n/Esc cancel").into(),
+                t("File changed on disk. o overwrite with draft · l reload from disk · n/Esc cancel").into(),
             ),
             Self::QuitUnsaved => Some(
                 t("Unsaved configuration drafts remain. y save & quit · n discard & quit · Esc cancel").into(),

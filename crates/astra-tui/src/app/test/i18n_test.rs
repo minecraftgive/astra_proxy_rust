@@ -34,3 +34,84 @@ fn translations_keep_all_placeholders() {
         }
     }
 }
+
+#[test]
+fn ux_polish_manifest_keys_are_translated_in_all_languages() {
+    let manifest_keys = [
+        "F2 / Ctrl-K commands · F1 help",
+        "F1 more",
+        "Tab focus",
+        "Content",
+        "Details / members",
+        "Controls",
+        "Save draft",
+        "Import",
+        "Rule mode",
+        "Global mode",
+        "Direct mode",
+        "Conns",
+        "DNS",
+        "↑↓ select · Enter run · Tab list · Esc close",
+        "Scope",
+        "Command",
+        "Key",
+        "Ctrl-U clear",
+        "Page and profile actions · F2 / Ctrl-K opens these commands",
+        "Unsaved changes",
+        "File changed on disk",
+        "y confirm · n / Esc cancel",
+        "o overwrite · l reload · n / Esc cancel",
+        "y save & quit · d / n discard & quit · Esc cancel",
+        "The configuration changed on disk since this draft was opened.\no overwrite disk with draft · l reload from disk · n / Esc cancel",
+        "You have unsaved configuration drafts.\ny save and quit · d / n discard and quit · Esc cancel",
+        "File changed on disk. o overwrite with draft · l reload from disk · n/Esc cancel",
+        "Changed on disk but not applied · r reload",
+        "Loading routing rules…",
+        "No profile yet.",
+        "n new profile · : all commands",
+        "Task details",
+        "F6 / Esc back · ↑↓ scroll",
+        "Live connections",
+        "Snapshot",
+        "Proxy groups · {}",
+        "Proxy traffic",
+        "z collapse",
+        "z chart",
+        "Tab groups · 7 profiles",
+        "b period",
+        "partial sample",
+        "Elapsed",
+        "Worker generation",
+        "Connection details",
+        "↑↓ scroll · Esc back",
+        "Selected connection is not present in this sample",
+        "Selection not in sample · ↑↓ choose another",
+        "No matches in the loaded sample",
+        "x close · 5 then t explains a route",
+        "Core stopped unexpectedly ({}) · 6 logs · e edit · c retry",
+        "Proxy (short)",
+        "Direct (short)",
+        "Monitor",
+        "Sampled at",
+        "Now",
+        "Starting",
+        "Error",
+    ];
+    for key in manifest_keys {
+        assert!(
+            CATALOG.iter().any(|&(source, _, _, _)| source == key),
+            "Missing §7 manifest key in CATALOG: {key}"
+        );
+        for lang in [
+            Language::English,
+            Language::Simplified,
+            Language::Traditional,
+        ] {
+            assert!(!translate(key, lang).is_empty(), "{key} empty for {lang:?}");
+        }
+    }
+    assert_eq!(translate("Proxy (short)", Language::English), "P");
+    assert_eq!(translate("Proxy (short)", Language::Simplified), "代");
+    assert_eq!(translate("Direct (short)", Language::English), "D");
+    assert_eq!(translate("Direct (short)", Language::Simplified), "直");
+}

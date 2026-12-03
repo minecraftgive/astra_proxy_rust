@@ -72,6 +72,7 @@ pub fn outcome_tone(message: &str) -> Tone {
 }
 
 /// Color of an operation message, derived from `outcome_tone`.
+#[allow(dead_code)]
 pub fn outcome_color(message: &str) -> Color {
     outcome_tone(message).color()
 }

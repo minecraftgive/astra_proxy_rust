@@ -273,20 +273,39 @@ impl Ui {
                 .viewport_height
                 .set(area.height.saturating_sub(2));
             for record in self.client.tasks.records.iter().rev() {
-                lines.push(
-                    Line::from(format!(
-                        "#{} {} · {}",
-                        record.id,
-                        record.title,
-                        if record.finished.is_some() {
-                            t("Finished")
+                let status = if record.finished.is_some() {
+                    crate::kit::widgets::badge(t("Finished"), crate::kit::theme::Tone::Success)
+                } else {
+                    crate::kit::widgets::badge(
+                        &format!("{} {}", self.spinner(), t("Running")),
+                        crate::kit::theme::Tone::Warning,
+                    )
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("#{} {} ", record.id, record.title),
+                        Style::default().add_modifier(ratatui::style::Modifier::BOLD),
+                    ),
+                    status,
+                ]));
+                for event in &record.events {
+                    let line = if let Some((stamp, rest)) = event.split_once(' ') {
+                        if stamp.len() >= 8
+                            && stamp.as_bytes().get(2) == Some(&b':')
+                            && stamp.as_bytes().get(5) == Some(&b':')
+                        {
+                            Line::from(vec![
+                                Span::styled(format!("{stamp} "), crate::kit::theme::label()),
+                                Span::raw(rest.to_owned()),
+                            ])
                         } else {
-                            t("Running")
+                            Line::from(event.as_str())
                         }
-                    ))
-                    .style(Style::default().fg(Color::Cyan)),
-                );
-                lines.extend(record.events.iter().map(|s| Line::from(s.as_str())));
+                    } else {
+                        Line::from(event.as_str())
+                    };
+                    lines.push(line);
+                }
                 lines.push(Line::from(""));
             }
             f.render_widget(Clear, area);
@@ -297,14 +316,18 @@ impl Ui {
             self.task_view.content_height.set(content_height);
             let scroll =
                 scroll.min(content_height.saturating_sub(self.task_view.viewport_height.get()));
-            f.render_widget(
-                content.scroll((scroll, 0)).block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(t("Task details · F6 / Esc back · ↑↓ scroll")),
-                ),
-                area,
-            );
+            let mut hints = vec![Span::raw(" ")];
+            hints.extend(crate::theme::key_hints_fit(
+                t("F6 / Esc back · ↑↓ scroll"),
+                area.width.saturating_sub(4) as usize,
+                t("F1 more"),
+            ));
+            hints.push(Span::raw(" "));
+            let block = crate::kit::Panel::new(format!(" {} ", t("Task details")))
+                .focused(true)
+                .hints(Line::from(hints))
+                .block();
+            f.render_widget(content.scroll((scroll, 0)).block(block), area);
             self.hits.borrow_mut().clear();
             self.hit(
                 ratatui::layout::Rect::new(area.x, area.y, area.width, 1),
@@ -325,7 +348,11 @@ impl Ui {
     /// One line for what just happened: a running task, else the latest result.
     /// Fresh results are bright, older ones fade; time and F6 sit on the right.
     fn status_line(&self, width: u16) -> Line<'static> {
+        use crate::kit::theme::Tone;
         use crate::theme::MUTED;
+        if width == 0 {
+            return Line::default();
+        }
         let running = self
             .tasks
             .records
@@ -344,7 +371,7 @@ impl Ui {
                     event,
                     record.started.elapsed().as_secs_f64()
                 ),
-                Color::Yellow,
+                Tone::Warning.color(),
                 None,
             )
         } else {
@@ -361,22 +388,17 @@ impl Ui {
                 }
                 _ => None,
             };
-            let color = match failed {
-                Some(true) => Color::Red,
-                Some(false) => Color::Green,
-                None => crate::theme::outcome_color(&message),
+            let tone = match failed {
+                Some(true) => Tone::Danger,
+                Some(false) => Tone::Success,
+                None => crate::theme::outcome_tone(&message),
             };
-            let icon = match color {
-                Color::Red => "✗",
-                Color::Green => "✓",
-                Color::Yellow => "⟳",
-                _ => "•",
-            };
+            let icon = tone.icon();
             // Results older than a few seconds recede so a new one draws the eye.
-            let color = if age.is_some_and(|age| age > 6000) && color != Color::Red {
+            let color = if age.is_some_and(|age| age > 6000) && tone != Tone::Danger {
                 MUTED
             } else {
-                color
+                tone.color()
             };
             (icon, message, color, notice.map(|(_, ms)| *ms))
         };
@@ -393,31 +415,32 @@ impl Ui {
         }
         right.push_str(t("F6 details"));
         let right = format!(" {right} ");
-        let room = (width as usize).saturating_sub(Line::from(right.as_str()).width());
+        let right_width = crate::kit::text::width(&right);
+        let room = (width as usize).saturating_sub(right_width);
         if text.is_empty() {
+            if room == 0 {
+                return Line::from(crate::theme::key_hints(&crate::kit::text::truncate_cells(
+                    &right,
+                    width as usize,
+                    "",
+                )));
+            }
             let mut spans = vec![Span::raw(" ".repeat(room))];
             spans.extend(crate::theme::key_hints(&right));
             return Line::from(spans);
         }
-        let mut left = format!(" {icon} {text}");
-        if Line::from(left.as_str()).width() > room {
-            let mut cut = String::new();
-            for c in left.chars() {
-                if Line::from(cut.as_str()).width() + 2 > room {
-                    break;
-                }
-                cut.push(c);
-            }
-            left = cut + "…";
+        if room == 0 {
+            let left =
+                crate::kit::text::truncate_cells(&format!(" {icon} {text}"), width as usize, "…");
+            return Line::from(Span::styled(left, Style::default().fg(color)));
         }
-        let pad = room.saturating_sub(Line::from(left.as_str()).width());
+        let left = crate::kit::text::truncate_cells(&format!(" {icon} {text}"), room, "…");
+        let pad = room.saturating_sub(crate::kit::text::width(&left));
         let mut spans = vec![
             Span::styled(left, Style::default().fg(color)),
             Span::raw(" ".repeat(pad)),
         ];
-        if room > 0 {
-            spans.push(Span::styled(right, Style::default().fg(MUTED)));
-        }
+        spans.extend(crate::theme::key_hints(&right));
         Line::from(spans)
     }
 }

@@ -1,6 +1,10 @@
 //! Rules, Logs and Profiles pages.
-use super::dashboard::{card, Target, BLUE, MUTED};
+use super::dashboard::{Target, MUTED};
 use super::*;
+use crate::kit::{
+    theme::{self, Tone},
+    widgets,
+};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::Modifier,
@@ -9,12 +13,10 @@ use ratatui::{
 impl Ui {
     pub(super) fn render_rules(&self, f: &mut Frame<'_>, area: Rect) {
         let Some(core) = self.active_core() else {
-            f.render_widget(
-                Paragraph::new(t("No profile yet · 7 then n to create one"))
-                    .style(Style::default().fg(MUTED))
-                    .block(card("Rules")),
-                area,
-            );
+            let block = self.focused_card("Rules", focus::Region::Main);
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            widgets::empty_state(f, inner, t("No profile yet · 7 then n to create one"), None);
             return;
         };
         let editor_ref = self
@@ -26,19 +28,20 @@ impl Ui {
             self.editor_error
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .map(|err| (err.to_owned(), Color::Red))
+                .map(|err| (err.to_owned(), Tone::Danger))
         } else if core.changed && !dirty {
             Some((
                 t("Changed on disk but not applied · r reload").to_owned(),
-                Color::Yellow,
+                Tone::Warning,
             ))
         } else {
             None
         };
-        let body = if let Some((warning, color)) = banner {
+        let body = if let Some((warning, tone)) = banner {
             let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).split(area);
             f.render_widget(
-                Paragraph::new(format!(" {warning}")).style(Style::default().fg(color)),
+                Paragraph::new(format!(" {} {warning}", tone.icon()))
+                    .style(Style::default().fg(tone.color())),
                 parts[0],
             );
             parts[1]
@@ -48,12 +51,10 @@ impl Ui {
         if let Some(editor) = editor_ref {
             crate::editor::render(editor, f, body);
         } else {
-            f.render_widget(
-                Paragraph::new(t("Loading routing rules…"))
-                    .style(Style::default().fg(MUTED))
-                    .block(card("Rules")),
-                body,
-            );
+            let block = self.focused_card("Rules", focus::Region::Main);
+            let inner = block.inner(body);
+            f.render_widget(block, body);
+            widgets::empty_state(f, inner, t("Loading routing rules…"), None);
         }
     }
 
@@ -61,45 +62,36 @@ impl Ui {
         let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
         let core = self.active_core().map(|r| r.instance.name.clone());
         let current = self.viewer.as_ref().map(|v| v.name.clone());
-        let mut spans = vec![Span::styled(
-            format!(" {} ", t("Source")),
-            Style::default().fg(MUTED),
-        )];
+        let mut spans = vec![Span::styled(format!(" {} ", t("Source")), theme::label())];
         if let Some(name) = &core {
             let on = current.as_ref() == Some(name);
             spans.push(Span::styled(
                 format!(" [ {} · {name} ", t("Core")),
-                if on {
-                    Style::default().bg(BLUE).fg(Color::White)
-                } else {
-                    Style::default().fg(MUTED)
-                },
+                theme::chip(on, false),
             ));
             spans.push(Span::raw(" "));
         }
         if let Some(name) = current.as_ref().filter(|n| Some(*n) != core.as_ref()) {
-            spans.push(Span::styled(
-                format!(" {name} "),
-                Style::default().bg(BLUE).fg(Color::White),
-            ));
+            spans.push(Span::styled(format!(" {name} "), theme::chip(true, false)));
         }
-        spans.push(Span::styled(
-            format!("  F7 {}", t("TUI log")),
-            Style::default().fg(MUTED),
-        ));
+        spans.push(Span::raw(" "));
+        spans.extend(crate::theme::key_hints(&format!("F7 {}", t("TUI log"))));
         f.render_widget(Paragraph::new(Line::from(spans)), rows[0]);
         if let Some(viewer) = &self.viewer {
             crate::logs::render(viewer, f, rows[1]);
         } else {
-            f.render_widget(
-                Paragraph::new(if core.is_some() {
+            let block = self.focused_card("Logs", focus::Region::Main);
+            let inner = block.inner(rows[1]);
+            f.render_widget(block, rows[1]);
+            widgets::empty_state(
+                f,
+                inner,
+                if core.is_some() {
                     t("Log closed · Enter or [ opens the core log")
                 } else {
                     t("No profile yet · 7 then n to create one")
-                })
-                .style(Style::default().fg(MUTED))
-                .block(card("Logs")),
-                rows[1],
+                },
+                None,
             );
         }
     }
@@ -122,45 +114,40 @@ impl Ui {
                             .join(" + ")
                     })
                     .unwrap_or_default();
-                let badge = match row.instance.kind {
+                let kind_tag = match row.instance.kind {
                     Kind::Core => "[C] ",
                     Kind::Server => "[S] ",
                 };
-                let first = Line::from(vec![
+                let mut first_spans = vec![
                     Span::styled(
                         if row.pid.is_some() { "● " } else { "○ " },
                         Style::default().fg(color),
                     ),
-                    Span::styled(badge, Style::default().fg(MUTED)),
+                    Span::styled(kind_tag, theme::label()),
                     Span::styled(
                         format!("{}  ", row.instance.name),
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(
-                        if row.instance.kind == Kind::Core
-                            && active.as_deref() == Some(&row.instance.name)
-                        {
-                            format!("{}  ", t("active"))
-                        } else {
-                            String::new()
-                        },
-                        Style::default().fg(BLUE),
-                    ),
-                    Span::styled(t(&row.state).to_owned(), Style::default().fg(color)),
-                    Span::raw(if area.width >= 48 {
-                        format!("  {modes}")
-                    } else {
-                        String::new()
-                    }),
-                    Span::styled(
-                        if row.changed {
-                            t(" · reload pending")
-                        } else {
-                            ""
-                        },
-                        Style::default().fg(Color::Yellow),
-                    ),
-                ]);
+                ];
+                if row.instance.kind == Kind::Core && active.as_deref() == Some(&row.instance.name)
+                {
+                    first_spans.push(widgets::badge(t("active"), Tone::Accent));
+                    first_spans.push(Span::raw("  "));
+                }
+                first_spans.push(Span::styled(
+                    t(&row.state).to_owned(),
+                    Style::default().fg(color),
+                ));
+                if area.width >= 48 && !modes.is_empty() {
+                    first_spans.push(Span::raw(format!("  {modes}")));
+                }
+                if row.changed {
+                    first_spans.push(Span::styled(
+                        t(" · reload pending"),
+                        Style::default().fg(Tone::Warning.color()),
+                    ));
+                }
+                let first = Line::from(first_spans);
                 let summary = if let Some(details) = details {
                     let mut summary = if details.config_unavailable {
                         t("Configuration unavailable").to_owned()
@@ -191,9 +178,8 @@ impl Ui {
         if !empty {
             state.select(Some(self.selected_profile.min(count - 1)));
         }
-        let block = self
-            .focused_card("", focus::Region::Main)
-            .title(format!(" {} {} ", t("Profiles"), count));
+        let title = format!("{} · {}", t("Profiles"), count);
+        let block = self.focused_card(&title, focus::Region::Main);
         let content = block.inner(area);
         let list = List::new(items)
             .block(block)
@@ -203,9 +189,11 @@ impl Ui {
         self.profile_viewport.set(rows.visible_capacity);
         self.hits.borrow_mut().bind_rows(&rows, Target::Row);
         if empty {
-            f.render_widget(
-                Paragraph::new(t("n to add an instance")),
-                area.inner(ratatui::layout::Margin::new(2, 1)),
+            widgets::empty_state(
+                f,
+                content,
+                t("No profile yet."),
+                Some(t("n new profile · : all commands")),
             );
         }
     }

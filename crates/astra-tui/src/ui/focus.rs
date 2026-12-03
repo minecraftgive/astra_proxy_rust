@@ -26,17 +26,25 @@ impl Region {
     }
 }
 impl Ui {
-    pub(super) fn focus_border(&self, region: Region, fallback: Color) -> Style {
-        Style::default().fg(
-            if self.focus.region == region && self.palette.is_none() && self.prompt.is_none() {
-                Color::Cyan
-            } else {
-                fallback
-            },
-        )
+    fn region_focused(&self, region: Region) -> bool {
+        self.focus.region == region && self.palette.is_none() && self.prompt.is_none()
     }
-    pub(super) fn focused_card<'a>(&self, title: &'a str, region: Region) -> Block<'a> {
-        super::dashboard::card(title).border_style(self.focus_border(region, Color::DarkGray))
+    pub(super) fn focus_border(&self, region: Region, fallback: Color) -> Style {
+        Style::default().fg(if self.region_focused(region) {
+            crate::kit::theme::FOCUS
+        } else {
+            fallback
+        })
+    }
+    pub(super) fn focused_card(&self, title: &str, region: Region) -> Block<'static> {
+        let label = if title.is_empty() {
+            String::new()
+        } else {
+            format!(" {} ", t(title))
+        };
+        crate::kit::Panel::new(label)
+            .focused(self.region_focused(region))
+            .block()
     }
     pub(super) fn focus_key(&mut self, key: event::KeyEvent) -> Option<Input> {
         if (self.page == DNS

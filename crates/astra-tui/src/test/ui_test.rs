@@ -1482,157 +1482,159 @@ async fn live_recovery_and_defaults() {
 
 #[test]
 fn rules_page_renders_rule_editor_edits_reorders_searches_tests_and_saves_routing_only() {
-    let mut ui = sample_ui(true);
-    ui.details.get_mut("proxy").unwrap().explanation_supported = true;
-    let Input::Run(Action::ReadRouting(name), None) = ui.navigate(shell::RULES) else {
-        panic!("switching to Rules should emit ReadRouting");
-    };
-    assert_eq!(name, "proxy");
-    assert!(ui.editor.is_none());
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut ui = sample_ui(true);
+        ui.details.get_mut("proxy").unwrap().explanation_supported = true;
+        let Input::Run(Action::ReadRouting(name), None) = ui.navigate(shell::RULES) else {
+            panic!("switching to Rules should emit ReadRouting");
+        };
+        assert_eq!(name, "proxy");
+        assert!(ui.editor.is_none());
 
-    // Loading state before ReadRouting finishes renders cleanly.
-    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
-    terminal.draw(|f| ui.render(f)).unwrap();
-    let loading_screen: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
-    assert!(loading_screen.contains("Loading routing rules"));
+        // Loading state before ReadRouting finishes renders cleanly.
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| ui.render(f)).unwrap();
+        let loading_screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(loading_screen.contains("Loading routing rules"));
 
-    let initial = "default_action='direct'\n[[rules]]\nkind='domain_suffix'\nvalue='first.test'\naction='direct'\n[[rules]]\nkind='domain_exact'\nvalue='second.test'\naction='block'\n[rule_sets.ads]\nbehavior='domain'\npayload=['+.ads.test']\n";
-    let prepared = crate::client::operations::OperationInput::capture(&ui)
-        .prepare_routing("proxy".into(), initial.into());
-    ui.apply_operation(
-        crate::client::operations::JobResult::RoutingDocument { prepared },
-        &Action::ReadRouting("proxy".into()),
-        crate::client::operations::ApplyContext {
-            same: true,
-            log_target_current: true,
-            background: false,
-        },
-    );
-    assert!(ui.editing_routing());
+        let initial = "default_action='direct'\n[[rules]]\nkind='domain_suffix'\nvalue='first.test'\naction='direct'\n[[rules]]\nkind='domain_exact'\nvalue='second.test'\naction='block'\n[rule_sets.ads]\nbehavior='domain'\npayload=['+.ads.test']\n";
+        let prepared = crate::client::operations::OperationInput::capture(&ui)
+            .prepare_routing("proxy".into(), initial.into());
+        ui.apply_operation(
+            crate::client::operations::JobResult::RoutingDocument { prepared },
+            &Action::ReadRouting("proxy".into()),
+            crate::client::operations::ApplyContext {
+                same: true,
+                log_target_current: true,
+                background: false,
+            },
+        );
+        assert!(ui.editing_routing());
 
-    // Standalone and changed banners appear above the rule editor when applicable.
-    ui.rows
-        .iter_mut()
-        .find(|r| r.instance.name == "proxy")
-        .unwrap()
-        .changed = true;
-    terminal.draw(|f| ui.render(f)).unwrap();
-    let changed_screen: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
-    assert!(changed_screen.contains("Rules · proxy"), "{changed_screen}");
-    assert!(
-        changed_screen.contains("Changed on disk"),
-        "{changed_screen}"
-    );
-    assert!(changed_screen.contains("n add rule"), "{changed_screen}");
+        // Standalone and changed banners appear above the rule editor when applicable.
+        ui.rows
+            .iter_mut()
+            .find(|r| r.instance.name == "proxy")
+            .unwrap()
+            .changed = true;
+        terminal.draw(|f| ui.render(f)).unwrap();
+        let changed_screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(changed_screen.contains("Rules · proxy"), "{changed_screen}");
+        assert!(
+            changed_screen.contains("Changed on disk"),
+            "{changed_screen}"
+        );
+        assert!(changed_screen.contains("n add rule"), "{changed_screen}");
 
-    // Interactive add rule (`n`), edit field (`Enter`), reorder (`K`/`J`), delete (`d`), toggle rule_set (`e`), search (`/`).
-    let editor = ui.rule_editor.as_mut().unwrap();
-    let doc = editor.document().unwrap();
-    editor.focus_field(&doc, &[], "default_action");
-    press(&mut ui, KeyCode::Char('n'));
-    press(&mut ui, KeyCode::Enter);
-    ui.rule_editor.as_mut().unwrap().paste("added.test");
-    press(&mut ui, KeyCode::Enter);
-    ui.rule_editor.as_mut().unwrap().paste("block");
-    press(&mut ui, KeyCode::Enter);
-    assert!(ui
-        .rule_editor
-        .as_ref()
-        .unwrap()
-        .text()
-        .contains("added.test"));
+        // Interactive add rule (`n`), edit field (`Enter`), reorder (`K`/`J`), delete (`d`), toggle rule_set (`e`), search (`/`).
+        let editor = ui.rule_editor.as_mut().unwrap();
+        let doc = editor.document().unwrap();
+        editor.focus_field(&doc, &[], "default_action");
+        press(&mut ui, KeyCode::Char('n'));
+        press(&mut ui, KeyCode::Enter);
+        ui.rule_editor.as_mut().unwrap().paste("added.test");
+        press(&mut ui, KeyCode::Enter);
+        ui.rule_editor.as_mut().unwrap().paste("block");
+        press(&mut ui, KeyCode::Enter);
+        assert!(ui
+            .rule_editor
+            .as_ref()
+            .unwrap()
+            .text()
+            .contains("added.test"));
 
-    // Move newly added 3rd rule up with `K` and back down with `J`.
-    let doc = ui.rule_editor.as_ref().unwrap().document().unwrap();
-    ui.rule_editor
-        .as_mut()
-        .unwrap()
-        .focus_item(&doc, "rules", 2);
-    ui.key(event::KeyEvent::new(
-        KeyCode::Char('K'),
-        KeyModifiers::SHIFT,
-    ));
-    let doc = ui.rule_editor.as_ref().unwrap().document().unwrap();
-    assert_eq!(doc["rules"][1]["value"].as_str(), Some("added.test"));
-    ui.key(event::KeyEvent::new(
-        KeyCode::Char('J'),
-        KeyModifiers::SHIFT,
-    ));
-    let doc = ui.rule_editor.as_ref().unwrap().document().unwrap();
-    assert_eq!(doc["rules"][2]["value"].as_str(), Some("added.test"));
-    for (key, index) in [(KeyCode::Home, 0), (KeyCode::End, 2)] {
-        ui.key(event::KeyEvent::new(key, KeyModifiers::CONTROL));
+        // Move newly added 3rd rule up with `K` and back down with `J`.
         let doc = ui.rule_editor.as_ref().unwrap().document().unwrap();
-        assert_eq!(doc["rules"][index]["value"].as_str(), Some("added.test"));
-    }
+        ui.rule_editor
+            .as_mut()
+            .unwrap()
+            .focus_item(&doc, "rules", 2);
+        ui.key(event::KeyEvent::new(
+            KeyCode::Char('K'),
+            KeyModifiers::SHIFT,
+        ));
+        let doc = ui.rule_editor.as_ref().unwrap().document().unwrap();
+        assert_eq!(doc["rules"][1]["value"].as_str(), Some("added.test"));
+        ui.key(event::KeyEvent::new(
+            KeyCode::Char('J'),
+            KeyModifiers::SHIFT,
+        ));
+        let doc = ui.rule_editor.as_ref().unwrap().document().unwrap();
+        assert_eq!(doc["rules"][2]["value"].as_str(), Some("added.test"));
+        for (key, index) in [(KeyCode::Home, 0), (KeyCode::End, 2)] {
+            ui.key(event::KeyEvent::new(key, KeyModifiers::CONTROL));
+            let doc = ui.rule_editor.as_ref().unwrap().document().unwrap();
+            assert_eq!(doc["rules"][index]["value"].as_str(), Some("added.test"));
+        }
 
-    // Delete added rule with `d`, then toggle rule_set `ads` with `e`.
-    press(&mut ui, KeyCode::Char('d'));
-    assert!(!ui
-        .rule_editor
-        .as_ref()
-        .unwrap()
-        .text()
-        .contains("added.test"));
-    let doc = ui.rule_editor.as_ref().unwrap().document().unwrap();
-    ui.rule_editor.as_mut().unwrap().focus_field(
-        &doc,
-        &[
-            astra_model::document::PathPart::Key("rule_sets".into()),
-            astra_model::document::PathPart::Key("ads".into()),
-        ],
-        "behavior",
-    );
-    ui.key(key('e'));
-    assert_eq!(
-        ui.rule_editor.as_ref().unwrap().document().unwrap()["rule_sets"]["ads"]["enabled"]
-            .as_bool(),
-        Some(false)
-    );
-    assert_eq!(ui.page, shell::RULES);
+        // Delete added rule with `d`, then toggle rule_set `ads` with `e`.
+        press(&mut ui, KeyCode::Char('d'));
+        assert!(!ui
+            .rule_editor
+            .as_ref()
+            .unwrap()
+            .text()
+            .contains("added.test"));
+        let doc = ui.rule_editor.as_ref().unwrap().document().unwrap();
+        ui.rule_editor.as_mut().unwrap().focus_field(
+            &doc,
+            &[
+                astra_model::document::PathPart::Key("rule_sets".into()),
+                astra_model::document::PathPart::Key("ads".into()),
+            ],
+            "behavior",
+        );
+        ui.key(key('e'));
+        assert_eq!(
+            ui.rule_editor.as_ref().unwrap().document().unwrap()["rule_sets"]["ads"]["enabled"]
+                .as_bool(),
+            Some(false)
+        );
+        assert_eq!(ui.page, shell::RULES);
 
-    // Search with `/` inside Rules page, then explain route with `t` and `Ctrl-T`.
-    ui.key(key('/'));
-    assert!(!ui.rule_editor.as_ref().unwrap().browsing());
-    for c in "second.test".chars() {
-        ui.key(key(c));
-    }
-    press(&mut ui, KeyCode::Enter);
-    assert!(ui.rule_editor.as_ref().unwrap().browsing());
+        // Search with `/` inside Rules page, then explain route with `t` and `Ctrl-T`.
+        ui.key(key('/'));
+        assert!(!ui.rule_editor.as_ref().unwrap().browsing());
+        for c in "second.test".chars() {
+            ui.key(key(c));
+        }
+        press(&mut ui, KeyCode::Enter);
+        assert!(ui.rule_editor.as_ref().unwrap().browsing());
 
-    ui.key(key('t'));
-    assert!(matches!(ui.prompt, Some(Prompt::Explain(ref name)) if name == "proxy"));
-    press(&mut ui, KeyCode::Esc);
-    assert!(ui.prompt.is_none());
+        ui.key(key('t'));
+        assert!(matches!(ui.prompt, Some(Prompt::Explain(ref name)) if name == "proxy"));
+        press(&mut ui, KeyCode::Esc);
+        assert!(ui.prompt.is_none());
 
-    ui.key(event::KeyEvent::new(
-        KeyCode::Char('t'),
-        KeyModifiers::CONTROL,
-    ));
-    assert!(matches!(ui.prompt, Some(Prompt::Explain(ref name)) if name == "proxy"));
-    press(&mut ui, KeyCode::Esc);
+        ui.key(event::KeyEvent::new(
+            KeyCode::Char('t'),
+            KeyModifiers::CONTROL,
+        ));
+        assert!(matches!(ui.prompt, Some(Prompt::Explain(ref name)) if name == "proxy"));
+        press(&mut ui, KeyCode::Esc);
 
-    // Ctrl-S saves ONLY routing via Action::SaveRouting (never Action::Save).
-    let Input::Run(save, None) = ui.key(event::KeyEvent::new(
-        KeyCode::Char('s'),
-        KeyModifiers::CONTROL,
-    )) else {
-        panic!("expected SaveRouting");
-    };
-    assert!(matches!(save, Action::SaveRouting { ref name, .. } if name == "proxy"));
-    assert!(ui.drafts.is_empty());
+        // Ctrl-S saves ONLY routing via Action::SaveRouting (never Action::Save).
+        let Input::Run(save, None) = ui.key(event::KeyEvent::new(
+            KeyCode::Char('s'),
+            KeyModifiers::CONTROL,
+        )) else {
+            panic!("expected SaveRouting");
+        };
+        assert!(matches!(save, Action::SaveRouting { ref name, .. } if name == "proxy"));
+        assert!(ui.drafts.is_empty());
+    });
 }
 
 #[test]

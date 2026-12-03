@@ -401,7 +401,10 @@ impl Client {
     }
     pub fn command_help(&self) -> String {
         let mut result = commands::help();
-        result.push_str("\nPage and profile actions · F2 opens these commands\n");
+        result.push_str(&format!(
+            "\n{}\n",
+            t("Page and profile actions · F2 / Ctrl-K opens these commands")
+        ));
         for entry in self
             .palette_entries_in(language())
             .into_iter()

@@ -86,7 +86,10 @@ impl Ui {
 
     pub(super) fn command_help(&self) -> String {
         let mut text = commands::help();
-        text.push_str("\nPage and profile actions · F2 / Ctrl-K opens these commands\n");
+        text.push_str(&format!(
+            "\n{}\n",
+            t("Page and profile actions · F2 / Ctrl-K opens these commands")
+        ));
         for entry in self
             .palette_entries_in(crate::i18n::language())
             .into_iter()
@@ -135,7 +138,8 @@ impl Ui {
     /// Keys shared by every page; `None` lets the page handle the key.
     pub(super) fn page_key(&mut self, key: event::KeyEvent) -> Option<Input> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        if key.code == KeyCode::Char('/') && !control && !key.modifiers.contains(KeyModifiers::ALT) {
+        if key.code == KeyCode::Char('/') && !control && !key.modifiers.contains(KeyModifiers::ALT)
+        {
             match self.page {
                 PROXIES | PROFILES => {
                     let page = self.page;
@@ -222,9 +226,7 @@ impl Ui {
         let list_mode = palette.focus == PaletteFocus::List;
         match key.code {
             KeyCode::Esc => self.palette = None,
-            KeyCode::Char('k') if ctrl => {
-                self.palette = None
-            }
+            KeyCode::Char('k') if ctrl => self.palette = None,
             KeyCode::Down => palette.selected = (palette.selected + 1).min(count.saturating_sub(1)),
             KeyCode::Char('j') if list_mode && key.modifiers.is_empty() => {
                 palette.selected = (palette.selected + 1).min(count.saturating_sub(1))
@@ -247,9 +249,7 @@ impl Ui {
             KeyCode::End if palette.focus == PaletteFocus::List => {
                 palette.selected = count.saturating_sub(1)
             }
-            KeyCode::Char('G') if list_mode => {
-                palette.selected = count.saturating_sub(1)
-            }
+            KeyCode::Char('G') if list_mode => palette.selected = count.saturating_sub(1),
             KeyCode::Left if palette.focus == PaletteFocus::Search => {
                 palette.cursor = palette.cursor.saturating_sub(1)
             }
@@ -302,7 +302,6 @@ impl Ui {
         self.render_page_bar(f, rows[1]);
         let (content, hint) = (rows[2], rows[3]);
         // This page's keys, whole entries only; results live in the status line below.
-        let hint_text = format!("[{}] Tab focus · {}", self.focus_label(), self.hint());
         let global = Line::from(crate::theme::key_hints(t("F2 / Ctrl-K commands · F1 help")));
         let global_width = global.width() as u16;
         let hints = if hint.width >= global_width + 22 {
@@ -319,7 +318,30 @@ impl Ui {
         } else {
             hint
         };
-        let spans = crate::theme::key_hints_fit(&hint_text, hints.width as usize, t("F1 more"));
+        let chip = [
+            Span::styled("[", crate::kit::theme::separator()),
+            Span::styled(self.focus_label(), crate::kit::theme::label()),
+            Span::styled("]", crate::kit::theme::separator()),
+            Span::raw(" "),
+        ];
+        let chip_width: usize = chip.iter().map(Span::width).sum();
+        let page_hints = format!("{} · {}", t("Tab focus"), self.hint().trim_start());
+        let mut spans = Vec::new();
+        if (hints.width as usize) > chip_width {
+            spans.extend(chip);
+            let remaining = (hints.width as usize).saturating_sub(chip_width);
+            spans.extend(crate::theme::key_hints_fit(
+                &page_hints,
+                remaining,
+                t("F1 more"),
+            ));
+        } else {
+            spans.extend(crate::theme::key_hints_fit(
+                &page_hints,
+                hints.width as usize,
+                t("F1 more"),
+            ));
+        }
         f.render_widget(Paragraph::new(Line::from(spans)), hints);
         content
     }
@@ -335,8 +357,8 @@ impl Ui {
             return;
         }
         let bold = Style::default().add_modifier(Modifier::BOLD);
-        let muted = Style::default().fg(MUTED);
-        let dark = Style::default().fg(Color::DarkGray);
+        let muted = crate::kit::theme::label();
+        let dark = crate::kit::theme::separator();
         let sep = || Span::styled(" │ ", dark);
         let brand = vec![Span::styled(" Astra", bold.fg(BLUE)), sep()];
         let Some(row) = self.active_core() else {
@@ -384,7 +406,10 @@ impl Ui {
             }
             spans.push(sep());
             let Some(snapshot) = live else {
-                spans.push(Span::styled(t("Waiting for runtime data…"), muted));
+                spans.push(Span::styled(
+                    format!("{} {}", self.spinner(), t("Waiting for runtime data…")),
+                    muted,
+                ));
                 return spans;
             };
             let (mode, mode_color) = match snapshot.mode {
@@ -549,30 +574,61 @@ impl Ui {
     }
 
     fn render_page_bar(&self, f: &mut Frame<'_>, area: Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
         let mut x = area.x + 1;
-        let full_width: usize = PAGES
+        let row_width = |labels: &[String]| -> usize {
+            1 + labels
+                .iter()
+                .map(|label| crate::kit::text::width(label))
+                .sum::<usize>()
+                + labels.len().saturating_sub(1)
+        };
+        let full: Vec<String> = PAGES
             .iter()
             .enumerate()
-            .map(|(i, (_, title))| Line::from(format!(" {} {} ", i + 1, t(title))).width() + 1)
-            .sum();
-        let compact = full_width + 1 > area.width as usize;
-        for (index, &(page, title)) in PAGES.iter().enumerate() {
-            let label = if compact && page != self.page {
-                format!(" {} ", index + 1)
+            .map(|(i, (_, title))| format!(" {} {} ", i + 1, t(title)))
+            .collect();
+        let labels = if row_width(&full) <= area.width as usize {
+            full
+        } else {
+            let short: Vec<String> = PAGES
+                .iter()
+                .enumerate()
+                .map(|(i, &(page, _))| {
+                    let short_name = t(crate::client::navigation::PAGE_SHORT_NAMES[i]);
+                    if page == self.page {
+                        format!(" {} {} ", i + 1, short_name)
+                    } else {
+                        format!("{} {}", i + 1, short_name)
+                    }
+                })
+                .collect();
+            if row_width(&short) <= area.width as usize {
+                short
             } else {
-                format!(" {} {} ", index + 1, t(title))
-            };
-            let width = Line::from(label.as_str()).width() as u16;
+                PAGES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(page, title))| {
+                        if page == self.page {
+                            format!(" {} {} ", i + 1, t(title))
+                        } else {
+                            format!(" {} ", i + 1)
+                        }
+                    })
+                    .collect()
+            }
+        };
+        for (&(page, _), label) in PAGES.iter().zip(labels) {
+            if x >= area.right() {
+                break;
+            }
+            let width = crate::kit::text::width(&label) as u16;
             let rect = Rect::new(x, area.y, width, 1).intersection(area);
             f.render_widget(
-                Paragraph::new(label).style(if page == self.page {
-                    Style::default()
-                        .bg(BLUE)
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(MUTED)
-                }),
+                Paragraph::new(label).style(crate::kit::theme::tab(page == self.page)),
                 rect,
             );
             self.hit(rect, Target::Page(page));
@@ -617,26 +673,25 @@ impl Ui {
         };
         let entries = self.palette_matches();
         let area = f.area();
-        let width = area.width.saturating_sub(4).min(76);
-        let height = (entries.len() as u16 + 4).clamp(6, 22).min(area.height);
-        let popup = Rect::new(
-            area.x + (area.width - width) / 2,
-            area.y + area.height.saturating_sub(height) / 3,
-            width,
-            height,
+        let content_height = (entries.len() as u16 + 2).clamp(4, 20);
+        let popup = crate::kit::layout::popup(
+            area,
+            72,
+            content_height,
+            crate::kit::layout::Anchor::UpperThird,
         );
         f.render_widget(Clear, popup);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(ratatui::widgets::BorderType::Rounded)
-            .border_style(Style::default().fg(BLUE))
-            .title(format!(" {} ", t("Commands")))
-            .title_bottom(format!(
-                " {} ",
-                t("Right column: the same key on this page")
-            ));
-        let inner = block.inner(popup);
-        f.render_widget(block, popup);
+        let mut bottom_spans = vec![Span::raw(" ")];
+        bottom_spans.extend(crate::theme::key_hints_fit(
+            t("↑↓ select · Enter run · Tab list · Esc close"),
+            popup.width.saturating_sub(4) as usize,
+            t("F1 more"),
+        ));
+        bottom_spans.push(Span::raw(" "));
+        let inner = crate::kit::Panel::new(format!(" {} · {} ", t("Commands"), entries.len()))
+            .focused(true)
+            .hints(Line::from(bottom_spans))
+            .render(f, popup);
         let rows = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
@@ -657,21 +712,26 @@ impl Ui {
                 &palette.query[cursor..]
             ))
             .style(if palette.focus == PaletteFocus::Search {
-                Style::default().fg(Color::Cyan)
+                Style::default().fg(crate::kit::theme::FOCUS)
             } else {
                 Style::default()
             }),
             rows[0],
         );
+        let show_columns = inner.width >= 40;
         let content_width = rows[2].width.saturating_sub(2) as usize;
-        let scope_width = if content_width >= 40 { 9 } else { 0 };
-        let key_width = if content_width >= 40 {
-            entries
+        let scope_width = if show_columns { 9 } else { 0 };
+        let key_width = if show_columns {
+            let max_key = entries
                 .iter()
-                .map(|e| Line::from(e.key).width())
+                .map(|e| crate::kit::text::width(e.key))
                 .max()
-                .unwrap_or(0)
-                .min(18)
+                .unwrap_or(0);
+            if max_key > 0 {
+                max_key.max(crate::kit::text::width(t("Key"))).min(18)
+            } else {
+                0
+            }
         } else {
             0
         };
@@ -681,7 +741,7 @@ impl Ui {
             .iter()
             .map(|e| {
                 let style = if e.unavailable.is_some() {
-                    Style::default().fg(Color::DarkGray)
+                    Style::default().fg(crate::kit::theme::FAINT)
                 } else {
                     Style::default()
                 };
@@ -689,18 +749,23 @@ impl Ui {
                 if let Some(reason) = e.unavailable {
                     label = format!("{label} · {}", t(reason));
                 }
-                ListItem::new(Line::from(vec![
-                    Span::styled(
+                let fitted_label = palette_column(&label, label_width);
+                let mut row_spans = Vec::new();
+                if scope_width > 0 {
+                    row_spans.push(Span::styled(
                         palette_column(t(e.scope), scope_width),
-                        Style::default().fg(MUTED),
-                    ),
-                    Span::styled(palette_column(&label, label_width), style),
-                    Span::raw(if key_width > 0 { " " } else { "" }),
-                    Span::styled(
+                        crate::kit::theme::label(),
+                    ));
+                }
+                row_spans.extend(highlight_query(&fitted_label, &palette.query, style));
+                if key_width > 0 {
+                    row_spans.push(Span::raw(" "));
+                    row_spans.push(Span::styled(
                         palette_column(e.key, key_width),
-                        Style::default().fg(Color::Cyan),
-                    ),
-                ]))
+                        Style::default().fg(crate::kit::theme::FOCUS),
+                    ));
+                }
+                ListItem::new(Line::from(row_spans))
             })
             .collect();
         let empty = items.is_empty();
@@ -710,9 +775,29 @@ impl Ui {
         {
             f.render_widget(
                 Paragraph::new(palette_column(t(reason), rows[1].width as usize))
-                    .style(Style::default().fg(Color::Yellow)),
+                    .style(Style::default().fg(crate::kit::theme::Tone::Warning.color())),
                 rows[1],
             );
+        } else if show_columns && !empty {
+            let mut header = vec![
+                Span::raw("  "),
+                Span::styled(
+                    palette_column(t("Scope"), scope_width),
+                    crate::kit::theme::label(),
+                ),
+                Span::styled(
+                    palette_column(t("Command"), label_width),
+                    crate::kit::theme::label(),
+                ),
+            ];
+            if key_width > 0 {
+                header.push(Span::raw(" "));
+                header.push(Span::styled(
+                    palette_column(t("Key"), key_width),
+                    crate::kit::theme::label(),
+                ));
+            }
+            f.render_widget(Paragraph::new(Line::from(header)), rows[1]);
         }
         let mut state = ListState::default().with_selected(
             (!empty).then_some(palette.selected.min(entries.len().saturating_sub(1))),
@@ -733,11 +818,37 @@ impl Ui {
             1,
         );
         if empty {
-            f.render_widget(Paragraph::new(t("No matching command")), rows[2]);
+            crate::kit::widgets::empty_state(
+                f,
+                rows[2],
+                t("No matching command"),
+                Some(t("Ctrl-U clear")),
+            );
         }
         self.hits.borrow_mut().clear();
         self.hits.borrow_mut().bind_rows(&geometry, Target::Palette);
     }
+}
+
+/// Highlights every whitespace-separated query token in `text` while keeping total display width intact.
+fn highlight_query(text: &str, query: &str, base: Style) -> Vec<Span<'static>> {
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    if tokens.is_empty() {
+        return vec![Span::styled(text.to_owned(), base)];
+    }
+    let mut spans = vec![Span::styled(text.to_owned(), base)];
+    for token in tokens {
+        let mut next = Vec::with_capacity(spans.len());
+        for span in spans {
+            if span.style == base {
+                next.extend(crate::theme::mark_matches(&span.content, token, base));
+            } else {
+                next.push(span);
+            }
+        }
+        spans = next;
+    }
+    spans
 }
 
 /// Pad terminal columns rather than Unicode scalar count (Chinese scopes are double width).
