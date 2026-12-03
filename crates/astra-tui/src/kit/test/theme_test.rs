@@ -114,6 +114,29 @@ fn tokens_tone_and_style_helpers_follow_design_system() {
             .bg(Color::Yellow)
             .add_modifier(Modifier::BOLD)
     );
+    assert_eq!(
+        badge(Tone::Accent),
+        Style::default()
+            .fg(Color::White)
+            .bg(BLUE)
+            .add_modifier(Modifier::BOLD)
+    );
+    assert_eq!(
+        badge(Tone::Danger),
+        Style::default()
+            .fg(Color::White)
+            .bg(Color::Red)
+            .add_modifier(Modifier::BOLD)
+    );
+    for tone in [Tone::Neutral, Tone::Info, Tone::Success] {
+        assert_eq!(
+            badge(tone),
+            Style::default()
+                .fg(Color::Black)
+                .bg(tone.color())
+                .add_modifier(Modifier::BOLD)
+        );
+    }
 }
 
 #[test]

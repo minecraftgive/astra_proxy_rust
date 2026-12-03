@@ -132,8 +132,12 @@ pub fn button(enabled: bool, focused: bool) -> Style {
 }
 /// Inline status badge style.
 pub fn badge(tone: Tone) -> Style {
+    let fg = match tone {
+        Tone::Accent | Tone::Danger => Color::White,
+        Tone::Neutral | Tone::Info | Tone::Success | Tone::Warning => Color::Black,
+    };
     Style::default()
-        .fg(Color::Black)
+        .fg(fg)
         .bg(tone.color())
         .add_modifier(Modifier::BOLD)
 }
