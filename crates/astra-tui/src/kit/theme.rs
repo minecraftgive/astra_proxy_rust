@@ -176,7 +176,8 @@ pub fn degrade(
                 Modifier::REVERSED
             } else {
                 match bg {
-                    SUBTLE_BG
+                    MUTED
+                    | SUBTLE_BG
                     | FRESH_SELECTED_BG
                     | Color::Cyan
                     | Color::Green

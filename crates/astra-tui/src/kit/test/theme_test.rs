@@ -250,6 +250,22 @@ fn degrade_monochrome_preserves_selection_matches_and_hierarchy() {
         ),
         (Color::Reset, Color::Reset, Modifier::empty())
     );
+    // Neutral badge (Black on MUTED, BOLD) -> Reset/Reset + REVERSED | BOLD
+    let neutral_badge = badge(Tone::Neutral);
+    assert_eq!(
+        degrade(
+            neutral_badge.fg.unwrap(),
+            neutral_badge.bg.unwrap(),
+            neutral_badge.add_modifier,
+            Depth::Monochrome,
+            None
+        ),
+        (
+            Color::Reset,
+            Color::Reset,
+            Modifier::REVERSED | Modifier::BOLD
+        )
+    );
     // Semantic colored backgrounds -> REVERSED
     for bg in [
         Color::Cyan,
