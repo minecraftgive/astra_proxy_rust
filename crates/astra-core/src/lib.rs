@@ -131,8 +131,12 @@ impl App {
         routing_override: Option<String>,
     ) -> Result<Self> {
         // Keep source_text for watch/digest comparisons; only the migrated profile is executed.
-        let effective = astra_platform::config_migration::core(&source_text)?;
+        let (effective, warning) = astra_platform::config_migration::core_for_host(&source_text)?;
+        if let Some(warning) = warning {
+            eprintln!("WARN {warning}");
+        }
         let mut config: ProxyConfig = toml::from_str(&effective)?;
+        config.validate_inbound_presence()?;
         let mut dns = config
             .dns
             .clone()

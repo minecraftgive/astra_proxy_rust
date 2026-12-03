@@ -14,7 +14,7 @@ pub(super) fn rebuild(
     runtime: Option<&Snapshot>,
 ) -> Result<PinnedEgress> {
     // TOML decoder diagnostics may quote source lines containing credentials.
-    let effective = astra_platform::config_migration::core(text)?;
+    let (effective, _) = astra_platform::config_migration::core_for_host(text)?;
     let mut config: ProxyConfig = toml::from_str(&effective).map_err(|_| {
         anyhow::anyhow!(
             "Diagnostic configuration cannot be parsed; choose a confirmed concrete node"

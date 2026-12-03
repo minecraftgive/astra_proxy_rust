@@ -82,7 +82,7 @@ pub fn replace_field(table: &mut dyn TableLike, key: &str, mut item: Item) {
 // Encoding respects parsed source positions, which must follow the new logical order
 // after moving an array item (including all of that item's nested tables).
 pub fn position_tables(table: &mut Table, position: &mut isize) {
-    table.set_position(*position);
+    table.set_position(Some(*position));
     *position += 1;
     for (_, item) in table.iter_mut() {
         if let Some(child) = item.as_table_mut() {

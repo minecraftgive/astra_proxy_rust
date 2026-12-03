@@ -759,6 +759,34 @@ fn proxy_modes_and_route_lists_keep_toml_types() {
     );
 }
 #[test]
+fn process_bindings_section_is_labeled_for_windows_only() {
+    use astra_model::document::Platform;
+
+    let doc = r"[process_bindings.'C:\Apps\browser.exe']
+kind = 'direct'"
+        .parse()
+        .unwrap();
+    for platform in [
+        Platform::Windows,
+        Platform::Linux,
+        Platform::Macos,
+        Platform::Other,
+    ] {
+        let rows = crate::app::schema::rows_for(&doc, &[], CoreKind::Core, platform, |key| {
+            crate::app::i18n::translate(key, crate::app::i18n::Language::English)
+        });
+        let label = rows.iter().find_map(|row| match row {
+            Row::Group { key, label } if key == "process_bindings" => Some(label.as_str()),
+            _ => None,
+        });
+        assert_eq!(
+            label,
+            (platform == Platform::Windows).then_some("Per-app proxy (Windows only)")
+        );
+    }
+}
+
+#[test]
 fn hidden_platform_fields_are_preserved_and_not_reintroduced() {
     let mut e = Editor::new("proxy".into(), "# preserve platform settings\nsocks5_listen = '127.0.0.1:1080'\n[tproxy]\nlisten = '127.0.0.1:7893'\n[redirect]\nlisten = '127.0.0.1:7894'\n[system_proxy]\nservices = ['Wi-Fi']\n".into());
     let platform = astra_model::document::Platform::current();

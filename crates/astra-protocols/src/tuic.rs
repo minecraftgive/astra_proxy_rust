@@ -25,7 +25,10 @@ use tokio::{
     task::JoinHandle,
 };
 #[cfg(feature = "client")]
-use tokio_rustls::rustls;
+use tokio_rustls::rustls::{
+    self,
+    pki_types::{pem::PemObject, CertificateDer},
+};
 
 #[cfg(feature = "client")]
 pub struct Client {
@@ -143,8 +146,8 @@ impl Client {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         if let Some(ca) = &tls.ca_file {
             let pem = std::fs::read(base.join(ca)).context("read TUIC CA")?;
-            let certificates: Vec<_> =
-                rustls_pemfile::certs(&mut pem.as_slice()).collect::<std::io::Result<_>>()?;
+            let certificates =
+                CertificateDer::pem_slice_iter(&pem).collect::<Result<Vec<_>, _>>()?;
             if certificates.is_empty() {
                 bail!("TUIC CA file contains no certificates");
             }

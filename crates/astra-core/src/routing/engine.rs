@@ -716,6 +716,15 @@ impl RuleEngine {
         }
         out.v4.shrink_to_fit();
         out.v6.shrink_to_fit();
+        #[cfg(not(any(windows, target_os = "linux")))]
+        for (kind, index) in [
+            ("process_name", &out.process_name),
+            ("process_path", &out.process_path),
+        ] {
+            if !index.is_empty() {
+                eprintln!("WARN Live traffic skips {kind} rules on {} because local process attribution is unavailable", std::env::consts::OS);
+            }
+        }
         Ok(out)
     }
 

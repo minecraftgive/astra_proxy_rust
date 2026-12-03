@@ -23,10 +23,6 @@ impl ProxyConfigExt for ProxyConfig {
         routing: Option<&astra_model::config::routing::RoutingConfig>,
     ) -> Result<HashMap<String, OutboundConfig>> {
         let map = ProxyConfig::validate_with_routing(self, routing)?;
-        anyhow::ensure!(
-            crate::platform::PROCESS_BINDINGS_SUPPORTED || self.process_bindings.is_empty(),
-            "process_bindings require the Windows capture backend"
-        );
         crate::mode_config::validate(self)?;
         anyhow::ensure!(
             self.max_connections <= tokio::sync::Semaphore::MAX_PERMITS,

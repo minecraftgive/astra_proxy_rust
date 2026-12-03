@@ -56,9 +56,21 @@ class ProfileResolutionTests(unittest.TestCase):
             with self.subTest(profile=profile), self.assertRaises(ValueError):
                 layout.binary_dir(profile)
 
-    def test_workspace_manifests_define_only_dev_and_release(self):
+    def test_workspace_build_profile_settings(self):
         manifest = tomllib.loads((SCRIPTS.parent / 'Cargo.toml').read_text(encoding='utf-8'))
-        self.assertEqual(set(manifest['profile']), {'dev', 'release'})
+        profiles = manifest['profile']
+        self.assertEqual(set(profiles), {'dev', 'release'})
+        # Both entry points share these settings, including those for dev build dependencies.
+        self.assertEqual(profiles['dev'], {
+            'opt-level': 0, 'debug': False, 'debug-assertions': True, 'overflow-checks': True,
+            'lto': 'off', 'codegen-units': 256, 'incremental': True, 'panic': 'unwind',
+            'build-override': {'opt-level': 0, 'debug': False, 'codegen-units': 256},
+        })
+        self.assertEqual(profiles['release'], {
+            'opt-level': 3, 'debug': False, 'debug-assertions': False, 'overflow-checks': False,
+            'lto': 'fat', 'codegen-units': 1, 'incremental': False, 'panic': 'unwind',
+            'strip': 'symbols',
+        })
         for path in SCRIPTS.parent.glob('crates/*/Cargo.toml'):
             with self.subTest(crate=path.parent.name):
                 self.assertNotIn('profile', tomllib.loads(path.read_text(encoding='utf-8')))

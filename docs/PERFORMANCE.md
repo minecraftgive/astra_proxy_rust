@@ -26,7 +26,7 @@
 复现当前单核心 `astra-core` 基线（默认输出至 `.test-tools/performance-baseline.json`）：
 
 ```sh
-./scripts/build.sh --profile release --non-interactive
+cargo build --release
 python3 scripts/benchmark.py
 ```
 

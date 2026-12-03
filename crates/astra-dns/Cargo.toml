@@ -2,15 +2,19 @@
 name = "astra-dns"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
 astra-model = { path = "../astra-model" }
 anyhow.workspace = true
-tokio.workspace = true
-hickory-proto = { version = "0.26.3", default-features = false, features = ["std"] }
-ipnet = "2"
-uuid = { version = "1", features = ["v4"] }
+tokio = { workspace = true, features = ["io-util"] }
+hickory-proto.workspace = true
+ipnet.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }
 
 [[test]]
 name = "resolver"

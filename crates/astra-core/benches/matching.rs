@@ -1,8 +1,9 @@
 use astra_core::routing::data::geoip::{Cidr, Database, GeoIp, GeoIpList};
 use astra_core::routing::engine::{RoutingConfig, RuleEngine, RuleSpec};
 use astra_model::{Inbound, Network, RouteRequest, Target};
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 use prost::Message;
+use std::hint::black_box;
 
 fn matching(c: &mut Criterion) {
     for kind in ["domain_keyword", "domain_pattern"] {

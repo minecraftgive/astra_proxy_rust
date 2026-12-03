@@ -132,6 +132,7 @@ fn silent_manager_gets_an_independent_session_without_process_group_conflicts() 
     // Always reap the fixture before assertions; no test daemon is left behind.
     let _ = child.kill();
     child.wait().unwrap();
+    let pid = i32::try_from(pid).unwrap();
     assert_eq!(session, pid);
     assert_eq!(group, pid);
     assert_ne!(session, parent_session);

@@ -1,5 +1,6 @@
 use anyhow::{ensure, Context, Result};
 use std::{path::Path, sync::Arc};
+use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 
 pub use astra_model::config::server::{Config, Decryption, Listener, Protocol, Reality, Transport};
 pub struct Prepared {
@@ -61,14 +62,12 @@ pub fn prepare_text(path: &Path, text: &str) -> Result<Prepared> {
             if options.private_key.is_relative() {
                 options.private_key = base.join(&options.private_key);
             }
-            let certs = rustls_pemfile::certs(&mut std::io::BufReader::new(std::fs::File::open(
-                &options.certificate,
-            )?))
-            .collect::<std::io::Result<Vec<_>>>()?;
-            let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(
-                std::fs::File::open(&options.private_key)?,
-            ))?
-            .context("no private key in PEM")?;
+            let certs = CertificateDer::pem_file_iter(&options.certificate)?
+                .collect::<Result<Vec<_>, _>>()?;
+            let key = PrivateKeyDer::pem_file_iter(&options.private_key)?
+                .next()
+                .transpose()?
+                .context("no private key in PEM")?;
             let mut tls = tokio_rustls::rustls::ServerConfig::builder()
                 .with_no_client_auth()
                 .with_single_cert(certs, key)?;

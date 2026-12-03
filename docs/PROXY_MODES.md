@@ -12,7 +12,7 @@
 | `[tproxy]` | Linux | 策略路由与 TPROXY 送入的 TCP/UDP | CAP_NET_ADMIN 或 CAP_NET_RAW、内核 TPROXY、nftables/iptables |
 | `[redirect]` | Linux | NAT REDIRECT 送入的 TCP | 外部 NAT 规则；UDP 使用 TPROXY |
 
-这些模式可并用。系统代理和 TUN 的启停已移出配置，保存在独立运行目录 `overrides/`；首次启动默认关闭，通过 TUI 的 S/T 或 `--runtime SOCKET system-proxy on|off`、`--runtime SOCKET tun on|off` 切换。对应配置表只定义固定网络参数，缺失时使用运行时默认参数；重置会关闭两种模式。TPROXY/REDIRECT 的监听定义仍属于固定入站配置。TPROXY/REDIRECT 在 macOS/Windows 的配置检查阶段就会被拒绝。普通监听与原生出站保持原有语义。Windows TUN、系统代理与普通 HTTP 转发已通过本机集成检查，范围及历史记录见 [Windows 模式验证](history/WINDOWS_MODES_VERIFICATION.md)（现统一通过 `scripts/windows_regression.py --modes` / `--global-tun` / `--tun-reuse` 复现）。
+这些模式可并用。系统代理和 TUN 的启停已移出配置，保存在独立运行目录 `overrides/`；首次启动默认关闭，通过 TUI 的 S/T 或 `--runtime SOCKET system-proxy on|off`、`--runtime SOCKET tun on|off` 切换。对应配置表只定义固定网络参数，缺失时使用运行时默认参数；重置会关闭两种模式。TPROXY/REDIRECT 的监听定义仍属于固定入站配置。macOS 和 Windows 会跳过 TPROXY/REDIRECT，并在警告中列出已忽略的配置项。普通监听与原生出站保持原有语义。Windows TUN、系统代理与普通 HTTP 转发已通过本机集成检查，范围及历史记录见 [Windows 模式验证](history/WINDOWS_MODES_VERIFICATION.md)（现统一通过 `scripts/windows_regression.py --modes` / `--global-tun` / `--tun-reuse` 复现）。
 
 完整字段见 `example_core.toml`，精简模板见 `configs/modes.toml`。
 

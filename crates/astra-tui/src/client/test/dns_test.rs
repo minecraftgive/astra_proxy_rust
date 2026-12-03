@@ -158,6 +158,20 @@ async fn query_dispatches_once_to_agent_and_retains_dns_answer() {
             let request: v::Request = astra_ipc::management::client::receive(&mut stream)
                 .await
                 .unwrap();
+            // The tool can also refresh optional topology data while the DNS probe runs.
+            if matches!(request.body, v::RequestBody::Query(v::Query::NetworkState)) {
+                astra_ipc::management::client::send(
+                    &mut stream,
+                    &v::Response::error(
+                        request.id,
+                        v::ErrorCode::Unsupported,
+                        "No topology fixture",
+                    ),
+                )
+                .await
+                .unwrap();
+                continue;
+            }
             let body = match request.body {
                 v::RequestBody::Query(v::Query::Hello) => v::ResponseBody::Hello(v::Hello {
                     version: v::VERSION,

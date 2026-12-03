@@ -2,39 +2,42 @@
 name = "astra-protocols"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [features]
 default = ["client", "server"]
-client = ["dep:tokio-rustls", "dep:webpki-roots", "dep:rustls-pemfile"]
-server = ["meow-proxy/vless-server"]
+client = [
+    "dep:async-trait", "dep:h2", "dep:http", "dep:meow-common", "dep:quinn",
+    "dep:tokio-rustls", "dep:webpki-roots",
+    "meow-proxy/ss-core", "meow-proxy/trojan", "meow-proxy/vless-vision",
+    "meow-proxy/vless-encryption", "meow-proxy/hysteria2",
+    "meow-transport/reality", "meow-transport/xhttp", "meow-transport/httpupgrade", "meow-transport/h2",
+]
+server = ["dep:quiche", "dep:quinn", "dep:shadowsocks", "meow-proxy/vless-server"]
 
 [dependencies]
 astra-model = { path = "../astra-model" }
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net"] }
 tracing.workspace = true
 anyhow.workspace = true
-tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["logging", "tls12", "aws-lc-rs"] }
-webpki-roots = { version = "1", optional = true }
-sha2 = "0.10"
-hex = "0.4"
-uuid = { version = "1", features = ["v4"] }
-base64 = "0.22"
-meow-proxy = { version = "=0.23.1", default-features = false, features = ["ss-core", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "hysteria2", "mux"] }
-meow-common = "=0.23.1"
-meow-transport = { version = "=0.23.1", features = ["reality", "xhttp", "grpc", "httpupgrade", "h2"] }
-rustls-pemfile = { version = "2", optional = true }
-async-trait = "0.1"
-bytes = "1"
-http = "1"
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-
-h2 = "0.4"
-
-
+tokio-rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
+sha2.workspace = true
+hex.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+base64.workspace = true
+meow-proxy = { workspace = true, optional = true }
+meow-common = { workspace = true, optional = true }
+meow-transport = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+bytes.workspace = true
+http = { workspace = true, optional = true }
+quinn = { workspace = true, optional = true }
+h2 = { workspace = true, optional = true }
 subtle = "2"
-shadowsocks = { version = "1.25", default-features = false, features = ["aead-cipher", "aead-cipher-2022", "security-replay-attack-detect"] }
-quiche = "0.30"
+shadowsocks = { workspace = true, optional = true }
+quiche = { version = "=0.30.0", optional = true }
 
 [[test]]
 name = "handshakes"

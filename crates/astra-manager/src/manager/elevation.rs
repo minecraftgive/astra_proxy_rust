@@ -541,7 +541,7 @@ async fn restart(manager: &mut Manager, name: &str) -> String {
             Err(error) => return format!("; stopping the replacement failed: {error:#}"),
         }
     }
-    match manager.start_one(name).await {
+    match manager.start_with(name, None).await {
         Ok(()) => "; the previous core was restored".into(),
         Err(error) => format!("; restoring the previous core failed: {error:#}"),
     }

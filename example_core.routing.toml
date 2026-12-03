@@ -1,20 +1,17 @@
 # Astra 0.1.0：example_core.toml 的伴随规则分流配置文件（example_core.routing.toml）。
-# 按 [[rules]] 出现顺序匹配，第一条命中生效。
-# 不支持 include 或 MRS；支持 MMDB、GeoIP .dat 与命名规则集；支持配置热切换/热重载。
+# 核心按 [[rules]] 的顺序采用第一条命中的规则。
+# 动作可填 direct、block 或 proxy:TAG。TAG 对应主配置中的出站或代理组，区分大小写。
+direct_local = true  # 全部显式规则未命中时，本地 IP 直连
+default_action = "proxy:vless-tls"  # 其余请求使用此出站，运行前请替换主配置中的占位节点
 
-# 显式规则未命中时，本地 IP 段默认直连，再使用 default_action。设为 false 可关闭。
-direct_local = true
-geoip_database = "geoip/Country.mmdb"
-geoip_url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb"
-geoip_interval = 86400
-geosite_database = "geosite/geosite.dat"
-geosite_url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
-geosite_interval = 86400
-# 全部 action：direct / block / proxy:TAG；区分大小写。
-# TAG 为对应 example_core.toml 中唯一出站或代理组标签。默认使用 VLESS TLS 占位节点，运行前替换节点值。
-default_action = "proxy:vless-tls"
-# default_action = "direct" # 选择直连默认策略时替换上一行，不能同时重复定义
-# default_action = "block"  # 未匹配请求全部拒绝
+# 启用下方国家或站点分类规则时，取消对应数据库配置的注释。
+# geoip_database = "geoip/Country.mmdb"
+# geoip_url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb"
+# geoip_interval = 86400
+# telegram 等分类可将路径与下载地址的文件名改为 geoip.dat。
+# geosite_database = "geosite/geosite.dat"
+# geosite_url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
+# geosite_interval = 86400
 
 # ---------- domain_exact：域名精确匹配 ----------
 [[rules]]
@@ -36,26 +33,17 @@ kind = "domain_suffix"
 value = "example.com"
 action = "proxy:vless-tls-xhttp-stream-one"
 
-# ---------- ip_cidr：IPv4 / IPv6 ----------
-# 只对客户端明确发送的 IP 目标匹配；不会主动解析域名来匹配 CIDR。
-[[rules]]
-kind = "ip_cidr"
-value = "127.0.0.0/8"
-action = "direct"
+# 如需单独指定某个网段的出口，可用 ip_cidr。核心按已知目标 IP 匹配。
+# [[rules]]
+# kind = "ip_cidr"
+# value = "203.0.113.0/24"
+# action = "proxy:vless-tls"
 
+# 内置 LAN 匹配 IPv4/IPv6 私网、回环和链路本地地址，包括 IPv4 映射地址。
+# 放在端口和 UDP 规则之前，访问局域网服务时优先直连。匹配 LAN 无需 GeoIP 数据库。
 [[rules]]
-kind = "ip_cidr"
-value = "::1/128"
-action = "direct"
-
-[[rules]]
-kind = "ip_cidr"
-value = "192.168.0.0/16"
-action = "direct"
-
-[[rules]]
-kind = "ip_cidr"
-value = "fc00::/7"
+kind = "geoip"
+value = "LAN"
 action = "direct"
 
 # ---------- process_name / process_path：本地发起进程 ----------
@@ -84,48 +72,40 @@ kind = "port"
 value = "8443"
 action = "proxy:trojan-tls"
 
-# ---------- network：udp / tcp ----------
-# UDP 目标可交由 TUIC；此前域名/IP/端口规则若命中，仍优先生效。
+# 可选分类规则放在 UDP 兜底之前，使 TCP 和 UDP 都能按分类分流。
+# [[rules]]
+# kind = "rule_set"
+# value = "ads"
+# action = "block"
+# [[rules]]
+# kind = "geosite"
+# value = "google@cn"
+# action = "direct"
+# [[rules]]
+# kind = "geoip"
+# value = "CN"
+# action = "direct"
+
+# 剩余 UDP 请求走 TUIC，剩余 TCP 请求使用文件顶部的 default_action。
 [[rules]]
 kind = "network"
 value = "udp"
 action = "proxy:tuic-native-cubic"
 
-# 此处 TCP 兜底；因为 network 只有 tcp/udp，上述 UDP + 此条 TCP 覆盖所有请求，
-# 因此当前 default_action 不会被走到。要实际使用 default_action，删除此条 TCP 兜底，
-# 或按需要也删除 UDP 兜底。
-[[rules]]
-kind = "network"
-value = "tcp"
-action = "proxy:vless-tls"
+# 启用上方 ads 规则时，同时启用此规则集。
+# [rule_sets.ads]
+# behavior = "domain"
+# format = "yaml"
+# payload = ["+.ads.example"]
+# 文件模式可将 payload 替换为 path = "rules/ads.yaml"。
+# 远程更新可另设 url = "https://example.com/ads.yaml" 和 interval = 86400。
 
 # 其他出站只需将任一 action 的 TAG 替换成 example_core.toml 中对应标签，例如：
 # proxy:socks5-auth / proxy:http-auth / proxy:ss-aes-256-gcm
 # proxy:vmess-chacha20-poly1305 / proxy:hysteria2-salamander / proxy:tuic-quic-bbr
 # proxy:vless-vision-reality / proxy:vless-mux-h2mux
-# action 不能直接写协议名；不存在的 TAG 会导致连接失败，不会静默直连。
+# --check 会校验 proxy:TAG 引用的出站或代理组。
 # ---------- 修改规则、热重载与缓存行为 ----------
 # watch_config=true 或 SIGHUP / TUI Ctrl-S / R / --reload / --switch 可热更新配置（含节点与规则）。
 # 规则编译失败保留旧配置；规则版本升级时决策缓存按版本隔离，既有连接保持原出口。
 # TUN/TPROXY/REDIRECT 可结合 [dns] hijack / fake_ip 或显式 ip_cidr / port / network 规则分流。
-
-# GeoIP: 已预设 MMDB 来源；首次使用国家规则时下载到 geoip/Country.mmdb。
-# [[rules]]
-# kind = "geoip"
-# value = "CN"
-# action = "direct"
-# [[rules]]
-# kind = "rule_set"
-# value = "ads"
-# action = "block"
-# [rule_sets.ads]
-# behavior = "domain"
-# format = "yaml"
-# payload = ["+.ads.example"]
-# 文件模式: 删除 payload，设置 path = "rules/ads.yaml"。
-# HTTP 模式: 再设置 url = "https://example.com/ads.yaml" 和 interval = 86400。
-
-# [[rules]]
-# kind = "geosite"
-# value = "google@cn"
-# action = "direct"

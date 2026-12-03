@@ -4,7 +4,7 @@
 
 ## 核心架构与程序
 
-客户端采用单进程 **`astra-core`**，将入站接入、出站协议栈、同进程规则引擎（独立伴随规则文件 `<配置名>.routing.toml`，`core.toml` 不允许内嵌 `[routing]`）、代理组、订阅管理与内置 DNS/Fake-IP 整合在同一进程内；仅使用自路由入站（如纯 DNS 监听或仅进程绑定）时可省略 `.routing.toml`。旧版双核心配置可通过 `astra-convert merge-legacy <legacy-proxy.toml> <legacy-rule.toml> -o <core.toml>` 迁移为 `<core.toml>` 与伴随 `<core.routing.toml>`。
+客户端采用单进程 **`astra-core`**，将入站接入、出站协议栈、同进程规则引擎（独立伴随规则文件 `<配置名>.routing.toml`，`core.toml` 不允许内嵌 `[routing]`）、代理组、订阅管理与内置 DNS/Fake-IP 整合在同一进程内；仅使用自路由入站（如 DNS 监听或 Windows 专属的 `process_bindings`）时可省略 `.routing.toml`。旧版双核心配置可通过 `astra-convert merge-legacy <legacy-proxy.toml> <legacy-rule.toml> -o <core.toml>` 迁移为 `<core.toml>` 与伴随 `<core.routing.toml>`。
 
 | 角色 / 包 | 可执行文件 | 说明 |
 |---|---|---|
@@ -24,23 +24,23 @@ astra-tui / astra-server-tui (前端界面)
 
 ## 快速开始
 
-需要 Rust 1.91+、CMake、Clang/C++、libclang 与 Python 3.11+（Windows x64 另需 MSVC 构建工具与 NASM）。
+构建需要 Rust 1.91+、CMake、C/C++ 编译器与 libclang（Windows x64 使用 MSVC 构建工具与 NASM）。运行仓库的打包和测试脚本需要 Python 3.11+。
 
 ```sh
-# 1. 构建客户端（默认 release，仅编译不测试不打包；加 --debug 构建调试版）
-./scripts/build.sh --non-interactive       # Windows: ./scripts/build.ps1 --non-interactive
-# 构建 release 并生成两个角色分发包（dist/<时间戳>/release/*.tar.gz）
-./scripts/build.sh --profile release --role all --package --non-interactive
+# 1. 在仓库根目录构建客户端和服务端。发行构建使用 cargo build --release
+cargo build
 
 # 2. 启动原生终端界面（自动拉起自身 --manager 后台管理模式）
-./target/<本机 Rust target>/release/astra-tui
+cargo run --bin astra-tui
 
 # 3. 或直接校验并运行单核心配置（完整示例见根目录 example_core.toml）
-./target/<本机 Rust target>/release/astra-core --check example_core.toml
-./target/<本机 Rust target>/release/astra-core example_core.toml
+cargo run --bin astra-core -- --check example_core.toml
+cargo run --bin astra-core -- example_core.toml
 ```
 
-服务端构建与校验：`./scripts/build.sh --role server`、`astra-server-core --config configs/server.example.toml --check`，或直接启动 `astra-server-tui`。使用 `astra-convert` 导入 Mihomo YAML、订阅链接或分享链接默认生成 `core.toml`（加 `--include-config` 另写伴随 `core.routing.toml`，并在 `core.toml` 写入代理组与 DNS）。
+服务端首次使用可运行 `cargo run --bin astra-server-core -- --init server.toml` 生成本地配置，再用 `cargo run --bin astra-server-core -- --config server.toml --check` 校验。启动服务端界面可运行 `cargo run --bin astra-server-tui`。需要分发包时运行 `python3 scripts/build.py --role all --package --non-interactive`。
+
+使用 `astra-convert` 导入 Mihomo YAML、订阅链接或分享链接默认生成 `core.toml`（加 `--include-config` 另写伴随 `core.routing.toml`，并在 `core.toml` 写入代理组与 DNS）。
 
 ## 协议、模式与测试
 

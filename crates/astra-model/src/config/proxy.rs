@@ -137,7 +137,7 @@ pub enum ProcessEgress {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyConfig {
-    /// Absolute executable paths on the Windows host running this instance.
+    /// Windows only: netfilter2 bindings from absolute executable paths to their egress.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub process_bindings: BTreeMap<String, ProcessEgress>,
     #[serde(default)]
@@ -250,6 +250,24 @@ impl ProxyConfig {
     pub fn needs_routing(&self) -> bool {
         !self.self_routed_inbounds()
     }
+
+    pub fn validate_inbound_presence(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.http_listen.is_some()
+                || self.mixed_listen.is_some()
+                || self.socks5_listen.is_some()
+                || self.tun.is_some()
+                || self.tproxy.is_some()
+                || self.redirect.is_some()
+                || !self.process_bindings.is_empty()
+                || self
+                    .dns
+                    .as_ref()
+                    .is_some_and(|dns| dns.enable && !dns.listen.is_empty()),
+            "at least one inbound listener must be configured"
+        );
+        Ok(())
+    }
 }
 
 impl ProxyConfig {
@@ -299,20 +317,7 @@ impl ProxyConfig {
             );
         }
         self.validate_modes_structure()?;
-        if self.http_listen.is_none()
-            && self.mixed_listen.is_none()
-            && self.socks5_listen.is_none()
-            && self.tun.is_none()
-            && self.tproxy.is_none()
-            && self.redirect.is_none()
-            && self.process_bindings.is_empty()
-            && !self
-                .dns
-                .as_ref()
-                .is_some_and(|dns| dns.enable && !dns.listen.is_empty())
-        {
-            bail!("at least one inbound listener must be configured");
-        }
+        self.validate_inbound_presence()?;
         if self.max_connections == 0 || self.max_connections > u32::MAX as usize {
             bail!("invalid connection limits");
         }

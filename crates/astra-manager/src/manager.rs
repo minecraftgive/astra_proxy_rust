@@ -685,7 +685,9 @@ fn read_config(path: &Path) -> Result<String> {
 fn read_effective_config(path: &Path, kind: CoreKind) -> Result<String> {
     let text = read_config(path)?;
     if kind == CoreKind::Core {
-        if let std::borrow::Cow::Owned(converted) = astra_platform::config_migration::core(&text)? {
+        if let std::borrow::Cow::Owned(converted) =
+            astra_platform::config_migration::core_for_host(&text)?.0
+        {
             return Ok(converted);
         }
     }
@@ -697,6 +699,21 @@ fn config_auto_start(config: &toml::Value) -> bool {
         .get("auto_start")
         .and_then(toml::Value::as_bool)
         .unwrap_or(false)
+}
+
+fn validation_warnings(output: &std::process::Output) -> String {
+    let mut warnings = String::new();
+    for line in String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|s| s.starts_with("WARN "))
+    {
+        warnings.push('\n');
+        warnings.push_str(line);
+    }
+    if !warnings.is_empty() {
+        astra_ipc::progress::report("Configuration warning", warnings.trim());
+    }
+    warnings
 }
 
 pub(crate) fn read_config_auto_start(path: &Path, kind: CoreKind) -> Result<bool> {
@@ -776,7 +793,7 @@ pub(crate) fn ensure_routing_config(core_path: &Path) -> Result<PathBuf> {
         .context("Routing configuration needs a parent directory")?;
     let template = match read_config(core_path) {
         Ok(core_text) => astra_model::config::routing_template_for(
-            &astra_platform::config_migration::core(&core_text)?,
+            &astra_platform::config_migration::core_for_host(&core_text)?.0,
         ),
         Err(_) => astra_model::config::routing_template(),
     };
@@ -822,7 +839,7 @@ pub(crate) fn read_routing_text_if_needed(
     core_text: &str,
 ) -> Result<Option<String>> {
     let config: astra_model::config::proxy::ProxyConfig =
-        toml::from_str(&astra_platform::config_migration::core(core_text)?)?;
+        toml::from_str(&astra_platform::config_migration::core_for_host(core_text)?.0)?;
     if config.needs_routing() {
         Ok(Some(read_config(
             &astra_model::config::routing::routing_path_for(core_path),
@@ -1067,10 +1084,10 @@ impl Manager {
         }
         Ok(reaped)
     }
-    async fn validate(&self, kind: CoreKind, path: &Path) -> Result<()> {
+    async fn validate(&self, kind: CoreKind, path: &Path) -> Result<String> {
         self.validate_text(kind, path, &read_config(path)?).await
     }
-    async fn validate_text(&self, kind: CoreKind, path: &Path, text: &str) -> Result<()> {
+    async fn validate_text(&self, kind: CoreKind, path: &Path, text: &str) -> Result<String> {
         astra_ipc::progress::report("Validate configuration", path.display().to_string());
         use tokio::io::AsyncWriteExt;
         let output = timeout(Duration::from_secs(20), async {
@@ -1099,9 +1116,9 @@ impl Manager {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        Ok(())
+        Ok(validation_warnings(&output))
     }
-    async fn validate_routing_text(&self, core_path: &Path, text: &str) -> Result<()> {
+    async fn validate_routing_text(&self, core_path: &Path, text: &str) -> Result<String> {
         astra_ipc::progress::report(
             "Validate routing configuration",
             core_path.display().to_string(),
@@ -1133,15 +1150,20 @@ impl Manager {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        Ok(())
+        Ok(validation_warnings(&output))
     }
-    async fn start(&mut self, name: &str) -> Result<()> {
+    async fn start(&mut self, name: &str) -> Result<String> {
         self.start_with_recovery(name, false).await
     }
-    async fn start_with_recovery(&mut self, name: &str, force: bool) -> Result<()> {
+    async fn start_with_recovery(&mut self, name: &str, force: bool) -> Result<String> {
         self.start_with_policy(name, force, true).await
     }
-    async fn start_with_policy(&mut self, name: &str, force: bool, allow_uac: bool) -> Result<()> {
+    async fn start_with_policy(
+        &mut self,
+        name: &str,
+        force: bool,
+        allow_uac: bool,
+    ) -> Result<String> {
         self.reap()?;
         if let Some(running) = self.running.get(name) {
             let status = control::request(&self.socket(name), Command::Status)
@@ -1151,7 +1173,7 @@ impl Manager {
                 Some(status.pid) == running.child.id(),
                 "Core PID mismatch: {name}"
             );
-            return Ok(());
+            return Ok(String::new());
         }
         let instance = if force {
             self.registered_instance(name)?
@@ -1163,12 +1185,12 @@ impl Manager {
             allow_uac || !self.needs_elevation(&instance)? || Self::elevation_service_installed()?,
             "Silent startup requires manual action: {name} needs administrator permission for TUN; register the Windows privilege service or start it in the TUI"
         );
-        self.validate(instance.kind, &instance.config).await?;
+        let warnings = self.validate(instance.kind, &instance.config).await?;
         astra_ipc::progress::counted("Start instance", name.to_owned(), 0, 1);
         self.start_with_options(name, None, force, allow_uac)
             .await?;
         astra_ipc::progress::counted("Instance ready", name.to_owned(), 1, 1);
-        Ok(())
+        Ok(warnings)
     }
     fn needs_elevation(&self, instance: &SupervisedInstance) -> Result<bool> {
         #[cfg(windows)]
@@ -1738,8 +1760,20 @@ impl Manager {
             std::borrow::Cow::Borrowed(text.as_str())
         };
         anyhow::ensure!(text.len() <= CONFIG_LIMIT, "Configuration exceeds 480 KiB");
-        astra_model::config::validate_core_text(instance.kind, &text)?;
-        self.validate_text(instance.kind, &instance.config, &text)
+        let (validation_text, warning) = if instance.kind == CoreKind::Core {
+            astra_platform::config_migration::core_for_host(&text)?
+        } else {
+            (std::borrow::Cow::Borrowed(text.as_ref()), None)
+        };
+        if let Err(error) = astra_model::config::validate_core_text(instance.kind, &validation_text)
+        {
+            return Err(match warning {
+                Some(warning) => error.context(format!("WARN {warning}")),
+                None => error,
+            });
+        }
+        let warnings = self
+            .validate_text(instance.kind, &instance.config, &text)
             .await?;
         anyhow::ensure!(
             read_config(&instance.config)? == original,
@@ -1759,8 +1793,11 @@ impl Manager {
             original.as_bytes(),
         )?;
         atomic_write(&instance.config, text.as_bytes())?;
-        self.reload_or_rollback(&name, &instance.config, &instance.config, &original)
-            .await
+        let mut outcome = self
+            .reload_or_rollback(&name, &instance.config, &instance.config, &original)
+            .await?;
+        outcome.message.push_str(&warnings);
+        Ok(outcome)
     }
     async fn save_routing(
         &mut self,
@@ -1792,7 +1829,7 @@ impl Manager {
             )
         );
         astra_model::config::validate_routing_text(&text)?;
-        self.validate_routing_text(&instance.config, &text).await?;
+        let warnings = self.validate_routing_text(&instance.config, &text).await?;
         anyhow::ensure!(
             read_config(&routing_path)? == original,
             crate::error::message(
@@ -1811,8 +1848,11 @@ impl Manager {
             original.as_bytes(),
         )?;
         atomic_write(&routing_path, text.as_bytes())?;
-        self.reload_or_rollback(&name, &instance.config, &routing_path, &original)
-            .await
+        let mut outcome = self
+            .reload_or_rollback(&name, &instance.config, &routing_path, &original)
+            .await?;
+        outcome.message.push_str(&warnings);
+        Ok(outcome)
     }
     async fn reload_or_rollback(
         &mut self,
@@ -1896,8 +1936,8 @@ impl Manager {
                 Ok(SupervisorResult::Start(self.execute_start(name).await?))
             }
             SupervisorCommand::StartSilent(name) => {
-                self.start_with_policy(&name, false, false).await?;
-                Ok(SupervisorResult::Done("Started".into()))
+                let warnings = self.start_with_policy(&name, false, false).await?;
+                Ok(SupervisorResult::Done(format!("Started{warnings}")))
             }
             SupervisorCommand::ForceStart(name) => Ok(SupervisorResult::Done(
                 self.execute_force_start(name).await?,
@@ -2126,8 +2166,8 @@ impl Manager {
             }));
         }
         match self.start(&name).await {
-            Ok(()) => Ok(StartOutcome::Started {
-                message: "Started".into(),
+            Ok(warnings) => Ok(StartOutcome::Started {
+                message: format!("Started{warnings}"),
             }),
             Err(error) if error.chain().any(|cause| cause.is::<StaleSessionError>()) => {
                 Ok(StartOutcome::StaleSession {
@@ -2139,8 +2179,10 @@ impl Manager {
     }
 
     async fn execute_force_start(&mut self, name: String) -> Result<String> {
-        self.start_with_recovery(&name, true).await?;
-        Ok("Started after replacing previous session".into())
+        let warnings = self.start_with_recovery(&name, true).await?;
+        Ok(format!(
+            "Started after replacing previous session{warnings}"
+        ))
     }
 
     async fn execute_stop(&mut self, name: String) -> Result<String> {
@@ -2169,21 +2211,21 @@ impl Manager {
     async fn execute_restart(&mut self, name: String) -> Result<String> {
         let i = self.instance(&name)?;
         // Validate before stopping so a bad file never causes downtime.
-        self.validate(i.kind, &i.config).await?;
+        let warnings = self.validate(i.kind, &i.config).await?;
         #[cfg(windows)]
         if self.restart_elevated(&name).await? {
-            return Ok("Restarted with current configuration".into());
+            return Ok(format!("Restarted with current configuration{warnings}"));
         }
         self.stop(&name).await?;
         self.start(&name).await?;
-        Ok("Restarted with current configuration".into())
+        Ok(format!("Restarted with current configuration{warnings}"))
     }
 
     async fn execute_set_config(&mut self, name: String, path: PathBuf) -> Result<String> {
         let i = self.instance(&name)?;
         ensure_config(i.kind, &path)?;
         let path = fs::canonicalize(path)?;
-        self.validate(i.kind, &path).await?;
+        let warnings = self.validate(i.kind, &path).await?;
         let index = self
             .registry
             .instances
@@ -2206,7 +2248,9 @@ impl Manager {
             }
         }
         self.notify();
-        Ok("Configuration selected and hot applied when running".into())
+        Ok(format!(
+            "Configuration selected and hot applied when running{warnings}"
+        ))
     }
 
     async fn execute_clone_config(&mut self, name: String, destination: PathBuf) -> Result<String> {
@@ -2252,8 +2296,8 @@ impl Manager {
 
     async fn execute_validate(&mut self, name: String) -> Result<String> {
         let i = self.instance(&name)?;
-        self.validate(i.kind, &i.config).await?;
-        Ok("Configuration valid".into())
+        let warnings = self.validate(i.kind, &i.config).await?;
+        Ok(format!("Configuration valid{warnings}"))
     }
 
     #[cfg(test)]

@@ -5,12 +5,12 @@
 ## 构建与启动
 
 ```powershell
-python scripts/build.py --role server
+cargo build --release --bin astra-server-core --bin astra-server-tui --bin astra-convert
 ./target/x86_64-pc-windows-msvc/release/astra-server-core --init server.toml
 ./target/x86_64-pc-windows-msvc/release/astra-server-tui
 ```
 
-产物位于 `target/<本机 Rust target>/release/`，调试构建使用 `python scripts/build.py --role server --debug`。Windows 原生编译所需工具与客户端相同，见 INSTALL.md；服务端运行不需要 Wintun 或管理员权限。Linux/macOS 使用相同 Python 构建入口，二进制没有 `.exe` 后缀。首次生成的配置只监听回环地址，包含随机 UUID。公网部署请先配置域名、TLS 证书及实际监听地址。完整字段示例见仓库 `configs/server.example.toml`。
+各平台使用相同的 Cargo 命令。发行产物位于 `target/<本机 Rust target>/release/`，省略 `--release` 可生成调试版本。Windows 原生编译所需工具与客户端相同，见 INSTALL.md；服务端运行不需要 Wintun 或管理员权限。首次生成的配置只监听回环地址，包含随机 UUID。公网部署请先配置域名、TLS 证书及实际监听地址。完整字段示例见仓库 `configs/server.example.toml`。
 
 统一 TUI 的配置档类型包含 Core 与 Server；在 Server 配置档创建实例或绑定已有 server.toml，然后使用启动、停止、重启、校验与编辑命令。客户端和服务端共用终端输入、表单与布局，不再使用旧专用服务器 TUI 的快捷键或 `--config` 参数。本地管理、权限与部署配置见 [MANAGEMENT.md](MANAGEMENT.md)，通用操作见 [TUI.md](TUI.md)。
 

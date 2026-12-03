@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Run Astra tests against executables built by scripts/build.py.
+"""Run Astra tests against Cargo executables or distribution packages.
 
 Suites (default: unit live client):
   check    Rust workspace and all target compilation checks
   unit     cargo unit and integration tests for the whole workspace
   live     TUI and manager end-to-end tests that drive real client and server cores
   client   local client regressions (subscriptions, DNS, groups, routes, Windows)
-  server   server core regressions; build first with build.py --role server
+  server   server core regressions against the workspace binaries
   management  local agent management, IPC lifecycle, and role package validation
   package  boot the archives in dist/; build first with build.py --package
   release  full protocol gate; needs reference servers (install_test_servers.py)
@@ -36,7 +36,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('suites', nargs='*', choices=SUITES, metavar='SUITE', help='suites to run')
     parser.add_argument('--debug', action='store_true', help='test the debug build (default: release)')
-    parser.add_argument('--bin-dir', type=pathlib.Path, help='executables to test (default: build.py output)')
+    parser.add_argument('--bin-dir', type=pathlib.Path, help='executables to test (default: native Cargo output)')
     parser.add_argument('--artifact-dir', type=pathlib.Path, help='build run directory containing artifacts.json')
     parser.add_argument('--role', choices=tuple(ROLES), help='restrict artifact/package selection')
     parser.add_argument('--report', type=pathlib.Path, help='write suite results as JSON')
@@ -98,7 +98,7 @@ def main():
     if 'release' in suites:
         steps.append(('release', python + [SCRIPTS/'release_check.py', '--bin-dir', bin_dir, '--output', timestamped_report('release')]))
     if needs_bins and not bin_dir.is_dir():
-        parser.error(f'{bin_dir} does not exist; build first with scripts/build.py')
+        parser.error(f'{bin_dir} does not exist; build first with cargo build --profile {cargo_profile(profile)}')
 
     results = run_steps([step if isinstance(step, Step) else Step(*step) for step in steps],
                         env=env, keep_going=args.keep_going, report=args.report)

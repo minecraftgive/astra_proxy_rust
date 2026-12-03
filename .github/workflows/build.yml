@@ -60,7 +60,7 @@ jobs:
           echo "C:/Program Files/NASM" >> "$GITHUB_PATH"
           echo "C:/Program Files/LLVM/bin" >> "$GITHUB_PATH"
       - name: Build and package all roles with the release profile
-        run: python scripts/build.py --role all --profile release --package --non-interactive --output-dir dist
+        run: env -u CARGO_INCREMENTAL python scripts/build.py --role all --profile release --package --non-interactive --output-dir dist
       - name: Locate the build run
         run: |
           run_dir=$(python -c "import sys; sys.path.insert(0, 'scripts'); from astra_tools.artifacts import discover_index; print(discover_index().directory.as_posix())")

@@ -13,6 +13,25 @@ pub fn core(source: &str) -> Result<Cow<'_, str>> {
     migrate(source, Kind::Core)
 }
 
+/// Prepare an in-memory profile for this host. Keep the original for editing and digests.
+pub fn core_for_host(source: &str) -> Result<(Cow<'_, str>, Option<String>)> {
+    let mut table = fields(source, "invalid configuration TOML")?;
+    let effective = migrate_table(source, Kind::Core, &table)?;
+    if let Cow::Owned(converted) = &effective {
+        table = fields(converted, "invalid migrated configuration TOML")?;
+    }
+    let ignored = astra_model::document::Platform::current().filter_core_options(&mut table);
+    if ignored.is_empty() {
+        return Ok((effective, None));
+    }
+    let warning = format!(
+        "Ignoring unsupported configuration on {}: {}",
+        std::env::consts::OS,
+        ignored.join(", ")
+    );
+    Ok((Cow::Owned(toml::to_string(&table)?), Some(warning)))
+}
+
 pub fn manager(source: &str) -> Result<Cow<'_, str>> {
     migrate(source, Kind::Manager)
 }
@@ -60,7 +79,11 @@ fn fields(source: &str, description: &str) -> Result<toml::Table> {
 
 fn migrate(source: &str, kind: Kind) -> Result<Cow<'_, str>> {
     let table = fields(source, "invalid configuration TOML")?;
-    if !kind.legacy(&table) {
+    migrate_table(source, kind, &table)
+}
+
+fn migrate_table<'a>(source: &'a str, kind: Kind, table: &toml::Table) -> Result<Cow<'a, str>> {
+    if !kind.legacy(table) {
         return Ok(Cow::Borrowed(source));
     }
     ensure!(

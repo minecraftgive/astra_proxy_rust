@@ -22,8 +22,6 @@ pub(crate) mod windows_capture;
 #[cfg(windows)]
 pub mod windows_network;
 
-pub(crate) const PROCESS_BINDINGS_SUPPORTED: bool = cfg!(windows);
-
 pub(crate) struct ProcessCapture {
     #[cfg(windows)]
     inner: windows_capture::Capture,

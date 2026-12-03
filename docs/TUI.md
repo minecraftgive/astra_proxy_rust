@@ -4,14 +4,14 @@
 
 ## 启动
 
-编译客户端原生程序可运行 `./scripts/build.sh`（加 `--package` 打包到 `dist/`），测试使用 `python3 scripts/test.py`；选项见 [构建与打包说明](INSTALL.md)。构建产物位于 `target/<本机 Rust target>/{debug,release}`；设置 `CARGO_TARGET_DIR` 时使用对应目录。
+从仓库根目录构建工作区后，可用 Cargo 启动 TUI。产物位于 `target/<本机 Rust target>/{debug,release}`，设置 `CARGO_TARGET_DIR` 时使用对应目录。打包与测试命令见[构建与打包说明](INSTALL.md)。
 
 ```sh
-./scripts/build.sh --debug
-./target/<本机 Rust target>/debug/astra-tui
+cargo build
+cargo run --bin astra-tui
 ```
 
-发行构建使用 `./scripts/build.sh`，然后运行 `./target/<本机 Rust target>/release/astra-tui`。发行包解压后可直接运行；使用非默认核心目录时通过 `--bin-dir DIR` 指定。
+发行构建使用 `cargo build --release`，然后运行 `cargo run --release --bin astra-tui`。发行包解压后可直接运行；使用非默认核心目录时通过 `--bin-dir DIR` 指定。
 
 Windows 普通 TUI 按设置中的“终端”选择打开独立窗口，未找到可用宿主时使用原生控制台；客户端入口为 `astra-tui.exe`，独立服务端入口为 `astra-server-tui.exe`。两者均直接支持 `--silent`，静默模式不创建终端窗口。帮助等命令的文本输出可用管道或重定向获取。
 
@@ -27,7 +27,7 @@ $p.ExitCode
 
 界面支持简体中文、繁体中文和英文，优先使用 `--lang en|zh-CN|zh-TW`，其次使用 `ASTRA_LANG`、`LC_ALL`、`LC_MESSAGES`、`LANG`，未设置时读取 Windows 系统语言；其他语言回退到英文。例如 `astra-tui.exe --lang zh-TW`。语言仅影响界面，配置字段、节点名称和原始日志保持原值。
 
-编辑器按当前平台显示选项：TPROXY/REDIRECT 仅在 Linux 显示，系统代理的网络服务列表仅在 macOS 显示。已有配置中不适用的字段会保留，不会因为隐藏而删除。
+编辑器按当前平台显示选项：TPROXY/REDIRECT 仅在 Linux 显示，系统代理的网络服务列表仅在 macOS 显示。校验、保存和启动实例时，操作结果会列出当前平台跳过的配置项。配置文件保留这些字段，核心按当前平台支持的选项启动和热重载。
 
 本地首次启动可拉起或连接本地 `--manager` 后台管理服务（由 `astra-tui --manager` / `astra-server-tui --manager` 提供，不再生成独立 `astra-manager` 可执行文件，详见 [MANAGEMENT.md](MANAGEMENT.md)）；`astra-tui` 内部整合了状态机、管理/直连客户端、TOML 文档/Schema/草稿编辑与 `--manager` 守护模式。默认状态目录为 `~/.astra/tui`，可通过 `--state-dir DIR` 指定一个较短的绝对路径。该目录存放管理端点、实例注册表 `instances.toml`、日志、`ui-preferences.json` 界面偏好、`runtime.json` 运行时设置和 `backups/` 保存备份，权限为 0700，socket 文件为 0600；已移除跨启动会话恢复文件 `ui-session.json`。
 
@@ -359,6 +359,8 @@ XHTTP 模式新增 `auto`：普通 TLS 使用 packet-up，REALITY 使用 stream-
 系统代理、TUN、TPROXY、REDIRECT 分组可在代理编辑器中启用/关闭，路由/服务名称以 TOML 字符串列表编辑。平台要求、系统设置恢复和设备重建边界见 [模式与热重载说明](PROXY_MODES.md)。
 
 ## 进程规则与本地直连
+
+实例配置编辑器中的 **分应用代理（仅 Windows）** 对应 `process_bindings`，通过 netfilter2 按可执行文件绝对路径接管 TCP/UDP 流量。驱动要求和配置示例见[分应用代理部署步骤](PROCESS_ROUTING.md#windows)。
 
 规则按文件顺序匹配，第一条命中的规则决定出口。在规则行或其字段上按 `n`，新规则会插在当前规则之前。在分类标题上按 `n` 会插在该组第一条之前，在规则列表标题上按 `n` 则追加到末尾。向导依次确认类型、匹配值和动作，支持直接输入已知节点或代理组名称。
 

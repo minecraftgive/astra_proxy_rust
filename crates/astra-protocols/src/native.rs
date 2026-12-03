@@ -9,6 +9,7 @@ use meow_proxy::{
 };
 use meow_transport::tls::{RealityConfig, TlsConfig, TlsLayer};
 use std::{collections::HashMap, path::Path, sync::Arc};
+use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer};
 
 pub use astra_model::config::protocol::{
     NodeConfig, Protocol, TlsOptions, TransportKind, TransportOptions,
@@ -286,9 +287,9 @@ pub(crate) fn transport(cfg: &NodeConfig, base: &Path) -> Result<TransportChain>
         };
         if let Some(ca) = &tls.ca_file {
             let pem = std::fs::read(base.join(ca)).context("read custom CA")?;
-            options.additional_roots = rustls_pemfile::certs(&mut pem.as_slice())
+            options.additional_roots = CertificateDer::pem_slice_iter(&pem)
                 .map(|r| r.map(|c| c.to_vec()))
-                .collect::<std::io::Result<_>>()?;
+                .collect::<Result<_, _>>()?;
             if options.additional_roots.is_empty() {
                 bail!("custom CA file contains no certificates");
             }

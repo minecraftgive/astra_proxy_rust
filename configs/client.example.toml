@@ -32,9 +32,9 @@ decision_cache_ttl_secs = 5
 
 # 系统代理：macOS 网络服务、Linux GNOME 当前用户的 D-Bus、Windows 当前用户 LAN 代理。
 # [system_proxy]
-# services = ["Wi-Fi"] # macOS 服务名列表；省略/[] 自动发现全部启用服务；Linux 必须省略/[]
+# services = ["Wi-Fi"] # macOS 服务名列表；省略/[] 自动发现全部启用服务；Linux/Windows 忽略非空列表并提示警告
 # macOS/Linux 使用 socks5_listen；Windows 使用回环 http_listen，支持普通 HTTP 与 HTTPS CONNECT。
-# Windows 的 services 必须省略/[]；只接管遵循系统代理的应用，不改变 WinHTTP 或 VPN/RAS 设置。
+# Windows 只接管遵循系统代理的应用，不改变 WinHTTP 或 VPN/RAS 设置。
 # 启用前保存 SOCKS 和优先级更高的 HTTP/HTTPS/PAC 等原设置；正常停止/关闭此模式时恢复。
 # macOS 需要网络服务写权限；已有需认证的 SOCKS 设置会拒绝接管，避免无法恢复密码。
 # 写入前生成 0600 恢复文件；存在未恢复文件时拒绝覆盖，异常退出恢复命令见后文。
@@ -77,7 +77,12 @@ decision_cache_ttl_secs = 5
 # [redirect]
 # listen = "0.0.0.0:7894" # 必填、端口非零；IPv6 变体 [::]:7894
 # 需自行配置 NAT PREROUTING 的 TCP redirect 规则；不要将同一批流量同时送入两种透明模式。
-# macOS 配置检查拒绝 TPROXY/REDIRECT；使用原生 TUN。详细权限与实测边界见 docs/PROXY_MODES.md。
+# macOS/Windows 忽略 TPROXY/REDIRECT 并提示警告。详细权限与实测边界见 docs/PROXY_MODES.md。
+
+# 分应用代理（仅 Windows）：需要 netfilter2 驱动和 nfapi.dll，详见 docs/PROCESS_ROUTING.md。
+# [process_bindings.'C:\Apps\Browser\browser.exe']
+# kind = "proxy"
+# tag = "socks5-plain"
 
 # ---------- 热切换、热重载与运维示例（以下均为操作命令/环境变量，不是 TOML 字段） ----------
 # 自动：将顶层 watch_config 设为 true；无效文件保留旧配置，修正内容后自动重试。

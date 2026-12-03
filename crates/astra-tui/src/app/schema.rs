@@ -1193,7 +1193,7 @@ pub fn rows(
             ("dns", "DNS / Fake IP"),
             ("tproxy", "TPROXY (TCP/UDP)"),
             ("redirect", "REDIRECT (TCP)"),
-            ("process_bindings", t("分应用代理")),
+            ("process_bindings", t("分应用代理（仅 Windows）")),
             ("outbounds", t("出站节点")),
             ("proxy_groups", t("Proxy groups")),
             ("subscriptions", t("Subscriptions")),

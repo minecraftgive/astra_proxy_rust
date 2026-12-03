@@ -211,7 +211,9 @@ pub(super) fn mac_service(service: &str) -> Result<(String, String)> {
         Some(unsafe { CFType::wrap_under_get_rule(*value) })
     }
     let id = mac_service_id(service)?;
-    let store = SCDynamicStoreBuilder::new("Astra DNS search domains").build();
+    let store = SCDynamicStoreBuilder::new("Astra DNS search domains")
+        .build()
+        .context("could not open the macOS SystemConfiguration dynamic store")?;
     let state = format!("State:/Network/Service/{id}/DNS");
     let Some(dns) = store
         .get(state.as_str())

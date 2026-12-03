@@ -1,6 +1,6 @@
 # 安装、构建与打包
 
-当前锁定依赖要求 **Rust 1.91+**，构建与测试脚本使用 **Python 3.11+**；纯原生 Rust 构建不需要 Node.js 或 Playwright。
+当前锁定依赖要求 **Rust 1.91+**。在仓库根目录使用 Cargo 编译工作区，打包与测试脚本使用 **Python 3.11+**。
 
 发行打包仅包含两个角色：**`client`** 与 **`server`**。每个压缩包内置对应程序、版本清单（`manifest.json`）及完整配置示例；说明文档、测试脚本、源码与历史记录保留在仓库中。
 
@@ -54,37 +54,45 @@
 
 ### 环境准备
 
-- **Windows**：Rust MSVC 工具链、Visual Studio C++ 构建工具及 Windows SDK、CMake、NASM（x64 BoringSSL 依赖）、libclang 与 Python 3.11+。构建脚本自动识别 `.build-tools/windows/nasm-*/nasm.exe` 与 `.build-tools/windows/python/clang/native/libclang.dll`（或 `LIBCLANG_PATH` / `PATH`）。运行产物动态依赖架构匹配的 Microsoft Visual C++ v14 Redistributable。
-  - 若需使用 Wintun，在构建前执行：`python scripts/install_wintun.py`（从 [Wintun 官方发布](https://www.wintun.net/) 下载并核对 SHA-256，仅复制文件不安装驱动）。
-- **Linux / macOS**：Rust 1.91+、CMake、Clang/C++（`CC`/`CXX`）、libclang 与 Python 3.11+。
+- **Windows** 使用 Rust MSVC 工具链、Visual Studio C++ 构建工具、Windows SDK、CMake 和 libclang。x64 的 BoringSSL 还需要 NASM。在对应架构的 Visual Studio 开发者终端中运行 Cargo，确保 `cmake` 和 `nasm` 在 `PATH` 中。可用 `LIBCLANG_PATH` 指定 `libclang.dll` 所在目录。运行产物动态依赖架构匹配的 Microsoft Visual C++ v14 Redistributable。
+  - 直接构建后如需 Windows TUN，可运行 `python scripts/install_wintun.py --bin-dir target/x86_64-pc-windows-msvc/debug`，按实际架构和构建目录调整路径。脚本会校验下载文件并将匹配的 DLL 复制到可执行文件旁。
+- **Linux / macOS** 需要 CMake、C/C++ 编译器和 libclang。在运行 Cargo 的终端确认 `cmake --version` 可用。若工具安装在项目本地，将 CMake 所在目录加入 `PATH`，按需用 `LIBCLANG_PATH` 指定动态库目录。
 
 ### 构建命令
 
-`./scripts/build.sh`（Unix）与 `./scripts/build.ps1`（Windows PowerShell）均转调 `scripts/build.py`，支持以下参数：
+在仓库根目录运行以下命令。默认同时构建客户端和服务端，产物位于 `target/<本机 Rust target>/{debug,release}/`。设置 `CARGO_TARGET_DIR` 可更改输出根目录。
 
 ```sh
-# 默认：构建本机 client release 版本（终端运行时显示交互表单，--non-interactive 跳过）
-./scripts/build.sh --non-interactive
+# 开发构建
+cargo build
 
-# 构建 release 并将两个角色打包到 dist/<时间戳>/
-./scripts/build.sh --profile release --role all --package --non-interactive
+# 发行构建，可加 --timings 生成 Cargo 编译耗时报告
+cargo build --release
 
-# 构建服务端 debug
-./scripts/build.sh --role server --debug --non-interactive
-
-# 同时构建 debug + release 并导出 Cargo 编译耗时报告
-./scripts/build.sh --profile both --timings --non-interactive
+# 仅构建服务端所需的三个程序
+cargo build --bin astra-server-core --bin astra-server-tui --bin astra-convert
 ```
 
-工作区在 `Cargo.toml` 中仅允许两个 profile：
-- `--profile debug`（别名 `--debug`）：Cargo `dev`，极速编译（`opt-level=0`、无调试信息、256 个代码生成单元、增量编译、保留断言与溢出检查），**不可用于性能测试**。
-- `--profile release`：Cargo `release`，最高运行性能（`opt-level=3`、fat LTO、单代码生成单元、开启 `strip = "symbols"` 直接剥离调试符号），不开启 `target-cpu=native` 以保证同架构可分发。
+直接构建和打包脚本都使用根目录 `Cargo.toml` 定义的 profile。脚本默认选择 release，直接运行 `cargo build` 默认选择 dev。
 
-`release` 构建通过 Cargo 原生 `strip = "symbols"` 精简产物体积，打包脚本直接将剥离后的可执行文件打入角色归档并写入 `manifest.json`，不再单独生成 `*-symbols.tar.gz` 符号归档。
+| Cargo 命令 | `scripts/build.py` 选项 | Cargo profile | 优化级别 / LTO / 代码生成单元 | 增量编译 | 调试断言与溢出检查 |
+|---|---|---|---|---|---|
+| `cargo build` | `--debug` 或 `--profile debug` | `dev` | `0` / `off` / `256` | 开 | 开 |
+| `cargo build --release` | `--profile release`（默认） | `release` | `3` / `fat` / `1` | 关 | 关 |
+
+本地和 CI 构建均使用上表中的 profile 配置。两种 profile 均使用 `debug = false` 和 `panic = "unwind"`。release 额外使用 `strip = "symbols"` 剥离符号。
+
+### 生成分发包
+
+需要分发时，下面的命令会构建 release，将二进制、示例配置和 `manifest.json` 打入 `dist/<时间戳>/release/` 下的两个角色归档，并写入 `artifacts.json`。单独打包一个角色可将 `all` 改为 `client` 或 `server`。Windows 可使用 `python` 调用脚本。
+
+```sh
+python3 scripts/build.py --role all --package --non-interactive
+```
 
 ## 测试套件
 
-构建与测试分离，使用 `scripts/test.py` 对 `scripts/build.py` 的产物执行验证（debug 构建传入 `--debug`，多组产物时传入 `--artifact-dir dist/<构建目录>`）：
+使用 `scripts/test.py` 验证 Cargo 的构建产物。`cargo build` 对应 `--debug`，`cargo build --release` 对应测试脚本默认的发行版本。验证指定分发包时传入 `--artifact-dir dist/<构建目录>`。
 
 ```sh
 python3 scripts/test.py --debug                   # 默认：unit + live + client（含 tools）

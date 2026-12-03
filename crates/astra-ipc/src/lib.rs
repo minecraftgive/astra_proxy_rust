@@ -5,6 +5,7 @@ use std::io;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub mod control;
+pub mod instance;
 pub mod management;
 pub mod progress;
 pub mod session;

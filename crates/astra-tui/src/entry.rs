@@ -308,3 +308,23 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
 #[cfg(test)]
 #[path = "test/entry_test.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn entry_dispatches_manager_flags() {
+    let os = |items: &[&str]| items.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+    assert!(crate::entry::is_manager_invocation(&os(&[
+        "--network-diagnostics-stream"
+    ])));
+    for flag in ["--manager", "--config", "--status", "--agent-id"] {
+        assert!(crate::entry::is_manager_invocation(&os(&[flag])), "{flag}");
+        // Value-taking frontend flags must not misclassify their values as manager flags.
+        assert!(
+            !crate::entry::is_manager_invocation(&os(&["--instance", flag])),
+            "value after --instance: {flag}"
+        );
+    }
+    assert!(!crate::entry::is_manager_invocation(&os(&[
+        "--view", "profiles"
+    ])));
+}

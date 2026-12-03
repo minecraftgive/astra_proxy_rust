@@ -1,8 +1,8 @@
 # 系统级进程出口的原生验证
 
-`astra_platform::process_routing`（位于 `crates/astra-platform/src/process_routing/`）提供目标主机上的进程枚举、连接归属查询和平台接管原语。管理协议 v2（`v2::VERSION == 6`）在本地管理服务中使用本机进程信息，或在本地 TUI 直接查询。搜索先过滤再截取最多 128 项，响应的 `truncated` 表示还有匹配项。
+`astra_platform::process_routing` 在 Windows、Linux 和 macOS 上均可枚举本机进程。对于已经进入核心的连接，Windows 和 Linux 还可查询本机 TCP/UDP 连接的归属，供 `process_name` 和 `process_path` 路由规则匹配。macOS 上的实际流量会跳过这些规则，加载含此类规则的规则表时会提示警告。
 
-现有 `process_path`、`process_name` 继续用于已经进入核心的连接。系统接管需要显式安装接管策略。由系统 DNS 服务代发的请求归属于该服务。Windows 的绑定保存在各代理实例的配置中，Agent 提供远端进程列表和配置编辑，TUI 可选择或编辑进程路径。实例启动时安装该实例的系统策略。
+**实例配置 `process_bindings`（仅 Windows）** 按可执行文件绝对路径接管应用流量。Windows 核心启动时通过 netfilter2 安装绑定策略。Linux 和 macOS 在检查、启动或热重载时跳过这些绑定，并在警告中列出 `process_bindings`。配置仍需至少一个当前平台可用的入站。Linux 的 eBPF 和 macOS 的 Network Extension 使用各自的策略入口，见下文。由系统 DNS 服务代发的请求归属于该服务。
 
 ## Linux
 
@@ -60,7 +60,7 @@ python3 scripts/process_capture_macos_regression.py \
 
 ## Windows
 
-在目标 Agent 的核心实例中打开「分应用代理」，可以在 TUI 中搜索主机进程或手动输入完整路径。路径采用目标 Windows 主机的本地盘符绝对路径。同名程序放在不同目录可以选择不同出口。仅使用分应用绑定的配置可以独立运行，最小示例如下。
+在 TUI 的核心实例配置编辑器中打开「分应用代理（仅 Windows）」，选择「添加应用绑定」，输入可执行文件的本地盘符绝对路径。同名程序放在不同目录可以选择不同出口。仅使用分应用绑定的配置可以独立运行，最小示例如下。
 
 ~~~toml
 [process_bindings.'C:\Apps\Browser\browser.exe']

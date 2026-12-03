@@ -70,6 +70,63 @@ async fn windows_elevation_warning_reaches_log_and_progress_from_blocking_worker
 }
 
 #[tokio::test]
+#[ignore = "requires freshly built core binary"]
+async fn platform_warnings_reach_validation_and_save_without_rewriting_ignored_options() {
+    let temp = Temp::new();
+    let mut manager = Manager::load(temp.0.join("state"), test_binaries())
+        .await
+        .unwrap();
+    let config = temp.0.join("client.toml");
+    let listen = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let original = format!("mixed_listen = '{listen}'\n");
+    fs::write(&config, &original).unwrap();
+    fs::write(
+        config.with_extension("routing.toml"),
+        "default_action = 'direct'\n",
+    )
+    .unwrap();
+    manager
+        .insert_test_instance(SupervisedInstance {
+            name: "client".into(),
+            kind: CoreKind::Core,
+            config: config.clone(),
+        })
+        .await
+        .unwrap();
+    let (option, foreign) = if cfg!(windows) {
+        ("tproxy", "[tproxy]\nlisten = 'invalid here'\n")
+    } else {
+        (
+            "process_bindings",
+            "[process_bindings.browser]\nkind = 'invalid here'\n",
+        )
+    };
+    let draft = format!("{original}# keep for the other host\n{foreign}");
+    let outcome = manager
+        .save_typed("client".into(), original, draft.clone())
+        .await
+        .unwrap();
+    assert!(outcome.message.contains("WARN") && outcome.message.contains(option));
+    let checked = manager.execute_validate("client".into()).await.unwrap();
+    assert!(checked.contains("WARN") && checked.contains(option));
+    let started = manager.execute_start("client".into()).await.unwrap();
+    manager.stop("client").await.unwrap();
+    assert!(
+        matches!(started, StartOutcome::Started { message } if message.contains("WARN") && message.contains(option))
+    );
+    let error = manager
+        .save_typed("client".into(), draft.clone(), foreign.into())
+        .await
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("WARN") && message.contains("at least one inbound"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), draft);
+}
+
+#[tokio::test]
 async fn silent_start_never_creates_a_missing_configuration() {
     let temp = Temp::new();
     let mut manager = Manager::load(temp.0.clone(), temp.0.join("no-binaries"))

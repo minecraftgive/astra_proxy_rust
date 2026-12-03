@@ -126,7 +126,7 @@ impl Probes {
             .context("Exit probes are busy; retry shortly")?;
         plan.refresh().await?;
         let config: astra_model::config::proxy::ProxyConfig =
-            toml::from_str(&astra_platform::config_migration::core(&plan.text)?)?;
+            toml::from_str(&astra_platform::config_migration::core_for_host(&plan.text)?.0)?;
         // Validate the configurable bound before calculating watchdog deadlines.
         anyhow::ensure!(
             (1..=astra_model::diagnostics::MAX_CONNECT_TIMEOUT_SECS)

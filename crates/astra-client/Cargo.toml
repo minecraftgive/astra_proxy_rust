@@ -1,0 +1,36 @@
+[package]
+name = "astra-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# The headless library and the terminal frontend compile the same document and
+# client modules. Neither the terminal renderer nor its entry point is linked.
+[lib]
+path = "../astra-tui/src/frontend.rs"
+
+[dependencies]
+astra-platform = { path = "../astra-platform" }
+astra-model = { path = "../astra-model" }
+astra-ipc = { path = "../astra-ipc" }
+astra-convert = { path = "../astra-convert", default-features = false }
+anyhow.workspace = true
+futures-util.workspace = true
+chrono.workspace = true
+tokio = { workspace = true, features = ["macros"] }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+sha2.workspace = true
+crossterm.workspace = true
+toml_edit.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+astra-manager = { path = "../astra-manager" }
+rcgen.workspace = true
+tokio-rustls.workspace = true
+
