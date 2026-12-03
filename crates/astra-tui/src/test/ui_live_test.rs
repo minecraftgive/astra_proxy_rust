@@ -1217,3 +1217,336 @@ fn header_shows_found_exit_results_and_keeps_places_for_enabled_probes() {
         assert!(header(&ui).contains("Tokyo (ip: —)"));
     });
 }
+
+fn readable_screen(ui: &Ui, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|f| ui.render(f)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..height {
+        let mut x = 0;
+        while x < width {
+            let sym = buffer[(x, y)].symbol();
+            out.push_str(sym);
+            x += crate::kit::text::width(sym).max(1) as u16;
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn find_column_in_buffer(buffer: &ratatui::buffer::Buffer, needle: &str) -> Option<(u16, u16)> {
+    for y in 0..buffer.area.height {
+        let mut text = String::new();
+        let mut xs = Vec::new();
+        let mut x = 0;
+        while x < buffer.area.width {
+            let sym = buffer[(x, y)].symbol();
+            for _ in 0..sym.len() {
+                xs.push(x);
+            }
+            text.push_str(sym);
+            x += crate::kit::text::width(sym).max(1) as u16;
+        }
+        if let Some(byte_idx) = text.find(needle) {
+            return Some((xs[byte_idx], y));
+        }
+    }
+    None
+}
+
+#[test]
+fn proxies_align_cjk_emoji_members_and_guard_test_button_and_narrow_breadcrumb() {
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut ui = sample();
+        let mut snapshot = ui.live().unwrap().clone();
+        snapshot.groups[0].testing = true;
+        snapshot.groups[0].members = vec![
+            Member {
+                name: "🇯🇵 东京-01".into(),
+                delay_ms: Some(45),
+                alive: Some(true),
+            },
+            Member {
+                name: "Singapore 02".into(),
+                delay_ms: Some(110),
+                alive: Some(true),
+            },
+            Member {
+                name: "香港 IPLC 03".into(),
+                delay_ms: Some(220),
+                alive: Some(true),
+            },
+        ];
+        snapshot.groups[0].selected = Some("🇯🇵 东京-01".into());
+        ui.accept_runtime("proxy".into(), snapshot);
+        ui.navigate(PROXIES);
+        ui.open_runtime_group();
+
+        for (width, height) in [(80, 24), (140, 40)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|f| ui.render(f)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let delay_xs: Vec<u16> = ["45 ms", "110 ms", "220 ms"]
+                .iter()
+                .map(|needle| {
+                    find_column_in_buffer(buffer, needle)
+                        .unwrap_or_else(|| panic!("missing {needle} at {width}x{height}"))
+                        .0
+                })
+                .collect();
+            assert_eq!(delay_xs[0], delay_xs[1], "{width}x{height}: {delay_xs:?}");
+            assert_eq!(delay_xs[1], delay_xs[2], "{width}x{height}: {delay_xs:?}");
+            let full = readable_screen(&ui, width, height);
+            assert!(full.contains("Proxy groups · 2"));
+            assert!(full.contains("Testing…"));
+        }
+
+        // Narrow single-pane shows breadcrumb › when picker is open.
+        let narrow = readable_screen(&ui, 70, 24);
+        assert!(narrow.contains("PROXY › Enter selects"), "{narrow}");
+
+        // Very long group name hides `t Test` instead of overlapping title.
+        let mut long_snap = ui.live().unwrap().clone();
+        long_snap.groups[0].name = "VeryLongProxyGroupTitleThatNeedsSpace".into();
+        ui.accept_runtime("proxy".into(), long_snap);
+        ui.open_runtime_group();
+        let tight = readable_screen(&ui, 80, 24);
+        assert!(
+            !tight.contains("t Test"),
+            "button must hide when it would overlap title:\n{tight}"
+        );
+    });
+}
+
+#[test]
+fn connections_track_c_right_align_colors_overlap_guard_detail_zh_and_monochrome() {
+    use crate::i18n::{with_language, Language};
+    let setup = || {
+        let mut ui = sample();
+        let mut snapshot = ui.live().unwrap().clone();
+        snapshot.truncated = true;
+        snapshot.connections = vec![
+            Connection {
+                id: 7,
+                source: Some("127.0.0.1:50000".into()),
+                host: "very-long-subdomain-name.service.example.com".into(),
+                port: 8443,
+                network: "Tcp".into(),
+                inbound: "Socks5".into(),
+                outbound: "Tokyo".into(),
+                upload: 2 * 1024 * 1024,
+                download: 3 * 1024 * 1024,
+                elapsed_ms: 90_000_000,
+            },
+            Connection {
+                id: 8,
+                source: None,
+                host: "quiet.test".into(),
+                port: 53,
+                network: "Udp".into(),
+                inbound: "Tun".into(),
+                outbound: "DIRECT".into(),
+                upload: 100,
+                download: 8192,
+                elapsed_ms: 45_000,
+            },
+        ];
+        snapshot.active = 2;
+        ui.accept_runtime_view(
+            "proxy".into(),
+            RuntimeView {
+                snapshot,
+                telemetry: Some(RuntimeTelemetry {
+                    active_generation: Some(3),
+                    coverage: Coverage::Complete,
+                    connection_generations: [(7, 3)].into(),
+                    ..Default::default()
+                }),
+            },
+        );
+        ui.navigate(CONNECTIONS);
+        ui.select_connection_id(7);
+        ui
+    };
+
+    with_language(Language::English, || {
+        let mut ui = setup();
+        for (w, h) in [(70, 24), (80, 24), (100, 24), (120, 36), (140, 40), (24, 8)] {
+            let text = screen(&ui, w, h);
+            if w >= 80 {
+                assert!(text.contains("partial sample"), "{w}x{h}:\n{text}");
+                assert!(text.contains("1d01h"), "{w}x{h}:\n{text}");
+            }
+        }
+        // Check UPLOAD Magenta / DOWNLOAD Cyan on >= 1 MiB, and right-alignment.
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        terminal.draw(|f| ui.render(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let find_cell = |needle: &str| {
+            (0..36)
+                .find_map(|y| {
+                    let row: String = (0..140).map(|x| buffer[(x, y)].symbol()).collect();
+                    let idx = row.find(needle)?;
+                    let x = crate::kit::text::width(&row[..idx]) as u16;
+                    Some((x, y, buffer[(x, y)].clone()))
+                })
+                .unwrap_or_else(|| panic!("not found: {needle}"))
+        };
+        let (up_x, _, up_cell) = find_cell("2.0 MiB");
+        let (down_x, _, down_cell) = find_cell("3.0 MiB");
+        let (small_up_x, _, small_up_cell) = find_cell("100 B");
+        assert_eq!(up_cell.fg, crate::kit::theme::UPLOAD);
+        assert_eq!(down_cell.fg, crate::kit::theme::DOWNLOAD);
+        assert_eq!(small_up_cell.fg, MUTED);
+        // Right-aligned: "100 B" (5 chars) ends at the same column as "2.0 MiB" (7 chars).
+        assert_eq!(
+            small_up_x + 5,
+            up_x + 7,
+            "numeric columns must be right-aligned"
+        );
+        let (time1_x, _, _) = find_cell("1d01h");
+        let (time2_x, _, _) = find_cell("45s");
+        assert_eq!(
+            time1_x + 5,
+            time2_x + 3,
+            "Time column must be right-aligned"
+        );
+
+        // Overlap guard: with PAUSED + RECONNECTING + partial sample badges at 80 cols,
+        // `X Close all` must not overwrite title text.
+        ui.toggle_live_pause();
+        ui.runtime_disconnected("offline".into());
+        for w in [80, 100, 120] {
+            let text = screen(&ui, w, 24);
+            let title_row = text.lines().nth(3).unwrap_or_default();
+            if title_row.contains("X Close all") {
+                assert!(
+                    title_row.contains("partial sample"),
+                    "title overlapped at {w}: {title_row}"
+                );
+            }
+        }
+
+        // Narrow list middle-truncates long hosts while keeping port.
+        let narrow = screen(&ui, 44, 24);
+        assert!(narrow.contains(":8443"), "{narrow}");
+        assert!(narrow.contains("…"), "{narrow}");
+
+        // Detail-open view uses localized key_value and Worker generation.
+        ui.live_state.detail_open = true;
+        let detail = screen(&ui, 100, 24);
+        for expected in [
+            "Connection details",
+            "Target",
+            "Exit",
+            "Network",
+            "Source",
+            "Upload",
+            "Download",
+            "Elapsed",
+            "Worker generation",
+            "1d01h",
+            "↑↓ scroll · Esc back",
+        ] {
+            assert!(
+                detail.contains(expected),
+                "missing {expected} in:\n{detail}"
+            );
+        }
+        let _ = down_x;
+    });
+
+    // zh-Hans: table, narrow list, and detail-open contain no untranslated English UI labels.
+    with_language(Language::Simplified, || {
+        let mut ui = setup();
+        let table = readable_screen(&ui, 140, 36);
+        assert!(table.contains("部分样本"), "{table}");
+        for forbidden in [
+            "Target",
+            "Exit",
+            "Network",
+            "Time",
+            "partial sample",
+            "Details",
+        ] {
+            assert!(
+                !table.contains(forbidden),
+                "leaked {forbidden} in table:\n{table}"
+            );
+        }
+        let narrow = readable_screen(&ui, 70, 24);
+        assert!(
+            narrow.contains("连接") && narrow.contains("部分样本"),
+            "{narrow}"
+        );
+        assert!(!narrow.contains("Connections"), "{narrow}");
+
+        ui.live_state.detail_open = true;
+        let detail = readable_screen(&ui, 100, 24);
+        for expected in [
+            "连接详情",
+            "目标",
+            "出口",
+            "网络",
+            "来源",
+            "上传",
+            "下载",
+            "持续时间",
+            "工作进程代次",
+        ] {
+            assert!(
+                detail.contains(expected),
+                "missing {expected} in:\n{detail}"
+            );
+        }
+        for forbidden in [
+            "Connection details",
+            "Target",
+            "Exit",
+            "Network",
+            "Source",
+            "Upload",
+            "Download",
+            "Elapsed",
+            "Worker generation",
+        ] {
+            assert!(
+                !detail.contains(forbidden),
+                "leaked {forbidden} in detail:\n{detail}"
+            );
+        }
+    });
+
+    // Monochrome: selected row gets REVERSED, fresh-only unselected row does not.
+    with_language(Language::English, || {
+        let mut ui = setup();
+        ui.live_state
+            .fresh_connections
+            .insert(8, Instant::now() + Duration::from_secs(30));
+        ui.set_palette(BLUE, super::settings::ColorDepth::Monochrome);
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        terminal
+            .draw(|f| {
+                ui.render(f);
+                ui.apply_palette(f);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert!(buffer
+            .content
+            .iter()
+            .all(|c| c.fg == Color::Reset && c.bg == Color::Reset));
+        let row_mod = |needle: &str| {
+            (0..36)
+                .find_map(|y| {
+                    let row: String = (0..95).map(|x| buffer[(x, y)].symbol()).collect();
+                    let idx = row.find(needle)?;
+                    Some(buffer[(crate::kit::text::width(&row[..idx]) as u16, y)].modifier)
+                })
+                .unwrap()
+        };
+        assert!(row_mod("very-long-subdomain").contains(Modifier::REVERSED));
+        assert!(!row_mod("quiet.test").contains(Modifier::REVERSED));
+    });
+}

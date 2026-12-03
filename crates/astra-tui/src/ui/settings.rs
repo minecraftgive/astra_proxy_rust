@@ -240,6 +240,7 @@ impl Ui {
             .map(|line| (line, None))
             .collect();
         lines.push((Line::raw(""), None));
+        let row_width = inner.width.saturating_sub(1) as usize;
         for (index, (title, range)) in SECTIONS.iter().enumerate() {
             if range.start >= ALL_FIELDS.len() {
                 break;
@@ -247,11 +248,19 @@ impl Ui {
             if index > 0 {
                 lines.push((Line::raw(""), None));
             }
+            let heading = format!(" {} ", t(title));
+            let rule_len = row_width.saturating_sub(crate::kit::text::width(&heading));
             lines.push((
-                Line::styled(
-                    format!(" {}", t(title)),
-                    Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
-                ),
+                Line::from(vec![
+                    Span::styled(
+                        heading,
+                        Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "─".repeat(rule_len),
+                        Style::default().fg(crate::kit::theme::FAINT),
+                    ),
+                ]),
                 None,
             ));
             for row in range.clone() {
@@ -329,6 +338,16 @@ impl Ui {
             );
         }
         if description_height > 0 {
+            let rule_y = inner.bottom().saturating_sub(description_height + 1);
+            if rule_y >= inner.y + list_height as u16
+                && rule_y < inner.bottom() - description_height
+            {
+                f.render_widget(
+                    Paragraph::new("─".repeat(inner.width.saturating_sub(2) as usize))
+                        .style(Style::default().fg(crate::kit::theme::FAINT)),
+                    Rect::new(inner.x + 1, rule_y, inner.width.saturating_sub(2), 1),
+                );
+            }
             f.render_widget(
                 description,
                 Rect::new(
@@ -355,7 +374,7 @@ impl Ui {
         let marker = if selected { " › " } else { "   " };
         let label = crate::kit::text::pad_cells(t(field.label()), label_width);
         let mut spans = vec![
-            Span::styled(marker, Style::default().fg(Color::Cyan)),
+            Span::styled(marker, Style::default().fg(crate::kit::theme::FOCUS)),
             Span::styled(
                 label,
                 if selected {
@@ -369,9 +388,9 @@ impl Ui {
         if let Some(range) = field.range() {
             let arrow = |enabled: bool| {
                 Style::default().fg(if enabled {
-                    Color::Cyan
+                    crate::kit::theme::FOCUS
                 } else {
-                    Color::DarkGray
+                    crate::kit::theme::FAINT
                 })
             };
             let value = format!(" {} ", field.value_label(&self.client.preferences));
@@ -386,21 +405,15 @@ impl Ui {
                 Target::Setting(row, Some(1)),
             );
             spans.push(Span::styled("‹ ", arrow(current > usize::from(range.min))));
-            spans.push(Span::styled(
-                value,
-                Style::default()
-                    .bg(BLUE)
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ));
+            spans.push(Span::styled(value, crate::kit::theme::chip(true, selected)));
             spans.push(Span::styled(" ›", arrow(current < usize::from(range.max))));
             // Where the value sits in its range.
-            let filled = (current.saturating_sub(usize::from(range.min)) * 10
-                / usize::from(range.max - range.min).max(1))
-            .min(10);
-            spans.push(Span::styled(
-                format!("  {}{}", "█".repeat(filled), "░".repeat(10 - filled)),
-                Style::default().fg(Color::DarkGray),
+            spans.push(Span::raw("  "));
+            spans.push(crate::kit::widgets::meter(
+                current,
+                usize::from(range.min),
+                usize::from(range.max),
+                10,
             ));
             f.render_widget(Paragraph::new(Line::from(spans)), rect);
             return;
@@ -421,16 +434,7 @@ impl Ui {
                 });
             }
             let text = format!(" {name} ");
-            let style = if index == current {
-                Style::default()
-                    .bg(BLUE)
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            } else if selected {
-                Style::default()
-            } else {
-                Style::default().fg(MUTED)
-            };
+            let style = crate::kit::theme::chip(index == current, selected);
             match swatch(index) {
                 Some(color) => vec![
                     Span::styled("■", Style::default().fg(color)),

@@ -13,6 +13,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadgeKind {
+    Paused,
+    Reconnecting,
+    Stale,
+    IngressPaused,
+    Partial,
+}
+
 #[derive(Default)]
 pub struct State {
     pub selected: Option<u64>,
@@ -47,12 +56,7 @@ impl State {
 }
 
 pub fn bytes(value: u64) -> String {
-    for (unit, scale) in [("GiB", 1u64 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)] {
-        if value >= scale {
-            return format!("{:.1} {unit}", value as f64 / scale as f64);
-        }
-    }
-    format!("{value} B")
+    crate::client::format::format_bytes(value)
 }
 
 pub fn rate_value(value: Option<u64>, compact: bool) -> String {
@@ -270,26 +274,28 @@ impl Client {
         self.live_state.detail_open
     }
 
-    pub fn connection_badges(&self) -> String {
+    pub fn connection_badge_list(&self) -> Vec<(BadgeKind, String)> {
         let mut badges = Vec::new();
-        let paused = tr!(
-            "PAUSED {}",
-            self.live_state.frozen_at.as_deref().unwrap_or("—")
-        );
         if self.connections_paused() {
-            badges.push(paused.as_str());
+            badges.push((
+                BadgeKind::Paused,
+                tr!(
+                    "PAUSED {}",
+                    self.live_state.frozen_at.as_deref().unwrap_or("—")
+                ),
+            ));
         }
         if !self.runtime.error.is_empty() {
-            badges.push(t("RECONNECTING"));
+            badges.push((BadgeKind::Reconnecting, t("RECONNECTING").to_owned()));
         } else if self
             .runtime
             .received
             .is_some_and(|at| at.elapsed() > Duration::from_secs(3))
         {
-            badges.push(t("STALE"));
+            badges.push((BadgeKind::Stale, t("STALE").to_owned()));
         } else if let Some(meta) = &self.runtime.telemetry {
             if meta.ingress_paused {
-                badges.push(t("INGRESS PAUSED"));
+                badges.push((BadgeKind::IngressPaused, t("INGRESS PAUSED").to_owned()));
             }
             if matches!(meta.coverage, Coverage::Stale | Coverage::Unknown)
                 || meta.sample_age_ms.saturating_add(
@@ -298,15 +304,27 @@ impl Client {
                         .map_or(0, |at| at.elapsed().as_millis() as u64),
                 ) > 3000
             {
-                badges.push(t("STALE"));
+                badges.push((BadgeKind::Stale, t("STALE").to_owned()));
             } else if meta.coverage == Coverage::Partial {
-                badges.push(t("PARTIAL"));
+                badges.push((BadgeKind::Partial, t("PARTIAL").to_owned()));
             }
         }
+        badges
+    }
+
+    pub fn connection_badges(&self) -> String {
+        let badges = self.connection_badge_list();
         if badges.is_empty() {
             String::new()
         } else {
-            format!("{} · ", badges.join(" · "))
+            format!(
+                "{} · ",
+                badges
+                    .into_iter()
+                    .map(|(_, label)| label)
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            )
         }
     }
 

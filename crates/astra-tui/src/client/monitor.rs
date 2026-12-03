@@ -260,16 +260,7 @@ pub fn rates(previous: &MonitorSnapshot, current: &MonitorSnapshot) -> [Option<f
 }
 
 pub fn bytes(value: Option<f64>) -> String {
-    let Some(mut value) = value.filter(|v| v.is_finite() && *v >= 0.0) else {
-        return "—".into();
-    };
-    let units = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut i = 0;
-    while value >= 1024.0 && i < units.len() - 1 {
-        value /= 1024.0;
-        i += 1;
-    }
-    format!("{value:.1} {}", units[i])
+    crate::client::format::format_bytes_opt(value)
 }
 
 pub fn trend(values: &[Option<f64>], width: usize) -> String {

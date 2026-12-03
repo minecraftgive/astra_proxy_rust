@@ -173,7 +173,7 @@ impl Client {
             notices.push((
                 Severity::Error,
                 tr!(
-                    "Core stopped unexpectedly ({}) · L logs · e edit · c retry",
+                    "Core stopped unexpectedly ({}) · 6 logs · e edit · c retry",
                     t(&row.state)
                 ),
             ));

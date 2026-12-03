@@ -156,11 +156,19 @@ fn live_sample() -> Ui {
 }
 #[test]
 fn retained_pid_does_not_make_an_unresponsive_core_look_healthy() {
-    let mut ui = sample();
-    ui.rows[0].state = "Unresponsive".into();
-    assert_eq!(indicator_state(&ui.rows[0]), ("●R", Color::Red));
-    ui.rows[0].state = "Starting".into();
-    assert_eq!(indicator_state(&ui.rows[0]), ("●Y", Color::Yellow));
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut ui = sample();
+        ui.rows[0].state = "Unresponsive".into();
+        assert_eq!(
+            indicator_state(&ui.rows[0]),
+            ("●", Color::Red, Some("Unresponsive"))
+        );
+        ui.rows[0].state = "Starting".into();
+        assert_eq!(
+            indicator_state(&ui.rows[0]),
+            ("●", Color::Yellow, Some("Starting"))
+        );
+    });
 }
 #[test]
 fn network_recovery_notice_keeps_conflict_evidence_visible() {
@@ -287,10 +295,10 @@ fn overview_layout_prioritizes_connections_and_adapts_to_width() {
         let text = screen(&render(&ui, 140, 40));
         assert_eq!(text.matches("Astra").count(), 1);
         assert!(text.contains(" 1 Overview "));
-        assert!(text.contains("LIVE CONNECTIONS · 3/3"));
-        assert!(text.contains("SNAPSHOT"));
-        assert!(text.contains("●G proxy-00 · Rules + System proxy"));
-        assert!(text.contains("CONTROLS"));
+        assert!(text.contains("Live connections · 3/3"));
+        assert!(text.contains("Snapshot"));
+        assert!(text.contains("● proxy-00 · Rules + System proxy"));
+        assert!(text.contains("Controls"));
         assert!(text.contains("S System proxy ●"));
         assert!(text.contains("N Network tools"));
         assert!(
@@ -305,8 +313,8 @@ fn overview_layout_prioritizes_connections_and_adapts_to_width() {
         );
 
         let text = screen(&render(&ui, 100, 30));
-        assert!(text.contains("PROXY GROUPS · 2"));
-        assert!(!text.contains("SNAPSHOT"));
+        assert!(text.contains("Proxy groups · 2"));
+        assert!(!text.contains("Snapshot"));
         assert!(text.contains("m Rule"));
         assert!(text.contains("S System proxy ●"));
 
@@ -318,7 +326,7 @@ fn overview_layout_prioritizes_connections_and_adapts_to_width() {
         assert!(text.contains("DIRECT · Tcp"));
         assert!(text.contains("S proxy ●"));
         assert!(text.contains("A LAN ○"));
-        assert!(!text.contains("SNAPSHOT"));
+        assert!(!text.contains("Snapshot"));
     });
 }
 #[test]
@@ -349,7 +357,7 @@ fn header_rates_keep_columns_and_actions_stay_in_controls() {
                         (0..width)
                             .map(|x| buffer[(x, y)].symbol())
                             .collect::<String>()
-                            .contains("CONTROLS")
+                            .contains("Controls")
                     })
                     .unwrap();
                 let hits = ui.hits.borrow();
@@ -437,14 +445,14 @@ fn snapshot_second_row_shows_session_totals_and_cycles_node_windows() {
                         (0..width)
                             .map(|x| buffer[(x, y)].symbol())
                             .collect::<String>()
-                            .contains("SNAPSHOT")
+                            .contains("Snapshot")
                     })
                     .unwrap();
                 let line: String = (0..width)
                     .map(|x| buffer[(x, title_y + 2)].symbol())
                     .collect();
                 assert!(
-                    line.contains(&format!("S P5.0K D9.0K │ {label} {value}")),
+                    line.contains(&format!("Proxy 5.0K · Direct 9.0K │ {label} {value}")),
                     "{width}: {line}"
                 );
             }
@@ -535,7 +543,7 @@ fn overview_expands_traffic_and_stays_stable_in_small_windows() {
         let mut ui = live_sample();
         ui.key(event::KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
         let text = screen(&render(&ui, 140, 40));
-        assert!(text.contains("Proxy traffic · z collapse"));
+        assert!(text.contains("Proxy traffic"));
         assert!(text.contains("z collapse"));
         ui.key(event::KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
         assert!(!screen(&render(&ui, 140, 40)).contains("Traffic"));
@@ -992,8 +1000,8 @@ fn dns_preview_opens_details_and_does_not_displace_connections_or_snapshot() {
         let mut ui = dns_sample();
         let terminal = render(&ui, 160, 45);
         let text = screen(&terminal);
-        assert!(text.contains("LIVE CONNECTIONS"));
-        assert!(text.contains("SNAPSHOT"));
+        assert!(text.contains("Live connections"));
+        assert!(text.contains("Snapshot"));
         assert!(text.contains("DNS queries"));
         assert!(text.contains("query-40.example"));
         // Click the preview row using the rendered cell coordinates.
@@ -1189,5 +1197,224 @@ fn chain_snapshot_follows_focus_and_never_rewrites_captured_connections() {
         }
         ui.runtime.telemetry = None;
         assert!(screen(&render(&ui, 150, 70)).contains("Proxy path unavailable"));
+    });
+}
+
+fn render_with_palette(ui: &Ui, width: u16, height: u16) -> Terminal<TestBackend> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|f| {
+            ui.render(f);
+            ui.apply_palette(f);
+        })
+        .unwrap();
+    terminal
+}
+
+fn readable_screen(terminal: &Terminal<TestBackend>) -> String {
+    let buffer = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..buffer.area.height {
+        let mut x = 0;
+        while x < buffer.area.width {
+            let sym = buffer[(x, y)].symbol();
+            out.push_str(sym);
+            x += crate::kit::text::width(sym).max(1) as u16;
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn overview_track_c_polish_locales_and_matrix() {
+    use crate::i18n::{with_language, Language};
+    with_language(Language::English, || {
+        let mut ui = live_sample();
+        for (w, h) in [(70, 24), (80, 24), (120, 36), (140, 40), (24, 8)] {
+            let text = screen(&render(&ui, w, h));
+            assert!(!text.contains("●G") && !text.contains("●R") && !text.contains("●Y"));
+            assert!(!text.contains("p switch"));
+        }
+        let wide = screen(&render(&ui, 140, 40));
+        assert!(wide.contains("Live connections"));
+        assert!(wide.contains("Snapshot"));
+        assert!(wide.contains("Controls"));
+        assert!(wide.contains("Proxy groups · 2"));
+        assert!(wide.contains("Proxy ") && wide.contains("Direct "));
+        assert!(wide.contains("7 profiles") && wide.contains("b period"));
+        assert!(!wide.contains("LIVE CONNECTIONS") && !wide.contains("SNAPSHOT"));
+
+        let medium = screen(&render(&ui, 80, 24));
+        assert!(medium.contains("Live connections"));
+        assert!(medium.contains("Controls"));
+        assert!(medium.contains("Proxy groups · 2"));
+
+        // Attention panel uses Tone icon + 6 logs (no ▌ or L logs).
+        ui.rows[0].state = "Exited(1)".into();
+        ui.rows[0].pid = None;
+        let crashed = screen(&render(&ui, 140, 40));
+        assert!(crashed.contains("✗") && crashed.contains("6 logs"));
+        assert!(!crashed.contains("▌") && !crashed.contains("L logs"));
+        assert!(crashed.contains("Connections appear after connecting."));
+        assert!(crashed.contains("c connect"));
+    });
+
+    with_language(Language::Simplified, || {
+        let ui = live_sample();
+        for (w, h) in [(70, 24), (80, 24), (120, 36), (140, 40), (24, 8)] {
+            let _ = render(&ui, w, h);
+        }
+        let wide = readable_screen(&render(&ui, 140, 40));
+        for expected in [
+            "实时连接",
+            "快照",
+            "控制",
+            "代理组 · 2",
+            "代理",
+            "直连",
+            "7 配置档",
+            "b 周期",
+        ] {
+            assert!(wide.contains(expected), "missing {expected} in:\n{wide}");
+        }
+        for forbidden in [
+            "Live connections",
+            "LIVE CONNECTIONS",
+            "Snapshot",
+            "SNAPSHOT",
+            "Controls",
+            "CONTROLS",
+            "Proxy groups",
+            "PROXY GROUPS",
+            "p switch",
+        ] {
+            assert!(
+                !wide.contains(forbidden),
+                "unexpected {forbidden} in:\n{wide}"
+            );
+        }
+    });
+}
+
+#[test]
+fn overview_group_rows_align_cjk_and_emoji_names_by_cells() {
+    use astra_model::runtime::{Group, Member};
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut ui = live_sample();
+        let mut snapshot = ui.live().unwrap().clone();
+        snapshot.groups = vec![
+            Group {
+                name: "🇯🇵 东京-01".into(),
+                mode: "select".into(),
+                selected: Some("node-a".into()),
+                testing: false,
+                members: vec![Member {
+                    name: "node-a".into(),
+                    delay_ms: Some(40),
+                    alive: Some(true),
+                }],
+            },
+            Group {
+                name: "Singapore 02".into(),
+                mode: "select".into(),
+                selected: Some("node-b".into()),
+                testing: false,
+                members: vec![Member {
+                    name: "node-b".into(),
+                    delay_ms: Some(110),
+                    alive: Some(true),
+                }],
+            },
+            Group {
+                name: "香港 IPLC 03".into(),
+                mode: "select".into(),
+                selected: Some("node-c".into()),
+                testing: false,
+                members: vec![Member {
+                    name: "node-c".into(),
+                    delay_ms: Some(220),
+                    alive: Some(true),
+                }],
+            },
+        ];
+        ui.accept_runtime("proxy-00".into(), snapshot);
+        for (width, height) in [(140, 40), (80, 24)] {
+            let terminal = render(&ui, width, height);
+            let buffer = terminal.backend().buffer();
+            let arrow_xs: Vec<u16> = ["node-a", "node-b", "node-c"]
+                .iter()
+                .map(|needle| {
+                    (0..height)
+                        .find_map(|y| {
+                            let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+                            row.contains(needle)
+                                .then(|| (0..width).find(|&x| buffer[(x, y)].symbol() == "→"))
+                                .flatten()
+                        })
+                        .unwrap_or_else(|| panic!("missing {needle} at {width}x{height}"))
+                })
+                .collect();
+            assert_eq!(
+                arrow_xs[0], arrow_xs[1],
+                "CJK/emoji group alignment drift at {width}x{height}: {arrow_xs:?}"
+            );
+            assert_eq!(
+                arrow_xs[1], arrow_xs[2],
+                "CJK/emoji group alignment drift at {width}x{height}: {arrow_xs:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn overview_monochrome_reverses_selected_row_only_and_never_fresh_only() {
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut ui = live_sample();
+        // Mark id=2 (unselected) as fresh, keep id=1 selected.
+        ui.select_connection_id(1);
+        ui.live_state
+            .fresh_connections
+            .insert(2, Instant::now() + Duration::from_secs(30));
+        ui.set_palette(BLUE, super::settings::ColorDepth::Monochrome);
+        let terminal = render_with_palette(&ui, 140, 40);
+        let buffer = terminal.backend().buffer();
+        assert!(
+            buffer
+                .content
+                .iter()
+                .all(|c| c.fg == Color::Reset && c.bg == Color::Reset),
+            "monochrome must clear all fg/bg colors"
+        );
+        let row_modifiers = |needle: &str| {
+            (0..40)
+                .find_map(|y| {
+                    let line: String = (0..140).map(|x| buffer[(x, y)].symbol()).collect();
+                    let byte_idx = line.find(needle)?;
+                    let x = crate::kit::text::width(&line[..byte_idx]) as u16;
+                    Some(buffer[(x, y)].modifier)
+                })
+                .unwrap_or_else(|| panic!("row not found: {needle}"))
+        };
+        assert!(
+            row_modifiers("j-cn-live-comet").contains(Modifier::REVERSED),
+            "selected row must be REVERSED in monochrome"
+        );
+        assert!(
+            !row_modifiers("claude.ai").contains(Modifier::REVERSED),
+            "fresh-only unselected row must not be REVERSED in monochrome"
+        );
+
+        // Ansi16 keeps no Rgb/Indexed colors and keeps selection distinguishable.
+        ui.set_palette(BLUE, super::settings::ColorDepth::Ansi16);
+        let terminal = render_with_palette(&ui, 140, 40);
+        let buffer = terminal.backend().buffer();
+        assert!(buffer.content.iter().all(|c| !matches!(
+            c.fg,
+            Color::Rgb(..) | Color::Indexed(..)
+        ) && !matches!(
+            c.bg,
+            Color::Rgb(..) | Color::Indexed(..)
+        )));
     });
 }

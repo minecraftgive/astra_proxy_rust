@@ -76,23 +76,41 @@ impl Ui {
             .iter()
             .position(|choice| &choice.id == selected)
             .unwrap_or(0);
-        let width = area.width.saturating_sub(2).min(64);
-        let height = area.height.saturating_sub(2).min(choices.len() as u16 + 3);
-        if width < 4 || height < 4 {
+        let hint_text = t("Enter select · Esc close · r scan again");
+        let content_width = choices
+            .iter()
+            .map(|choice| crate::kit::text::width(&choice.label) + 2)
+            .max()
+            .unwrap_or(20)
+            .max(crate::kit::text::width(hint_text) + 2)
+            .min(60) as u16;
+        let content_height = (choices.len() as u16).max(1);
+        let rect = crate::kit::layout::popup(
+            area,
+            content_width,
+            content_height,
+            crate::kit::layout::Anchor::Center,
+        );
+        if rect.width < 4 || rect.height < 3 {
             return;
         }
-        let rect = Rect::new(
-            area.x + (area.width - width) / 2,
-            area.y + (area.height - height) / 2,
-            width,
-            height,
-        );
         f.render_widget(Clear, rect);
         self.hits.borrow_mut().clear();
-        let block = Block::default().borders(Borders::ALL).title(t("Terminal"));
+        let hints = crate::kit::theme::key_hints_fit(
+            &format!(" {hint_text} "),
+            rect.width.saturating_sub(2) as usize,
+            t("F1 more"),
+        );
+        let block = crate::kit::Panel::new(format!(" {} ", t("Terminal")))
+            .focused(true)
+            .hints(Line::from(hints))
+            .block();
         let inner = block.inner(rect);
         f.render_widget(block, rect);
-        let visible = inner.height.saturating_sub(1) as usize;
+        let visible = inner.height as usize;
+        if visible == 0 {
+            return;
+        }
         let offset = current.saturating_sub(visible.saturating_sub(1));
         let row = ALL_FIELDS
             .iter()
@@ -100,25 +118,18 @@ impl Ui {
             .unwrap();
         for (index, choice) in choices.iter().enumerate().skip(offset).take(visible) {
             let item = Rect::new(inner.x, inner.y + (index - offset) as u16, inner.width, 1);
-            let style = Style::default().fg(if choice.available {
-                Color::White
+            let style = if index == current {
+                crate::theme::selected()
+            } else if choice.available {
+                Style::default()
             } else {
-                Color::DarkGray
-            });
+                Style::default().fg(crate::kit::theme::FAINT)
+            };
             f.render_widget(
-                Paragraph::new(format!(" {}", choice.label)).style(if index == current {
-                    style.bg(BLUE)
-                } else {
-                    style
-                }),
+                Paragraph::new(format!(" {}", choice.label)).style(style),
                 item,
             );
             self.hit(item, Target::Setting(row, Some(index)));
         }
-        f.render_widget(
-            Paragraph::new(t("Enter select · Esc close · r scan again"))
-                .style(Style::default().fg(MUTED)),
-            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
-        );
     }
 }

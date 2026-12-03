@@ -203,3 +203,147 @@ fn shortcut_captures_input_and_preserves_the_underlying_draft() {
     assert!(ui.overlays.monitor.is_none());
     assert!(ui.palette.is_some());
 }
+
+#[test]
+fn monitor_shows_local_time_two_column_wide_grid_exact_scroll_and_zh_hans() {
+    use crate::i18n::{with_language, Language};
+    let mut view = View::new("proxy".into());
+    let mut sample = snapshot(1_700_000_000_000, 1024 * 1024);
+    sample.internal = Some(astra_model::monitor::InternalSnapshot {
+        epoch: "ep-7".into(),
+        metrics: (0..30)
+            .map(|i| astra_model::monitor::Metric {
+                sampled_at_ms: None,
+                name: format!("metric.item.{i:02}"),
+                value: format!("{i}"),
+                kind: astra_model::monitor::MetricKind::Counter,
+                unit: "count".into(),
+                description: format!("item {i}"),
+            })
+            .collect(),
+    });
+    view.accept(sample);
+    let expected_time = chrono::DateTime::from_timestamp_millis(1_700_000_000_000)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .format("%H:%M:%S")
+        .to_string();
+
+    let readable = |buf: &ratatui::buffer::Buffer| {
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            let mut x = 0;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                out.push_str(sym);
+                x += crate::kit::text::width(sym).max(1) as u16;
+            }
+            out.push('\n');
+        }
+        out
+    };
+
+    with_language(Language::English, || {
+        // Wide (>=120): 2-column grid places PID 42 and CPU 12.0% on the same row.
+        let mut wide = Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
+        wide.draw(|f| {
+            render(&view, f, f.area());
+        })
+        .unwrap();
+        let buf = wide.backend().buffer();
+        let pid_row = (0..40)
+            .find(|&y| {
+                let row: String = (0..140).map(|x| buf[(x, y)].symbol()).collect();
+                row.contains("PID") && row.contains("42")
+            })
+            .unwrap();
+        let pid_line: String = (0..140).map(|x| buf[(x, pid_row)].symbol()).collect();
+        assert!(
+            pid_line.contains("CPU") && pid_line.contains("12.0%"),
+            "Wide monitor should put PID and CPU in 2 columns: {pid_line}"
+        );
+        let full = readable(buf);
+        assert!(full.contains("Monitor · proxy"));
+        assert!(full.contains("Now"));
+        assert!(full.contains("Sampled at") && full.contains(&expected_time));
+        assert!(!full.contains("Sample time (ms)"));
+        assert!(full.contains("Sampling every second"));
+
+        // Medium (80x24): 1-column grid puts PID 42 and CPU 12.0% on separate rows, and max_scroll reaches the last metric.
+        let mut medium = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut max_scroll = 0;
+        medium
+            .draw(|f| {
+                max_scroll = render(&view, f, f.area());
+            })
+            .unwrap();
+        assert!(max_scroll > 0);
+        let buf = medium.backend().buffer();
+        let pid_row = (0..24)
+            .find(|&y| {
+                let row: String = (0..80).map(|x| buf[(x, y)].symbol()).collect();
+                row.contains("PID") && row.contains("42")
+            })
+            .unwrap();
+        let pid_line: String = (0..80).map(|x| buf[(x, pid_row)].symbol()).collect();
+        assert!(
+            !pid_line.contains("CPU"),
+            "Medium monitor should use 1 column: {pid_line}"
+        );
+
+        view.scroll = max_scroll;
+        view.paused = true;
+        medium
+            .draw(|f| {
+                render(&view, f, f.area());
+            })
+            .unwrap();
+        let scrolled = readable(medium.backend().buffer());
+        assert!(
+            scrolled.contains("metric.item.29"),
+            "max_scroll should reach final metric"
+        );
+        assert!(scrolled.contains("Paused"));
+
+        // Matrix stress sizes
+        for (w, h) in [(70, 24), (80, 24), (120, 36), (140, 40), (24, 8)] {
+            let mut t = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            t.draw(|f| {
+                render(&view, f, f.area());
+            })
+            .unwrap();
+        }
+    });
+
+    with_language(Language::Simplified, || {
+        view.scroll = 0;
+        view.paused = false;
+        let mut t = Terminal::new(ratatui::backend::TestBackend::new(120, 36)).unwrap();
+        t.draw(|f| {
+            render(&view, f, f.area());
+        })
+        .unwrap();
+        let text = readable(t.backend().buffer());
+        for expected in [
+            "监控 · proxy",
+            "当前",
+            "采样时间",
+            "最近采样",
+            "核心内部统计",
+            &expected_time,
+        ] {
+            assert!(text.contains(expected), "missing {expected} in:\n{text}");
+        }
+        for forbidden in [
+            "Monitor ·",
+            "Sampled at",
+            "Sample time",
+            "Virtual memory",
+            "Cumulative traffic",
+            "Recent samples",
+            "Sampling every second",
+        ] {
+            assert!(!text.contains(forbidden), "leaked {forbidden} in:\n{text}");
+        }
+    });
+}

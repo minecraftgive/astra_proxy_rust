@@ -315,9 +315,7 @@ impl Ui {
                 self.overview_member = None;
                 self.overview_unfolded = None;
             }
-            (KeyCode::Left | KeyCode::Char('h'), None) if unfolded => {
-                self.overview_unfolded = None
-            }
+            (KeyCode::Left | KeyCode::Char('h'), None) if unfolded => self.overview_unfolded = None,
             (KeyCode::Left | KeyCode::Char('h'), None) => {}
             (KeyCode::Enter | KeyCode::Char(' '), None) => self.toggle_overview_group(group),
             (KeyCode::Enter | KeyCode::Char(' '), Some(member)) => {
@@ -610,7 +608,7 @@ impl Ui {
                             .is_some_and(|s| s.connections.iter().any(|c| c.id == id))
                     {
                         self.client.message =
-                            "Connection cannot be verified in the latest sample".into();
+                            t("Connection cannot be verified in the latest sample").into();
                         return Some(Input::Idle);
                     }
                     return Some(self.runtime_action(Command::Disconnect(Some(id))));
@@ -641,14 +639,7 @@ impl Ui {
                 Mode::Global => "Global",
                 Mode::Direct => "Direct",
             });
-            let style = if snapshot.mode == mode {
-                Style::default()
-                    .fg(Color::White)
-                    .bg(BLUE)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(MUTED)
-            };
+            let style = crate::kit::theme::chip(snapshot.mode == mode, false);
             items.push((
                 Line::styled(format!(" m {label} "), style),
                 Command::SetMode(mode),
@@ -742,7 +733,7 @@ impl Ui {
         if self.active_core().is_none() || area.width < 4 || area.height < 3 {
             return;
         }
-        let block = self.focused_card("CONTROLS", focus::Region::Controls);
+        let block = self.focused_card("Controls", focus::Region::Controls);
         let inner = block.inner(area);
         f.render_widget(block, area);
         if inner.is_empty() {
@@ -760,12 +751,9 @@ impl Ui {
                 continue;
             }
             let rect = Rect::new(action_left - width, action_y, width, 1);
-            let mut style = Style::default().bg(BLUE).fg(Color::White);
-            if self.focus.region == focus::Region::Controls
-                && self.focus.cursor == action_index + index
-            {
-                style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-            }
+            let focused = self.focus.region == focus::Region::Controls
+                && self.focus.cursor == action_index + index;
+            let style = crate::kit::theme::button(true, focused);
             f.render_widget(Paragraph::new(format!(" {label} ")).style(style), rect);
             self.hit(rect, target);
             action_left = rect.x.saturating_sub(1).max(inner.x);
@@ -794,24 +782,38 @@ impl Ui {
     }
 
     fn render_not_live(&self, f: &mut Frame<'_>, area: Rect, title: &str) {
-        let text = match self.active_core() {
-            None => t("No profile yet · 7 then n to create one").to_owned(),
-            Some(row) if row.pid.is_none() => {
-                tr!("{} is not connected · c connect", row.instance.name)
-            }
-            Some(_) => format!(
-                "{}\n{}",
-                t("Waiting for runtime data…"),
-                self.client.runtime.error
+        let (text, hint) = match self.active_core() {
+            None => (
+                t("No profile yet · 7 then n to create one").to_owned(),
+                None,
+            ),
+            Some(row) if row.pid.is_none() => (
+                tr!("{} is not connected · c connect", row.instance.name),
+                None,
+            ),
+            Some(_) => (
+                if self.client.runtime.error.is_empty() {
+                    t("Waiting for runtime data…").to_owned()
+                } else {
+                    format!(
+                        "{}\n{}",
+                        t("Waiting for runtime data…"),
+                        self.client.runtime.error
+                    )
+                },
+                None,
             ),
         };
-        f.render_widget(
-            Paragraph::new(text)
-                .wrap(Wrap { trim: false })
-                .style(Style::default().fg(MUTED))
-                .block(card(title)),
-            area,
-        );
+        let inner = crate::kit::Panel::new(format!(" {} ", t(title))).render(f, area);
+        crate::kit::widgets::empty_state(f, inner, &text, hint);
+    }
+
+    fn traffic_volume_style(value: u64, accent: Color) -> Style {
+        if value >= 1024 * 1024 {
+            crate::theme::volume_style(value).fg(accent)
+        } else {
+            crate::theme::volume_style(value)
+        }
     }
 
     /// Groups on the left, members of the focused group on the right.
@@ -822,7 +824,7 @@ impl Ui {
             self.render_not_live(f, area, "Proxy groups");
             return;
         };
-        let wide = area.width >= 80;
+        let wide = crate::kit::layout::Width::of(area.width) >= crate::kit::layout::Width::Medium;
         let columns = if wide {
             Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)]).split(area)
         } else if self.runtime_picker.is_some() {
@@ -835,29 +837,32 @@ impl Ui {
             .groups
             .iter()
             .map(|group| {
+                let mut header = vec![
+                    Span::styled(
+                        format!(" {}", group.name),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            "  {}",
+                            t(if group.mode == "select" {
+                                "manual"
+                            } else {
+                                "auto"
+                            })
+                        ),
+                        Style::default().fg(crate::kit::theme::FAINT),
+                    ),
+                ];
+                if group.testing {
+                    header.push(Span::styled(" · ", crate::kit::theme::separator()));
+                    header.push(Span::styled(
+                        format!("{} {}", self.spinner(), t("Testing…")),
+                        Style::default().fg(crate::theme::Tone::Warning.color()),
+                    ));
+                }
                 ListItem::new(vec![
-                    Line::from(vec![
-                        Span::styled(
-                            format!(" {}", group.name),
-                            Style::default().add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!(
-                                "  {}{}",
-                                t(if group.mode == "select" {
-                                    "manual"
-                                } else {
-                                    "auto"
-                                }),
-                                if group.testing {
-                                    format!(" · {}", t("Testing…"))
-                                } else {
-                                    String::new()
-                                }
-                            ),
-                            Style::default().fg(MUTED),
-                        ),
-                    ]),
+                    Line::from(header),
                     Line::styled(
                         format!("   → {}", group.selected.as_deref().unwrap_or("—")),
                         Style::default().fg(MUTED),
@@ -888,12 +893,21 @@ impl Ui {
                 snapshot.groups.len(),
                 groups_area.height.saturating_sub(2) as usize / 2,
             );
+            let groups_title = tr!("Proxy groups · {}", snapshot.groups.len());
+            let groups_block = crate::kit::Panel::new(format!(" {groups_title} "))
+                .focused(self.is_region_focused(focus::Region::Main))
+                .block()
+                .border_style(self.focus_border(
+                    focus::Region::Main,
+                    if focus_members {
+                        crate::kit::theme::FAINT
+                    } else {
+                        BLUE
+                    },
+                ));
             f.render_stateful_widget(
                 List::new(items)
-                    .block(card("Proxy groups").border_style(self.focus_border(
-                        focus::Region::Main,
-                        if focus_members { Color::DarkGray } else { BLUE },
-                    )))
+                    .block(groups_block)
                     .highlight_style(if focus_members {
                         crate::theme::selected_inactive()
                     } else {
@@ -932,6 +946,17 @@ impl Ui {
             .as_ref()
             .filter(|(name, _)| name == &group.name)
             .map(|(_, index)| *index);
+        let delay_width = group
+            .members
+            .iter()
+            .map(|member| delay_span(member.delay_ms, member.alive).width())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let inner_width = members_area
+            .width
+            .saturating_sub(2 + u16::from(cursor.is_some())) as usize;
+        let name_cols = inner_width.saturating_sub(3 + 1 + delay_width).clamp(1, 28);
         let items: Vec<_> = group
             .members
             .iter()
@@ -940,10 +965,14 @@ impl Ui {
                 ListItem::new(Line::from(vec![
                     Span::styled(
                         if chosen { " ● " } else { " ○ " },
-                        Style::default().fg(if chosen { BLUE } else { Color::DarkGray }),
+                        Style::default().fg(if chosen {
+                            BLUE
+                        } else {
+                            crate::kit::theme::FAINT
+                        }),
                     ),
                     Span::styled(
-                        format!("{:<28}", member.name),
+                        format!("{} ", crate::kit::text::fit_column(&member.name, name_cols)),
                         if chosen {
                             Style::default().add_modifier(Modifier::BOLD)
                         } else {
@@ -962,8 +991,9 @@ impl Ui {
             group.members.len(),
             members_area.height.saturating_sub(2) as usize,
         );
+        let sep = if wide { "·" } else { "›" };
         let title = format!(
-            "{} · {}",
+            "{} {sep} {}",
             group.name,
             t(if group.mode == "select" {
                 "Enter selects"
@@ -971,21 +1001,39 @@ impl Ui {
                 "chosen by latency"
             })
         );
+        let title_width = crate::kit::text::width(&title) as u16;
+        let members_block = crate::kit::Panel::new(format!(" {title} "))
+            .focused(self.is_region_focused(focus::Region::Secondary))
+            .block()
+            .border_style(self.focus_border(
+                focus::Region::Secondary,
+                if focus_members {
+                    BLUE
+                } else {
+                    crate::kit::theme::FAINT
+                },
+            ));
         f.render_stateful_widget(
             List::new(items)
-                .block(card(&title).border_style(self.focus_border(
-                    focus::Region::Secondary,
-                    if focus_members { BLUE } else { Color::DarkGray },
-                )))
+                .block(members_block)
                 .highlight_style(crate::theme::selected())
                 .highlight_symbol("›"),
             members_area,
             &mut state,
         );
-        if members_area.width >= 24 {
+        let test_label = t("t Test");
+        let test_width = (crate::kit::text::width(test_label) + 2) as u16;
+        if members_area.width >= title_width.saturating_add(14)
+            && members_area.width > test_width.saturating_add(2)
+        {
             self.button(
                 f,
-                Rect::new(members_area.right() - 10, members_area.y, 8, 1),
+                Rect::new(
+                    members_area.right().saturating_sub(test_width + 2),
+                    members_area.y,
+                    test_width,
+                    1,
+                ),
                 "t Test",
                 Target::Runtime(Command::TestGroup(group.name.clone())),
             );
@@ -1017,41 +1065,154 @@ impl Ui {
         let selected = selected_row.map(|row| &row.connection);
         if self.live_state.detail_open {
             self.record_live_viewport(Viewport::Details, area.height.saturating_sub(2) as usize);
-            let mut text = selected.map(|c| format!("Target: {}:{}\nExit: {}\nNetwork: {} · {}\nSource: {}\nUpload: {}\nDownload: {}\nElapsed: {:.1}s\n{}",
-                c.host,c.port,c.outbound,c.network,c.inbound,c.source.as_deref().unwrap_or("—"),bytes(c.upload),bytes(c.download),c.elapsed_ms as f64/1000.0,
-                self.live_state.frozen_telemetry.as_ref().or(self.runtime.telemetry.as_ref()).and_then(|m| m.connection_generations.get(&c.id)).map_or(String::new(),|generation|format!("Worker generation: {generation}"))))
-                .unwrap_or_else(|| "Selected connection is not present in this sample".into());
-            if let Some(hint) = self.connection_pause_hint() {
-                text.push_str(&format!("\n{hint}"));
+            let label_width = [
+                t("Target"),
+                t("Exit"),
+                t("Network"),
+                t("Source"),
+                t("Upload"),
+                t("Download"),
+                t("Elapsed"),
+                t("Worker generation"),
+            ]
+            .iter()
+            .map(|label| crate::kit::text::width(label))
+            .max()
+            .unwrap_or(0)
+                + 2;
+            let mut lines = Vec::new();
+            if let Some(c) = selected {
+                lines.push(crate::kit::widgets::key_value(
+                    t("Target"),
+                    vec![Span::raw(format!("{}:{}", c.host, c.port))],
+                    label_width,
+                ));
+                lines.push(crate::kit::widgets::key_value(
+                    t("Exit"),
+                    vec![Span::styled(
+                        c.outbound.clone(),
+                        Style::default().fg(crate::theme::exit_color(&c.outbound)),
+                    )],
+                    label_width,
+                ));
+                lines.push(crate::kit::widgets::key_value(
+                    t("Network"),
+                    vec![
+                        Span::styled(
+                            c.network.clone(),
+                            Style::default().fg(crate::theme::network_color(&c.network)),
+                        ),
+                        Span::styled(" · ", crate::kit::theme::separator()),
+                        Span::raw(c.inbound.clone()),
+                    ],
+                    label_width,
+                ));
+                lines.push(crate::kit::widgets::key_value(
+                    t("Source"),
+                    vec![Span::raw(c.source.as_deref().unwrap_or("—").to_owned())],
+                    label_width,
+                ));
+                lines.push(crate::kit::widgets::key_value(
+                    t("Upload"),
+                    vec![Span::styled(
+                        bytes(c.upload),
+                        Self::traffic_volume_style(c.upload, crate::kit::theme::UPLOAD),
+                    )],
+                    label_width,
+                ));
+                lines.push(crate::kit::widgets::key_value(
+                    t("Download"),
+                    vec![Span::styled(
+                        bytes(c.download),
+                        Self::traffic_volume_style(c.download, crate::kit::theme::DOWNLOAD),
+                    )],
+                    label_width,
+                ));
+                lines.push(crate::kit::widgets::key_value(
+                    t("Elapsed"),
+                    vec![Span::raw(crate::client::format::duration(
+                        c.elapsed_ms / 1000,
+                    ))],
+                    label_width,
+                ));
+                if let Some(generation) = self
+                    .live_state
+                    .frozen_telemetry
+                    .as_ref()
+                    .or(self.runtime.telemetry.as_ref())
+                    .and_then(|m| m.connection_generations.get(&c.id))
+                {
+                    lines.push(crate::kit::widgets::key_value(
+                        t("Worker generation"),
+                        vec![Span::raw(generation.to_string())],
+                        label_width,
+                    ));
+                }
+            } else {
+                lines.push(Line::styled(
+                    t("Selected connection is not present in this sample").to_owned(),
+                    Style::default().fg(crate::theme::Tone::Warning.color()),
+                ));
             }
-            text.push_str(&format!("\n{}", self.runtime_health()));
+            if let Some(hint) = self.connection_pause_hint() {
+                lines.push(Line::from(crate::kit::theme::key_hints(&hint)));
+            }
+            lines.push(Line::styled(
+                self.runtime_health(),
+                Style::default().fg(MUTED),
+            ));
+            let hints = crate::kit::theme::key_hints_fit(
+                &format!(" {} ", t("↑↓ scroll · Esc back")),
+                area.width.saturating_sub(2) as usize,
+                t("F1 more"),
+            );
+            let block = crate::kit::Panel::new(format!(" {} ", t("Connection details")))
+                .focused(true)
+                .hints(Line::from(hints))
+                .block();
             f.render_widget(
-                Paragraph::new(text)
+                Paragraph::new(lines)
                     .wrap(Wrap { trim: false })
                     .scroll((self.live_state.detail_scroll, 0))
-                    .block(card("Connection details · ↑↓ scroll · Esc back")),
+                    .block(block),
                 area,
             );
             return;
         }
-        if area.width < 80 {
+        let width_tier = crate::kit::layout::Width::of(area.width);
+        if width_tier == crate::kit::layout::Width::Narrow {
             self.record_live_viewport(
                 Viewport::Connections,
                 area.height.saturating_sub(2) as usize / 2,
             );
+            let host_cols = area.width.saturating_sub(4) as usize;
             let items: Vec<_> = connections
                 .iter()
                 .map(|row| {
                     let c = &row.connection;
                     ListItem::new(vec![
-                        Line::raw(row.label()),
-                        Line::raw(format!(
-                            "{} · {} · ↑{} ↓{}",
-                            c.outbound,
-                            c.network,
-                            bytes(c.upload),
-                            bytes(c.download)
-                        )),
+                        Line::raw(crate::kit::text::truncate_middle(&row.label(), host_cols)),
+                        Line::from(vec![
+                            Span::styled(
+                                c.outbound.clone(),
+                                Style::default().fg(crate::theme::exit_color(&c.outbound)),
+                            ),
+                            Span::styled(" · ", crate::kit::theme::separator()),
+                            Span::styled(
+                                c.network.clone(),
+                                Style::default().fg(crate::theme::network_color(&c.network)),
+                            ),
+                            Span::styled(" · ", crate::kit::theme::separator()),
+                            Span::styled(
+                                format!("↑{}", bytes(c.upload)),
+                                Self::traffic_volume_style(c.upload, crate::kit::theme::UPLOAD),
+                            ),
+                            Span::raw(" "),
+                            Span::styled(
+                                format!("↓{}", bytes(c.download)),
+                                Self::traffic_volume_style(c.download, crate::kit::theme::DOWNLOAD),
+                            ),
+                        ]),
                     ])
                     .style(crate::theme::connection_row_style(
                         Some(&row.key) == selected_key.as_ref(),
@@ -1059,16 +1220,16 @@ impl Ui {
                     ))
                 })
                 .collect();
-            let title = format!(
-                "{}Connections {}/{}{}",
-                self.connection_badges(),
-                self.visible_connections().len(),
-                snapshot.active,
-                if snapshot.truncated {
-                    " · partial"
-                } else {
-                    ""
-                }
+            let focused = self.is_region_focused(focus::Region::Main);
+            let title_line = self.connection_title_line(
+                format!(
+                    "{} {}/{}",
+                    t("Connections"),
+                    self.visible_connections().len(),
+                    snapshot.active,
+                ),
+                snapshot.truncated,
+                focused,
             );
             let mut state = ListState::default().with_selected(selected_index);
             *state.offset_mut() = self.live_list_offset(
@@ -1078,22 +1239,41 @@ impl Ui {
                 area.height.saturating_sub(2) as usize / 2,
             );
             let hint = if selected.is_none() && self.live_state.selected.is_some() {
-                "Selection not in sample · ↑↓ choose another".into()
+                t("Selection not in sample · ↑↓ choose another").to_owned()
             } else {
                 self.connection_pause_hint()
-                    .unwrap_or_else(|| t("←→ fold/unfold · Enter open · Space pause").into())
+                    .unwrap_or_else(|| t("←→ fold/unfold · Enter open · Space pause").to_owned())
             };
+            let hints = crate::kit::theme::key_hints_fit(
+                &format!(" {hint} "),
+                area.width.saturating_sub(2) as usize,
+                t("F1 more"),
+            );
+            let block = crate::kit::Panel::new(title_line)
+                .focused(focused)
+                .hints(Line::from(hints))
+                .block();
+            let empty = items.is_empty();
             f.render_stateful_widget(
                 List::new(items)
                     .highlight_style(Style::default())
                     .highlight_symbol("› ")
-                    .block(
-                        self.focused_card(&title, focus::Region::Main)
-                            .title_bottom(hint),
-                    ),
+                    .block(block),
                 area,
                 &mut state,
             );
+            if empty {
+                crate::kit::widgets::empty_state(
+                    f,
+                    card("").inner(area),
+                    if snapshot.truncated {
+                        t("No matches in the loaded sample")
+                    } else {
+                        t("No matching connections")
+                    },
+                    None,
+                );
+            }
             let rows = crate::kit::RenderedRows::fixed(
                 card("").inner(area),
                 state.offset(),
@@ -1108,7 +1288,7 @@ impl Ui {
                 });
             return;
         }
-        let (table_area, detail_area) = if area.width >= 120 {
+        let (table_area, detail_area) = if width_tier == crate::kit::layout::Width::Wide {
             let split =
                 Layout::horizontal([Constraint::Min(0), Constraint::Length(38)]).split(area);
             (split[0], Some(split[1]))
@@ -1126,10 +1306,18 @@ impl Ui {
             Viewport::Details,
             detail_area.map_or(0, |area| area.height.saturating_sub(2) as usize),
         );
-        let header = TableRow::new(
-            [t("Target"), t("Network"), t("Exit"), "↑", "↓", t("Time")]
-                .map(|h| Cell::from(h).style(Style::default().fg(MUTED))),
-        );
+        let header_style = Style::default().fg(MUTED).add_modifier(Modifier::BOLD);
+        let header = TableRow::new([
+            Cell::from(t("Target")).style(header_style),
+            Cell::from(t("Network")).style(header_style),
+            Cell::from(t("Exit")).style(header_style),
+            Cell::from(Line::from("↑").alignment(ratatui::layout::Alignment::Right))
+                .style(header_style),
+            Cell::from(Line::from("↓").alignment(ratatui::layout::Alignment::Right))
+                .style(header_style),
+            Cell::from(Line::from(t("Time")).alignment(ratatui::layout::Alignment::Right))
+                .style(header_style),
+        ]);
         let muted = Style::default().fg(MUTED);
         let rows: Vec<_> = connections
             .iter()
@@ -1165,9 +1353,25 @@ impl Ui {
                         &self.live_state.connection_filter,
                         Style::default().fg(crate::theme::exit_color(&c.outbound)),
                     ))),
-                    Cell::from(bytes(c.upload)).style(crate::theme::volume_style(c.upload)),
-                    Cell::from(bytes(c.download)).style(crate::theme::volume_style(c.download)),
-                    Cell::from(format!("{:.0}s", c.elapsed_ms as f64 / 1000.0)).style(muted),
+                    Cell::from(
+                        Line::from(bytes(c.upload)).alignment(ratatui::layout::Alignment::Right),
+                    )
+                    .style(Self::traffic_volume_style(
+                        c.upload,
+                        crate::kit::theme::UPLOAD,
+                    )),
+                    Cell::from(
+                        Line::from(bytes(c.download)).alignment(ratatui::layout::Alignment::Right),
+                    )
+                    .style(Self::traffic_volume_style(
+                        c.download,
+                        crate::kit::theme::DOWNLOAD,
+                    )),
+                    Cell::from(
+                        Line::from(crate::client::format::duration(c.elapsed_ms / 1000))
+                            .alignment(ratatui::layout::Alignment::Right),
+                    )
+                    .style(muted),
                 ])
                 .style(crate::theme::connection_row_style(
                     Some(&row.key) == selected_key.as_ref(),
@@ -1175,20 +1379,20 @@ impl Ui {
                 ))
             })
             .collect();
-        let title = format!(
-            "{}{} {}/{} · {} {}{}",
-            self.connection_badges(),
-            t("Active"),
-            snapshot.connections.len(),
-            snapshot.active,
-            t("Total"),
-            snapshot.total,
-            if snapshot.truncated {
-                " · partial sample"
-            } else {
-                ""
-            }
+        let focused = self.is_region_focused(focus::Region::Main);
+        let title_line = self.connection_title_line(
+            format!(
+                "{} {}/{} · {} {}",
+                t("Active"),
+                snapshot.connections.len(),
+                snapshot.active,
+                t("Total"),
+                snapshot.total,
+            ),
+            snapshot.truncated,
+            focused,
         );
+        let title_width = title_line.width() as u16;
         let footer = Line::from(
             if let Some(hint) = self
                 .connection_pause_hint()
@@ -1229,6 +1433,10 @@ impl Ui {
             connections.len(),
             table_area.height.saturating_sub(3) as usize,
         );
+        let table_block = crate::kit::Panel::new(title_line)
+            .focused(focused)
+            .hints(footer)
+            .block();
         f.render_stateful_widget(
             Table::new(
                 rows,
@@ -1242,23 +1450,21 @@ impl Ui {
                 ],
             )
             .header(header)
-            .block(
-                self.focused_card(&title, focus::Region::Main)
-                    .title_bottom(footer),
-            )
+            .block(table_block)
             .row_highlight_style(Style::default()),
             table_area,
             &mut state,
         );
         if empty {
-            f.render_widget(
-                Paragraph::new(if snapshot.truncated {
-                    "No matches in the loaded sample"
+            crate::kit::widgets::empty_state(
+                f,
+                table_area.inner(ratatui::layout::Margin::new(1, 2)),
+                if snapshot.truncated {
+                    t("No matches in the loaded sample")
                 } else {
                     t("No matching connections")
-                })
-                .style(Style::default().fg(MUTED)),
-                table_area.inner(ratatui::layout::Margin::new(2, 2)),
+                },
+                None,
             );
         }
         let body = card("").inner(table_area);
@@ -1277,10 +1483,19 @@ impl Ui {
                 ConnectionRowKey::Connection(id) => Target::Connection(*id),
                 key => Target::ConnectionRow(key.clone()),
             });
-        if table_area.width >= 44 {
+        let close_label = t("X Close all");
+        let close_width = (crate::kit::text::width(close_label) + 2) as u16;
+        if table_area.width >= title_width.saturating_add(17)
+            && table_area.width > close_width.saturating_add(2)
+        {
             self.button(
                 f,
-                Rect::new(table_area.right() - 15, table_area.y, 13, 1),
+                Rect::new(
+                    table_area.right().saturating_sub(close_width + 2),
+                    table_area.y,
+                    close_width,
+                    1,
+                ),
                 "X Close all",
                 Target::Runtime(Command::Disconnect(None)),
             );
@@ -1304,20 +1519,28 @@ impl Ui {
                     c.inbound,
                     c.source.as_deref().unwrap_or("—")
                 )),
-                Line::raw(format!(
-                    "↑ {}  ↓ {}  {:.1}s",
-                    bytes(c.upload),
-                    bytes(c.download),
-                    c.elapsed_ms as f64 / 1000.0
-                )),
-                Line::styled(
+                Line::from(vec![
+                    Span::styled(
+                        format!("↑ {}", bytes(c.upload)),
+                        Self::traffic_volume_style(c.upload, crate::kit::theme::UPLOAD),
+                    ),
+                    Span::raw("  "),
+                    Span::styled(
+                        format!("↓ {}", bytes(c.download)),
+                        Self::traffic_volume_style(c.download, crate::kit::theme::DOWNLOAD),
+                    ),
+                    Span::styled(
+                        format!("  {}", crate::client::format::duration(c.elapsed_ms / 1000)),
+                        muted,
+                    ),
+                ]),
+                Line::from(crate::kit::theme::key_hints(
                     if selected_row.is_some_and(|r| r.is_group()) {
                         t("←→ fold/unfold · totals for this target")
                     } else {
                         t("x close · 5 then t explains a route")
                     },
-                    Style::default().fg(MUTED),
-                ),
+                )),
             ];
             f.render_widget(
                 Paragraph::new(lines)
@@ -1329,7 +1552,7 @@ impl Ui {
         }
         if selected.is_none() && self.live_state.selected.is_some() {
             f.render_widget(
-                Paragraph::new("Selected connection is not present in this sample")
+                Paragraph::new(t("Selected connection is not present in this sample"))
                     .style(Style::default().fg(Color::Yellow)),
                 Rect::new(
                     table_area.x + 1,

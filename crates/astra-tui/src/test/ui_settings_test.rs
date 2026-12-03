@@ -116,10 +116,7 @@ fn terminal_picker_saves_ids_handles_escape_and_keeps_choice_on_save_failure() {
     press(&mut ui, KeyCode::Enter);
     assert_eq!(ui.preferences.terminal, "wezterm");
     assert!(ui.terminals.picker.is_none());
-    assert_eq!(
-        load(&dir.path().join(FILE)).0.terminal,
-        "wezterm"
-    );
+    assert_eq!(load(&dir.path().join(FILE)).0.terminal, "wezterm");
     // Save failures must keep both the displayed and persisted choice intact.
     ui.overlays.preferences_path = Some(dir.path().to_owned());
     ui.choose_setting(Field::Terminal, 0);
@@ -208,20 +205,14 @@ fn terminal_dropdown_renders_and_mouse_selects_only_visible_choices() {
 #[test]
 fn keys_change_apply_and_persist_preferences() {
     let (mut ui, dir) = settings_ui();
-    let motion_row = ALL_FIELDS
-        .iter()
-        .position(|f| *f == Field::Motion)
-        .unwrap();
+    let motion_row = ALL_FIELDS.iter().position(|f| *f == Field::Motion).unwrap();
     for _ in 0..motion_row {
         press(&mut ui, KeyCode::Down);
     }
     press(&mut ui, KeyCode::Right);
     assert_eq!(ui.preferences.motion, MotionMode::Reduced);
     assert_eq!(ui.motion_mode(), MotionMode::Reduced);
-    let mouse_row = ALL_FIELDS
-        .iter()
-        .position(|f| *f == Field::Mouse)
-        .unwrap();
+    let mouse_row = ALL_FIELDS.iter().position(|f| *f == Field::Mouse).unwrap();
     for _ in motion_row..mouse_row {
         press(&mut ui, KeyCode::Down);
     }
@@ -274,4 +265,71 @@ fn accent_and_language_choices_apply() {
     crate::i18n::with_language(crate::i18n::Language::English, || {
         assert_eq!(Field::Language.choice_label(2), "简体中文");
     });
+}
+
+#[test]
+fn settings_draws_section_and_description_rules_and_rounded_terminal_picker() {
+    use crate::i18n::{with_language, Language};
+    for language in [Language::English, Language::Simplified] {
+        with_language(language, || {
+            let (mut ui, _dir) = settings_ui();
+            ui.terminals.candidates = vec![terminal_candidate("wezterm", "WezTerm")];
+            for (width, height) in [(70, 24), (80, 24), (120, 36), (140, 40), (24, 8)] {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal.draw(|f| ui.render(f)).unwrap();
+                let text: String = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                if width >= 70 && height >= 24 {
+                    assert!(
+                        text.contains("───"),
+                        "missing rule lines at {width}x{height}"
+                    );
+                }
+            }
+            // Click target for Accent choice 2 (Green) hits the exact rendered chip.
+            let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+            terminal.draw(|f| ui.render(f)).unwrap();
+            let rect = ui
+                .hits
+                .borrow()
+                .iter()
+                .find_map(|(rect, hit)| matches!(hit, Target::Setting(1, Some(2))).then_some(*rect))
+                .expect("Accent choice hit target");
+            let buf = terminal.backend().buffer();
+            let mut hit_text = String::new();
+            let mut x = rect.x;
+            while x < rect.right() {
+                let sym = buf[(x, rect.y)].symbol();
+                hit_text.push_str(sym);
+                x += crate::kit::text::width(sym).max(1) as u16;
+            }
+            assert!(
+                hit_text.contains(Field::Accent.choice_label(2)),
+                "hit rect {rect:?} covered {hit_text:?}"
+            );
+
+            // Terminal picker renders as centered rounded Panel with hints.
+            ui.open_terminal_picker();
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| ui.render(f)).unwrap();
+            let buf = terminal.backend().buffer();
+            let mut picker_text = String::new();
+            for y in 0..buf.area.height {
+                let mut x = 0;
+                while x < buf.area.width {
+                    let sym = buf[(x, y)].symbol();
+                    picker_text.push_str(sym);
+                    x += crate::kit::text::width(sym).max(1) as u16;
+                }
+            }
+            assert!(picker_text.contains("╭") && picker_text.contains("╰"));
+            assert!(picker_text.contains("WezTerm"));
+            assert!(picker_text.contains(t("Terminal")));
+        });
+    }
 }

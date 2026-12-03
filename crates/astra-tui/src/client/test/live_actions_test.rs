@@ -177,3 +177,68 @@ fn server_actions_never_fall_back_to_an_active_core() {
         Operation::Explain | Operation::Diagnostics | Operation::NetTools | Operation::ForceStart
     )));
 }
+
+#[test]
+fn formatting_supports_days_tib_and_shared_byte_formatting() {
+    use crate::client::format::{duration, format_bytes};
+    assert_eq!(duration(0), "0s");
+    assert_eq!(duration(45), "45s");
+    assert_eq!(duration(187), "3m07s");
+    assert_eq!(duration(7_500), "2h05m");
+    assert_eq!(duration(86_400), "1d00h");
+    assert_eq!(duration(90_000), "1d01h");
+    assert_eq!(duration(3 * 86_400 + 4 * 3_600), "3d04h");
+
+    assert_eq!(format_bytes(0), "0 B");
+    assert_eq!(format_bytes(100), "100 B");
+    assert_eq!(format_bytes(1024), "1.0 KiB");
+    assert_eq!(format_bytes(1 << 20), "1.0 MiB");
+    assert_eq!(format_bytes(1 << 30), "1.0 GiB");
+    assert_eq!(format_bytes(1 << 40), "1.0 TiB");
+    assert_eq!(bytes(1 << 40), "1.0 TiB");
+    assert_eq!(bytes(100), "100 B");
+    assert_eq!(
+        crate::client::monitor::bytes(Some((1u64 << 40) as f64)),
+        "1.0 TiB"
+    );
+    assert_eq!(crate::client::monitor::bytes(None), "—");
+    assert_eq!(crate::client::monitor::bytes(Some(f64::NAN)), "—");
+}
+
+#[test]
+fn connection_badge_list_and_crash_notice_use_truthful_keys() {
+    crate::client::i18n::with_language(crate::client::i18n::Language::English, || {
+        let mut client = client();
+        client.toggle_live_pause();
+        client.runtime.error = "lost".into();
+        let badges = client.connection_badge_list();
+        assert_eq!(badges.len(), 2);
+        assert_eq!(badges[0].0, BadgeKind::Paused);
+        assert!(badges[0].1.starts_with("PAUSED "));
+        assert_eq!(badges[1], (BadgeKind::Reconnecting, "RECONNECTING".into()));
+        let joined = client.connection_badges();
+        assert!(joined.contains("PAUSED ") && joined.contains("RECONNECTING"));
+
+        client.rows[0].state = "Exited(1)".into();
+        client.rows[0].pid = None;
+        let notices = client.notices();
+        assert!(
+            notices
+                .iter()
+                .any(|(_, text)| text.contains("6 logs") && !text.contains("L logs")),
+            "{notices:?}"
+        );
+    });
+    crate::client::i18n::with_language(crate::client::i18n::Language::Simplified, || {
+        let mut client = client();
+        client.rows[0].state = "Exited(1)".into();
+        client.rows[0].pid = None;
+        let notices = client.notices();
+        assert!(
+            notices
+                .iter()
+                .any(|(_, text)| text.contains("6 日志") && !text.contains("L 日志")),
+            "{notices:?}"
+        );
+    });
+}

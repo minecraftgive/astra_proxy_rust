@@ -39,14 +39,34 @@ fn pad_cells(text: &str, width: usize) -> String {
     crate::kit::text::pad_cells(text, width)
 }
 
-/// Current instance state as the uppercase colour code used by the layouts.
-fn indicator_state(row: &Row) -> (&'static str, Color) {
+/// Current instance state as a status glyph, semantic colour, and optional word.
+fn indicator_state(row: &Row) -> (&'static str, Color, Option<&str>) {
     use crate::client::overview::InstanceState;
     match crate::client::overview::indicator_state(row) {
-        InstanceState::Starting => ("●Y", Color::Yellow),
-        InstanceState::Error => ("●R", Color::Red),
-        InstanceState::Running => ("●G", Color::Green),
-        InstanceState::Stopped => ("○", MUTED),
+        InstanceState::Starting => ("●", Color::Yellow, Some(t("Starting"))),
+        InstanceState::Error => ("●", Color::Red, Some(t(&row.state))),
+        InstanceState::Running => ("●", Color::Green, None),
+        InstanceState::Stopped => ("○", MUTED, None),
+    }
+}
+
+fn notice_tone(color: Color) -> crate::theme::Tone {
+    match color {
+        Color::Red => crate::theme::Tone::Danger,
+        Color::Yellow => crate::theme::Tone::Warning,
+        Color::Green => crate::theme::Tone::Success,
+        _ => crate::theme::Tone::Info,
+    }
+}
+
+pub(super) fn badge_tone(kind: crate::client::live::BadgeKind) -> crate::theme::Tone {
+    use crate::client::live::BadgeKind;
+    match kind {
+        BadgeKind::Paused | BadgeKind::Stale | BadgeKind::IngressPaused => {
+            crate::theme::Tone::Warning
+        }
+        BadgeKind::Reconnecting => crate::theme::Tone::Danger,
+        BadgeKind::Partial => crate::theme::Tone::Neutral,
     }
 }
 
@@ -93,6 +113,33 @@ impl Ui {
         self.button_enabled(f, area, label, target, true);
     }
 
+    pub(super) fn is_region_focused(&self, region: focus::Region) -> bool {
+        self.focus.region == region && self.palette.is_none() && self.prompt.is_none()
+    }
+
+    pub(super) fn connection_title_line(
+        &self,
+        text: String,
+        truncated: bool,
+        focused: bool,
+    ) -> Line<'static> {
+        let mut spans = vec![Span::raw(" ")];
+        for (kind, label) in self.connection_badge_list() {
+            spans.push(crate::kit::widgets::badge(&label, badge_tone(kind)));
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(text, crate::kit::theme::panel_title(focused)));
+        if truncated {
+            spans.push(Span::raw(" "));
+            spans.push(crate::kit::widgets::badge(
+                t("partial sample"),
+                crate::theme::Tone::Neutral,
+            ));
+        }
+        spans.push(Span::raw(" "));
+        Line::from(spans)
+    }
+
     /// A disabled button is dimmed and never registers a click target.
     pub(super) fn button_enabled(
         &self,
@@ -102,11 +149,7 @@ impl Ui {
         target: Target,
         enabled: bool,
     ) {
-        let style = if enabled {
-            Style::default().bg(BLUE).fg(Color::White)
-        } else {
-            Style::default().bg(Color::DarkGray).fg(MUTED)
-        };
+        let style = crate::kit::theme::button(enabled, false);
         f.render_widget(Paragraph::new(format!(" {} ", t(label))).style(style), area);
         if enabled {
             self.hit(area, target);
@@ -123,9 +166,9 @@ impl Ui {
         let available = self.runtime_rates_available();
         let arrow = if index == 0 { "↑" } else { "↓" };
         let color = if index == 0 {
-            Color::Magenta
+            crate::kit::theme::UPLOAD
         } else {
-            Color::Cyan
+            crate::kit::theme::DOWNLOAD
         };
         let style = |value: u64, color: Color| {
             if !available || value == 0 {
@@ -135,19 +178,24 @@ impl Ui {
             }
         };
         let value = |bytes| live::rate_value(available.then_some(bytes), compact);
+        let proxy_label = if short {
+            t("Proxy (short)")
+        } else {
+            t("Proxy")
+        };
+        let direct_label = if short {
+            t("Direct (short)")
+        } else {
+            t("Direct")
+        };
         vec![
-            Span::styled(
-                if short { "P " } else { "Proxy " },
-                Style::default().fg(MUTED),
-            ),
+            Span::styled(format!("{proxy_label} "), crate::kit::theme::label()),
             Span::styled(
                 format!("{arrow} {}/s", value(self.runtime.rates[index])),
                 style(self.runtime.rates[index], color),
             ),
-            Span::styled(
-                if short { " · D " } else { " · Direct " },
-                Style::default().fg(MUTED),
-            ),
+            Span::styled(" · ", crate::kit::theme::separator()),
+            Span::styled(format!("{direct_label} "), crate::kit::theme::label()),
             Span::styled(
                 format!("{arrow} {}/s", value(self.runtime.direct_rates[index])),
                 style(self.runtime.direct_rates[index], color),
@@ -192,13 +240,14 @@ impl Ui {
         self.record_live_viewport(live::Viewport::Overview, 0);
         self.record_live_viewport(live::Viewport::Groups, 0);
         let Some(row) = self.active_core() else {
-            f.render_widget(
-                Paragraph::new(t(
+            let inner = crate::kit::Panel::new(format!(" {} ", t("Overview"))).render(f, area);
+            crate::kit::widgets::empty_state(
+                f,
+                inner,
+                t(
                     "No profile yet. Press 7 for Profiles, then n to create a proxy instance; : lists every command.",
-                ))
-                .wrap(Wrap { trim: false })
-                .block(card("Overview")),
-                area,
+                ),
+                None,
             );
             return;
         };
@@ -223,19 +272,32 @@ impl Ui {
         ])
         .split(area);
         if !notices.is_empty() {
+            let max_tone = if notices.iter().any(|(c, _)| *c == Color::Red) {
+                crate::theme::Tone::Danger
+            } else if notices.iter().any(|(c, _)| *c == Color::Yellow) {
+                crate::theme::Tone::Warning
+            } else {
+                crate::theme::Tone::Success
+            };
             let lines: Vec<_> = notices
                 .into_iter()
                 .map(|(color, text)| {
+                    let tone = notice_tone(color);
                     Line::from(vec![
-                        Span::styled(" ▌ ", Style::default().fg(color)),
+                        Span::styled(
+                            format!(" {} ", tone.icon()),
+                            Style::default().fg(tone.color()),
+                        ),
                         Span::raw(text),
                     ])
                 })
                 .collect();
             f.render_widget(
-                Paragraph::new(lines)
-                    .wrap(Wrap { trim: false })
-                    .block(card("Attention")),
+                Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                    crate::kit::Panel::new(format!(" {} ", t("Attention")))
+                        .tone(max_tone)
+                        .block(),
+                ),
                 bands[0],
             );
         }
@@ -263,7 +325,8 @@ impl Ui {
 
     fn render_overview_main(&self, f: &mut Frame<'_>, area: Rect, row: &Row) {
         let connection_count = self.connection_rows().len();
-        if area.width >= 120 {
+        let width_tier = crate::kit::layout::Width::of(area.width);
+        if width_tier == crate::kit::layout::Width::Wide {
             let sidebar = ((u32::from(area.width) * 29 / 100) as u16).max(48);
             let columns =
                 Layout::horizontal([Constraint::Min(0), Constraint::Length(sidebar)]).split(area);
@@ -280,7 +343,7 @@ impl Ui {
             }
             return;
         }
-        let narrow = area.width < 80;
+        let narrow = width_tier == crate::kit::layout::Width::Narrow;
         let groups_height = 6.min(area.height.saturating_sub(4));
         let groups_visible = groups_height >= 4;
         let (limit, groups_start) = match self.live() {
@@ -298,8 +361,8 @@ impl Ui {
             self.render_overview_connections(f, rows[0], narrow);
             let title = self
                 .live()
-                .map(|snapshot| tr!("PROXY GROUPS · {}", snapshot.groups.len()))
-                .unwrap_or_else(|| t("PROXY GROUPS").to_owned());
+                .map(|snapshot| tr!("Proxy groups · {}", snapshot.groups.len()))
+                .unwrap_or_else(|| t("Proxy groups").to_owned());
             self.render_groups_panel(f, rows[1], &title, true, groups_start);
         } else {
             self.render_overview_connections(f, area, narrow);
@@ -308,8 +371,7 @@ impl Ui {
     }
 
     fn render_snapshot(&self, f: &mut Frame<'_>, area: Rect) {
-        let title = format!("{} · {}", t("SNAPSHOT"), t("b period"));
-        let block = self.focused_card(&title, focus::Region::Secondary);
+        let block = self.focused_card("Snapshot", focus::Region::Secondary);
         let inner = block.inner(area);
         f.render_widget(block, area);
         if inner.width == 0 || inner.height == 0 {
@@ -335,8 +397,8 @@ impl Ui {
             y += 1;
             let label = self
                 .live()
-                .map(|snapshot| tr!("PROXY GROUPS · {}", snapshot.groups.len()))
-                .unwrap_or_else(|| t("PROXY GROUPS").to_owned());
+                .map(|snapshot| tr!("Proxy groups · {}", snapshot.groups.len()))
+                .unwrap_or_else(|| t("Proxy groups").to_owned());
             f.render_widget(
                 Paragraph::new(Span::styled(label, muted)),
                 Rect::new(inner.x, y, inner.width, 1),
@@ -379,18 +441,21 @@ impl Ui {
             );
         }
         if footer {
+            let text = if self.focus.region == focus::Region::Secondary {
+                format!(
+                    " {} · {}",
+                    t("↑↓ move · →/← fold · Enter pick · t test"),
+                    t("b period")
+                )
+            } else {
+                format!(" {} · {}", t("Tab groups · 7 profiles"), t("b period"))
+            };
             f.render_widget(
-                Paragraph::new(Span::styled(
-                    format!(
-                        " {}",
-                        if self.focus.region == focus::Region::Secondary {
-                            t("↑↓ move · →/← fold · Enter pick · t test")
-                        } else {
-                            t("Tab groups · p switch profiles")
-                        }
-                    ),
-                    muted,
-                )),
+                Paragraph::new(Line::from(crate::kit::theme::key_hints_fit(
+                    &text,
+                    inner.width as usize,
+                    t("F1 more"),
+                ))),
                 Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
             );
         }
@@ -398,8 +463,10 @@ impl Ui {
 
     fn render_traffic_totals(&self, f: &mut Frame<'_>, area: Rect) {
         let totals = self.session_traffic();
-        let value = |bytes| live::rate_value(bytes, true).trim().to_owned();
-        let muted = Style::default().fg(MUTED);
+        let compact = crate::kit::layout::Width::of(area.width) < crate::kit::layout::Width::Medium;
+        let value = |bytes, short| live::rate_value(bytes, short).trim().to_owned();
+        let label_style = crate::kit::theme::label();
+        let sep_style = crate::kit::theme::separator();
         let stale = !self.runtime.error.is_empty()
             || self
                 .runtime
@@ -414,30 +481,51 @@ impl Ui {
                     ) > 3000
             });
         let node = self.node_traffic();
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(t("Session P"), muted),
+        let build = |short_labels: bool, short_values: bool| {
+            let proxy_label = if short_labels {
+                t("Proxy (short)")
+            } else {
+                t("Proxy")
+            };
+            let direct_label = if short_labels {
+                t("Direct (short)")
+            } else {
+                t("Direct")
+            };
+            let node_style = if stale {
+                Style::default().fg(MUTED)
+            } else {
+                Style::default().add_modifier(Modifier::BOLD)
+            };
+            Line::from(vec![
+                Span::styled(format!("{proxy_label} "), label_style),
                 Span::styled(
-                    value(totals.map(|(proxy, _)| proxy)),
-                    Style::default().fg(Color::Cyan),
+                    value(totals.map(|(proxy, _)| proxy), short_values),
+                    Style::default().fg(BLUE),
                 ),
-                Span::styled(format!(" {}", t("Traffic D")), muted),
+                Span::styled(" · ", sep_style),
+                Span::styled(format!("{direct_label} "), label_style),
                 Span::styled(
-                    value(totals.map(|(_, direct)| direct)),
-                    Style::default().fg(Color::Magenta),
+                    value(totals.map(|(_, direct)| direct), short_values),
+                    Style::default().fg(Color::Green),
                 ),
+                Span::styled(" │ ", sep_style),
                 Span::styled(
-                    format!(" │ {} ", self.live_state.traffic_period.label()),
-                    muted,
+                    format!("{} ", self.live_state.traffic_period.label()),
+                    label_style,
                 ),
-                Span::styled(
-                    value(node),
-                    Style::default().fg(if stale { MUTED } else { BLUE }),
-                ),
-                Span::styled(if stale { " ~" } else { "" }, muted),
-            ])),
-            area,
-        );
+                Span::styled(value(node, short_values), node_style),
+                Span::styled(if stale { " ~" } else { "" }, label_style),
+            ])
+        };
+        let mut line = build(false, compact);
+        if line.width() > area.width as usize {
+            line = build(false, true);
+        }
+        if line.width() > area.width as usize {
+            line = build(true, true);
+        }
+        f.render_widget(Paragraph::new(line), area);
     }
 
     fn render_groups_panel(
@@ -472,8 +560,11 @@ impl Ui {
     fn instance_indicator(&self) -> Line<'static> {
         let mut spans = vec![Span::raw(" ")];
         if let Some(core) = self.active_core() {
-            let (flag, color) = indicator_state(core);
+            let (flag, color, word) = indicator_state(core);
             spans.push(Span::styled(flag.to_owned(), Style::default().fg(color)));
+            if let Some(word) = word {
+                spans.push(Span::styled(format!(" {word}"), Style::default().fg(color)));
+            }
             spans.push(Span::raw(format!(" {}", core.instance.name)));
             if let Some(d) = self.details.get(&core.instance.name) {
                 if !d.modes.is_empty() {
@@ -506,16 +597,21 @@ impl Ui {
                 .and_then(|r| self.details.get(&r.instance.name))
                 .map(|d| d.outbounds.join("  ·  "))
                 .unwrap_or_default();
-            f.render_widget(
-                Paragraph::new(if outbounds.is_empty() {
-                    t("Groups appear after connecting.").to_owned()
-                } else {
-                    outbounds
-                })
-                .wrap(Wrap { trim: false })
-                .style(Style::default().fg(MUTED)),
-                area.inner(ratatui::layout::Margin::new(1, 0)),
-            );
+            if outbounds.is_empty() {
+                crate::kit::widgets::empty_state(
+                    f,
+                    area,
+                    t("Groups appear after connecting."),
+                    None,
+                );
+            } else {
+                f.render_widget(
+                    Paragraph::new(outbounds)
+                        .wrap(Wrap { trim: false })
+                        .style(Style::default().fg(MUTED)),
+                    area.inner(ratatui::layout::Margin::new(1, 0)),
+                );
+            }
             return;
         };
         let name_width = snapshot
@@ -588,7 +684,7 @@ impl Ui {
                 Paragraph::new(Line::from(vec![
                     Span::styled(if open { "▾" } else { "▸" }, Style::default().fg(MUTED)),
                     Span::styled(
-                        format!("{:<name_width$} ", group.name),
+                        format!("{} ", crate::kit::text::fit_column(&group.name, name_width)),
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
@@ -613,9 +709,9 @@ impl Ui {
         let hidden = total.saturating_sub(start + visible);
         if hidden > 0 && area.height > 0 {
             let more = format!(" +{hidden} ");
-            let width = more.len() as u16;
+            let width = crate::kit::text::width(&more) as u16;
             f.render_widget(
-                Paragraph::new(more).style(Style::default().fg(MUTED)),
+                Paragraph::new(more).style(Style::default().fg(crate::kit::theme::FAINT)),
                 Rect::new(
                     area.right().saturating_sub(width),
                     area.bottom() - 1,
@@ -630,43 +726,39 @@ impl Ui {
         if area.width < 4 || area.height < 3 {
             return;
         }
-        let prefix = self.connection_badges();
         let heading = if narrow {
-            t("CONNECTIONS")
+            t("Connections")
         } else {
-            t("LIVE CONNECTIONS")
+            t("Live connections")
         };
-        let title = self.connection_snapshot().map_or_else(
-            || format!("{prefix}{heading}"),
-            |s| {
-                format!(
-                    "{prefix}{heading} · {}/{}{}",
-                    s.connections.len(),
-                    s.active,
-                    if s.truncated { " · partial" } else { "" }
-                )
-            },
+        let snapshot = self.connection_snapshot();
+        let title_text = snapshot.map_or_else(
+            || heading.to_owned(),
+            |s| format!("{heading} · {}/{}", s.connections.len(), s.active),
         );
-        let block = self.focused_card(&title, focus::Region::Main);
+        let focused = self.is_region_focused(focus::Region::Main);
+        let title_line =
+            self.connection_title_line(title_text, snapshot.is_some_and(|s| s.truncated), focused);
+        let title_width = title_line.width() as u16;
+        let block = crate::kit::Panel::new(title_line).focused(focused).block();
         let inner = block.inner(area);
         f.render_widget(block, area);
         self.hit(area, Target::Page(CONNECTIONS));
-        self.render_border_sparkline(f, area, &title);
+        self.render_border_sparkline(f, area, title_width);
 
-        let Some(_) = self.connection_snapshot() else {
-            f.render_widget(
-                Paragraph::new(t("Connections appear after connecting."))
-                    .style(Style::default().fg(MUTED)),
-                inner.inner(ratatui::layout::Margin::new(1, 0)),
+        let Some(_) = snapshot else {
+            let hint = format!("c {}", t("Connect").to_lowercase());
+            crate::kit::widgets::empty_state(
+                f,
+                inner,
+                t("Connections appear after connecting."),
+                Some(&hint),
             );
             return;
         };
         let connections = self.connection_rows();
         if connections.is_empty() {
-            f.render_widget(
-                Paragraph::new(t("No active connections")).style(Style::default().fg(MUTED)),
-                inner.inner(ratatui::layout::Margin::new(1, 0)),
-            );
+            crate::kit::widgets::empty_state(f, inner, t("No active connections"), None);
             return;
         }
         let footer = if inner.height >= 4 { 1 } else { 0 };
@@ -730,7 +822,7 @@ impl Ui {
             .take(visible)
             .map(|row| {
                 let c = &row.connection;
-                let target = fit(row.label(), host_width);
+                let target = crate::kit::text::truncate_middle(&row.label(), host_width);
                 let outbound = fit(c.outbound.clone(), outbound_width);
                 Line::from(vec![
                     Span::raw(format!(" {} ", pad_cells(&target, host_width))),
@@ -797,7 +889,10 @@ impl Ui {
             f.render_widget(
                 Paragraph::new(Line::from(Span::raw(format!(
                     " {}",
-                    fit(row.label(), area.width as usize - 2)
+                    crate::kit::text::truncate_middle(
+                        &row.label(),
+                        area.width.saturating_sub(2) as usize
+                    )
                 ))))
                 .style(row_style),
                 Rect::new(area.x, y, area.width, 1),
@@ -840,7 +935,7 @@ impl Ui {
         }
     }
 
-    fn render_border_sparkline(&self, f: &mut Frame<'_>, area: Rect, title: &str) {
+    fn render_border_sparkline(&self, f: &mut Frame<'_>, area: Rect, title_width: u16) {
         if !self.runtime_rates_available() {
             return;
         }
@@ -855,8 +950,7 @@ impl Ui {
         if data.len() < 2 || data.iter().all(|value| *value == 0) {
             return;
         }
-        let title_width = Line::from(title).width() as u16;
-        let room = area.width.saturating_sub(title_width + 8).min(24);
+        let room = area.width.saturating_sub(title_width + 6).min(24);
         if room < 8 {
             return;
         }
@@ -877,8 +971,12 @@ impl Ui {
     }
 
     fn render_traffic(&self, f: &mut Frame<'_>, area: Rect, row: &Row) {
-        let title = tr!("Proxy traffic · z collapse");
-        let block = card(&title);
+        let block = crate::kit::Panel::new(format!(" {} ", t("Proxy traffic")))
+            .hints(Line::from(crate::kit::theme::key_hints(&format!(
+                " {} ",
+                t("z collapse")
+            ))))
+            .block();
         let inner = block.inner(area);
         f.render_widget(block, area);
         let Some(snapshot) = self.live() else {
@@ -887,10 +985,7 @@ impl Ui {
             } else {
                 t("Traffic appears after connecting.")
             };
-            f.render_widget(
-                Paragraph::new(format!(" {text}")).style(Style::default().fg(MUTED)),
-                inner,
-            );
+            crate::kit::widgets::empty_state(f, inner, text, None);
             return;
         };
         let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
@@ -914,9 +1009,10 @@ impl Ui {
         }
         let lanes =
             Layout::vertical([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)]).split(rows[1]);
-        for (index, lane, arrow, color) in
-            [(1, lanes[0], "↓", BLUE), (0, lanes[1], "↑", Color::Magenta)]
-        {
+        for (index, lane, arrow, color) in [
+            (1, lanes[0], "↓", crate::kit::theme::DOWNLOAD),
+            (0, lanes[1], "↑", crate::kit::theme::UPLOAD),
+        ] {
             if lane.height == 0 {
                 continue;
             }
