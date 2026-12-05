@@ -37,7 +37,6 @@ async fn fixture(
             Route {
                 instance: SupervisedInstance {
                     name: "proxy".into(),
-                    kind: CoreKind::Core,
                     config: root.path().join("profile"),
                 },
                 pid: Some(pid),

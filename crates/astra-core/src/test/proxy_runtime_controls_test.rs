@@ -85,6 +85,7 @@ interface=''
     let mut state = State {
         consistency: Default::default(),
         generation: 1,
+        generation_counter: Default::default(),
         path: path.clone(),
         text: source.into(),
         node_files: Vec::new(),

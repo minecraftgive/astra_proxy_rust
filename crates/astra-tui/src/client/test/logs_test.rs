@@ -3,13 +3,14 @@ fn event(bytes: &[u8], offset: u64, reset: bool) -> LogChunk {
     LogChunk::Data {
         bytes: bytes.to_vec(),
         cursor: LogCursor {
-            device: "1".into(),
-            inode: "2".into(),
-            offset: offset.to_string(),
+            device: 1,
+            inode: 2,
+            offset,
         },
         reset,
         skip_prefix: false,
         more: false,
+        sessions: None,
     }
 }
 fn key(c: char) -> KeyEvent {
@@ -60,13 +61,14 @@ fn pause_freezes_display_while_collection_and_rotation_continue() {
     view.apply(LogChunk::Data {
         bytes: b"WARN rotated\n".to_vec(),
         cursor: LogCursor {
-            device: "1".into(),
-            inode: "2".into(),
-            offset: "13".into(),
+            device: 1,
+            inode: 2,
+            offset: 13,
         },
         reset: true,
         skip_prefix: false,
         more: false,
+        sessions: None,
     });
     assert_eq!(view.visible()[0].text.as_ref(), "INFO first");
     view.toggle_pause();
@@ -181,8 +183,8 @@ async fn real_log_stream_releases_rows_while_retaining_the_complete_local_file()
     view.set_sessions(
         vec![LogSession {
             id: "20260101T000000.000Z".into(),
-            started_ms: "1767225600000".into(),
-            size: text.len().to_string(),
+            started_ms: 1_767_225_600_000,
+            size: text.len() as u64,
             current: true,
         }],
         fixture.0.join("logs/proxy"),
@@ -325,8 +327,8 @@ fn session_picker_selects_earlier_sessions_without_persisting_the_choice() {
     assert!(view.browsing());
     let session = |id: &str, current| LogSession {
         id: id.into(),
-        started_ms: "1767225600000".into(),
-        size: "2048".into(),
+        started_ms: 1_767_225_600_000,
+        size: 2048,
         current,
     };
     view.set_sessions(

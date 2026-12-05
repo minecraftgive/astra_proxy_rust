@@ -186,3 +186,74 @@ async fn failed_write_is_reported_without_counting_unsent_bytes() {
     assert!(traffic.failed.load(Ordering::Relaxed));
     assert_eq!(traffic.up.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test]
+async fn flow_metadata_and_process_attribution_populate_snapshot_and_inspection() {
+    let dir = tempfile::tempdir().unwrap();
+    let core_path = dir.path().join("core.toml");
+    let app = crate::App::from_texts(
+        &core_path,
+        "socks5_listen='127.0.0.1:1080'\n".into(),
+        Some(
+            "default_action='direct'\n[[rules]]\nkind='domain_suffix'\nvalue='example.net'\naction='direct'\n"
+                .into(),
+        ),
+    )
+    .unwrap();
+    let target = Target {
+        host: "cdn.example.net".into(),
+        port: 443,
+    };
+    let session = crate::inbound::Flow::new(
+        &target,
+        Inbound::ProcessCapture,
+        Network::Tcp,
+        None,
+        None,
+    )
+    .with_source_pid(std::process::id())
+    .plan(&app, crate::inbound::FlowPolicy::Requested)
+    .await
+    .unwrap();
+    assert_eq!(
+        session.metadata.process.as_ref().map(|p| p.pid),
+        Some(std::process::id())
+    );
+    assert_eq!(session.metadata.rule_number, Some(1));
+
+    let traffic = Traffic::new_with_metadata(
+        &app.metrics,
+        None,
+        &session.target,
+        session.inbound,
+        Network::Tcp,
+        &session.action,
+        session.metadata.clone(),
+    )
+    .unwrap();
+    traffic.set_path(app.describe_chain(&session.action, &session.lease));
+
+    let snapshot = app.metrics.snapshot();
+    assert_eq!(snapshot.connections.len(), 1);
+    let conn = &snapshot.connections[0];
+    assert_eq!(conn.process.as_ref().map(|p| p.pid), Some(std::process::id()));
+    assert!(!conn.process.as_ref().unwrap().name.is_empty());
+
+    let inspected = app
+        .metrics
+        .inspect_connection(conn.id, &app.rules)
+        .unwrap();
+    assert_eq!(inspected.pid, std::process::id());
+    assert_eq!(inspected.rule_number, Some(1));
+    assert_eq!(
+        inspected.condition,
+        Some(("domain_suffix".into(), "example.net".into()))
+    );
+    assert_eq!(inspected.original_domain.as_deref(), Some("cdn.example.net"));
+    assert_eq!(
+        inspected.connection.process.as_ref().map(|p| p.pid),
+        Some(std::process::id())
+    );
+    assert!(inspected.chain.is_some());
+    assert!(app.metrics.inspect_connection(conn.id + 999, &app.rules).is_err());
+}

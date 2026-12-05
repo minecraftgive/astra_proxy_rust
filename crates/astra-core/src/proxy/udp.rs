@@ -94,16 +94,18 @@ pub(crate) async fn open_planned(
     source: SocketAddr,
     action: RouteAction,
     lease: super::group_sessions::Lease,
+    metadata: super::traffic::FlowMetadata,
 ) -> Result<PacketConnection> {
     let (resolved_iface, explicit_pin) = app.resolve_outbound_interface(lease.1.as_deref());
     let interface = resolved_iface.as_deref();
-    let traffic = super::traffic::Traffic::new(
+    let traffic = super::traffic::Traffic::new_with_metadata(
         &app.metrics,
         Some(source),
         target,
         inbound,
         Network::Udp,
         &action,
+        metadata,
     );
     if let Some(traffic) = &traffic {
         traffic.set_path(app.describe_chain(&action, &lease));

@@ -91,7 +91,6 @@ async fn platform_warnings_reach_validation_and_save_without_rewriting_ignored_o
     manager
         .insert_test_instance(SupervisedInstance {
             name: "client".into(),
-            kind: CoreKind::Core,
             config: config.clone(),
         })
         .await
@@ -136,7 +135,6 @@ async fn silent_start_never_creates_a_missing_configuration() {
     manager
         .insert_test_instance(SupervisedInstance {
             name: "missing".into(),
-            kind: CoreKind::Core,
             config: missing.clone(),
         })
         .await
@@ -174,7 +172,6 @@ async fn silent_start_rejects_tun_for_core_before_spawning() {
     manager
         .insert_test_instance(SupervisedInstance {
             name: "proxy".into(),
-            kind: CoreKind::Core,
             config: config.clone(),
         })
         .await
@@ -229,7 +226,6 @@ kind='block'
     .unwrap();
     let instance = SupervisedInstance {
         name: "proxy".into(),
-        kind: CoreKind::Core,
         config,
     };
     assert!(!manager.needs_elevation(&instance).unwrap());
@@ -283,11 +279,10 @@ async fn control_endpoint_recovery_preserves_live_and_unknown_owners() {
 async fn node_suggestions_use_full_tags_from_core_and_never_include_credentials() {
     let temp = Temp::new();
     let mut manager = Manager::load(temp.0.clone(), PathBuf::new()).await.unwrap();
-    for (name, kind) in [("p1", CoreKind::Core), ("p2", CoreKind::Core)] {
+    for name in ["p1", "p2"] {
         manager
             .insert_test_instance(SupervisedInstance {
                 name: name.into(),
-                kind,
                 config: temp.0.join(format!("{name}.toml")),
             })
             .await
@@ -329,7 +324,7 @@ async fn node_suggestions_use_full_tags_from_core_and_never_include_credentials(
     assert!(manager.node_tags("p2").unwrap().is_empty());
 }
 #[tokio::test]
-async fn diagnostic_plan_freezes_saved_configuration_and_rejects_server_instances() {
+async fn diagnostic_plan_freezes_saved_configuration() {
     let temp = Temp::new();
     let path = temp.0.join("proxy.toml");
     fs::write(&path, "auto_start=false\n").unwrap();
@@ -339,7 +334,6 @@ async fn diagnostic_plan_freezes_saved_configuration_and_rejects_server_instance
     manager
         .insert_test_instance(SupervisedInstance {
             name: "proxy".into(),
-            kind: CoreKind::Core,
             config: path.clone(),
         })
         .await
@@ -348,8 +342,6 @@ async fn diagnostic_plan_freezes_saved_configuration_and_rejects_server_instance
     fs::write(&path, "changed after request").unwrap();
     assert_eq!(plan.text, "auto_start=false\n");
     assert!(!plan.running);
-    manager.registry.instances[0].kind = CoreKind::Server;
-    assert!(manager.diagnostic_plan("proxy").is_err());
 }
 #[tokio::test]
 #[ignore = "requires freshly built core binaries"]
@@ -396,7 +388,6 @@ async fn live_diagnostics_stream_updates_early_and_cancel_closes_core() {
     supervisor
         .execute(SupervisorCommand::Add(SupervisedInstance {
             name: "proxy".into(),
-            kind: CoreKind::Core,
             config: source,
         }))
         .await
@@ -502,7 +493,6 @@ async fn live_stopped_subscription_update_keeps_manager_responsive() {
     supervisor
         .execute(SupervisorCommand::Add(SupervisedInstance {
             name: "proxy".into(),
-            kind: CoreKind::Core,
             config: source.clone(),
         }))
         .await
@@ -599,7 +589,6 @@ async fn live_diagnostics_use_running_snapshot_keep_manager_responsive_and_cance
     supervisor
         .execute(SupervisorCommand::Add(SupervisedInstance {
             name: "proxy".into(),
-            kind: CoreKind::Core,
             config: source.clone(),
         }))
         .await
@@ -702,7 +691,6 @@ async fn auto_start_summary_requires_an_explicit_top_level_boolean_in_readable_t
         .unwrap();
     let instance = SupervisedInstance {
         name: "configured".into(),
-        kind: CoreKind::Core,
         config: temp.0.join("configured.toml"),
     };
     for (text, expected, unavailable) in [
@@ -726,7 +714,7 @@ async fn auto_start_summary_requires_an_explicit_top_level_boolean_in_readable_t
         assert_eq!(details.auto_start, expected, "{text}");
         assert_eq!(details.config_unavailable, unavailable, "{text}");
         assert_eq!(
-            read_config_auto_start(&instance.config, instance.kind).ok(),
+            read_config_auto_start(&instance.config).ok(),
             (!unavailable).then_some(expected),
             "{text}"
         );
@@ -748,7 +736,6 @@ async fn instance_summary_contains_endpoints_modes_tags_and_no_credentials() {
         .unwrap();
     let instance = SupervisedInstance {
         name: "proxy".into(),
-        kind: CoreKind::Core,
         config,
     };
     let details = manager.details(&instance);
@@ -807,7 +794,6 @@ async fn live_force_start_replaces_blocked_session_and_keeps_running_core() {
     manager
         .insert_test_instance(SupervisedInstance {
             name: "core".into(),
-            kind: CoreKind::Core,
             config,
         })
         .await
@@ -869,8 +855,8 @@ async fn live_force_start_replaces_blocked_session_and_keeps_running_core() {
 #[test]
 fn defaults_create_parents_are_private_and_preserve_existing_files() {
     let temp = Temp::new();
-    let path = temp.0.join(CoreKind::Core.binary()).join("config.toml");
-    assert!(ensure_config(CoreKind::Core, &path).unwrap());
+    let path = temp.0.join(CORE_BINARY).join("config.toml");
+    assert!(ensure_config(&path).unwrap());
     let document: toml::Value = toml::from_str(&read_config(&path).unwrap()).unwrap();
     assert!(document.get("routing").is_none());
     assert!(document.get("outbounds").is_none());
@@ -900,7 +886,7 @@ fn defaults_create_parents_are_private_and_preserve_existing_files() {
         );
     }
     fs::write(&path, "# user configuration").unwrap();
-    assert!(!ensure_config(CoreKind::Core, &path).unwrap());
+    assert!(!ensure_config(&path).unwrap());
     assert_eq!(read_config(&path).unwrap(), "# user configuration");
     fs::write(&nodes_path, "# user nodes").unwrap();
     assert_eq!(nodes::ensure_nodes_config(&path).unwrap(), nodes_path);
@@ -915,11 +901,11 @@ fn default_creation_errors_can_be_fixed_and_retried_without_overwrite() {
     let directory = temp.0.join("blocked");
     fs::write(&directory, "existing file").unwrap();
     let path = directory.join("core.toml");
-    assert!(ensure_config(CoreKind::Core, &path).is_err());
+    assert!(ensure_config(&path).is_err());
     assert_eq!(fs::read_to_string(&directory).unwrap(), "existing file");
     fs::remove_file(&directory).unwrap();
-    assert!(ensure_config(CoreKind::Core, &path).unwrap());
-    assert!(!ensure_config(CoreKind::Core, &path).unwrap());
+    assert!(ensure_config(&path).unwrap());
+    assert!(!ensure_config(&path).unwrap());
 }
 
 #[test]
@@ -960,7 +946,6 @@ async fn live_core_config_streaming_and_runtime_log_level() {
     supervisor
         .execute(SupervisorCommand::Create {
             name: "core".into(),
-            kind: CoreKind::Core,
         })
         .await
         .unwrap();
@@ -985,7 +970,6 @@ async fn live_core_config_streaming_and_runtime_log_level() {
     assert!(supervisor
         .execute(SupervisorCommand::Create {
             name: "core".into(),
-            kind: CoreKind::Core,
         })
         .await
         .is_err());
@@ -1091,7 +1075,6 @@ async fn live_core_and_config_lifecycle() {
     supervisor
         .execute(SupervisorCommand::Add(SupervisedInstance {
             name: "core".into(),
-            kind: CoreKind::Core,
             config: core_path.clone(),
         }))
         .await
@@ -1181,7 +1164,6 @@ async fn live_core_and_config_lifecycle() {
     supervisor
         .execute(SupervisorCommand::Add(SupervisedInstance {
             name: "conflict".into(),
-            kind: CoreKind::Core,
             config: core_path,
         }))
         .await
@@ -1220,7 +1202,6 @@ async fn clone_config_copies_routing_file_and_detects_routing_changes() {
     manager
         .insert_test_instance(SupervisedInstance {
             name: "core".into(),
-            kind: CoreKind::Core,
             config: config.clone(),
         })
         .await
@@ -1319,7 +1300,6 @@ async fn clone_config_copies_nodes_and_cleans_up_partial_destination_on_error() 
     manager
         .insert_test_instance(SupervisedInstance {
             name: "src".into(),
-            kind: CoreKind::Core,
             config: config.clone(),
         })
         .await
@@ -1378,7 +1358,6 @@ async fn multi_source_outbounds_aggregate_in_details_node_tags_and_changed() {
         .unwrap();
     let instance = SupervisedInstance {
         name: "core".into(),
-        kind: CoreKind::Core,
         config: config.clone(),
     };
     manager.insert_test_instance(instance.clone()).await.unwrap();
@@ -1448,7 +1427,6 @@ async fn save_nodes_and_save_bundle_roll_back_on_reload_failure_including_new_fi
     manager
         .insert_test_instance(SupervisedInstance {
             name: "core".into(),
-            kind: CoreKind::Core,
             config: config.clone(),
         })
         .await
@@ -1637,7 +1615,6 @@ members = ['hk', 'us']
     manager
         .insert_test_instance(SupervisedInstance {
             name: "core".into(),
-            kind: CoreKind::Core,
             config: core_path.clone(),
         })
         .await
@@ -1684,7 +1661,7 @@ members = ['hk', 'us']
     assert_eq!(hk_nodes.proxy_groups["hk"].members, vec!["hk-cached"]);
 
     // Merged validation succeeds across migrated files and subscription_view reads them.
-    let core_effective = read_effective_config(&core_path, CoreKind::Core).unwrap();
+    let core_effective = read_effective_config(&core_path).unwrap();
     nodes::validate_merged_bundle_in_memory(&core_path, &core_effective, None).unwrap();
     let view = crate::subscription_view::read_in(&runtime_dir, &core_path).unwrap();
     assert_eq!(view["hk"].tags, ["hk-cached"]);
@@ -1700,7 +1677,6 @@ members = ['hk', 'us']
     manager
         .insert_test_instance(SupervisedInstance {
             name: "ro".into(),
-            kind: CoreKind::Core,
             config: ro_core.clone(),
         })
         .await
@@ -1760,7 +1736,6 @@ server = '127.0.0.1:2002'
         .unwrap();
     let instance = SupervisedInstance {
         name: "core".into(),
-        kind: CoreKind::Core,
         config: core_path.clone(),
     };
     manager.insert_test_instance(instance.clone()).await.unwrap();
@@ -1824,7 +1799,6 @@ async fn execute_update_subscriptions_supports_node_file_subscriptions_only() {
     manager
         .insert_test_instance(SupervisedInstance {
             name: "core".into(),
-            kind: CoreKind::Core,
             config: core_path.clone(),
         })
         .await

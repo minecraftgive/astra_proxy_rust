@@ -1,4 +1,3 @@
-use astra_model::CoreKind as Kind;
 fn t(source: &str) -> &str {
     source
 }
@@ -49,11 +48,7 @@ pub struct ImportedConfig {
     pub warnings: Vec<String>,
 }
 
-pub fn links(input: &str, kind: Kind, current: &str) -> Result<Imported> {
-    ensure!(
-        kind == Kind::Core,
-        t("Configuration does not match this core")
-    );
+pub fn links(input: &str, current: &str) -> Result<Imported> {
     ensure!(input.len() <= LIMIT, t("Configuration exceeds 480 KiB"));
     let input = normalize_newlines(input.trim_start_matches('\u{feff}'));
     let converted = astra_convert::share::convert_links_nodes(&input, &Default::default())?;
@@ -567,7 +562,7 @@ fn load_node_source(source: &str, current: &str) -> Result<Imported> {
     let source = normalize_newlines(source.trim_start_matches('\u{feff}'));
     ensure!(!source.trim().is_empty(), t("No imported nodes"));
     if astra_convert::share::is_share(&source) {
-        return links(&source, Kind::Core, current);
+        return links(&source, current);
     }
     ensure!(source.len() <= LIMIT, t("Configuration exceeds 480 KiB"));
     let imported: toml_edit::DocumentMut = source.parse().context(t("Invalid configuration"))?;
@@ -1327,7 +1322,7 @@ fn strip_node_file_entry(core_toml: &str, file_name: &str) -> Result<String> {
     Ok(doc.to_string())
 }
 
-pub fn import_config(path: &Path, kind: Kind, current: &str) -> Result<ImportedConfig> {
+pub fn import_config(path: &Path, current: &str) -> Result<ImportedConfig> {
     ensure!(path.is_file(), t("Choose one TOML or YAML file"));
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
@@ -1338,7 +1333,6 @@ pub fn import_config(path: &Path, kind: Kind, current: &str) -> Result<ImportedC
     let source = normalize_newlines(source.trim_start_matches('\u{feff}'));
     ensure!(!source.trim().is_empty(), t("Invalid configuration"));
     if astra_convert::share::is_share(&source) {
-        ensure!(kind == Kind::Core, t("Configuration does not match this core"));
         let converted = astra_convert::share::convert_links_nodes(&source, &Default::default())?;
         ensure!(
             converted.nodes_toml.len() <= NODES_LIMIT,
@@ -1352,34 +1346,32 @@ pub fn import_config(path: &Path, kind: Kind, current: &str) -> Result<ImportedC
         });
     }
     if source.parse::<toml_edit::DocumentMut>().is_ok() {
-        let imported = load(path, kind, current)?;
+        let imported = load(path, current)?;
         let mut warnings = imported.warnings;
-        if kind == Kind::Core {
-            if let Some(migration) = astra_convert::subscription::migrate_subscriptions_to_node_files(
-                "core",
-                &imported.text,
-                &Default::default(),
-                None,
-            )? {
-                if migration.node_files.len() == 1 {
-                    let core_toml =
-                        strip_node_file_entry(&migration.core_toml, &migration.node_files[0].file_name)?;
-                    warnings.push(format!(
-                        "Migrated subscription '{}' into companion .nodes.toml",
-                        migration.node_files[0].name
-                    ));
-                    return Ok(ImportedConfig {
-                        core_toml,
-                        nodes_toml: Some(migration.node_files[0].nodes_toml.clone()),
-                        routing_toml: None,
-                        warnings,
-                    });
-                }
-                warnings.push(
-                    "Imported config contains multiple [subscriptions]; use 'Migrate subscriptions to node files' in Config after saving"
-                        .into(),
-                );
+        if let Some(migration) = astra_convert::subscription::migrate_subscriptions_to_node_files(
+            "core",
+            &imported.text,
+            &Default::default(),
+            None,
+        )? {
+            if migration.node_files.len() == 1 {
+                let core_toml =
+                    strip_node_file_entry(&migration.core_toml, &migration.node_files[0].file_name)?;
+                warnings.push(format!(
+                    "Migrated subscription '{}' into companion .nodes.toml",
+                    migration.node_files[0].name
+                ));
+                return Ok(ImportedConfig {
+                    core_toml,
+                    nodes_toml: Some(migration.node_files[0].nodes_toml.clone()),
+                    routing_toml: None,
+                    warnings,
+                });
             }
+            warnings.push(
+                "Imported config contains multiple [subscriptions]; use 'Migrate subscriptions to node files' in Config after saving"
+                    .into(),
+            );
         }
         return Ok(ImportedConfig {
             core_toml: imported.text,
@@ -1388,10 +1380,6 @@ pub fn import_config(path: &Path, kind: Kind, current: &str) -> Result<ImportedC
             warnings,
         });
     }
-    ensure!(
-        kind != Kind::Server,
-        "Server configurations require native TOML"
-    );
     let base = path.parent().context("Missing import directory")?;
     let bundle = astra_convert::convert_bundle(
         &source,
@@ -1425,7 +1413,7 @@ pub fn import_config(path: &Path, kind: Kind, current: &str) -> Result<ImportedC
     })
 }
 
-pub fn load(path: &Path, kind: Kind, current: &str) -> Result<Imported> {
+pub fn load(path: &Path, current: &str) -> Result<Imported> {
     ensure!(path.is_file(), t("Choose one TOML or YAML file"));
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
@@ -1435,16 +1423,12 @@ pub fn load(path: &Path, kind: Kind, current: &str) -> Result<Imported> {
     let source = String::from_utf8(bytes).context(t("Configuration must be UTF-8"))?;
     let source = normalize_newlines(source.trim_start_matches('\u{feff}'));
     if astra_convert::share::is_share(&source) {
-        return links(&source, kind, current);
+        return links(&source, current);
     }
     let base = path.parent().context("Missing import directory")?;
     let (text, mut warnings) = if source.parse::<toml_edit::DocumentMut>().is_ok() {
         (source, Vec::new())
     } else {
-        ensure!(
-            kind != Kind::Server,
-            "Server configurations require native TOML"
-        );
         let converted = astra_convert::convert(
             &source,
             &astra_convert::Options {
@@ -1456,7 +1440,6 @@ pub fn load(path: &Path, kind: Kind, current: &str) -> Result<Imported> {
         (converted.core, converted.warnings)
     };
     let mut doc: toml_edit::DocumentMut = text.parse().context(t("Invalid configuration"))?;
-    // Reject the opposite core's or legacy unmerged rule document before replacing the draft.
     let core = [
         "outbounds",
         "node_files",
@@ -1485,37 +1468,14 @@ pub fn load(path: &Path, kind: Kind, current: &str) -> Result<Imported> {
     .iter()
     .any(|key| doc.contains_key(key));
     ensure!(
-        match kind {
-            Kind::Core => core && !legacy_rule && !doc.contains_key("listeners"),
-            Kind::Server => doc.contains_key("listeners") && !core && !legacy_rule,
-        },
+        core && !legacy_rule && !doc.contains_key("listeners"),
         t("Configuration does not match this core")
     );
-    if kind == Kind::Core && doc.remove("routing").is_some() {
+    if doc.remove("routing").is_some() {
         warnings.push(
             t("Ignored [routing]; import routing rules in the Rules page (<name>.routing.toml)")
                 .into(),
         );
-    }
-    if kind == Kind::Server {
-        normalize_collection(&mut doc, "listeners")?;
-        if let Some(listeners) = doc
-            .get_mut("listeners")
-            .and_then(toml_edit::Item::as_array_of_tables_mut)
-        {
-            for listener in listeners.iter_mut() {
-                if let Some(tls) = listener
-                    .get_mut("tls")
-                    .and_then(toml_edit::Item::as_table_like_mut)
-                {
-                    for key in ["certificate", "private_key"] {
-                        if let Some(item) = tls.get_mut(key) {
-                            rebase(item, base);
-                        }
-                    }
-                }
-            }
-        }
     }
     let text = doc.to_string();
     ensure!(text.len() <= LIMIT, t("Configuration exceeds 480 KiB"));

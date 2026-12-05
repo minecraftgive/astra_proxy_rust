@@ -101,7 +101,8 @@ async fn lookup(
     crate::client::core_link::fake_ip_lookup(
         &control_socket,
         &instance,
-        Some(&identity.boot_id),
+        identity.pid,
+        &identity.boot_id,
         addresses,
     )
     .await

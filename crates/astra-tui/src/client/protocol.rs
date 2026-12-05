@@ -1,12 +1,13 @@
-//! Typed management v2 client transport and lightweight frontend UI actions.
+//! Typed management v8 client transport and lightweight frontend UI actions.
 use anyhow::Result;
 pub use crate::client::logs::{LogChunk, LogCursor, LogSession};
 pub use astra_ipc::management::v2::{
-    self, BundleFileWrite, FileScope, InstanceDetails, LogLevel, NodeSourceInfo, NodeSourceKind,
-    NodesDocument, StoragePaths, SubscriptionNodes,
+    self, ApiError, BundleFileWrite, ConfigRevisionInfo, DryRunOutcome, DualExitStatus,
+    EventBatch, EventPayload, FileScope, HealthReport, ImportOutcome, ImportPreview, ImportSource,
+    InboundTakeover, InstanceDetails, LogLevel, NodeSourceInfo, NodeSourceKind, NodesDocument,
+    ProfileInspection, Remedy, RuleSpec, StoragePaths, SubscriptionNodes,
 };
 use astra_ipc::management::{v2 as v, ManagerClient};
-pub use astra_model::CoreKind as Kind;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -18,10 +19,20 @@ use std::{
     time::Duration,
 };
 
+#[derive(Debug, Clone)]
+pub struct ApiFailure(pub v::ApiError);
+
+impl std::fmt::Display for ApiFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:?}: {}", self.0.code, self.0.message)
+    }
+}
+
+impl std::error::Error for ApiFailure {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instance {
     pub name: String,
-    pub kind: Kind,
     pub config: PathBuf,
 }
 
@@ -46,13 +57,76 @@ pub enum Action {
     Add(Instance),
     Create {
         name: String,
-        kind: Kind,
     },
     Remove(String),
     Start(String),
     StartSilent(String),
     ForceStart(String),
     Stop(String),
+    Connect {
+        name: String,
+        takeover: Option<InboundTakeover>,
+        force: bool,
+    },
+    Disconnect(String),
+    ActivateProfile {
+        name: String,
+        force: bool,
+    },
+    SetAutoStart {
+        name: String,
+        enabled: bool,
+    },
+    InspectProfile(String),
+    PreviewImport(ImportSource),
+    ImportSource {
+        name: String,
+        source: ImportSource,
+        activate: bool,
+    },
+    AddRule {
+        name: String,
+        rule: RuleSpec,
+        position: Option<usize>,
+    },
+    MoveRule {
+        name: String,
+        from_index: usize,
+        to_index: usize,
+    },
+    UpdateRule {
+        name: String,
+        index: usize,
+        rule: RuleSpec,
+    },
+    DeleteRule {
+        name: String,
+        index: usize,
+    },
+    DryRunSave {
+        name: String,
+        files: Vec<BundleFileWrite>,
+    },
+    ConfigHistory(String),
+    Rollback {
+        name: String,
+        revision: u64,
+    },
+    Health(String),
+    ApplyFix {
+        name: String,
+        fix_id: String,
+    },
+    DualExitProbe {
+        name: String,
+        force_refresh: bool,
+    },
+    ClearLatch,
+    ReallocatePortAndConnect {
+        name: String,
+        listener: String,
+        port: u16,
+    },
     Restart(String),
     Reload(String),
     SetConfig(String, PathBuf),
@@ -125,6 +199,15 @@ pub enum Action {
         name: String,
         request: astra_model::RouteRequest,
     },
+    InspectConnection {
+        name: String,
+        connection_id: u64,
+    },
+    TestGroupProgress {
+        name: String,
+        group: String,
+        expected_pid: Option<u32>,
+    },
     UpdateSubscriptions(String),
     Runtime {
         name: String,
@@ -149,12 +232,29 @@ impl Action {
     pub fn summary(&self) -> &'static str {
         match self {
             Self::List => "Refresh instances",
-            Self::Add(_) => "Add instance",
-            Self::Create { .. } => "Create instance",
-            Self::Remove(_) => "Remove instance",
-            Self::Start(_) | Self::StartSilent(_) => "Start",
+            Self::Add(_) => "Add profile",
+            Self::Create { .. } => "Create profile",
+            Self::Remove(_) => "Remove profile",
+            Self::Start(_) | Self::StartSilent(_) | Self::Connect { .. } => "Connect",
             Self::ForceStart(_) => "Force start",
-            Self::Stop(_) => "Stop",
+            Self::Stop(_) | Self::Disconnect(_) => "Disconnect",
+            Self::ActivateProfile { .. } => "Activate profile",
+            Self::SetAutoStart { .. } => "Set auto-start",
+            Self::InspectProfile(_) => "Inspect profile",
+            Self::PreviewImport(_) => "Preview import",
+            Self::ImportSource { .. } => "Import nodes",
+            Self::AddRule { .. } => "Add routing rule",
+            Self::MoveRule { .. } => "Move routing rule",
+            Self::UpdateRule { .. } => "Update routing rule",
+            Self::DeleteRule { .. } => "Delete routing rule",
+            Self::DryRunSave { .. } => "Validate changes",
+            Self::ConfigHistory(_) => "Config history",
+            Self::Rollback { .. } => "Rollback config",
+            Self::Health(_) => "Health check",
+            Self::ApplyFix { .. } => "Apply fix",
+            Self::DualExitProbe { .. } => "Dual exit probe",
+            Self::ClearLatch => "Clear diagnostic latch",
+            Self::ReallocatePortAndConnect { .. } => "Reallocate port and connect",
             Self::Restart(_) => "Restart",
             Self::Reload(_) => "Reload",
             Self::SetConfig(_, _) => "Config path",
@@ -178,6 +278,8 @@ impl Action {
             Self::SetLogLevel { .. } => "Set log level",
             Self::Diagnostics(_) => "Connectivity / Exit IP",
             Self::ExplainRoute { .. } => "Route explanation",
+            Self::InspectConnection { .. } => "Inspect connection",
+            Self::TestGroupProgress { .. } => "Test proxy group",
             Self::UpdateSubscriptions(_) => "Update subscriptions",
             Self::Runtime { .. } => "Runtime change",
             Self::PrepareElevation { .. } => "Prepare TUN elevation",
@@ -233,12 +335,11 @@ pub fn rows_from_v2(items: Vec<v::Instance>) -> RowsSnapshot {
             Row {
                 instance: Instance {
                     name: i.name,
-                    kind: i.kind,
                     config: i.config,
                 },
                 pid: i.pid,
                 state: i.state,
-                uptime: i.uptime_secs.parse().unwrap_or(0),
+                uptime: i.uptime_secs,
                 changed: i.changed,
             }
         })
@@ -279,7 +380,36 @@ pub async fn request(socket: &Path, body: v::RequestBody) -> Result<v::ResponseB
         .request_v2(request)
         .await?
         .result
-        .map_err(|e| anyhow::anyhow!("{:?}: {}", e.code, e.message))
+        .map_err(|e| ApiFailure(e).into())
+}
+
+pub fn endpoint_for(socket: &Path) -> PathBuf {
+    TARGET
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| {
+            if socket.file_name().is_some_and(|n| n == "manager.sock") {
+                socket.with_file_name("management.sock")
+            } else {
+                socket.into()
+            }
+        })
+}
+
+pub async fn request_with_timeout(
+    socket: &Path,
+    body: v::RequestBody,
+    timeout: Duration,
+) -> Result<v::ResponseBody> {
+    let endpoint = endpoint_for(socket);
+    let request = v::Request::new(id(), body);
+    tokio::time::timeout(timeout, ManagerClient::new(endpoint).request_v2(request))
+        .await
+        .map_err(|_| anyhow::anyhow!("management reply timed out"))??
+        .result
+        .map_err(|e| ApiFailure(e).into())
 }
 
 pub async fn query(p: &Path, q: v::Query) -> Result<v::ResponseBody> {
@@ -305,6 +435,103 @@ pub fn execute_id(
         )
         .await
     })
+}
+
+pub async fn events(socket: &Path, cursor: u64, wait_ms: u64) -> Result<EventBatch> {
+    let timeout = Duration::from_millis(wait_ms.saturating_add(5_000));
+    match request_with_timeout(
+        socket,
+        v::RequestBody::Query(v::Query::Events { cursor, wait_ms }),
+        timeout,
+    )
+    .await?
+    {
+        v::ResponseBody::Events(batch) => Ok(batch),
+        other => anyhow::bail!("Expected events batch, received {other:?}"),
+    }
+}
+
+pub async fn inspect_profile(socket: &Path, instance: String) -> Result<ProfileInspection> {
+    match query(socket, v::Query::InspectProfile { instance }).await? {
+        v::ResponseBody::ProfileInspection(report) => Ok(report),
+        other => anyhow::bail!("Expected profile inspection, received {other:?}"),
+    }
+}
+
+pub async fn preview_import(socket: &Path, source: ImportSource) -> Result<ImportPreview> {
+    match query(socket, v::Query::PreviewImport { source }).await? {
+        v::ResponseBody::ImportPreview(preview) => Ok(preview),
+        other => anyhow::bail!("Expected import preview, received {other:?}"),
+    }
+}
+
+pub async fn config_history(socket: &Path, instance: String) -> Result<Vec<ConfigRevisionInfo>> {
+    match query(socket, v::Query::ConfigHistory { instance }).await? {
+        v::ResponseBody::ConfigHistory(revisions) => Ok(revisions),
+        other => anyhow::bail!("Expected config history, received {other:?}"),
+    }
+}
+
+pub async fn health(socket: &Path, instance: String) -> Result<HealthReport> {
+    match query(socket, v::Query::Health { instance }).await? {
+        v::ResponseBody::Health(report) => Ok(report),
+        other => anyhow::bail!("Expected health report, received {other:?}"),
+    }
+}
+
+pub async fn dual_exit_probe(
+    socket: &Path,
+    instance: String,
+    force_refresh: bool,
+) -> Result<DualExitStatus> {
+    match query(
+        socket,
+        v::Query::DualExitProbe {
+            instance,
+            force_refresh,
+        },
+    )
+    .await?
+    {
+        v::ResponseBody::DualExitProbe(status) => Ok(status),
+        other => anyhow::bail!("Expected dual exit probe, received {other:?}"),
+    }
+}
+
+pub async fn log_chunk(
+    socket: &Path,
+    source: String,
+    session: Option<String>,
+    cursor: Option<v::LogCursor>,
+    limit_bytes: Option<usize>,
+    filter: Option<String>,
+) -> Result<v::LogChunkReply> {
+    match query(
+        socket,
+        v::Query::LogChunk {
+            source,
+            session,
+            cursor,
+            limit_bytes,
+            filter,
+        },
+    )
+    .await?
+    {
+        v::ResponseBody::LogChunk(reply) => Ok(reply),
+        other => anyhow::bail!("Expected log chunk, received {other:?}"),
+    }
+}
+
+pub async fn dry_run_save(
+    socket: &Path,
+    instance: String,
+    files: Vec<BundleFileWrite>,
+) -> Result<DryRunOutcome> {
+    match execute(socket, v::Command::DryRunSave { instance, files }).await? {
+        v::ResponseBody::DryRunOutcome(outcome) => Ok(outcome),
+        other => anyhow::bail!("Expected dry-run outcome, received {other:?}"),
+    }
 }
 
 pub async fn instances(socket: &Path) -> Result<RowsSnapshot> {
@@ -618,7 +845,6 @@ pub fn run_cli(
                     socket,
                     v::Command::Add {
                         name: instance.name,
-                        kind: instance.kind,
                         config: instance.config,
                     },
                 )

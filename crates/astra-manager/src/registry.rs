@@ -1,15 +1,16 @@
 //! In-memory operation, event, and network report state with atomic TOML instance persistence.
 use anyhow::{Context, Result};
 use astra_ipc::management::v2::*;
-use astra_model::{logging::LogLevel, CoreKind};
+use astra_model::logging::LogLevel;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+use tokio::sync::watch;
 
-pub const MAX_NON_SERVER_INSTANCES: usize = 64;
+pub const MAX_INSTANCES: usize = 64;
 pub const MAX_OPERATIONS: usize = 256;
 pub const MAX_EVENTS: usize = 2048;
 
@@ -17,16 +18,38 @@ pub const MAX_EVENTS: usize = 2048;
 #[serde(deny_unknown_fields)]
 pub struct StoredInstance {
     pub name: String,
-    pub kind: CoreKind,
     pub config: PathBuf,
     #[serde(default)]
     pub log_level: LogLevel,
+    #[serde(default)]
+    pub inbound_takeover: InboundTakeover,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStoredInstance {
+    name: String,
+    #[serde(default)]
+    kind: Option<String>,
+    config: PathBuf,
+    #[serde(default)]
+    log_level: LogLevel,
+    #[serde(default)]
+    inbound_takeover: InboundTakeover,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct InstancesFile<'a> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_profile: &'a Option<String>,
+    instances: &'a [StoredInstance],
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct InstancesFile {
-    instances: Vec<StoredInstance>,
+struct RawInstancesFile {
+    active_profile: Option<String>,
+    instances: Vec<RawStoredInstance>,
 }
 
 /// The caller's confirmed completion disposition, independent of display text.
@@ -48,8 +71,8 @@ impl FinishOutcome {
     }
 }
 
-pub fn now() -> String {
-    astra_ipc::progress::now_ms().to_string()
+pub fn now() -> u64 {
+    astra_ipc::progress::now_ms()
 }
 
 pub fn revision(text: &str) -> String {
@@ -93,15 +116,7 @@ fn validate_instance_name(name: &str) -> Result<()> {
 }
 
 fn validate_stored_instance(instance: &StoredInstance) -> Result<()> {
-    if instance.kind == CoreKind::Server {
-        anyhow::ensure!(
-            !instance.name.is_empty(),
-            crate::error::message(ErrorCode::InvalidRequest, "instance name cannot be empty")
-        );
-    } else {
-        validate_instance_name(&instance.name)?;
-    }
-    Ok(())
+    validate_instance_name(&instance.name)
 }
 
 fn operation_id(id: &str) -> Result<()> {
@@ -110,10 +125,6 @@ fn operation_id(id: &str) -> Result<()> {
         crate::error::message(ErrorCode::InvalidRequest, "invalid operation ID")
     );
     Ok(())
-}
-
-fn parse_revision(value: &str) -> Result<u64> {
-    Ok(value.parse::<u64>()?)
 }
 
 fn clamp_event_limit(limit: usize) -> usize {
@@ -134,19 +145,19 @@ struct EventRecord {
     kind: String,
     message: String,
     payload: Option<EventPayload>,
-    timestamp_ms: String,
+    timestamp_ms: u64,
     raw_len: usize,
 }
 
 impl EventRecord {
     fn to_ipc(&self) -> Event {
         Event {
-            sequence: self.seq.to_string(),
+            sequence: self.seq,
             operation_id: self.operation_id.clone(),
             kind: self.kind.clone(),
             message: self.message.clone(),
             payload: self.payload.clone(),
-            timestamp_ms: self.timestamp_ms.clone(),
+            timestamp_ms: self.timestamp_ms,
         }
     }
 
@@ -179,6 +190,7 @@ impl NetworkEntry {
 
 struct State {
     instances_path: Option<PathBuf>,
+    active_profile: Option<String>,
     instances: Vec<StoredInstance>,
     event_limit: usize,
     operations: HashMap<String, OperationRecord>,
@@ -186,6 +198,7 @@ struct State {
     next_event_seq: u64,
     retention_floor: u64,
     events: VecDeque<EventRecord>,
+    event_tx: watch::Sender<u64>,
     network_reports: HashMap<String, NetworkEntry>,
 }
 
@@ -202,6 +215,7 @@ struct TestFaults {
 #[derive(Clone)]
 pub struct Registry {
     inner: Arc<Mutex<State>>,
+    event_tx: watch::Sender<u64>,
     #[cfg(test)]
     faults: Arc<Mutex<TestFaults>>,
 }
@@ -212,10 +226,12 @@ impl Registry {
         crate::private_dir(state_dir)
             .with_context(|| format!("Prepare registry directory {}", state_dir.display()))?;
         let path = state_dir.join("instances.toml");
-        let instances = load_instances_file(&path)?;
+        let (active_profile, instances) = load_instances_file(&path)?;
+        let (event_tx, _) = watch::channel(0u64);
         Ok(Self {
             inner: Arc::new(Mutex::new(State {
                 instances_path: Some(path),
+                active_profile,
                 instances,
                 event_limit: clamp_event_limit(event_buffer),
                 operations: HashMap::new(),
@@ -223,8 +239,10 @@ impl Registry {
                 next_event_seq: 0,
                 retention_floor: 0,
                 events: VecDeque::new(),
+                event_tx: event_tx.clone(),
                 network_reports: HashMap::new(),
             })),
+            event_tx,
             #[cfg(test)]
             faults: Default::default(),
         })
@@ -232,9 +250,11 @@ impl Registry {
 
     #[cfg(test)]
     pub fn in_memory(event_buffer: usize) -> Self {
+        let (event_tx, _) = watch::channel(0u64);
         Self {
             inner: Arc::new(Mutex::new(State {
                 instances_path: None,
+                active_profile: None,
                 instances: Vec::new(),
                 event_limit: clamp_event_limit(event_buffer),
                 operations: HashMap::new(),
@@ -242,10 +262,16 @@ impl Registry {
                 next_event_seq: 0,
                 retention_floor: 0,
                 events: VecDeque::new(),
+                event_tx: event_tx.clone(),
                 network_reports: HashMap::new(),
             })),
+            event_tx,
             faults: Default::default(),
         }
+    }
+
+    pub fn subscribe_events(&self) -> watch::Receiver<u64> {
+        self.event_tx.subscribe()
     }
 
     pub fn set_event_limit(&self, limit: usize) {
@@ -316,22 +342,11 @@ impl Registry {
         Ok(())
     }
 
-    // --- Instance & Server Registry ---
+    // --- Instance Registry ---
 
     pub fn instances(&self) -> Result<Vec<StoredInstance>> {
         self.check_read_fault()?;
         Ok(self.lock().instances.clone())
-    }
-
-    pub fn instances_by_kind(&self, kind: CoreKind) -> Result<Vec<StoredInstance>> {
-        self.check_read_fault()?;
-        Ok(self
-            .lock()
-            .instances
-            .iter()
-            .filter(|i| i.kind == kind)
-            .cloned()
-            .collect())
     }
 
     pub fn instance(&self, name: &str) -> Result<StoredInstance> {
@@ -344,6 +359,25 @@ impl Registry {
             .ok_or_else(|| crate::error::message(ErrorCode::NotFound, "instance not found"))
     }
 
+    pub fn active_profile(&self) -> Result<Option<String>> {
+        self.check_read_fault()?;
+        Ok(self.lock().active_profile.clone())
+    }
+
+    pub fn set_active_profile(&self, name: Option<&str>) -> Result<()> {
+        let mut state = self.lock();
+        if let Some(target) = name {
+            anyhow::ensure!(
+                state.instances.iter().any(|i| i.name == target),
+                crate::error::message(ErrorCode::NotFound, "instance not found")
+            );
+        }
+        let next = name.map(str::to_owned);
+        persist_instances(state.instances_path.as_deref(), &next, &state.instances)?;
+        state.active_profile = next;
+        Ok(())
+    }
+
     pub fn add_instance(&self, instance: StoredInstance) -> Result<()> {
         validate_stored_instance(&instance)?;
         let mut state = self.lock();
@@ -354,20 +388,17 @@ impl Registry {
                 .any(|existing| existing.name.eq_ignore_ascii_case(&instance.name)),
             crate::error::message(ErrorCode::Conflict, "instance name already exists")
         );
-        if instance.kind != CoreKind::Server {
-            let non_server_count = state
-                .instances
-                .iter()
-                .filter(|existing| existing.kind != CoreKind::Server)
-                .count();
-            anyhow::ensure!(
-                non_server_count < MAX_NON_SERVER_INSTANCES,
-                crate::error::message(ErrorCode::InvalidRequest, "Maximum 64 instances")
-            );
-        }
+        anyhow::ensure!(
+            state.instances.len() < MAX_INSTANCES,
+            crate::error::message(ErrorCode::InvalidRequest, "Maximum 64 instances")
+        );
         let mut updated = state.instances.clone();
         updated.push(instance);
-        persist_instances(state.instances_path.as_deref(), &updated)?;
+        persist_instances(
+            state.instances_path.as_deref(),
+            &state.active_profile,
+            &updated,
+        )?;
         state.instances = updated;
         Ok(())
     }
@@ -382,8 +413,14 @@ impl Registry {
         };
         let mut updated = state.instances.clone();
         updated.remove(pos);
-        persist_instances(state.instances_path.as_deref(), &updated)?;
+        let next_active = if state.active_profile.as_deref() == Some(name) {
+            None
+        } else {
+            state.active_profile.clone()
+        };
+        persist_instances(state.instances_path.as_deref(), &next_active, &updated)?;
         state.instances = updated;
+        state.active_profile = next_active;
         Ok(())
     }
 
@@ -397,7 +434,11 @@ impl Registry {
         };
         let mut updated = state.instances.clone();
         updated[pos].config = config;
-        persist_instances(state.instances_path.as_deref(), &updated)?;
+        persist_instances(
+            state.instances_path.as_deref(),
+            &state.active_profile,
+            &updated,
+        )?;
         state.instances = updated;
         Ok(())
     }
@@ -412,68 +453,34 @@ impl Registry {
         };
         let mut updated = state.instances.clone();
         updated[pos].log_level = level;
-        persist_instances(state.instances_path.as_deref(), &updated)?;
+        persist_instances(
+            state.instances_path.as_deref(),
+            &state.active_profile,
+            &updated,
+        )?;
         state.instances = updated;
         Ok(())
     }
 
-    pub fn servers(&self) -> Result<Vec<(String, PathBuf)>> {
-        self.check_read_fault()?;
-        let state = self.lock();
-        let mut rows: Vec<(String, PathBuf)> = state
-            .instances
-            .iter()
-            .filter(|i| i.kind == CoreKind::Server)
-            .map(|i| (i.name.clone(), i.config.clone()))
-            .collect();
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(rows)
-    }
-
-    pub fn add_server(&self, name: &str, path: &Path) -> Result<()> {
-        anyhow::ensure!(
-            !name.is_empty(),
-            crate::error::message(ErrorCode::InvalidRequest, "server name cannot be empty")
-        );
-        self.add_instance(StoredInstance {
-            name: name.to_owned(),
-            kind: CoreKind::Server,
-            config: path.to_path_buf(),
-            log_level: LogLevel::Info,
-        })
-    }
-
-    pub fn remove_server(&self, name: &str) -> Result<()> {
+    pub fn set_instance_inbound_takeover(
+        &self,
+        name: &str,
+        inbound_takeover: InboundTakeover,
+    ) -> Result<()> {
         let mut state = self.lock();
-        let Some(pos) = state
-            .instances
-            .iter()
-            .position(|i| i.name == name && i.kind == CoreKind::Server)
-        else {
-            return Ok(());
-        };
-        let mut updated = state.instances.clone();
-        updated.remove(pos);
-        persist_instances(state.instances_path.as_deref(), &updated)?;
-        state.instances = updated;
-        Ok(())
-    }
-
-    pub fn set_server_config(&self, name: &str, path: &Path) -> Result<()> {
-        let mut state = self.lock();
-        let Some(pos) = state
-            .instances
-            .iter()
-            .position(|i| i.name == name && i.kind == CoreKind::Server)
-        else {
+        let Some(pos) = state.instances.iter().position(|i| i.name == name) else {
             anyhow::bail!(crate::error::message(
                 ErrorCode::NotFound,
-                "server not found"
+                "instance not found"
             ));
         };
         let mut updated = state.instances.clone();
-        updated[pos].config = path.to_path_buf();
-        persist_instances(state.instances_path.as_deref(), &updated)?;
+        updated[pos].inbound_takeover = inbound_takeover;
+        persist_instances(
+            state.instances_path.as_deref(),
+            &state.active_profile,
+            &updated,
+        )?;
         state.instances = updated;
         Ok(())
     }
@@ -627,18 +634,19 @@ impl Registry {
         push_event_locked(&mut state, id, kind, message)
     }
 
-    pub fn events(&self, after: Option<&str>, limit: u16) -> Result<EventBatch> {
+    pub fn emit_event(
+        &self,
+        id: Option<&str>,
+        kind: &str,
+        message: &str,
+        payload: Option<EventPayload>,
+    ) -> Result<()> {
+        let mut state = self.lock();
+        push_event_with_payload_locked(&mut state, id, kind, message, payload)
+    }
+
+    pub fn events(&self, after: u64, limit: u16) -> Result<EventBatch> {
         self.check_read_fault()?;
-        let after = after
-            .unwrap_or("0")
-            .parse::<i64>()
-            .map_err(|error| crate::error::classified(ErrorCode::InvalidRequest, error.into()))
-            .context("invalid event cursor")?;
-        anyhow::ensure!(
-            after >= 0,
-            crate::error::message(ErrorCode::InvalidRequest, "invalid event cursor")
-        );
-        let after = after as u64;
         let limit = usize::from(limit.clamp(1, 256));
         let state = self.lock();
         let first = state.events.front().map_or(0, |event| event.seq);
@@ -649,14 +657,15 @@ impl Registry {
             .take(limit)
             .map(EventRecord::to_ipc)
             .collect();
+        let resync_required =
+            after > 0 && (first > after.saturating_add(1) || after < state.retention_floor);
         let cursor = events
             .last()
-            .map_or_else(|| after.to_string(), |e| e.sequence.clone());
+            .map_or(if resync_required { state.next_event_seq.max(after) } else { after }, |e| e.sequence);
         Ok(EventBatch {
             events,
             cursor,
-            resync_required: after > 0
-                && (first > after.saturating_add(1) || after < state.retention_floor),
+            resync_required,
         })
     }
 
@@ -705,13 +714,13 @@ impl Registry {
             id: id.into(),
             state: TaskState::Running,
             message: "Diagnostic queued".into(),
-            started_ms: started_ms.clone(),
+            started_ms,
             finished_ms: None,
         };
         let report = NetworkReport {
             operation_id: id.into(),
             schema_version: 1,
-            revision: "0".into(),
+            revision: 0,
             state: NetworkState::Queued,
             message: task.message.clone(),
             started_ms,
@@ -719,7 +728,7 @@ impl Registry {
             truncated: false,
             expired: false,
             items: vec![],
-            cursor: "0".into(),
+            cursor: 0,
             has_more: false,
         };
         state.operations.insert(
@@ -755,7 +764,7 @@ impl Registry {
             (
                 entry.report.truncated,
                 entry.report.state.terminal(),
-                parse_revision(&entry.report.cursor)? + 1,
+                entry.report.cursor + 1,
             )
         };
         anyhow::ensure!(
@@ -786,13 +795,13 @@ impl Registry {
                     item,
                 });
                 entry.bytes += body_len;
-                entry.report.cursor = sequence.to_string();
-                Some(entry.report.cursor.clone())
+                entry.report.cursor = sequence;
+                Some(sequence.to_string())
             }
         };
         {
             let entry = state.network_reports.get_mut(id).unwrap();
-            entry.report.revision = (parse_revision(&entry.report.revision)? + 1).to_string();
+            entry.report.revision += 1;
             entry.updated_ms = astra_ipc::progress::now_ms();
         }
         network_event_locked(&mut state, id, result_id.as_deref())?;
@@ -806,7 +815,7 @@ impl Registry {
             crate::error::message(ErrorCode::NotFound, "network report not found")
         })?;
         entry.report.truncated = true;
-        entry.report.revision = (parse_revision(&entry.report.revision)? + 1).to_string();
+        entry.report.revision += 1;
         entry.updated_ms = astra_ipc::progress::now_ms();
         Ok(())
     }
@@ -831,7 +840,7 @@ impl Registry {
             if entry.report.truncated {
                 entry.report.message.push_str("; evidence truncated");
             }
-            entry.report.revision = (parse_revision(&entry.report.revision)? + 1).to_string();
+            entry.report.revision += 1;
             if next_state.terminal() {
                 entry.report.finished_ms = Some(now());
             }
@@ -839,7 +848,7 @@ impl Registry {
             (
                 entry.report.state,
                 entry.report.message.clone(),
-                entry.report.finished_ms.clone(),
+                entry.report.finished_ms,
             )
         };
         if let Some(record) = state.operations.get_mut(id) {
@@ -860,7 +869,7 @@ impl Registry {
         Ok(())
     }
 
-    pub fn network_report(&self, id: &str, cursor: Option<&str>) -> Result<NetworkReport> {
+    pub fn network_report(&self, id: &str, cursor: Option<u64>) -> Result<NetworkReport> {
         self.check_read_fault()?;
         self.check_network_prune_fault()?;
         let mut state = self.lock();
@@ -868,12 +877,8 @@ impl Registry {
         let entry = state.network_reports.get(id).ok_or_else(|| {
             crate::error::message(ErrorCode::NotFound, "network report not found")
         })?;
-        let cursor = cursor
-            .unwrap_or("0")
-            .parse::<u64>()
-            .map_err(|error| crate::error::classified(ErrorCode::InvalidRequest, error.into()))
-            .context("invalid network report cursor")?;
-        let report_last = parse_revision(&entry.report.cursor)?;
+        let cursor = cursor.unwrap_or(0);
+        let report_last = entry.report.cursor;
         anyhow::ensure!(
             cursor <= report_last,
             crate::error::message(
@@ -885,8 +890,8 @@ impl Registry {
         if report.expired {
             return Ok(report);
         }
-        let last = report.cursor.clone();
-        report.cursor = cursor.to_string();
+        let last = report.cursor;
+        report.cursor = cursor;
         let mut used = 4096;
         for stored in &entry.items {
             if stored.sequence <= cursor {
@@ -896,7 +901,7 @@ impl Registry {
                 break;
             }
             used += stored.body_len + 1;
-            report.cursor = stored.item.id.clone();
+            report.cursor = stored.sequence;
             report.items.push(stored.item.clone());
         }
         report.has_more = report.cursor != last;
@@ -990,10 +995,12 @@ impl Registry {
     }
 }
 
-fn load_instances_file(path: &Path) -> Result<Vec<StoredInstance>> {
+fn load_instances_file(path: &Path) -> Result<(Option<String>, Vec<StoredInstance>)> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((None, Vec::new()))
+        }
         Err(error) => {
             return Err(error).with_context(|| format!("Read instance registry {}", path.display()))
         }
@@ -1007,16 +1014,42 @@ fn load_instances_file(path: &Path) -> Result<Vec<StoredInstance>> {
         .with_context(|| format!("Read instance registry {}", path.display()))?;
     let text = std::str::from_utf8(&bytes)
         .with_context(|| format!("Invalid UTF-8 in instance registry {}", path.display()))?;
-    let parsed: InstancesFile = toml::from_str(text).with_context(|| {
+    let parsed: RawInstancesFile = toml::from_str(text).with_context(|| {
         format!(
             "Corrupt instance registry; repair or restore a verified backup before starting: {}",
             path.display()
         )
     })?;
     let mut seen = HashSet::new();
-    let mut non_server = 0usize;
-    for instance in &parsed.instances {
-        validate_stored_instance(instance).with_context(|| {
+    let mut instances = Vec::new();
+    for raw in parsed.instances {
+        match raw.kind.as_deref() {
+            Some(kind) if kind.eq_ignore_ascii_case("server") => {
+                eprintln!(
+                    "Skipping legacy server instance {:?} in {}",
+                    raw.name,
+                    path.display()
+                );
+                continue;
+            }
+            None => {}
+            Some(kind) if kind.eq_ignore_ascii_case("core") => {}
+            Some(other) => {
+                anyhow::bail!(
+                    "Unsupported instance kind {:?} for {:?} in {}; retained unchanged",
+                    other,
+                    raw.name,
+                    path.display()
+                );
+            }
+        }
+        let instance = StoredInstance {
+            name: raw.name,
+            config: raw.config,
+            log_level: raw.log_level,
+            inbound_takeover: raw.inbound_takeover,
+        };
+        validate_stored_instance(&instance).with_context(|| {
             format!(
                 "Invalid instance entry {:?} in {}; retained unchanged",
                 instance.name,
@@ -1030,24 +1063,30 @@ fn load_instances_file(path: &Path) -> Result<Vec<StoredInstance>> {
             instance.name,
             path.display()
         );
-        if instance.kind != CoreKind::Server {
-            non_server += 1;
-        }
+        instances.push(instance);
     }
     anyhow::ensure!(
-        non_server <= MAX_NON_SERVER_INSTANCES,
-        "Instance registry exceeds maximum {MAX_NON_SERVER_INSTANCES} core instances: {}",
+        instances.len() <= MAX_INSTANCES,
+        "Instance registry exceeds maximum {MAX_INSTANCES} core instances: {}",
         path.display()
     );
-    Ok(parsed.instances)
+    let active_profile = parsed
+        .active_profile
+        .filter(|name| instances.iter().any(|i| i.name == *name));
+    Ok((active_profile, instances))
 }
 
-fn persist_instances(path: Option<&Path>, instances: &[StoredInstance]) -> Result<()> {
+fn persist_instances(
+    path: Option<&Path>,
+    active_profile: &Option<String>,
+    instances: &[StoredInstance],
+) -> Result<()> {
     let Some(path) = path else {
         return Ok(());
     };
     let file = InstancesFile {
-        instances: instances.to_vec(),
+        active_profile,
+        instances,
     };
     let encoded = toml::to_string_pretty(&file)?;
     astra_platform::storage::atomic_write_default(path, encoded.as_bytes())
@@ -1101,18 +1140,29 @@ fn push_event_locked(state: &mut State, id: Option<&str>, kind: &str, message: &
     } else {
         (message.to_owned(), None)
     };
+    push_event_with_payload_locked(state, id, kind, &display_message, payload)
+}
+
+fn push_event_with_payload_locked(
+    state: &mut State,
+    id: Option<&str>,
+    kind: &str,
+    message: &str,
+    payload: Option<EventPayload>,
+) -> Result<()> {
     state.next_event_seq += 1;
     let seq = state.next_event_seq;
     state.events.push_back(EventRecord {
         seq,
         operation_id: id.map(str::to_owned),
         kind: kind.to_owned(),
-        message: display_message,
+        message: message.to_owned(),
         payload,
         timestamp_ms: now(),
         raw_len: message.len(),
     });
     trim_events_locked(state);
+    let _ = state.event_tx.send_replace(seq);
     Ok(())
 }
 
@@ -1121,7 +1171,7 @@ fn network_event_locked(state: &mut State, id: &str, item: Option<&str>) -> Resu
         (
             entry.event_count,
             entry.report.state,
-            entry.report.revision.clone(),
+            entry.report.revision,
         )
     }) else {
         anyhow::bail!(crate::error::message(
@@ -1137,7 +1187,7 @@ fn network_event_locked(state: &mut State, id: &str, item: Option<&str>) -> Resu
         "stage": report_state, "report_revision": revision, "result_id": item
     }))?;
     let event = Event {
-        sequence: i64::MAX.to_string(),
+        sequence: u64::MAX,
         operation_id: Some(id.to_owned()),
         kind: "network_progress".into(),
         message: message.clone(),
@@ -1191,7 +1241,7 @@ fn prune_network_locked(state: &mut State) -> Result<()> {
         }
         if let Some(entry) = state.network_reports.get_mut(&id) {
             entry.report.expired = true;
-            entry.report.revision = (parse_revision(&entry.report.revision)? + 1).to_string();
+            entry.report.revision += 1;
             entry.items.clear();
             entry.bytes = 0;
         }

@@ -40,6 +40,7 @@ pub(super) struct Hub {
     state: crate::registry::Registry,
     base: watch::Sender<Base>,
     log: Arc<crate::tui_log::Log>,
+    last_states: std::sync::Mutex<HashMap<String, String>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     elevations: std::sync::Mutex<HashMap<String, ElevationSlot>>,
 }
@@ -67,6 +68,7 @@ impl Hub {
             state: manager.state.clone(),
             base: watch::channel(initial).0,
             log: Arc::new(crate::tui_log::Log::session(&manager.home, "tui")?),
+            last_states: std::sync::Mutex::new(HashMap::new()),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             elevations: std::sync::Mutex::new(HashMap::new()),
         });
@@ -95,9 +97,19 @@ impl Hub {
     pub(super) fn publish(&self, manager: &Manager) {
         let mut rows = Vec::with_capacity(manager.registry.instances.len());
         let mut routes = HashMap::new();
+        let mut transitions = Vec::new();
         for instance in &manager.registry.instances {
             let run = manager.running.get(&instance.name);
             let pid = run.and_then(|r| r.child.id());
+            let state = if pid.is_some() {
+                "Running".to_owned()
+            } else {
+                manager
+                    .exits
+                    .get(&instance.name)
+                    .cloned()
+                    .unwrap_or_else(|| "Stopped".into())
+            };
             routes.insert(
                 instance.name.clone(),
                 Route {
@@ -106,18 +118,11 @@ impl Hub {
                     socket: manager.socket(&instance.name),
                 },
             );
+            transitions.push((instance.name.clone(), state.clone()));
             rows.push(SupervisedRow {
                 instance: instance.clone(),
                 pid,
-                state: if pid.is_some() {
-                    "Running".into()
-                } else {
-                    manager
-                        .exits
-                        .get(&instance.name)
-                        .cloned()
-                        .unwrap_or_else(|| "Stopped".into())
-                },
+                state,
                 uptime: 0,
                 changed: run.is_some_and(|r| crate::manager::instance_changed(instance, r, None)),
                 details: manager.details(instance),
@@ -129,6 +134,31 @@ impl Hub {
             registry: manager.registry.clone(),
             levels: manager.runtime.log_levels.clone(),
         });
+        let changed: Vec<(String, String)> = {
+            let mut last = self.last_states.lock().unwrap();
+            let current_names: HashSet<&str> =
+                transitions.iter().map(|(n, _)| n.as_str()).collect();
+            last.retain(|name, _| current_names.contains(name.as_str()));
+            let mut changed = Vec::new();
+            for (name, state) in transitions {
+                if last.get(&name).map(String::as_str) != Some(state.as_str()) {
+                    last.insert(name.clone(), state.clone());
+                    changed.push((name, state));
+                }
+            }
+            changed
+        };
+        for (name, state) in changed {
+            let _ = self.state.emit_event(
+                None,
+                "profile_state",
+                &format!("{name}: {state}"),
+                Some(astra_ipc::management::v2::EventPayload::ProfileState {
+                    instance: name,
+                    state,
+                }),
+            );
+        }
     }
     fn reader(&self) -> Manager {
         let base = self.base.borrow();
@@ -212,14 +242,10 @@ impl Hub {
     }
     fn plan(&self, name: &str) -> Result<DiagnosticPlan> {
         let route = self.route(name)?;
-        anyhow::ensure!(
-            route.instance.kind == CoreKind::Core,
-            "Select a core instance for diagnostics"
-        );
         Ok(DiagnosticPlan {
             runtime_dir: self.runtime_dir.clone(),
             log_path: astra_platform::log_sessions::latest_or_new(&self.home, name)?,
-            executable: self.bin.join(CoreKind::Core.binary()),
+            executable: self.bin.join(astra_platform::platform::executable(CORE_BINARY)),
             diagnostic_executable: crate::manager::default_diagnostic_executable(&self.bin)?,
             config_path: route.instance.config.clone(),
             text: if route.pid.is_some() {
@@ -300,6 +326,7 @@ impl InstanceSupervisor {
             .context("Exit probe owner failed")?
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn save(
         &self,
         name: String,
@@ -433,10 +460,7 @@ impl InstanceSupervisor {
     #[cfg(test)]
     pub(crate) async fn runtime_sample(&self, name: &str) -> Result<serde_json::Value> {
         let route = self.hub.route(name)?;
-        anyhow::ensure!(
-            route.instance.kind == CoreKind::Core && route.pid.is_some(),
-            "Select a running core"
-        );
+        anyhow::ensure!(route.pid.is_some(), "Select a running core");
         let value = control::runtime_telemetry(&route.socket).await?;
         anyhow::ensure!(
             value.get("pid").and_then(|v| v.as_u64()) == route.pid.map(u64::from)
@@ -503,7 +527,6 @@ impl InstanceSupervisor {
         let name = name.to_owned();
         tokio::task::spawn_blocking(move || {
             let instance = reader.instance(&name)?;
-            anyhow::ensure!(instance.kind == CoreKind::Core, "Select a core instance");
             crate::subscription_view::read_in(&reader.runtime_dir, &instance.config)
         })
         .await
@@ -636,10 +659,7 @@ impl InstanceSupervisor {
                 let defer_to_actor = false;
                 if !defer_to_actor {
                     let route = self.hub.route(name)?;
-                    anyhow::ensure!(
-                        route.instance.kind == CoreKind::Core && route.pid.is_some(),
-                        "Select a running core"
-                    );
+                    anyhow::ensure!(route.pid.is_some(), "Select a running core");
                     anyhow::ensure!(
                         expected_pid.is_none() || *expected_pid == route.pid,
                         "Core PID changed; refresh before changing runtime state"
@@ -670,15 +690,13 @@ impl InstanceSupervisor {
             let sub_name = name.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
                 let instance = reader.instance(&sub_name)?;
-                if instance.kind == CoreKind::Core {
-                    crate::manager::nodes::migrate_legacy_subscriptions_if_needed(
-                        &instance.config,
-                        &reader.home,
-                        &reader.config_home,
-                        &reader.runtime_dir,
-                        Some(&sub_name),
-                    )?;
-                }
+                crate::manager::nodes::migrate_legacy_subscriptions_if_needed(
+                    &instance.config,
+                    &reader.home,
+                    &reader.config_home,
+                    &reader.runtime_dir,
+                    Some(&sub_name),
+                )?;
                 Ok(())
             })
             .await
@@ -914,7 +932,7 @@ pub(super) async fn run(
 
 fn refresh_startup_details(mut rows: Vec<SupervisedRow>) -> Result<Vec<SupervisedRow>> {
     for row in &mut rows {
-        let auto_start = read_config_auto_start(&row.instance.config, row.instance.kind);
+        let auto_start = read_config_auto_start(&row.instance.config);
         row.details.config_unavailable = auto_start.is_err();
         row.details.auto_start = auto_start.unwrap_or(false);
     }

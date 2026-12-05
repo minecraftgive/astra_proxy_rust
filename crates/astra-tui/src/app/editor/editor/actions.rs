@@ -96,23 +96,6 @@ impl Editor {
         } else if last_key(&path) == Some("headers") {
             self.form.path = path;
             self.form.mode = Mode::Header(TextInput::default());
-        } else if self.kind == Some(CoreKind::Server) {
-            if let Some(pos) = path.iter().position(|p| p == &Part::Key("users".into())) {
-                self.form.path = path[..=pos].to_vec();
-                let next = collection(&doc, &self.form.path).map_or(0, |a| a.len()) + 1;
-                let mut table = Table::new();
-                table["name"] = value(format!("user-{next}"));
-                table["password"] = value("change-me");
-                self.append(table)?;
-            } else {
-                self.form.path = vec![Part::Key("listeners".into())];
-                let next = collection(&doc, &self.form.path).map_or(0, |a| a.len()) + 1;
-                let mut table = Table::new();
-                table["tag"] = value(format!("listener-{next}"));
-                table["protocol"] = value("socks5");
-                table["listen"] = value("127.0.0.1:1080");
-                self.append(table)?;
-            }
         } else if self.scope == super::EditorScope::Routing {
             if !self.form.expanded_collections.iter().any(|k| k == "rules") {
                 self.form.expanded_collections.push("rules".into());

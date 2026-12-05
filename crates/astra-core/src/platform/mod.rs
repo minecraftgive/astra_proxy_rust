@@ -88,6 +88,71 @@ pub(crate) fn system_listener_changed(
     }
 }
 
+pub(crate) fn process_by_pid(pid: u32) -> Option<astra_model::ProcessInfo> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::{
+            ffi::{c_int, c_void, OsStr},
+            os::unix::ffi::OsStrExt,
+            path::Path,
+        };
+        const MAX_PATH_BYTES: usize = 4096;
+        extern "C" {
+            fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+        }
+        let pid_i32 = i32::try_from(pid).ok()?;
+        let mut path_buf = vec![0u8; MAX_PATH_BYTES];
+        let len = unsafe {
+            proc_pidpath(
+                pid_i32,
+                path_buf.as_mut_ptr().cast(),
+                path_buf.len() as u32,
+            )
+        };
+        if len <= 0 || (len as usize) > path_buf.len() {
+            return None;
+        }
+        let exe = Path::new(OsStr::from_bytes(&path_buf[..len as usize]));
+        let path = exe.to_str()?.to_owned();
+        let name = exe.file_name()?.to_str()?.to_owned();
+        if name.is_empty() || name.len() > 256 || path.len() > 4096 {
+            return None;
+        }
+        return Some(astra_model::ProcessInfo { pid, name, path });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let cleaned = exe
+            .to_str()
+            .and_then(|s| s.strip_suffix(" (deleted)"))
+            .map(std::path::Path::new)
+            .unwrap_or(&exe);
+        let path = cleaned.to_str()?.to_owned();
+        let name = cleaned.file_name()?.to_str()?.to_owned();
+        if name.is_empty() || name.len() > 256 || path.len() > 4096 {
+            return None;
+        }
+        return Some(astra_model::ProcessInfo { pid, name, path });
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        astra_platform::process_routing::running_processes()
+            .into_iter()
+            .find(|p| p.pid == pid)
+    }
+}
+
+pub(crate) async fn process_info_by_pid(pid: u32) -> Option<astra_model::ProcessInfo> {
+    tokio::task::spawn_blocking(move || process_by_pid(pid))
+        .await
+        .ok()
+        .flatten()
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod unix_elevated;
 /// Perform privileged hand-offs before starting worker threads.

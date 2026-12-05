@@ -56,48 +56,46 @@ fn path(keys: &[&str]) -> Path {
 }
 
 #[test]
-fn instance_auto_start_can_be_toggled_saved_and_reset_in_every_config_editor() {
-    for kind in [CoreKind::Core, CoreKind::Server] {
-        let legacy = crate::app::Document::template(kind).replace("auto_start = false\n", "");
-        let source = format!("# Keep the instance comment\n{legacy}");
-        let mut editor = Editor::new("instance".into(), source.clone()).with_kind(kind);
-        let doc = editor.document().unwrap();
-        editor.focus_field(&doc, &[], "auto_start");
-        assert!(
-            matches!(editor.visible_rows(&doc).get(editor.form.selected),
-            Some(FlatRow::Field { path, spec }) if path.is_empty()
-                && spec.key == "auto_start" && matches!(spec.kind, Type::Boolean)
-                && spec.default == "false")
-        );
-        press(&mut editor, KeyCode::Enter);
-        assert!(matches!(editor.form.mode, Mode::Browse));
-        assert_eq!(
-            editor.document().unwrap()["auto_start"].as_bool(),
-            Some(true)
-        );
-        crate::app::Document::parse(kind, &editor.text())
-            .unwrap()
-            .validate_structure()
-            .unwrap();
-        assert!(editor.text().contains("# Keep the instance comment"));
+fn instance_auto_start_can_be_toggled_saved_and_reset_in_config_editor() {
+    let legacy = crate::app::Document::template().replace("auto_start = false\n", "");
+    let source = format!("# Keep the instance comment\n{legacy}");
+    let mut editor = Editor::new("instance".into(), source.clone());
+    let doc = editor.document().unwrap();
+    editor.focus_field(&doc, &[], "auto_start");
+    assert!(
+        matches!(editor.visible_rows(&doc).get(editor.form.selected),
+        Some(FlatRow::Field { path, spec }) if path.is_empty()
+            && spec.key == "auto_start" && matches!(spec.kind, Type::Boolean)
+            && spec.default == "false")
+    );
+    press(&mut editor, KeyCode::Enter);
+    assert!(matches!(editor.form.mode, Mode::Browse));
+    assert_eq!(
+        editor.document().unwrap()["auto_start"].as_bool(),
+        Some(true)
+    );
+    crate::app::Document::parse(&editor.text())
+        .unwrap()
+        .validate_structure()
+        .unwrap();
+    assert!(editor.text().contains("# Keep the instance comment"));
 
-        let mut saved = Editor::new("instance".into(), editor.text()).with_kind(kind);
-        let doc = saved.document().unwrap();
-        saved.focus_field(&doc, &[], "auto_start");
-        press(&mut saved, KeyCode::Char(' '));
-        assert_eq!(
-            saved.document().unwrap()["auto_start"].as_bool(),
-            Some(false)
-        );
-        press(&mut saved, KeyCode::Char('d'));
-        assert!(saved.document().unwrap().get("auto_start").is_none());
-        crate::app::Document::parse(kind, &saved.text())
-            .unwrap()
-            .validate_structure()
-            .unwrap();
-        press(&mut editor, KeyCode::Char('u'));
-        assert_eq!(editor.text(), source);
-    }
+    let mut saved = Editor::new("instance".into(), editor.text());
+    let doc = saved.document().unwrap();
+    saved.focus_field(&doc, &[], "auto_start");
+    press(&mut saved, KeyCode::Char(' '));
+    assert_eq!(
+        saved.document().unwrap()["auto_start"].as_bool(),
+        Some(false)
+    );
+    press(&mut saved, KeyCode::Char('d'));
+    assert!(saved.document().unwrap().get("auto_start").is_none());
+    crate::app::Document::parse(&saved.text())
+        .unwrap()
+        .validate_structure()
+        .unwrap();
+    press(&mut editor, KeyCode::Char('u'));
+    assert_eq!(editor.text(), source);
 }
 #[test]
 fn legacy_subscription_opens_as_named_with_cached_group_identity() {
@@ -328,8 +326,7 @@ fn subscription_nodes_are_read_only_source_scoped_and_hide_after_draft_url_chang
 }
 #[test]
 fn subscription_list_creates_multiple_named_sources_and_keeps_ownership_internal() {
-    let mut editor = Editor::new("proxy".into(), "socks5_listen='127.0.0.1:1080'\n".into())
-        .with_kind(CoreKind::Core);
+    let mut editor = Editor::new("proxy".into(), "socks5_listen='127.0.0.1:1080'\n".into());
     for name in ["primary", "backup"] {
         let doc = editor.document().unwrap();
         editor.form.selected = editor.visible_rows(&doc).iter().position(|row| matches!(row, FlatRow::AddHeader { path } if last_key(path) == Some("subscriptions"))).unwrap();
@@ -375,7 +372,7 @@ fn subscription_list_creates_multiple_named_sources_and_keeps_ownership_internal
 }
 #[test]
 fn node_references_filter_complete_select_cancel_and_follow_draft_tags() {
-    let mut e = Editor::new("proxy".into(), "[[outbounds]]\nkind='socks5'\ntag='edge-a'\nserver='127.0.0.1:1'\n[[outbounds]]\nkind='socks5'\ntag='中文节点'\nserver='127.0.0.1:2'\n[[outbounds]]\nkind='socks5'\ntag='caller'\nserver='127.0.0.1:3'\ndialer_proxy='edge-a'\n".into()).with_kind(CoreKind::Core);
+    let mut e = Editor::new("proxy".into(), "[[outbounds]]\nkind='socks5'\ntag='edge-a'\nserver='127.0.0.1:1'\n[[outbounds]]\nkind='socks5'\ntag='中文节点'\nserver='127.0.0.1:2'\n[[outbounds]]\nkind='socks5'\ntag='caller'\nserver='127.0.0.1:3'\ndialer_proxy='edge-a'\n".into());
     e.form.path = vec![Part::Key("outbounds".into()), Part::Index(2)];
     open_field(&mut e, "dialer_proxy");
     e.paste("中文");
@@ -555,8 +552,7 @@ fn new_proxy_group_opens_member_picker_and_is_available_as_dialer() {
 }
 #[test]
 fn direct_and_reject_groups_are_built_in_editable_and_protected() {
-    let mut e = Editor::new("p".into(), "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='a'\nserver='127.0.0.1:1081'".into())
-        .with_kind(CoreKind::Core);
+    let mut e = Editor::new("p".into(), "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='a'\nserver='127.0.0.1:1081'".into());
     let doc = e.document().unwrap();
     assert_eq!(
         doc["proxy_groups"]["DIRECT"]["members"][0].as_str(),
@@ -776,7 +772,7 @@ kind = 'direct'"
         Platform::Macos,
         Platform::Other,
     ] {
-        let rows = crate::app::schema::rows_for(&doc, &[], CoreKind::Core, platform, |key| {
+        let rows = crate::app::schema::rows_for(&doc, &[], platform, |key| {
             crate::app::i18n::translate(key, crate::app::i18n::Language::English)
         });
         let label = rows.iter().find_map(|row| match row {
@@ -1622,71 +1618,7 @@ mod text_input_history_tests {
     }
 }
 
-#[test]
-fn server_editor_exposes_listeners_and_users_without_inserting_rules() {
-    let source = "[[listeners]]\ntag='edge'\nprotocol='vless'\nlisten='0.0.0.0:443'\n[[listeners.users]]\nname='alice'\nuuid='00000000-0000-0000-0000-000000000001'\n";
-    let mut editor = Editor::new("srv".into(), source.into()).with_kind(CoreKind::Server);
-    editor.interfaces = vec!["en0".into()];
-    let doc = editor.document().unwrap();
-    let rows = editor.visible_rows(&doc);
-    assert!(rows
-        .iter()
-        .any(|row| matches!(row, FlatRow::Section { label, .. } if label.contains("#1 edge"))));
-    assert!(rows
-        .iter()
-        .any(|row| matches!(row, FlatRow::Section { label, .. } if label.contains("#1 alice"))));
-
-    editor.new_entry().unwrap();
-    let doc = editor.document().unwrap();
-    assert!(doc.get("rules").is_none());
-    assert_eq!(
-        collection(&doc, &[Part::Key("listeners".into())])
-            .unwrap()
-            .len(),
-        2
-    );
-
-    let rows = editor.visible_rows(&doc);
-    let users_row = rows
-        .iter()
-        .position(|r| matches!(r, FlatRow::Collection { path, .. } if path == &[Part::Key("listeners".into()), Part::Index(0), Part::Key("users".into())]))
-        .unwrap();
-    editor.form.selected = users_row;
-    editor.new_entry().unwrap();
-    let doc = editor.document().unwrap();
-    assert_eq!(
-        collection(
-            &doc,
-            &[
-                Part::Key("listeners".into()),
-                Part::Index(0),
-                Part::Key("users".into())
-            ]
-        )
-        .unwrap()
-        .len(),
-        2
-    );
-
-    let rows = editor.visible_rows(&doc);
-    let second_listener = rows
-        .iter()
-        .position(|r| matches!(r, FlatRow::Section { path, .. } if path == &[Part::Key("listeners".into()), Part::Index(1)]))
-        .unwrap();
-    editor.form.selected = second_listener;
-    editor.delete_selected().unwrap();
-    let doc = editor.document().unwrap();
-    assert_eq!(
-        collection(&doc, &[Part::Key("listeners".into())])
-            .unwrap()
-            .len(),
-        1
-    );
-
-    let text = editor.text();
-    editor.import(text).unwrap();
-    assert_eq!(editor.interfaces, vec!["en0".to_owned()]);
-}
+// Server listeners editor test removed in pure-client cleanup.
 
 #[test]
 fn vim_navigation_and_fold_chords_work_without_conflicting_with_inputs() {
@@ -1983,7 +1915,7 @@ fn nodes_scope_edits_outbounds_checks_other_tags_and_uses_dialer_union() {
 #[test]
 fn config_scope_exposes_node_files_and_split_inline_nodes_action() {
     let inline = "socks5_listen='127.0.0.1:1080'\nnode_files=['nodes/hk.nodes.toml']\n[[outbounds]]\ntag='legacy-1'\nkind='socks5'\nserver='127.0.0.1:2080'\n";
-    let mut cfg = Editor::new("proxy".into(), inline.into()).with_kind(CoreKind::Core);
+    let mut cfg = Editor::new("proxy".into(), inline.into());
     assert!(cfg.has_inline_outbounds());
     let doc = cfg.document().unwrap();
     let rows = cfg.visible_rows(&doc);
@@ -2010,7 +1942,7 @@ fn config_scope_exposes_node_files_and_split_inline_nodes_action() {
     assert!(nodes_toml.contains("existing"));
 
     // Once outbounds are absent, Config root omits SplitInlineNodes and legacy outbounds row.
-    let clean = Editor::new("proxy".into(), core_toml).with_kind(CoreKind::Core);
+    let clean = Editor::new("proxy".into(), core_toml);
     assert!(!clean.has_inline_outbounds());
     let clean_doc = clean.document().unwrap();
     let clean_rows = clean.visible_rows(&clean_doc);
@@ -2098,7 +2030,7 @@ socks5_listen = '127.0.0.1:1080'
 [subscriptions.primary]
 url = 'https://example.com/sub'
 ";
-    let mut cfg = Editor::new("proxy".into(), legacy_cfg.into()).with_kind(CoreKind::Core);
+    let mut cfg = Editor::new("proxy".into(), legacy_cfg.into());
     assert!(cfg.has_legacy_subscriptions());
     let cfg_doc = cfg.document().unwrap();
     let cfg_rows = cfg.visible_rows(&cfg_doc);

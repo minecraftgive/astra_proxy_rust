@@ -88,7 +88,7 @@ def verify_manager_lifecycle(manager, directory, bin_dir, agent_id, passed):
         assert payload['type'] == 'hello', payload
         hello = payload['data']
         assert hello['role'] == 'agent', payload
-        assert hello['version'] == 6, payload
+        assert hello['version'] == 8, payload
         assert hello['epoch'] and hello['build_id'], payload
         return hello
 
@@ -227,7 +227,6 @@ def verify_server_core(bin_dir, directory, destination, passed):
 def run(args, work, report):
     bins, archives = resolve_role_binaries(args, work)
     client_manager = bins['client'] / executable('astra-tui')
-    server_manager = bins['server'] / executable('astra-server-tui')
     assert client_manager.is_file(), f'Missing {client_manager}; build client role first'
 
     has_client = (bins['client'] / executable('astra-core')).is_file()
@@ -247,14 +246,12 @@ def run(args, work, report):
         if binary.is_file():
             subprocess.run([str(binary), '--help'], check=True, capture_output=True, timeout=10)
     if has_server:
-        for binary in (bins['server'] / executable('astra-server-core'), server_manager):
+        for binary in (bins['server'] / executable('astra-server-core'),):
             if binary.is_file():
                 subprocess.run([str(binary), '--help'], check=True, capture_output=True, timeout=10)
     passed('role binaries report --help cleanly')
 
     verify_manager_lifecycle(client_manager, work / 'agent-client', bins['client'], 'local-client', passed)
-    if server_manager.is_file():
-        verify_manager_lifecycle(server_manager, work / 'agent-server', bins['server'], 'local-server', passed)
 
     with EchoServer(('127.0.0.1', 0), Echo) as echo:
         threading.Thread(target=echo.serve_forever, daemon=True).start()

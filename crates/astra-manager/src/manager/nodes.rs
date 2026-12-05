@@ -868,7 +868,7 @@ pub(crate) fn node_sources_for(
 ) -> Result<Vec<NodeSourceInfo>> {
     let (canonical_core, core_dir, canonical_config_home) =
         canonical_config_dirs(core_path, config_home)?;
-    let core_text = read_effective_config(&canonical_core, CoreKind::Core)?;
+    let core_text = read_effective_config(&canonical_core)?;
     let companion_raw = nodes_path_for(&canonical_core);
     let companion = canonicalize_or_normalize(&companion_raw)?;
     let companion_exists = fs::symlink_metadata(&companion)

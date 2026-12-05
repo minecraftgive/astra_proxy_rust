@@ -1,8 +1,8 @@
 use super::*;
 #[test]
 fn every_field_round_trips_each_choice() {
-    assert_eq!(Field::StartPage.choices().len(), 9);
-    assert_eq!(Field::StartPage.choices()[3], "DNS queries");
+    assert_eq!(Field::StartPage.choices().len(), 7);
+    assert_eq!(Field::StartPage.choices()[2], "Activity");
     for field in ALL_FIELDS {
         for index in 0..field.choices().len() {
             let mut p = Preferences::default();
@@ -15,7 +15,7 @@ fn every_field_round_trips_each_choice() {
 #[test]
 fn information_tokens_preserve_frontend_identity_and_strip_control_characters() {
     crate::client::i18n::with_language(crate::client::i18n::Language::English, || {
-        let mut client = Client::new(crate::client::protocol::Kind::Core);
+        let mut client = Client::new();
         client.program_info.local_error = Some("unavailable\u{1b}\npath".into());
         let mut build = astra_platform::build_info!();
         build.name = "test-desktop".into();
@@ -51,7 +51,7 @@ fn compiled_time_shows_utc_and_bracketed_local_time() {
 
 fn settings_ui() -> (Client, crate::client::import::tests::Fixture) {
     let dir = crate::client::import::tests::Fixture::new();
-    let mut client = Client::new(crate::client::protocol::Kind::Core);
+    let mut client = Client::new();
     client.load_preferences(dir.0.join(FILE));
     client.navigate(crate::client::navigation::SETTINGS);
     (client, dir)

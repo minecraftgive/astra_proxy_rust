@@ -131,7 +131,7 @@ class BuildCommandTests(unittest.TestCase):
                     binaries = [command[i + 1] for i, item in enumerate(command) if item == '--bin']
                     self.assertNotIn(helper, binaries)
                     self.assertEqual('astra-tui' in binaries, role == 'client')
-                    self.assertEqual('astra-server-tui' in binaries, role == 'server')
+                    self.assertNotIn('astra-server-tui', binaries)
                     self.assertEqual('astra-service' in binaries, 'windows' in target and role == 'client')
                     packages = [command[i + 1] for i, item in enumerate(command) if item == '-p']
                     self.assertNotIn(helper, packages)
@@ -161,10 +161,12 @@ class BuildCommandTests(unittest.TestCase):
                             self.assertNotIn(helper, manifest['components'])
                             self.assertNotIn(executable(helper), {entry['path'] for entry in manifest['files']})
                             self.assertNotIn(helper, index.entries[-1]['binaries'])
-                        tui = 'astra-tui' if role == 'client' else 'astra-server-tui'
-                        self.assertTrue((staged / executable(tui)).is_file())
-                        self.assertEqual(manifest['components'][tui], versions['astra-tui'])
-                        self.assertIn(tui, index.entries[-1]['binaries'])
+                        primary = 'astra-tui' if role == 'client' else 'astra-server-core'
+                        self.assertTrue((staged / executable(primary)).is_file())
+                        self.assertEqual(manifest['components'][primary], versions[primary])
+                        self.assertIn(primary, index.entries[-1]['binaries'])
+                        self.assertFalse((staged / executable('astra-server-tui')).exists())
+                        self.assertNotIn('astra-server-tui', manifest['components'])
                         service = 'windows' in target and role == 'client'
                         self.assertEqual((staged / executable('astra-service')).is_file(), service)
                         self.assertEqual('astra-service' in manifest['components'], service)
@@ -240,7 +242,7 @@ class BuildCommandTests(unittest.TestCase):
                 binaries = [command[i + 1] for i, value in enumerate(command) if value == '--bin']
                 self.assertNotIn('astra-manager', binaries)
                 self.assertIn('astra-tui', binaries)
-                self.assertIn('astra-server-tui', binaries)
+                self.assertNotIn('astra-server-tui', binaries)
                 self.assertEqual(set(binaries), set(role_binaries(build.BUILD_ROLES, target='host')))
             for entry in index.entries:
                 if entry['role'] not in ('client', 'server'):
@@ -249,13 +251,14 @@ class BuildCommandTests(unittest.TestCase):
                 self.assertFalse((bins / executable('astra-manager')).exists())
                 staged = index.directory / entry['staged']
                 self.assertFalse((staged / executable('astra-manager')).exists())
-                tui = 'astra-tui' if entry['role'] == 'client' else 'astra-server-tui'
-                tui_bin = bins / executable(tui)
-                self.assertTrue(tui_bin.is_file())
-                self.assertEqual((staged / tui_bin.name).read_bytes(), tui_bin.read_bytes())
+                primary = 'astra-tui' if entry['role'] == 'client' else 'astra-server-core'
+                primary_bin = bins / executable(primary)
+                self.assertTrue(primary_bin.is_file())
+                self.assertEqual((staged / primary_bin.name).read_bytes(), primary_bin.read_bytes())
                 manifest = json.loads((staged / 'manifest.json').read_text())
                 self.assertNotIn('astra-manager', manifest['components'])
-                self.assertIn(tui, manifest['components'])
+                self.assertNotIn('astra-server-tui', manifest['components'])
+                self.assertIn(primary, manifest['components'])
                 expected_binaries = set(role_binaries((entry['role'],), target=manifest['target']))
                 self.assertTrue({executable(name) for name in expected_binaries} <= {p.name for p in bins.iterdir()})
                 self.assertEqual(set(manifest['components']), expected_binaries)

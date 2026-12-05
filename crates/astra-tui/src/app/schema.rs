@@ -109,14 +109,12 @@ fn auto_start(t: fn(&str) -> &str) -> Spec {
 pub fn rows_for(
     doc: &DocumentMut,
     path: &[Part],
-    kind: astra_model::CoreKind,
     platform: Platform,
     t: fn(&str) -> &str,
 ) -> Vec<Row> {
     rows_for_scope(
         doc,
         path,
-        kind,
         crate::app::editor::EditorScope::Config,
         platform,
         t,
@@ -126,14 +124,11 @@ pub fn rows_for(
 pub fn rows_for_scope(
     doc: &DocumentMut,
     path: &[Part],
-    kind: astra_model::CoreKind,
     scope: crate::app::editor::EditorScope,
     platform: Platform,
     t: fn(&str) -> &str,
 ) -> Vec<Row> {
-    if kind == astra_model::CoreKind::Server {
-        server_rows(doc, path, t)
-    } else if scope == crate::app::editor::EditorScope::Routing {
+    if scope == crate::app::editor::EditorScope::Routing {
         routing_rows(doc, path, platform, t)
     } else if scope == crate::app::editor::EditorScope::Nodes {
         nodes_rows(doc, path, platform, t)
@@ -380,205 +375,6 @@ pub fn routing_rows(
         }
     }
     rows
-}
-
-/// Server schema uses the same field contract as client and rule documents.
-pub fn server_rows(doc: &DocumentMut, path: &[Part], t: fn(&str) -> &str) -> Vec<Row> {
-    if matches!(path.last(),Some(Part::Key(k)) if k=="listeners" || k=="users") {
-        return collection(doc, path)
-            .map(|a| {
-                a.iter()
-                    .enumerate()
-                    .map(|(index, _)| Row::Entry { index })
-                    .collect()
-            })
-            .unwrap_or_default();
-    }
-    let text = Spec::text;
-    let number = Spec::number;
-    let choice = Spec::choice;
-    let boolean = |key: &str, default: bool| Spec {
-        kind: Type::Boolean,
-        ..text(key, t(key), if default { "true" } else { "false" }, false)
-    };
-    let list = |key: &str, required: bool| Spec {
-        kind: Type::StringList,
-        ..text(key, t(key), "[]", required)
-    };
-    let (fields, groups): (Vec<Spec>, Vec<&str>) = if path.is_empty() {
-        (
-            vec![
-                number("max_connections", t("Maximum connections"), 1024, 1, 65536),
-                number("max_udp_flows", t("Maximum UDP flows"), 512, 1, 65536),
-                number(
-                    "handshake_timeout_secs",
-                    t("Handshake timeout (seconds)"),
-                    10,
-                    1,
-                    i64::MAX,
-                ),
-                number(
-                    "connect_timeout_secs",
-                    t("Connect timeout (seconds)"),
-                    8,
-                    1,
-                    i64::MAX,
-                ),
-                number(
-                    "idle_timeout_secs",
-                    t("Idle timeout (seconds)"),
-                    120,
-                    1,
-                    i64::MAX,
-                ),
-                number(
-                    "shutdown_timeout_secs",
-                    t("Shutdown timeout (seconds)"),
-                    10,
-                    0,
-                    300,
-                ),
-                boolean("allow_private_targets", false),
-                list("deny_cidrs", false),
-                auto_start(t),
-            ],
-            vec!["listeners"],
-        )
-    } else if matches!(path,[Part::Key(k),Part::Index(_)] if k=="listeners") {
-        (
-            vec![
-                text("tag", t("Listener tag"), "listener", true),
-                choice(
-                    "protocol",
-                    t("Protocol"),
-                    "socks5",
-                    &[
-                        "socks5",
-                        "http",
-                        "shadowsocks",
-                        "vmess",
-                        "vless",
-                        "trojan",
-                        "hysteria2",
-                        "tuic",
-                    ],
-                    true,
-                ),
-                text("listen", t("Listen address"), "127.0.0.1:1080", true),
-                text("password", t("Password"), "", false),
-                text("cipher", t("Cipher"), "", false),
-                text("flow", t("Flow"), "", false),
-                boolean("multiplex", false),
-                text("obfs_password", t("Obfuscation password"), "", false),
-                choice(
-                    "transport",
-                    t("Transport"),
-                    "tcp",
-                    &["tcp", "ws", "grpc", "http_upgrade", "xhttp"],
-                    false,
-                ),
-                text("path", t("Path"), "", false),
-                text("service_name", t("Service name"), "", false),
-                boolean("allow_plaintext", false),
-                boolean("udp", true),
-            ],
-            vec!["users", "tls", "reality", "decryption"],
-        )
-    } else if matches!(path.last(), Some(Part::Index(_)))
-        && path.iter().any(|p| matches!(p,Part::Key(k) if k=="users"))
-    {
-        (
-            vec![
-                text("name", t("Name"), "", true),
-                text("uuid", "UUID", "", false),
-                text("password", t("Password"), "", false),
-            ],
-            vec![],
-        )
-    } else {
-        match last_key(path) {
-            Some("tls") => (
-                vec![
-                    text("certificate", t("Certificate path"), "", true),
-                    text("private_key", t("Private key path"), "", true),
-                ],
-                vec![],
-            ),
-            Some("reality") => (
-                vec![
-                    text("private_key", t("Private key"), "", true),
-                    list("server_names", true),
-                    list("short_ids", true),
-                    text("target", t("Target address"), "", true),
-                    number(
-                        "max_time_diff_secs",
-                        t("Maximum clock difference (seconds)"),
-                        60,
-                        0,
-                        i64::MAX,
-                    ),
-                ],
-                vec![],
-            ),
-            Some("decryption") => (
-                vec![
-                    list("private_keys", true),
-                    choice(
-                        "mode",
-                        t("Mode"),
-                        "native",
-                        &["native", "xorpub", "random"],
-                        false,
-                    ),
-                    number(
-                        "ticket_lifetime_secs",
-                        t("Ticket lifetime (seconds)"),
-                        0,
-                        0,
-                        u32::MAX as i64,
-                    ),
-                ],
-                vec![],
-            ),
-            _ => (vec![], vec![]),
-        }
-    };
-    let mut output: Vec<Row> = fields.into_iter().map(Row::Field).collect();
-    output.extend(groups.into_iter().map(|key| Row::Group {
-        key: key.into(),
-        label: t(key).into(),
-    }));
-    // Future fields remain discoverable, and edits never discard them.
-    if let Some(table) = table_at(doc.as_table(), path) {
-        for (key, item) in table.iter() {
-            if output.iter().any(|r| match r {
-                Row::Field(s) => s.key == key,
-                Row::Group { key: k, .. } => k == key,
-                _ => false,
-            }) {
-                continue;
-            }
-            if item.is_table() || item.is_inline_table() || item.is_array_of_tables() {
-                output.push(Row::Group {
-                    key: key.into(),
-                    label: key.into(),
-                });
-            } else {
-                let mut field = text(key, key, "", false);
-                field.kind = if item.is_integer() {
-                    Type::Number(i64::MIN, i64::MAX)
-                } else if item.is_bool() {
-                    Type::Boolean
-                } else if item.is_array() {
-                    Type::StringList
-                } else {
-                    Type::Text
-                };
-                output.push(Row::Field(field));
-            }
-        }
-    }
-    output
 }
 
 pub fn rows(

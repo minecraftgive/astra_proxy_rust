@@ -5,8 +5,8 @@ fn snapshot() -> Snapshot {
     Snapshot {
         schema_version: 1,
         agent_id: "target".into(),
-        sampled_at_ms: "1".into(),
-        dns_sampled_at_ms: "1".into(),
+        sampled_at_ms: 1,
+        dns_sampled_at_ms: 1,
         truncated: false,
         routes: vec![],
         issues: vec![],

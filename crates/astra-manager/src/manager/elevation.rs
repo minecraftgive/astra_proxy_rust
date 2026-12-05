@@ -107,10 +107,6 @@ pub(super) async fn prepare(
         "Astra already runs with administrator permissions; retry the TUN switch"
     );
     let instance = manager.instance(&name)?;
-    anyhow::ensure!(
-        instance.kind == CoreKind::Core,
-        "TUN requires a core instance"
-    );
     let running = manager
         .running
         .get(&name)
@@ -162,8 +158,12 @@ pub(super) async fn prepare(
         .clone()
         .context("Elevation is unavailable outside the manager service")?;
     let sudo = find_sudo()?;
-    let program = unix_handoff::inspect_program(&manager.bin.join(CoreKind::Core.binary()))
-        .context("Resolve the core binary for elevation")?;
+    let program = unix_handoff::inspect_program(
+        &manager
+            .bin
+            .join(astra_platform::platform::executable(CORE_BINARY)),
+    )
+    .context("Resolve the core binary for elevation")?;
     // Created here, as the user, so the root core never has to create
     // directories on a path the user controls.
     let runtime_dir = manager.runtime_dir.clone();

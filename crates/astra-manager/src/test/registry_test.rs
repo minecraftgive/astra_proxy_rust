@@ -6,10 +6,10 @@ fn memory() -> Registry {
 }
 
 fn all_items(registry: &Registry, id: &str) -> Vec<NetworkResult> {
-    let mut cursor = "0".to_owned();
+    let mut cursor = 0u64;
     let mut items = Vec::new();
     loop {
-        let page = registry.network_report(id, Some(&cursor)).unwrap();
+        let page = registry.network_report(id, Some(cursor)).unwrap();
         assert!(
             serde_json::to_vec(&Response::success(
                 "request".into(),
@@ -23,7 +23,7 @@ fn all_items(registry: &Registry, id: &str) -> Vec<NetworkResult> {
             !page.has_more || page.cursor != cursor,
             "pagination stalled"
         );
-        cursor = page.cursor.clone();
+        cursor = page.cursor;
         items.extend(page.items);
         if !page.has_more {
             return items;
@@ -36,7 +36,7 @@ fn clean_state_dir_starts_empty_without_creating_instances_file() {
     let dir = tempfile::tempdir().unwrap();
     let registry = Registry::open(dir.path(), 1024).unwrap();
     assert!(registry.instances().unwrap().is_empty());
-    assert!(registry.servers().unwrap().is_empty());
+    assert!(registry.active_profile().unwrap().is_none());
     assert!(registry.tasks(10).unwrap().is_empty());
     assert!(!dir.path().join("instances.toml").exists());
 }
@@ -56,7 +56,7 @@ fn corrupt_or_unreadable_instances_file_fails_without_overwriting() {
         ),
         (
             "duplicate-nocase",
-            b"[[instances]]\nname = 'Edge'\nkind = 'core'\nconfig = '/tmp/a.toml'\n[[instances]]\nname = 'edge'\nkind = 'server'\nconfig = '/tmp/b.toml'\n",
+            b"[[instances]]\nname = 'Edge'\nkind = 'core'\nconfig = '/tmp/a.toml'\n[[instances]]\nname = 'edge'\nconfig = '/tmp/b.toml'\n",
         ),
         (
             "unsupported-kind",
@@ -78,11 +78,11 @@ fn corrupt_or_unreadable_instances_file_fails_without_overwriting() {
         );
     }
 
-    // Exceeding MAX_NON_SERVER_INSTANCES on disk must fail without modification.
+    // Exceeding MAX_INSTANCES on disk must fail without modification.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("instances.toml");
     let mut over_limit = String::new();
-    for idx in 0..=MAX_NON_SERVER_INSTANCES {
+    for idx in 0..=MAX_INSTANCES {
         over_limit.push_str(&format!(
             "[[instances]]\nname = 'p-{idx}'\nkind = 'core'\nconfig = '/tmp/p-{idx}.toml'\n"
         ));
@@ -107,26 +107,44 @@ fn corrupt_or_unreadable_instances_file_fails_without_overwriting() {
 }
 
 #[test]
+fn legacy_instances_toml_tolerates_kind_core_and_skips_kind_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("instances.toml");
+    std::fs::write(
+        &path,
+        "active_profile = 'srv-legacy'\n\n\
+         [[instances]]\nname = 'hk-core'\nkind = 'core'\nconfig = '/etc/astra/hk.toml'\n\n\
+         [[instances]]\nname = 'srv-legacy'\nkind = 'server'\nconfig = '/etc/astra/srv.toml'\n",
+    )
+    .unwrap();
+    let registry = Registry::open(dir.path(), 1024).unwrap();
+    let instances = registry.instances().unwrap();
+    assert_eq!(instances.len(), 1);
+    assert_eq!(instances[0].name, "hk-core");
+    assert!(registry.active_profile().unwrap().is_none());
+}
+
+#[test]
 fn instances_persist_atomically_across_reopen_and_handle_write_errors() {
     let dir = tempfile::tempdir().unwrap();
     let registry = Registry::open(dir.path(), 1024).unwrap();
     let core = StoredInstance {
         name: "hk-core".into(),
-        kind: CoreKind::Core,
         config: PathBuf::from("/etc/astra/hk.toml"),
         log_level: LogLevel::Debug,
+        inbound_takeover: InboundTakeover {
+            system_proxy: true,
+            tun: false,
+            allow_lan: true,
+        },
     };
     registry.add_instance(core.clone()).unwrap();
-    registry
-        .add_server("srv-1", Path::new("/etc/astra/srv.toml"))
-        .unwrap();
+    registry.set_active_profile(Some("hk-core")).unwrap();
     assert!(dir.path().join("instances.toml").is_file());
 
     let core_id = registry.identity("hk-core").unwrap();
-    let srv_id = registry.identity("srv-1").unwrap();
     assert_ne!(core_id, "hk-core");
     assert_eq!(registry.resolve(&core_id).unwrap(), "hk-core");
-    assert_eq!(registry.resolve(&srv_id).unwrap(), "srv-1");
 
     registry
         .set_instance_config("hk-core", PathBuf::from("/etc/astra/hk-new.toml"))
@@ -134,37 +152,25 @@ fn instances_persist_atomically_across_reopen_and_handle_write_errors() {
     registry
         .set_instance_log_level("hk-core", LogLevel::Trace)
         .unwrap();
-    registry
-        .set_server_config("srv-1", Path::new("/etc/astra/srv-2.toml"))
-        .unwrap();
 
     // Reopen from disk and confirm everything including deterministic identities matches.
     drop(registry);
     let reopened = Registry::open(dir.path(), 1024).unwrap();
     assert_eq!(reopened.identity("hk-core").unwrap(), core_id);
-    assert_eq!(reopened.identity("srv-1").unwrap(), srv_id);
     assert_eq!(reopened.resolve(&core_id).unwrap(), "hk-core");
+    assert_eq!(reopened.active_profile().unwrap().as_deref(), Some("hk-core"));
     assert_eq!(
         reopened.instances().unwrap(),
-        vec![
-            StoredInstance {
-                name: "hk-core".into(),
-                kind: CoreKind::Core,
-                config: PathBuf::from("/etc/astra/hk-new.toml"),
-                log_level: LogLevel::Trace,
+        vec![StoredInstance {
+            name: "hk-core".into(),
+            config: PathBuf::from("/etc/astra/hk-new.toml"),
+            log_level: LogLevel::Trace,
+            inbound_takeover: InboundTakeover {
+                system_proxy: true,
+                tun: false,
+                allow_lan: true,
             },
-            StoredInstance {
-                name: "srv-1".into(),
-                kind: CoreKind::Server,
-                config: PathBuf::from("/etc/astra/srv-2.toml"),
-                log_level: LogLevel::Info,
-            },
-        ]
-    );
-    assert_eq!(reopened.instances_by_kind(CoreKind::Core).unwrap().len(), 1);
-    assert_eq!(
-        reopened.servers().unwrap(),
-        vec![("srv-1".into(), PathBuf::from("/etc/astra/srv-2.toml"))]
+        }]
     );
 
     // Block atomic replacement by replacing instances.toml with a directory;
@@ -176,9 +182,9 @@ fn instances_persist_atomically_across_reopen_and_handle_write_errors() {
     assert!(reopened
         .add_instance(StoredInstance {
             name: "blocked".into(),
-            kind: CoreKind::Core,
             config: PathBuf::from("/tmp/blocked.toml"),
             log_level: LogLevel::Info,
+            inbound_takeover: Default::default(),
         })
         .is_err());
     assert!(reopened
@@ -187,20 +193,14 @@ fn instances_persist_atomically_across_reopen_and_handle_write_errors() {
     assert!(reopened
         .set_instance_config("hk-core", PathBuf::from("/tmp/other.toml"))
         .is_err());
-    assert!(reopened
-        .set_server_config("srv-1", Path::new("/tmp/other-srv.toml"))
-        .is_err());
     assert!(reopened.remove_instance("hk-core").is_err());
-    assert!(reopened.remove_server("srv-1").is_err());
     assert_eq!(reopened.instances().unwrap(), expected_snapshot);
 
-    // Restore file writability and verify removal forgets resolution.
+    // Restore file writability and verify removal forgets resolution and active_profile.
     std::fs::remove_dir(&file_path).unwrap();
     reopened.remove_instance("hk-core").unwrap();
     assert_eq!(reopened.resolve(&core_id).unwrap(), core_id);
-    reopened.remove_server("srv-1").unwrap();
-    assert!(reopened.servers().unwrap().is_empty());
-    assert_eq!(reopened.resolve(&srv_id).unwrap(), srv_id);
+    assert!(reopened.active_profile().unwrap().is_none());
 }
 
 #[test]
@@ -218,9 +218,9 @@ fn instance_constraints_and_limits_preserve_typed_error_codes() {
         let error = registry
             .add_instance(StoredInstance {
                 name: bad_name.into(),
-                kind: CoreKind::Core,
                 config: PathBuf::from("/tmp/p.toml"),
                 log_level: LogLevel::Info,
+                inbound_takeover: Default::default(),
             })
             .unwrap_err();
         assert!(matches!(
@@ -232,54 +232,44 @@ fn instance_constraints_and_limits_preserve_typed_error_codes() {
     registry
         .add_instance(StoredInstance {
             name: "EdgeProxy".into(),
-            kind: CoreKind::Core,
             config: PathBuf::from("/tmp/edge.toml"),
             log_level: LogLevel::Info,
+            inbound_takeover: Default::default(),
         })
         .unwrap();
-    for error in [
-        registry
-            .add_instance(StoredInstance {
-                name: "edgeproxy".into(),
-                kind: CoreKind::Core,
-                config: PathBuf::from("/tmp/core2.toml"),
-                log_level: LogLevel::Info,
-            })
-            .unwrap_err(),
-        registry
-            .add_server("EDGEPROXY", Path::new("/tmp/srv.toml"))
-            .unwrap_err(),
-    ] {
-        assert!(matches!(crate::error::code(&error), ErrorCode::Conflict));
-    }
+    let error = registry
+        .add_instance(StoredInstance {
+            name: "edgeproxy".into(),
+            config: PathBuf::from("/tmp/core2.toml"),
+            log_level: LogLevel::Info,
+            inbound_takeover: Default::default(),
+        })
+        .unwrap_err();
+    assert!(matches!(crate::error::code(&error), ErrorCode::Conflict));
 
-    // 63 more non-server instances succeed (64 total), 65th fails with InvalidRequest.
-    for idx in 1..MAX_NON_SERVER_INSTANCES {
+    // 63 more instances succeed (64 total), 65th fails with InvalidRequest.
+    for idx in 1..MAX_INSTANCES {
         registry
             .add_instance(StoredInstance {
                 name: format!("p-{idx}"),
-                kind: CoreKind::Core,
                 config: PathBuf::from(format!("/tmp/p-{idx}.toml")),
                 log_level: LogLevel::Info,
+                inbound_takeover: Default::default(),
             })
             .unwrap();
     }
     let over_limit = registry
         .add_instance(StoredInstance {
             name: "p-64".into(),
-            kind: CoreKind::Core,
             config: PathBuf::from("/tmp/p-64.toml"),
             log_level: LogLevel::Info,
+            inbound_takeover: Default::default(),
         })
         .unwrap_err();
     assert!(matches!(
         crate::error::code(&over_limit),
         ErrorCode::InvalidRequest
     ));
-    // Server instances are not blocked by the 64 non-server cap.
-    registry
-        .add_server("srv-allowed", Path::new("/tmp/srv.toml"))
-        .unwrap();
 }
 
 #[test]
@@ -299,22 +289,12 @@ fn malformed_request_ids_and_cursors_have_explicit_invalid_request_codes() {
     }
     assert!(registry.tasks(10).unwrap().is_empty());
     registry.begin_network("report", "input").unwrap();
-    for cursor in ["garbage", "-1", "18446744073709551616"] {
-        assert!(matches!(
-            crate::error::code(&registry.events(Some(cursor), 10).unwrap_err()),
-            ErrorCode::InvalidRequest
-        ));
-        assert!(matches!(
-            crate::error::code(&registry.network_report("report", Some(cursor)).unwrap_err()),
-            ErrorCode::InvalidRequest
-        ));
-    }
     assert!(matches!(
-        crate::error::code(&registry.network_report("report", Some("1")).unwrap_err()),
+        crate::error::code(&registry.network_report("report", Some(1)).unwrap_err()),
         ErrorCode::InvalidRequest
     ));
     // A syntactically valid maximum event cursor cannot overflow resync checking.
-    registry.events(Some(&i64::MAX.to_string()), 10).unwrap();
+    registry.events(u64::MAX, 10).unwrap();
 }
 
 #[test]
@@ -330,9 +310,6 @@ fn missing_records_are_not_found() {
             .unwrap_err(),
         registry
             .set_instance_log_level("absent", LogLevel::Debug)
-            .unwrap_err(),
-        registry
-            .set_server_config("absent", Path::new("/tmp/s.toml"))
             .unwrap_err(),
     ] {
         assert!(matches!(crate::error::code(&error), ErrorCode::NotFound));
@@ -421,7 +398,7 @@ fn typed_finish_state_survives_misleading_text_and_preserves_failed_idempotence(
         ));
         assert_eq!(task.message, format!("{error:#}"));
         assert!(task.finished_ms.is_some());
-        let before = registry.events(None, 100).unwrap().events.len();
+        let before = registry.events(0, 100).unwrap().events.len();
         let Some(ResponseBody::Task(replayed)) = registry.begin(id, "input").unwrap() else {
             panic!("a terminal failed operation must not execute again");
         };
@@ -429,7 +406,7 @@ fn typed_finish_state_survives_misleading_text_and_preserves_failed_idempotence(
             serde_json::to_value(replayed).unwrap(),
             serde_json::to_value(task).unwrap()
         );
-        assert_eq!(registry.events(None, 100).unwrap().events.len(), before);
+        assert_eq!(registry.events(0, 100).unwrap().events.len(), before);
     }
 }
 
@@ -445,7 +422,7 @@ fn progress_events_decode_diagnostics_and_enforce_buffer_cap() {
             r#"{"event":"started","total":1,"running_config":true}"#,
         )
         .unwrap();
-    let batch = registry.events(None, 10).unwrap();
+    let batch = registry.events(0, 10).unwrap();
     let event = serde_json::to_value(&batch.events[0]).unwrap();
     assert_eq!(event["payload"]["type"], "diagnostics");
     assert_eq!(event["payload"]["data"]["event"], "started");
@@ -458,19 +435,19 @@ fn progress_events_decode_diagnostics_and_enforce_buffer_cap() {
             .unwrap();
     }
     let mut collected = Vec::new();
-    let mut cursor = None;
+    let mut cursor = 0u64;
     loop {
-        let page = registry.events(cursor.as_deref(), 256).unwrap();
+        let page = registry.events(cursor, 256).unwrap();
         if page.events.is_empty() {
             break;
         }
-        cursor = Some(page.cursor);
+        cursor = page.cursor;
         collected.extend(page.events);
     }
     assert_eq!(collected.len(), MAX_EVENTS);
     assert!(
         registry
-            .events(Some(&first_cursor), 10)
+            .events(first_cursor, 10)
             .unwrap()
             .resync_required
     );
@@ -555,21 +532,19 @@ fn network_pages_are_bounded_and_resume_without_losing_results() {
         assert_eq!(item.id, (index + 1).to_string());
         assert_eq!(item.data["index"], index);
     }
-    let empty = registry.network_report("pages", Some("8")).unwrap();
+    let empty = registry.network_report("pages", Some(8)).unwrap();
     assert!(empty.items.is_empty());
     assert!(!empty.has_more);
-    assert_eq!(empty.cursor, "8");
+    assert_eq!(empty.cursor, 8);
     registry
         .append_network("pages", json!({"index": 8}))
         .unwrap();
     let resumed = registry
-        .network_report("pages", Some(&empty.cursor))
+        .network_report("pages", Some(empty.cursor))
         .unwrap();
     assert_eq!(resumed.items.len(), 1);
     assert_eq!(resumed.items[0].id, "9");
-    for cursor in ["-1", "invalid", "18446744073709551616", "10"] {
-        assert!(registry.network_report("pages", Some(cursor)).is_err());
-    }
+    assert!(registry.network_report("pages", Some(10)).is_err());
 }
 
 #[test]
@@ -586,7 +561,7 @@ fn network_item_at_page_boundary_never_stalls_pagination() {
     registry.append_network("boundary", json!(payload)).unwrap();
     let report = registry.network_report("boundary", None).unwrap();
     assert!(report.truncated || report.items.len() == 1);
-    assert!(!report.has_more || report.cursor != "0");
+    assert!(!report.has_more || report.cursor != 0);
     all_items(&registry, "boundary");
 }
 
@@ -659,7 +634,7 @@ fn network_events_only_reference_evidence_and_reserve_terminal_slot() {
     registry
         .network_state("events", NetworkState::Cancelled, "Cancelled")
         .unwrap();
-    let events = registry.events(None, 256).unwrap().events;
+    let events = registry.events(0, 256).unwrap().events;
     assert_eq!(events.len(), NETWORK_EVENT_COUNT);
     for event in &events {
         assert_eq!(event.kind, "network_progress");
@@ -667,7 +642,7 @@ fn network_events_only_reference_evidence_and_reserve_terminal_slot() {
         assert!(!event.message.contains("secret_evidence"));
         assert!(serde_json::to_vec(event).unwrap().len() <= NETWORK_EVENT_BYTES);
         let message: serde_json::Value = serde_json::from_str(&event.message).unwrap();
-        assert!(message["report_revision"].is_string());
+        assert!(message["report_revision"].is_u64());
         assert!(message["stage"].is_string());
     }
     let last: serde_json::Value = serde_json::from_str(&events.last().unwrap().message).unwrap();
@@ -695,7 +670,7 @@ fn network_event_lifetime_budget_survives_global_ring_eviction() {
         registry.network_event_count_for_test("ring"),
         Some(NETWORK_EVENT_COUNT)
     );
-    let batch = registry.events(None, 256).unwrap();
+    let batch = registry.events(0, 256).unwrap();
     let diagnostic = batch
         .events
         .iter()
@@ -742,7 +717,7 @@ fn network_retention_removes_old_terminal_evidence_but_preserves_idempotency() {
         Some(ResponseBody::Task(_))
     ));
     assert!(!registry
-        .events(None, 256)
+        .events(0, 256)
         .unwrap()
         .events
         .iter()
@@ -781,7 +756,7 @@ fn network_retention_cursor_gap_reports_resync_even_with_older_events_present() 
     registry
         .event(None, "unrelated", "retain this older event")
         .unwrap();
-    let cursor = registry.events(None, 1).unwrap().cursor;
+    let cursor = registry.events(0, 1).unwrap().cursor;
     registry.begin_network("expire", "input").unwrap();
     registry
         .append_network("expire", json!({"answer": "private"}))
@@ -794,13 +769,13 @@ fn network_retention_cursor_gap_reports_resync_even_with_older_events_present() 
         .unwrap();
     registry.set_network_updated_for_test("expire", 0);
     registry.prune_network().unwrap();
-    let batch = registry.events(Some(&cursor), 256).unwrap();
+    let batch = registry.events(cursor, 256).unwrap();
     assert!(batch.resync_required);
     assert_eq!(batch.events.len(), 1);
     assert_eq!(batch.events[0].message, "retain this newer event");
     assert!(
         !registry
-            .events(Some(&batch.cursor), 256)
+            .events(batch.cursor, 256)
             .unwrap()
             .resync_required
     );

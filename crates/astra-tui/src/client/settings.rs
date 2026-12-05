@@ -30,6 +30,53 @@ pub fn effects(previous: Option<&Preferences>, p: &Preferences) -> PreferenceEff
     }
 }
 
+pub const UNIX_SOCKET_MAX_BYTES: usize = 104;
+
+/// 5 global settings categories for `,:设置 (Settings)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsCategory {
+    ProxyBypassAndTun,
+    SilentAutoStart,
+    LanguageThemeAndLayout,
+    ExternalEditor,
+    StorageAndAuditTrail,
+}
+
+pub const SETTINGS_CATEGORIES: [SettingsCategory; 5] = [
+    SettingsCategory::ProxyBypassAndTun,
+    SettingsCategory::SilentAutoStart,
+    SettingsCategory::LanguageThemeAndLayout,
+    SettingsCategory::ExternalEditor,
+    SettingsCategory::StorageAndAuditTrail,
+];
+
+impl SettingsCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ProxyBypassAndTun => "1. 系统代理绕过与 TUN 服务",
+            Self::SilentAutoStart => "2. 开机静默自启 (免提权弹窗)",
+            Self::LanguageThemeAndLayout => "3. 语言、主题与响应式断点",
+            Self::ExternalEditor => "4. 外部编辑器",
+            Self::StorageAndAuditTrail => "5. 存储目录与历史操作记录",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub operation_id: String,
+    pub action: String,
+    pub status: String,
+    pub ok: bool,
+    pub timestamp_ms: u64,
+}
+
+/// Checks Unix socket path byte length against the 104-byte sun_path limit.
+pub fn socket_path_byte_check(path: &std::path::Path) -> (usize, usize, bool) {
+    let bytes = path.as_os_str().len();
+    (bytes, UNIX_SOCKET_MAX_BYTES, bytes <= UNIX_SOCKET_MAX_BYTES)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
     Language,
@@ -177,7 +224,7 @@ impl Field {
                 MotionMode::Off => 2,
             },
             Self::Mouse => usize::from(!p.mouse),
-            Self::StartPage => p.start_page.page(),
+            Self::StartPage => p.start_page.choice_index(),
             Self::ExitIp => usize::from(!p.exit_ip),
             Self::ExitLatency => usize::from(!p.exit_latency),
             Self::ExitInterval => usize::from(EXIT_INTERVAL.clamp(p.exit_interval)),
@@ -695,6 +742,29 @@ impl Client {
 
     pub fn open_terminal_picker(&mut self) {
         self.terminals.picker = Some(self.preferences.terminal.clone());
+    }
+
+    pub fn clear_diagnostic_latch(&mut self) -> crate::client::state::Input {
+        crate::client::state::Input::Run(crate::client::protocol::Action::ClearLatch, None)
+    }
+
+    pub fn record_audit(
+        &mut self,
+        operation_id: impl Into<String>,
+        action: impl Into<String>,
+        status: impl Into<String>,
+        ok: bool,
+    ) {
+        self.audit_trail.push_front(AuditEntry {
+            operation_id: operation_id.into(),
+            action: action.into(),
+            status: status.into(),
+            ok,
+            timestamp_ms: astra_ipc::progress::now_ms(),
+        });
+        while self.audit_trail.len() > 32 {
+            self.audit_trail.pop_back();
+        }
     }
 }
 

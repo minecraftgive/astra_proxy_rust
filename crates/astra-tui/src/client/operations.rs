@@ -16,7 +16,6 @@ use std::{
 
 pub struct OperationInput {
     notify: std::sync::Arc<tokio::sync::Notify>,
-    kind: Kind,
     rows: Vec<Row>,
     details: HashMap<String, InstanceDetails>,
     drafts: HashMap<String, drafts::Draft>,
@@ -37,14 +36,8 @@ impl OperationInput {
         if let Some(editor) = &ui.editor {
             let (key, path) = ui.draft_key(&editor.name);
             let old = drafts.get(&key);
-            let kind = ui
-                .rows
-                .iter()
-                .find(|r| r.instance.name == editor.name)
-                .map_or(ui.kind, |r| r.instance.kind);
             let draft = drafts::Draft {
                 path,
-                kind,
                 editor: editor.clone(),
                 conflict: old.is_some_and(|d| d.conflict),
                 observed_disk: old.and_then(|d| d.observed_disk.clone()),
@@ -61,7 +54,6 @@ impl OperationInput {
             let old = node_drafts.get(&key);
             let draft = drafts::Draft {
                 path,
-                kind: Kind::Core,
                 editor: editor.clone(),
                 conflict: old.is_some_and(|d| d.conflict),
                 observed_disk: old.and_then(|d| d.observed_disk.clone()),
@@ -74,7 +66,6 @@ impl OperationInput {
             let old = routing_drafts.get(&key);
             let draft = drafts::Draft {
                 path,
-                kind: Kind::Core,
                 editor: editor.clone(),
                 conflict: old.is_some_and(|d| d.conflict),
                 observed_disk: old.and_then(|d| d.observed_disk.clone()),
@@ -83,7 +74,6 @@ impl OperationInput {
         }
         Self {
             notify: ui.notify.clone(),
-            kind: ui.kind,
             rows: ui.rows.clone(),
             details: ui.details.clone(),
             drafts,
@@ -99,7 +89,6 @@ impl OperationInput {
         let row = self.rows.iter().find(|row| row.instance.name == name);
         MetadataTarget {
             name: name.into(),
-            kind: row.map_or(self.kind, |r| r.instance.kind),
             path: row.map(|r| r.instance.config.clone()).unwrap_or_default(),
             details: self.details.get(name).cloned().unwrap_or_default(),
         }
@@ -119,12 +108,11 @@ impl OperationInput {
             let mut saved = saved.clone();
             saved.path = target.path;
             if !saved.editor.is_dirty() && !saved.conflict {
-                saved.editor = Editor::new_config(name, disk, Some(saved.kind));
+                saved.editor = Editor::new_config(name, disk);
                 saved.conflict = false;
                 saved.observed_disk = None;
                 return DocumentReady {
                     editor: saved.editor.clone(),
-                    kind: saved.kind,
                     observation: Some((key, saved)),
                     message: String::new(),
                 };
@@ -140,15 +128,13 @@ impl OperationInput {
             .into();
             DocumentReady {
                 editor: saved.editor.clone(),
-                kind: saved.kind,
                 observation: Some((key, saved)),
                 message,
             }
         } else {
             DocumentReady {
-                editor: Editor::new_config(name, disk, Some(target.kind)),
+                editor: Editor::new_config(name, disk),
                 observation: None,
-                kind: target.kind,
                 message: String::new(),
             }
         }
@@ -173,7 +159,6 @@ impl OperationInput {
                 saved.observed_disk = None;
                 return DocumentReady {
                     editor: saved.editor.clone(),
-                    kind: Kind::Core,
                     observation: Some((key, saved)),
                     message: String::new(),
                 };
@@ -193,7 +178,6 @@ impl OperationInput {
             .into();
             DocumentReady {
                 editor: saved.editor.clone(),
-                kind: Kind::Core,
                 observation: Some((key, saved)),
                 message,
             }
@@ -204,7 +188,6 @@ impl OperationInput {
                     .with_new_file(!doc.exists)
                     .with_read_only(!doc.writable),
                 observation: None,
-                kind: Kind::Core,
                 message: String::new(),
             }
         }
@@ -226,7 +209,6 @@ impl OperationInput {
                 saved.observed_disk = None;
                 return DocumentReady {
                     editor: saved.editor.clone(),
-                    kind: Kind::Core,
                     observation: Some((key, saved)),
                     message: String::new(),
                 };
@@ -242,7 +224,6 @@ impl OperationInput {
             .into();
             DocumentReady {
                 editor: saved.editor.clone(),
-                kind: Kind::Core,
                 observation: Some((key, saved)),
                 message,
             }
@@ -250,7 +231,6 @@ impl OperationInput {
             DocumentReady {
                 editor: Editor::new_routing(name, disk),
                 observation: None,
-                kind: Kind::Core,
                 message: String::new(),
             }
         }
@@ -260,14 +240,12 @@ impl OperationInput {
 pub struct DocumentReady {
     pub editor: Editor,
     pub observation: Option<(String, drafts::Draft)>,
-    kind: Kind,
     message: String,
 }
 
 #[derive(Clone)]
 pub struct MetadataTarget {
     pub name: String,
-    kind: Kind,
     path: PathBuf,
     details: InstanceDetails,
 }
@@ -328,19 +306,17 @@ pub async fn metadata(socket: &std::path::Path, target: MetadataTarget) -> Metad
         unavailable: false,
     };
     let target = &result.target;
-    if target.kind == Kind::Core {
-        result.subscriptions = if target.details.subscription_nodes_supported {
-            subscription_nodes(socket, target.name.clone()).await.ok()
-        } else {
-            let path = target.path.clone();
-            tokio::task::spawn_blocking(move || crate::client::subscription_view::read(&path))
-                .await
-                .ok()
-                .and_then(Result::ok)
-        };
-        if target.details.node_tags_supported {
-            result.tags = node_tags(socket, target.name.clone()).await.ok();
-        }
+    result.subscriptions = if target.details.subscription_nodes_supported {
+        subscription_nodes(socket, target.name.clone()).await.ok()
+    } else {
+        let path = target.path.clone();
+        tokio::task::spawn_blocking(move || crate::client::subscription_view::read(&path))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    };
+    if target.details.node_tags_supported {
+        result.tags = node_tags(socket, target.name.clone()).await.ok();
     }
     result
 }
@@ -349,7 +325,6 @@ pub fn metadata_target(ui: &Client) -> Option<MetadataTarget> {
     let row = ui.rows.iter().find(|row| row.instance.name == editor.name);
     Some(MetadataTarget {
         name: editor.name.clone(),
-        kind: row.map_or(ui.kind, |r| r.instance.kind),
         path: row.map(|r| r.instance.config.clone()).unwrap_or_default(),
         details: ui.details.get(&editor.name).cloned().unwrap_or_default(),
     })
@@ -360,6 +335,7 @@ pub enum JobResult {
         message: String,
         rows: Option<RowsSnapshot>,
         quit: bool,
+        persisted_change: bool,
     },
     StaleSession {
         name: String,
@@ -396,6 +372,17 @@ pub enum JobResult {
         snapshot: astra_model::runtime::Snapshot,
         message: String,
     },
+    ConnectionInspection(astra_model::control::ConnectionInspection),
+    ProfileInspection(ProfileInspection),
+    ImportPreview(ImportPreview),
+    ImportOutcome(ImportOutcome),
+    DryRunOutcome(DryRunOutcome),
+    ConfigHistory {
+        instance: String,
+        revisions: Vec<ConfigRevisionInfo>,
+    },
+    Health(HealthReport),
+    DualExit(DualExitStatus),
     Logs(logs::Viewer),
     Diagnostics {
         view: crate::client::diagnostics::View,
@@ -404,6 +391,7 @@ pub enum JobResult {
     Failed {
         message: String,
         observed: Option<DocumentReady>,
+        remedy: Option<Remedy>,
     },
 }
 impl JobResult {
@@ -418,6 +406,8 @@ impl JobResult {
             | Self::Metadata { message, .. }
             | Self::Runtime { message, .. }
             | Self::Failed { message, .. } => message.clone(),
+            Self::ImportOutcome(outcome) => outcome.message.clone(),
+            Self::DryRunOutcome(outcome) => outcome.message.clone(),
             Self::Document { prepared, .. }
             | Self::NodesDocument { prepared, .. }
             | Self::RoutingDocument { prepared } => prepared.message.clone(),
@@ -429,6 +419,7 @@ fn failure(error: impl std::fmt::Display) -> JobResult {
     JobResult::Failed {
         message: error.to_string(),
         observed: None,
+        remedy: None,
     }
 }
 fn progress(message: String) {
@@ -445,7 +436,10 @@ pub fn perform(
     // builds, one large async match reserves stack temporaries for every arm,
     // including the operations that this task will never execute. Dispatch
     // before polling so the progress scope also carries only a pinned pointer.
-    if let Action::Runtime { name, .. } | Action::WaitElevation { name, .. } = &action {
+    if let Action::Runtime { name, .. }
+    | Action::WaitElevation { name, .. }
+    | Action::TestGroupProgress { name, .. } = &action
+    {
         return Box::pin(perform_runtime(socket, input, name.clone(), action));
     }
     if let Action::Diagnostics(name) = action {
@@ -483,15 +477,18 @@ async fn resolve_core_target(
     socket: &std::path::Path,
     input: &OperationInput,
     name: &str,
-) -> Result<(Option<u32>, PathBuf, Option<String>)> {
+) -> Result<(u32, PathBuf, String)> {
     let target = input.target(name);
-    if let Some(control_socket) = target.details.control_socket {
-        let pid = input
+    if let (Some(pid), Some(control_socket), Some(boot_id)) = (
+        input
             .rows
             .iter()
             .find(|r| r.instance.name == name)
-            .and_then(|r| r.pid);
-        return Ok((pid, control_socket, target.details.boot_id));
+            .and_then(|r| r.pid),
+        target.details.control_socket,
+        target.details.boot_id,
+    ) {
+        return Ok((pid, control_socket, boot_id));
     }
     core_link::resolve_socket(socket, name).await
 }
@@ -504,27 +501,71 @@ async fn perform_runtime(
 ) -> JobResult {
     let message = match &action {
         Action::WaitElevation { .. } => t("TUN enabled by the elevated core"),
-        Action::Runtime {
+        Action::TestGroupProgress { .. }
+        | Action::Runtime {
             command: astra_model::runtime::Command::TestGroup(_),
             ..
-        } => t("Group test started"),
+        } => t("Group test completed"),
+        Action::Runtime {
+            command: astra_model::runtime::Command::TestNode { .. },
+            ..
+        } => t("Node test completed"),
+        Action::Runtime {
+            command: astra_model::runtime::Command::SelectFastest { .. },
+            ..
+        } => t("Selected lowest latency node"),
         _ => t("Runtime updated; profile unchanged"),
     }
     .into();
     let should_nudge = matches!(
         &action,
         Action::WaitElevation { .. }
+            | Action::TestGroupProgress { .. }
             | Action::Runtime {
                 command: astra_model::runtime::Command::SetMode(_)
                     | astra_model::runtime::Command::SystemProxy(_)
                     | astra_model::runtime::Command::Tun(_)
                     | astra_model::runtime::Command::AllowLan(_)
+                    | astra_model::runtime::Command::SelectFastest { .. }
+                    | astra_model::runtime::Command::TestNode { .. }
+                    | astra_model::runtime::Command::SetChain { .. }
                     | astra_model::runtime::Command::Reset,
                 ..
             }
     );
     let result = match action {
         Action::WaitElevation { name, ticket } => wait_elevation(socket, name, ticket).await,
+        Action::TestGroupProgress {
+            name,
+            group,
+            expected_pid,
+        } => {
+            match resolve_core_target(socket, &input, &name).await {
+                Ok((pid, control_socket, boot_id)) => {
+                    let (tx, mut rx) = tokio::sync::watch::channel(None);
+                    let outer = astra_ipc::progress::sender();
+                    let forward = tokio::spawn(async move {
+                        while rx.changed().await.is_ok() {
+                            let latest = rx.borrow_and_update().clone();
+                            if let (Some(sender), Some(ev)) = (&outer, latest) {
+                                sender.send_replace(Some(ev));
+                            }
+                        }
+                    });
+                    let res = core_link::test_group_with_progress(
+                        &control_socket,
+                        expected_pid.unwrap_or(pid),
+                        &boot_id,
+                        group,
+                        tx,
+                    )
+                    .await;
+                    let _ = forward.await;
+                    res
+                }
+                Err(error) => Err(error),
+            }
+        }
         Action::Runtime {
             name,
             command: astra_model::runtime::Command::Tun(true),
@@ -552,9 +593,9 @@ async fn perform_runtime(
                 Ok((pid, control_socket, boot_id)) => {
                     core_link::runtime_cmd(
                         &control_socket,
+                        expected_pid.unwrap_or(pid),
+                        &boot_id,
                         command,
-                        expected_pid.or(pid),
-                        boot_id.as_deref(),
                     )
                     .await
                 }
@@ -583,20 +624,16 @@ async fn perform_logs(
     mut input: OperationInput,
     name: String,
 ) -> JobResult {
-    // The legacy UI rows retain each instance's kind, while the server adapter
-    // deliberately offers log reading without dynamic capture-level control.
-    let server = !name.starts_with('@') && input.target(&name).kind == Kind::Server;
-    let capture_supported = name == "@tui" || !server;
+    let capture_supported = true;
     let mut viewer = logs::Viewer::new(
         name.clone(),
         input.log_settings.remove(&name).unwrap_or_default(),
-    );
-    viewer = viewer.with_notify(input.notify.clone());
+    )
+    .with_notify(input.notify.clone())
+    .with_manager_socket(socket.to_owned());
     viewer.set_capture_supported(capture_supported);
     let result: Result<()> = async {
-        if capture_supported {
-            viewer.capture_level = log_level(socket, &name).await?;
-        }
+        viewer.capture_level = log_level(socket, &name).await?;
         let state_dir = if !input.state_dir.as_os_str().is_empty() {
             input.state_dir.clone()
         } else {
@@ -608,20 +645,22 @@ async fn perform_logs(
                     .to_path_buf(),
             }
         };
-        let source = match crate::client::tui_log::source_name(&name) {
-            Some(source) => source.to_owned(),
-            None if server => format!("server-{name}"),
-            None => name.clone(),
-        };
+        let source = crate::client::tui_log::source_name(&name)
+            .map(str::to_owned)
+            .unwrap_or_else(|| name.clone());
         let directory = astra_platform::log_sessions::session_dir(&state_dir, &source);
-        let sessions = tokio::task::spawn_blocking({
-            let state_dir = state_dir.clone();
-            let source = source.clone();
-            move || logs::list_sessions(&state_dir, &source)
-        })
-        .await
-        .context("List log sessions")?;
-        viewer.set_sessions(sessions, directory);
+        if crate::client::tui_log::source_name(&name).is_some() {
+            let sessions = tokio::task::spawn_blocking({
+                let state_dir = state_dir.clone();
+                let source = source.clone();
+                move || logs::list_sessions(&state_dir, &source)
+            })
+            .await
+            .context("List log sessions")?;
+            viewer.set_sessions(sessions, directory);
+        } else {
+            viewer.source_dir = directory;
+        }
         viewer.connect(&state_dir).await
     }
     .await;
@@ -638,6 +677,9 @@ async fn profile_failure(
     _origin: Option<(Prompt, String)>,
     error: anyhow::Error,
 ) -> JobResult {
+    let remedy = error
+        .downcast_ref::<ApiFailure>()
+        .and_then(|f| f.0.remedy.clone());
     let mut message = format!("{error:#}");
     let mut observed = None;
     let lower = message.to_ascii_lowercase();
@@ -673,7 +715,11 @@ async fn profile_failure(
             _ => {}
         }
     }
-    JobResult::Failed { message, observed }
+    JobResult::Failed {
+        message,
+        observed,
+        remedy,
+    }
 }
 
 async fn read_profile(
@@ -750,13 +796,9 @@ fn command_for_profile(action: &Action) -> Result<v2::Command> {
     Ok(match action {
         Action::Add(i) => C::Add {
             name: i.name.clone(),
-            kind: i.kind,
             config: i.config.clone(),
         },
-        Action::Create { name, kind } => C::Create {
-            name: name.clone(),
-            kind: *kind,
-        },
+        Action::Create { name } => C::Create { name: name.clone() },
         Action::Remove(instance) => C::Remove {
             instance: instance.clone(),
         },
@@ -772,6 +814,75 @@ fn command_for_profile(action: &Action) -> Result<v2::Command> {
         Action::Stop(instance) => C::Stop {
             instance: instance.clone(),
         },
+        Action::Connect {
+            name,
+            takeover,
+            force,
+        } => C::Connect {
+            instance: name.clone(),
+            takeover: *takeover,
+            force: *force,
+        },
+        Action::Disconnect(instance) => C::Disconnect {
+            instance: instance.clone(),
+        },
+        Action::ActivateProfile { name, force } => C::ActivateProfile {
+            instance: name.clone(),
+            force: *force,
+        },
+        Action::SetAutoStart { name, enabled } => C::SetAutoStart {
+            instance: name.clone(),
+            enabled: *enabled,
+        },
+        Action::ImportSource {
+            name,
+            source,
+            activate,
+        } => C::Import {
+            instance: name.clone(),
+            source: source.clone(),
+            activate: *activate,
+        },
+        Action::AddRule {
+            name,
+            rule,
+            position,
+        } => C::AddRule {
+            instance: name.clone(),
+            rule: rule.clone(),
+            position: *position,
+        },
+        Action::MoveRule {
+            name,
+            from_index,
+            to_index,
+        } => C::MoveRule {
+            instance: name.clone(),
+            from_index: *from_index,
+            to_index: *to_index,
+        },
+        Action::UpdateRule { name, index, rule } => C::UpdateRule {
+            instance: name.clone(),
+            index: *index,
+            rule: rule.clone(),
+        },
+        Action::DeleteRule { name, index } => C::DeleteRule {
+            instance: name.clone(),
+            index: *index,
+        },
+        Action::DryRunSave { name, files } => C::DryRunSave {
+            instance: name.clone(),
+            files: files.clone(),
+        },
+        Action::Rollback { name, revision } => C::Rollback {
+            instance: name.clone(),
+            revision: *revision,
+        },
+        Action::ApplyFix { name, fix_id } => C::ApplyFix {
+            instance: name.clone(),
+            fix_id: fix_id.clone(),
+        },
+        Action::ClearLatch => C::ClearLatch,
         Action::Restart(instance) => C::Restart {
             instance: instance.clone(),
         },
@@ -1063,7 +1174,7 @@ async fn perform_nodes_action(
                 .to_owned();
             let result: Result<(String, String, PathBuf)> = async {
                 let config_original = document(socket, name.clone()).await?;
-                crate::app::Document::parse(astra_model::CoreKind::Core, &config_original)?;
+                crate::app::Document::parse(&config_original)?;
                 let mut doc: toml_edit::DocumentMut = config_original.parse()?;
                 let reserved = reserved_node_file_names(&core_stem, &base_dir, Some(&doc));
                 let file_name = astra_convert::subscription::subscription_node_file_name(
@@ -1143,7 +1254,7 @@ async fn perform_nodes_action(
                 .to_owned();
             let result: Result<(String, Option<String>, PathBuf)> = async {
                 let config_original = document(socket, name.clone()).await?;
-                crate::app::Document::parse(astra_model::CoreKind::Core, &config_original)?;
+                crate::app::Document::parse(&config_original)?;
                 let mut doc: toml_edit::DocumentMut = config_original.parse()?;
                 let is_share = astra_convert::share::is_share(&entry);
                 let unquoted = crate::app::import::path(&entry, &base_dir).ok();
@@ -1271,7 +1382,7 @@ async fn perform_nodes_action(
                 .unwrap_or_else(|| PathBuf::from("."));
             let result: Result<(String, Option<PathBuf>)> = async {
                 let config_original = document(socket, name.clone()).await?;
-                crate::app::Document::parse(astra_model::CoreKind::Core, &config_original)?;
+                crate::app::Document::parse(&config_original)?;
                 let mut doc: toml_edit::DocumentMut = config_original.parse()?;
                 let mut removed = false;
                 let empty = if let Some(list) = doc
@@ -1444,10 +1555,147 @@ async fn perform_profile(
                         message: String::new(),
                         rows: Some(snapshot),
                         quit: false,
+                        persisted_change: false,
                     }
                 }
                 Err(error) => return profile_failure(socket, &input, action, origin, error).await,
             },
+            Action::InspectProfile(name) => match inspect_profile(socket, name.clone()).await {
+                Ok(report) => return JobResult::ProfileInspection(report),
+                Err(error) => {
+                    return profile_failure(
+                        socket,
+                        &input,
+                        Action::InspectProfile(name),
+                        origin,
+                        error,
+                    )
+                    .await
+                }
+            },
+            Action::PreviewImport(source) => {
+                match preview_import(socket, source.clone()).await {
+                    Ok(preview) => return JobResult::ImportPreview(preview),
+                    Err(error) => {
+                        return profile_failure(
+                            socket,
+                            &input,
+                            Action::PreviewImport(source),
+                            origin,
+                            error,
+                        )
+                        .await
+                    }
+                }
+            }
+            Action::ConfigHistory(name) => match config_history(socket, name.clone()).await {
+                Ok(revisions) => {
+                    return JobResult::ConfigHistory {
+                        instance: name,
+                        revisions,
+                    }
+                }
+                Err(error) => {
+                    return profile_failure(
+                        socket,
+                        &input,
+                        Action::ConfigHistory(name),
+                        origin,
+                        error,
+                    )
+                    .await
+                }
+            },
+            Action::Health(name) => match health(socket, name.clone()).await {
+                Ok(report) => return JobResult::Health(report),
+                Err(error) => {
+                    return profile_failure(socket, &input, Action::Health(name), origin, error)
+                        .await
+                }
+            },
+            Action::DualExitProbe {
+                name,
+                force_refresh,
+            } => match dual_exit_probe(socket, name.clone(), force_refresh).await {
+                Ok(status) => return JobResult::DualExit(status),
+                Err(error) => {
+                    return profile_failure(
+                        socket,
+                        &input,
+                        Action::DualExitProbe {
+                            name,
+                            force_refresh,
+                        },
+                        origin,
+                        error,
+                    )
+                    .await
+                }
+            },
+            Action::InspectConnection {
+                name,
+                connection_id,
+            } => {
+                let result = async {
+                    let (pid, control_socket, boot_id) =
+                        resolve_core_target(socket, &input, &name).await?;
+                    core_link::inspect_connection(&control_socket, pid, &boot_id, connection_id)
+                        .await
+                }
+                .await;
+                match result {
+                    Ok(inspection) => return JobResult::ConnectionInspection(inspection),
+                    Err(error) => return failure(format!("{error:#}")),
+                }
+            }
+            Action::ReallocatePortAndConnect {
+                name,
+                listener,
+                port,
+            } => {
+                let result: Result<String> = async {
+                    let original = document(socket, name.clone()).await?;
+                    let updated = update_listener_port(&original, &listener, port)?;
+                    save_document(socket, name.clone(), original, updated).await?;
+                    let takeover = input.target(&name).details.inbound_takeover;
+                    let response = execute(
+                        socket,
+                        v2::Command::Connect {
+                            instance: name.clone(),
+                            takeover,
+                            force: false,
+                        },
+                    )
+                    .await?;
+                    done_message(response)
+                }
+                .await;
+                match result {
+                    Ok(message) => {
+                        crate::client::feeds::nudge(&input.notify);
+                        return JobResult::Done {
+                            message,
+                            rows: None,
+                            quit: false,
+                            persisted_change: true,
+                        };
+                    }
+                    Err(error) => {
+                        return profile_failure(
+                            socket,
+                            &input,
+                            Action::Connect {
+                                name,
+                                takeover: None,
+                                force: false,
+                            },
+                            origin,
+                            error,
+                        )
+                        .await;
+                    }
+                }
+            }
             Action::Read(name) => match document(socket, name.clone()).await {
                 Ok(text) => return read_profile(socket, &input, name, text, binding).await,
                 Err(error) => {
@@ -1477,6 +1725,7 @@ async fn perform_profile(
                         message,
                         rows: None,
                         quit: false,
+                        persisted_change: true,
                     }
                 }
                 Err(error) => {
@@ -1507,6 +1756,7 @@ async fn perform_profile(
                             message,
                             rows: None,
                             quit: false,
+                            persisted_change: true,
                         }
                     }
                     Err(error) => {
@@ -1529,7 +1779,7 @@ async fn perform_profile(
                 let result = async {
                     let (pid, control_socket, boot_id) =
                         resolve_core_target(socket, &input, &name).await?;
-                    core_link::explain_route(&control_socket, pid, boot_id.as_deref(), request).await
+                    core_link::explain_route(&control_socket, pid, &boot_id, request).await
                 }
                 .await;
                 match result {
@@ -1554,15 +1804,21 @@ async fn perform_profile(
         };
         if let v2::ResponseBody::StartOutcome(outcome) = response {
             let target_name = match &action {
-                Action::Start(n) | Action::Restart(n) | Action::Validate(n) => n.clone(),
+                Action::Start(n)
+                | Action::Connect { name: n, .. }
+                | Action::ActivateProfile { name: n, .. }
+                | Action::Restart(n)
+                | Action::Validate(n) => n.clone(),
                 _ => String::new(),
             };
             match outcome {
                 v2::StartOutcome::Started { message } => {
+                    crate::client::feeds::nudge(&input.notify);
                     return JobResult::Done {
                         message,
                         rows: None,
                         quit: false,
+                        persisted_change: false,
                     };
                 }
                 v2::StartOutcome::ConfigRegenerated(doc) => {
@@ -1586,13 +1842,42 @@ async fn perform_profile(
                 }
             }
         }
+        match response {
+            v2::ResponseBody::ImportOutcome(outcome) => {
+                crate::client::feeds::nudge(&input.notify);
+                return JobResult::ImportOutcome(outcome);
+            }
+            v2::ResponseBody::DryRunOutcome(outcome) => {
+                return JobResult::DryRunOutcome(outcome);
+            }
+            v2::ResponseBody::SaveOutcome(outcome) => {
+                let ok = matches!(
+                    outcome.state,
+                    v2::SaveState::Applied | v2::SaveState::NextStart | v2::SaveState::Restored
+                );
+                if !ok {
+                    return JobResult::Failed {
+                        message: outcome.message,
+                        observed: None,
+                        remedy: None,
+                    };
+                }
+                crate::client::feeds::nudge(&input.notify);
+                return JobResult::Done {
+                    message: outcome.message,
+                    rows: None,
+                    quit: false,
+                    persisted_change: true,
+                };
+            }
+            _ => {}
+        }
         let message = match done_message(response) {
             Ok(message) => message,
             Err(error) => return profile_failure(socket, &input, action, origin, error).await,
         };
         match action {
-            Action::Create { name, kind } => {
-                input.kind = kind;
+            Action::Create { name } => {
                 if let Ok(snapshot) = instances(socket).await {
                     input.update_rows(&snapshot);
                     binding = Some(snapshot);
@@ -1601,7 +1886,6 @@ async fn perform_profile(
                 origin = None;
             }
             Action::Add(instance) => {
-                input.kind = instance.kind;
                 if let Ok(snapshot) = instances(socket).await {
                     input.update_rows(&snapshot);
                     binding = Some(snapshot);
@@ -1647,6 +1931,7 @@ async fn perform_profile(
                     message,
                     rows: None,
                     quit: true,
+                    persisted_change: false,
                 }
             }
             Action::SetLogLevel { level, .. } => {
@@ -1654,6 +1939,7 @@ async fn perform_profile(
                     message: tr!("记录级别已改为 {}，无需重启", level.as_str()),
                     rows: None,
                     quit: false,
+                    persisted_change: false,
                 }
             }
             _ => {
@@ -1661,6 +1947,7 @@ async fn perform_profile(
                     message,
                     rows: None,
                     quit: false,
+                    persisted_change: false,
                 }
             }
         }
@@ -1886,7 +2173,10 @@ pub fn apply_operation<H: OperationHost>(
     }
     match result {
         JobResult::Done {
-            rows, quit: exit, ..
+            rows,
+            quit: exit,
+            persisted_change,
+            ..
         } => {
             if let Some(reply) = rows {
                 // The subscription owns live rows while jobs run; an older
@@ -1894,6 +2184,19 @@ pub fn apply_operation<H: OperationHost>(
                 if !context.background {
                     ui.update_rows(reply);
                 }
+            }
+            if persisted_change {
+                ui.set_persistent_rollback_toast(if message.is_empty() {
+                    action.summary().to_owned()
+                } else {
+                    message.clone()
+                });
+                ui.record_audit(
+                    crate::client::protocol::id(),
+                    action.summary(),
+                    if message.is_empty() { "已生效" } else { message.as_str() },
+                    true,
+                );
             }
             if let Action::Remove(name) = action {
                 if ui.active_profile.as_deref() == Some(name.as_str()) {
@@ -1913,6 +2216,28 @@ pub fn apply_operation<H: OperationHost>(
                 }
                 ui.routing_drafts.retain(|_, d| d.editor.name != *name);
             }
+            if matches!(
+                action,
+                Action::AddRule { .. }
+                    | Action::MoveRule { .. }
+                    | Action::UpdateRule { .. }
+                    | Action::DeleteRule { .. }
+                    | Action::Rollback { .. }
+            ) {
+                ui.rule_editor = None;
+                if ui.page == crate::client::navigation::RULES {
+                    if let Some(name) = ui.active_core().map(|r| r.instance.name.clone()) {
+                        ui.pending_post_save_action = Some(Action::ReadRouting(name));
+                    }
+                }
+            }
+            if matches!(action, Action::ApplyFix { .. } | Action::Rollback { .. })
+                && ui.page == crate::client::navigation::DOCTOR
+            {
+                if let Some(name) = ui.active_core().map(|r| r.instance.name.clone()) {
+                    ui.pending_post_save_action = Some(Action::Health(name));
+                }
+            }
             quit = exit;
             if let Action::SetLogLevel { name, level } = action {
                 if let Some(viewer) = ui.viewer.as_mut().filter(|v| v.name == *name) {
@@ -1921,7 +2246,56 @@ pub fn apply_operation<H: OperationHost>(
             }
         }
         JobResult::StaleSession { name, .. } => {
-            ui.prompt(Prompt::ForceStart(name));
+            ui.prompt(Prompt::ForceTakeover {
+                instance: name,
+                stale_pid: None,
+            });
+        }
+        JobResult::ConnectionInspection(inspection) => {
+            ui.activity.inspect_loading = false;
+            ui.activity.inspect_error = None;
+            ui.activity.inspected_id = Some(inspection.connection.id);
+            ui.activity.inspected = Some(inspection);
+        }
+        JobResult::ProfileInspection(report) => {
+            ui.profiles.set_inspection(report);
+        }
+        JobResult::ImportPreview(preview) => {
+            ui.wizard.preview_loading = false;
+            ui.wizard.preview_error = None;
+            ui.wizard.preview = Some(preview);
+        }
+        JobResult::ImportOutcome(outcome) => {
+            ui.wizard.submitting = false;
+            ui.wizard.open = false;
+            ui.wizard.skipped = true;
+            if outcome.activated {
+                ui.active_profile = Some(outcome.instance.clone());
+            }
+            ui.set_persistent_rollback_toast(outcome.message.clone());
+            ui.record_audit(
+                crate::client::protocol::id(),
+                "Import",
+                &outcome.message,
+                true,
+            );
+        }
+        JobResult::DryRunOutcome(outcome) => {
+            ui.rules.dry_run.in_flight = false;
+            ui.rules.dry_run.error = None;
+            ui.rules.dry_run.outcome = Some(outcome);
+        }
+        JobResult::ConfigHistory {
+            instance,
+            revisions,
+        } => {
+            ui.persistent_rollback.set_revisions(instance, revisions);
+        }
+        JobResult::Health(report) => {
+            ui.doctor.set_report(report);
+        }
+        JobResult::DualExit(status) => {
+            ui.runtime.dual_exit = Some(status);
         }
         JobResult::Document { prepared, binding } => {
             merge_observation(ui, &prepared);
@@ -1932,10 +2306,7 @@ pub fn apply_operation<H: OperationHost>(
                         ui.update_rows(reply);
                     }
                 }
-                ui.kind = prepared.kind;
-                if prepared.kind == Kind::Core
-                    && matches!(action, Action::Create { .. } | Action::Add(_))
-                {
+                if matches!(action, Action::Create { .. } | Action::Add(_)) {
                     ui.active_profile = Some(name.clone());
                 }
                 if let Some(index) = ui.rows.iter().position(|r| r.instance.name == name) {
@@ -1963,8 +2334,7 @@ pub fn apply_operation<H: OperationHost>(
                 }
             }
             if context.same
-                && ui.page == crate::client::navigation::NODES
-                && ui.kind == Kind::Core
+                && ui.page == crate::client::navigation::PROXIES
                 && ui.active_core().is_some_and(|r| r.instance.name == name)
                 && (ui.node_editor.is_none() || !context.background)
             {
@@ -2039,7 +2409,6 @@ pub fn apply_operation<H: OperationHost>(
             let name = prepared.editor.name.clone();
             if context.same
                 && ui.page == crate::client::navigation::RULES
-                && ui.kind == Kind::Core
                 && ui.active_core().is_some_and(|r| r.instance.name == name)
                 && (ui.rule_editor.is_none() || !context.background)
             {
@@ -2071,8 +2440,7 @@ pub fn apply_operation<H: OperationHost>(
                 merge_observation(ui, &prepared);
                 let name = prepared.editor.name.clone();
                 let source_path = prepared.editor.source_path.clone();
-                if ui.page == crate::client::navigation::NODES
-                    && ui.kind == Kind::Core
+                if ui.page == crate::client::navigation::PROXIES
                     && ui.active_core().is_some_and(|r| r.instance.name == name)
                     && ui.active_node_source == source_path
                     && ui
@@ -2109,11 +2477,53 @@ pub fn apply_operation<H: OperationHost>(
             }
         }
         JobResult::Explanation(view) => {
+            ui.rules.simulator.loading = false;
+            ui.rules.simulator.error = None;
+            ui.rules.simulator.result = Some(view.report.clone());
             if context.same {
                 ui.overlays.explanation = Some(view);
             }
         }
-        JobResult::Failed { observed, .. } => {
+        JobResult::Failed {
+            observed, remedy, ..
+        } => {
+            match action {
+                Action::PreviewImport(_) => {
+                    ui.wizard.preview_loading = false;
+                    ui.wizard.preview_error = Some(message.clone());
+                }
+                Action::ImportSource { .. } => {
+                    ui.wizard.submitting = false;
+                }
+                Action::InspectConnection { .. } => {
+                    ui.activity.inspect_loading = false;
+                    ui.activity.inspect_error = Some(message.clone());
+                }
+                Action::InspectProfile(_) => {
+                    ui.profiles.inspect_loading = false;
+                    ui.profiles.inspect_error = Some(message.clone());
+                }
+                Action::DryRunSave { .. } => {
+                    ui.rules.dry_run.in_flight = false;
+                    ui.rules.dry_run.error = Some(message.clone());
+                }
+                Action::ConfigHistory(_) => {
+                    ui.persistent_rollback.loading = false;
+                    ui.persistent_rollback.error = Some(message.clone());
+                }
+                Action::Health(_) => {
+                    ui.doctor.loading = false;
+                    ui.doctor.error = Some(message.clone());
+                }
+                Action::ExplainRoute { .. } => {
+                    ui.rules.simulator.loading = false;
+                    ui.rules.simulator.error = Some(message.clone());
+                }
+                _ => {}
+            }
+            if let Some(remedy) = remedy {
+                ui.prompt(Prompt::Remedy(remedy));
+            }
             let has_conflict = observed.is_some();
             if let Some(observed) = observed {
                 merge_observation(ui, &observed);
@@ -2171,18 +2581,38 @@ pub fn action_description(action: &Action) -> String {
         Action::Logs(name) if name == "@tui" => ("TUI log", ""),
         Action::Logs(name) => ("Logs", name.as_str()),
         Action::Diagnostics(name) => ("Connectivity / Exit IP", name.as_str()),
-        Action::Runtime { name, .. } => ("Applying runtime change", name.as_str()),
+        Action::Runtime { name, .. } | Action::TestGroupProgress { name, .. } => {
+            ("Applying runtime change", name.as_str())
+        }
         Action::PrepareElevation { name, .. } => {
             ("Enable TUN with administrator permission", name.as_str())
         }
         Action::CancelElevation { name, .. } => ("Cancel TUN elevation", name.as_str()),
         Action::WaitElevation { name, .. } => ("Wait for the elevated core", name.as_str()),
         Action::ExplainRoute { name, .. } => ("Route explanation", name.as_str()),
-        Action::Create { name, .. } => ("Create", name.as_str()),
+        Action::InspectConnection { name, .. } => ("Inspect connection", name.as_str()),
+        Action::InspectProfile(name) => ("Inspect profile", name.as_str()),
+        Action::PreviewImport(_) => ("Preview import", ""),
+        Action::ImportSource { name, .. } => ("Import nodes", name.as_str()),
+        Action::AddRule { name, .. } => ("Add rule", name.as_str()),
+        Action::MoveRule { name, .. } => ("Move rule", name.as_str()),
+        Action::UpdateRule { name, .. } => ("Update rule", name.as_str()),
+        Action::DeleteRule { name, .. } => ("Delete rule", name.as_str()),
+        Action::DryRunSave { name, .. } => ("Validate changes", name.as_str()),
+        Action::ConfigHistory(name) => ("Config history", name.as_str()),
+        Action::Rollback { name, .. } => ("Rollback config", name.as_str()),
+        Action::Health(name) => ("Health check", name.as_str()),
+        Action::ApplyFix { name, .. } => ("Apply fix", name.as_str()),
+        Action::DualExitProbe { name, .. } => ("Dual exit probe", name.as_str()),
+        Action::ClearLatch => ("Clear diagnostic latch", ""),
+        Action::ReallocatePortAndConnect { name, .. } => ("Reallocate port", name.as_str()),
+        Action::Create { name } => ("Create", name.as_str()),
         Action::Add(instance) => ("Add", instance.name.as_str()),
-        Action::Start(name) => ("Start", name.as_str()),
+        Action::Start(name) | Action::Connect { name, .. } => ("Connect", name.as_str()),
+        Action::ActivateProfile { name, .. } => ("Activate profile", name.as_str()),
+        Action::SetAutoStart { name, .. } => ("Set auto-start", name.as_str()),
         Action::ForceStart(name) => ("Force start", name.as_str()),
-        Action::Stop(name) => ("Stop", name.as_str()),
+        Action::Stop(name) | Action::Disconnect(name) => ("Disconnect", name.as_str()),
         Action::Restart(name) => ("Restart", name.as_str()),
         Action::Reload(name) => ("Reload", name.as_str()),
         Action::Validate(name) => ("Validate", name.as_str()),
@@ -2211,6 +2641,31 @@ pub fn action_description(action: &Action) -> String {
         _ => ("Processing request", ""),
     };
     format!("{} {}", t(label), name).trim().to_owned()
+}
+
+pub(crate) fn update_listener_port(original: &str, listener: &str, new_port: u16) -> Result<String> {
+    let mut doc: toml_edit::DocumentMut = original.parse().context("Invalid TOML configuration")?;
+    let key = match listener {
+        "socks5" | "socks5_listen" => "socks5_listen",
+        "http" | "http_listen" => "http_listen",
+        "mixed" | "mixed_listen" => "mixed_listen",
+        other => other,
+    };
+    let current = doc
+        .get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or("127.0.0.1:7890")
+        .to_owned();
+    let updated = if let Ok(mut addr) = current.parse::<std::net::SocketAddr>() {
+        addr.set_port(new_port);
+        addr.to_string()
+    } else if let Some((host, _)) = current.rsplit_once(':') {
+        format!("{host}:{new_port}")
+    } else {
+        format!("127.0.0.1:{new_port}")
+    };
+    doc[key] = toml_edit::value(updated);
+    Ok(doc.to_string())
 }
 
 fn value_target_name(action: &Action) -> &str {

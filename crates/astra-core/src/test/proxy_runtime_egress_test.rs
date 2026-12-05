@@ -15,6 +15,7 @@ async fn runtime_reports_a_panicked_listener_instead_of_healthy_state() {
     let mut state = State {
         consistency: Default::default(),
         generation: 1,
+        generation_counter: Default::default(),
         path: PathBuf::new(),
         text: String::new(),
         node_files: Vec::new(),
@@ -143,6 +144,7 @@ async fn unchanged_subscription_keeps_generation_and_connections() {
     let mut state = State {
         consistency: Default::default(),
         generation: 7,
+        generation_counter: Default::default(),
         path: std::env::temp_dir().join("unchanged-subscription.toml"),
         text: original.source_text.clone(),
         node_files: Vec::new(),

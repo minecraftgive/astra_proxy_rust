@@ -16,11 +16,16 @@ use std::{
 
 #[derive(Clone)]
 pub enum Prompt {
-    AddName(Kind),
+    AddName,
     Config(String),
     Clone(String),
     Remove(String),
     ForceStart(String),
+    ForceTakeover {
+        instance: String,
+        stale_pid: Option<u32>,
+    },
+    Remedy(Remedy),
     Shutdown,
     Discard,
     OverwriteConflict {
@@ -75,7 +80,7 @@ pub enum Prompt {
         name: String,
         pid: Option<u32>,
     },
-    /// Linux only: a sudo-launched core takes over the TUN listener.
+    /// A sudo-launched core takes over the TUN listener.
     ElevateTun {
         name: String,
         pid: Option<u32>,
@@ -98,6 +103,8 @@ impl Prompt {
             self,
             Self::Remove(_)
                 | Self::ForceStart(_)
+                | Self::ForceTakeover { .. }
+                | Self::Remedy(_)
                 | Self::Shutdown
                 | Self::Discard
                 | Self::OverwriteConflict { .. }
@@ -110,13 +117,18 @@ impl Prompt {
     }
     pub fn title(&self) -> &str {
         match self {
-            Self::AddName(_) => t("Name (1–24: a-z, 0-9, -_)"),
+            Self::AddName => t("Name (1–24: a-z, 0-9, -_)"),
             Self::Find(_) => t("Find (Enter jumps to the next match)"),
             Self::Config(_) => t("Configuration path"),
             Self::Clone(_) => t("Copy to path"),
-            Self::Remove(_) => t("Remove instance? Configuration is kept."),
+            Self::Remove(_) => t("Remove profile from list? Configuration file on disk is kept."),
             Self::ForceStart(_) => t("Force start and replace previous sessions?"),
-            Self::Shutdown => t("Stop all instances?"),
+            Self::ForceTakeover { .. } => t("Take over stale session and start?"),
+            Self::Remedy(Remedy::ReallocatePort { .. }) => t("Cannot start proxy: local port occupied"),
+            Self::Remedy(Remedy::ElevateTun { .. }) => t("Administrator permission required for TUN"),
+            Self::Remedy(Remedy::ForceTakeover { .. }) => t("Take over stale session and start?"),
+            Self::Remedy(Remedy::ClearDiagnosticLatch) => t("Clear stale diagnostic lock?"),
+            Self::Shutdown => t("Disconnect all proxies and stop manager?"),
             Self::Discard => t("Discard changes?"),
             Self::OverwriteConflict { .. } => t("Overwrite disk with current draft?"),
             Self::QuitUnsaved => t("Save changes before quitting?"),
@@ -192,11 +204,15 @@ pub fn working_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
 }
 
+pub const SPARKLINE_SAMPLES: usize = 24;
+
 pub struct RuntimeState {
     pub snapshot: Option<astra_model::runtime::Snapshot>,
     pub instance: String,
     pub error: String,
     pub telemetry: Option<astra_model::runtime::RuntimeTelemetry>,
+    pub process_metrics: Option<astra_model::runtime::ProcessMetrics>,
+    pub sampled_at_ms: u64,
     pub received: Option<Instant>,
     pub baseline: Option<(
         astra_model::runtime::Snapshot,
@@ -212,6 +228,8 @@ pub struct RuntimeState {
     pub exit_ips: HashMap<(String, String), std::net::IpAddr>,
     /// Background exit IP and TCP latency rounds for the header.
     pub exit_probe: crate::client::exit_probe::Prober,
+    /// Cached async DualExitProbe status for `1:概览 (Home)`.
+    pub dual_exit: Option<DualExitStatus>,
 }
 impl Default for RuntimeState {
     fn default() -> Self {
@@ -220,6 +238,8 @@ impl Default for RuntimeState {
             instance: String::new(),
             error: String::new(),
             telemetry: None,
+            process_metrics: None,
+            sampled_at_ms: 0,
             received: None,
             baseline: None,
             rates_valid: false,
@@ -230,6 +250,7 @@ impl Default for RuntimeState {
             pending_proxy_selection: None,
             exit_ips: HashMap::new(),
             exit_probe: Default::default(),
+            dual_exit: None,
         }
     }
 }
@@ -261,10 +282,9 @@ pub struct OverlayState {
 }
 
 pub struct Client {
-    pub default_kind: Kind,
-    pub kind: Kind,
     pub selected_profile: usize,
     pub active_profile: Option<String>,
+    pub pane_focus: crate::client::navigation::PaneFocus,
     pub editor: Option<Editor>,
     pub node_editor: Option<Editor>,
     pub rule_editor: Option<Editor>,
@@ -305,14 +325,29 @@ pub struct Client {
     pub preferences: crate::client::preferences::Preferences,
     pub runtime: RuntimeState,
     pub overlays: OverlayState,
+    pub transient_undo: Option<crate::client::undo::TransientUndo>,
+    pub persistent_rollback: crate::client::undo::PersistentRollbackState,
+    pub toast: Option<crate::client::undo::Toast>,
+    pub wizard: crate::client::wizard::WizardState,
+    pub proxies: crate::client::proxies::ProxiesState,
+    pub activity: crate::client::activity::ActivityState,
+    pub rules: crate::client::rules::RulesState,
+    pub doctor: crate::client::doctor::DoctorState,
+    pub profiles: crate::client::profiles::ProfilesState,
+    pub audit_trail: std::collections::VecDeque<crate::client::settings::AuditEntry>,
+    pub settings_category: usize,
+}
+impl Default for Client {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 impl Client {
-    pub fn new(default_kind: Kind) -> Self {
+    pub fn new() -> Self {
         Self {
-            default_kind,
-            kind: default_kind,
             selected_profile: 0,
             active_profile: None,
+            pane_focus: Default::default(),
             editor: None,
             node_editor: None,
             rule_editor: None,
@@ -353,6 +388,17 @@ impl Client {
             preferences: Default::default(),
             runtime: Default::default(),
             overlays: OverlayState::default(),
+            transient_undo: None,
+            persistent_rollback: Default::default(),
+            toast: None,
+            wizard: Default::default(),
+            proxies: Default::default(),
+            activity: Default::default(),
+            rules: Default::default(),
+            doctor: Default::default(),
+            profiles: Default::default(),
+            audit_trail: Default::default(),
+            settings_category: 0,
         }
     }
     pub fn rows(&self) -> &[Row] {
@@ -366,29 +412,34 @@ impl Client {
         self.details = snapshot.details.unwrap_or_default();
         self.rows = snapshot.rows;
         if self.active_profile.as_ref().is_some_and(|name| {
-            !self
-                .rows
-                .iter()
-                .any(|r| r.instance.kind == Kind::Core && &r.instance.name == name)
+            !self.rows.iter().any(|r| &r.instance.name == name)
         }) {
             self.active_profile = None;
         }
         if self.active_profile.is_none() {
             self.active_profile = self
                 .selected()
-                .filter(|r| r.instance.kind == Kind::Core)
-                .or_else(|| self.rows.iter().find(|r| r.instance.kind == Kind::Core))
+                .or_else(|| self.rows.first())
                 .map(|r| r.instance.name.clone());
         }
         self.selected_profile = self.selected_profile.min(self.rows.len().saturating_sub(1));
+        if !self.wizard.skipped
+            && !self.wizard.open
+            && crate::client::wizard::should_trigger_onboarding(
+                &self.rows,
+                &self.details,
+                self.active_profile.as_deref(),
+            )
+        {
+            self.wizard
+                .open_for(self.active_profile.clone().or_else(|| Some("default".into())));
+        }
         if let Some(monitor) = self.overlays.monitor.as_mut() {
             if let Some(row) = self.rows.iter().find(|r| r.instance.name == monitor.name) {
-                monitor.kind = row.instance.kind;
                 monitor.pid = row.pid;
-                monitor.control_socket = self
-                    .details
-                    .get(&row.instance.name)
-                    .and_then(|d| d.control_socket.clone());
+                let details = self.details.get(&row.instance.name);
+                monitor.control_socket = details.and_then(|d| d.control_socket.clone());
+                monitor.boot_id = details.and_then(|d| d.boot_id.clone());
             }
         }
         let active_name = self.active_core().map(|r| r.instance.name.clone());
@@ -457,16 +508,10 @@ impl Client {
         let Some(row) = self.selected().cloned() else {
             return Input::Idle;
         };
-        if row.instance.kind == Kind::Core {
-            self.kind = Kind::Core;
-            let name = row.instance.name;
-            let input = self.activate_profile(name.clone());
-            self.message = tr!("Active profile switched to {}", name);
-            input
-        } else {
-            self.kind = Kind::Server;
-            self.navigate(crate::client::navigation::OVERVIEW)
-        }
+        let name = row.instance.name;
+        let input = self.activate_profile(name.clone());
+        self.message = tr!("Active profile switched to {}", name);
+        input
     }
     pub fn editor_toggle_connect(&mut self) -> Input {
         let Some(editor) = self.active_editor() else {
@@ -490,9 +535,16 @@ impl Client {
         self.pending_connect = None;
         Input::Run(
             if running {
-                Action::Stop(name)
+                Action::Disconnect(name)
             } else {
-                Action::Start(name)
+                Action::Connect {
+                    name: name.clone(),
+                    takeover: self
+                        .details
+                        .get(&name)
+                        .and_then(|d| d.inbound_takeover),
+                    force: false,
+                }
             },
             None,
         )
@@ -506,12 +558,12 @@ impl Client {
         self.editor
             .as_ref()
             .or_else(|| {
-                (self.page == crate::client::navigation::NODES && self.kind == Kind::Core)
+                (self.page == crate::client::navigation::PROXIES)
                     .then_some(self.node_editor.as_ref())
                     .flatten()
             })
             .or_else(|| {
-                (self.page == crate::client::navigation::RULES && self.kind == Kind::Core)
+                (self.page == crate::client::navigation::RULES)
                     .then_some(self.rule_editor.as_ref())
                     .flatten()
             })
@@ -519,9 +571,9 @@ impl Client {
     pub fn active_editor_mut(&mut self) -> Option<&mut Editor> {
         if self.editor.is_some() {
             self.editor.as_mut()
-        } else if self.page == crate::client::navigation::NODES && self.kind == Kind::Core {
+        } else if self.page == crate::client::navigation::PROXIES {
             self.node_editor.as_mut()
-        } else if self.page == crate::client::navigation::RULES && self.kind == Kind::Core {
+        } else if self.page == crate::client::navigation::RULES {
             self.rule_editor.as_mut()
         } else {
             None
@@ -529,14 +581,12 @@ impl Client {
     }
     pub fn editing_nodes(&self) -> bool {
         self.editor.is_none()
-            && self.page == crate::client::navigation::NODES
-            && self.kind == Kind::Core
+            && self.page == crate::client::navigation::PROXIES
             && self.node_editor.is_some()
     }
     pub fn editing_routing(&self) -> bool {
         self.editor.is_none()
             && self.page == crate::client::navigation::RULES
-            && self.kind == Kind::Core
             && self.rule_editor.is_some()
     }
     pub fn active_scope_and_path(&self) -> Option<(EditorScope, Option<PathBuf>)> {
@@ -600,7 +650,6 @@ impl Client {
             key,
             drafts::Draft {
                 path,
-                kind: Kind::Core,
                 editor,
                 conflict,
                 observed_disk,
@@ -624,7 +673,6 @@ impl Client {
             key,
             drafts::Draft {
                 path,
-                kind: Kind::Core,
                 editor,
                 conflict,
                 observed_disk,
@@ -639,16 +687,10 @@ impl Client {
                 .drafts
                 .get(&key)
                 .and_then(|draft| draft.observed_disk.clone());
-            let kind = self
-                .rows
-                .iter()
-                .find(|r| r.instance.name == editor.name)
-                .map_or(self.kind, |r| r.instance.kind);
             self.drafts.insert(
                 key,
                 drafts::Draft {
                     path,
-                    kind,
                     editor,
                     conflict,
                     observed_disk,
@@ -659,7 +701,7 @@ impl Client {
         self.remember_routing_draft();
     }
     pub fn ensure_node_editor(&mut self) -> Input {
-        if self.page != crate::client::navigation::NODES || self.kind != Kind::Core {
+        if self.page != crate::client::navigation::PROXIES {
             return Input::Idle;
         }
         let Some(core) = self.active_core().cloned() else {
@@ -911,7 +953,7 @@ impl Client {
         }
     }
     pub fn ensure_rule_editor(&mut self) -> Input {
-        if self.page != crate::client::navigation::RULES || self.kind != Kind::Core {
+        if self.page != crate::client::navigation::RULES {
             return Input::Idle;
         }
         let Some(core) = self.active_core().cloned() else {
@@ -979,11 +1021,9 @@ impl Client {
     }
     pub fn active_core(&self) -> Option<&Row> {
         if let Some(name) = &self.active_profile {
-            self.rows
-                .iter()
-                .find(|r| r.instance.kind == Kind::Core && &r.instance.name == name)
+            self.rows.iter().find(|r| &r.instance.name == name)
         } else {
-            self.rows.iter().find(|r| r.instance.kind == Kind::Core)
+            self.rows.first()
         }
     }
     pub fn apply_pending_search(&mut self) {
@@ -1006,9 +1046,12 @@ impl Client {
         self.runtime.pending_proxy_selection = None;
         self.live_state.reset_runtime();
         self.dns_state = Default::default();
+        self.activity.clear_inspection();
         self.runtime.instance.clear();
         self.runtime.snapshot = None;
         self.runtime.telemetry = None;
+        self.runtime.process_metrics = None;
+        self.runtime.sampled_at_ms = 0;
         self.runtime.baseline = None;
         self.runtime.rates_valid = false;
         self.runtime.received = None;
@@ -1017,6 +1060,7 @@ impl Client {
         self.runtime.history = Default::default();
         self.runtime.rates = [0; 2];
         self.runtime.direct_rates = [0; 2];
+        self.runtime.dual_exit = None;
     }
     pub fn runtime_disconnected(&mut self, error: String) {
         self.runtime.rates_valid = false;
@@ -1032,7 +1076,27 @@ impl Client {
             },
         );
     }
+    pub fn accept_telemetry_frame(
+        &mut self,
+        name: String,
+        frame: astra_model::runtime::TelemetryFrame,
+    ) {
+        self.runtime.process_metrics = Some(frame.process);
+        self.runtime.sampled_at_ms = frame.sampled_at_ms;
+        self.runtime.rates = [frame.upload_bps, frame.download_bps];
+        self.runtime.rates_valid = true;
+        self.record_runtime_rates();
+        self.apply_runtime_view(name, frame.view, false);
+    }
     pub fn accept_runtime_view(&mut self, name: String, view: astra_model::runtime::RuntimeView) {
+        self.apply_runtime_view(name, view, true);
+    }
+    fn apply_runtime_view(
+        &mut self,
+        name: String,
+        view: astra_model::runtime::RuntimeView,
+        compute_rates: bool,
+    ) {
         use astra_model::runtime::{Coverage, RuntimeView};
         let RuntimeView {
             snapshot,
@@ -1055,7 +1119,21 @@ impl Client {
                         .into();
                 self.tasks.notice_message(&self.message);
             }
+            let saved_process = (!compute_rates).then_some(self.runtime.process_metrics).flatten();
+            let saved_rates = if !compute_rates {
+                Some(self.runtime.rates)
+            } else {
+                None
+            };
             self.reset_runtime_identity();
+            if let Some(process) = saved_process {
+                self.runtime.process_metrics = Some(process);
+            }
+            if let Some(rates) = saved_rates {
+                self.runtime.rates = rates;
+                self.runtime.rates_valid = true;
+                self.record_runtime_rates();
+            }
         }
         // An immediate command result is not a sample from the host clock.
         if telemetry.is_none() && self.runtime.telemetry.is_some() && !identity_changed {
@@ -1076,40 +1154,45 @@ impl Client {
                 return;
             }
             let valid = meta.coverage == Coverage::Complete && meta.sample_age_ms <= 3000;
-            let fresh = self
-                .runtime
-                .baseline
-                .as_ref()
-                .is_none_or(|(_, old)| old.sample_sequence != meta.sample_sequence);
-            if fresh {
-                self.runtime.rates_valid = false;
-                let previous = self
+            if compute_rates {
+                let fresh = self
                     .runtime
                     .baseline
                     .as_ref()
-                    .filter(|(_, old)| {
-                        old.host_boot_id == meta.host_boot_id && old.coverage == Coverage::Complete
-                    })
-                    .cloned();
-                if let Some((old, old_meta)) = previous.filter(|_| valid) {
-                    let elapsed = meta
-                        .sample_elapsed_ms
-                        .saturating_sub(old_meta.sample_elapsed_ms)
-                        as f64
-                        / 1000.0;
-                    if elapsed > 0.0 {
-                        self.set_runtime_rates(&old, &snapshot, elapsed);
-                        self.runtime.rates_valid = true;
-                        self.record_runtime_rates();
+                    .is_none_or(|(_, old)| old.sample_sequence != meta.sample_sequence);
+                if fresh {
+                    self.runtime.rates_valid = false;
+                    let previous = self
+                        .runtime
+                        .baseline
+                        .as_ref()
+                        .filter(|(_, old)| {
+                            old.host_boot_id == meta.host_boot_id
+                                && old.coverage == Coverage::Complete
+                        })
+                        .cloned();
+                    if let Some((old, old_meta)) = previous.filter(|_| valid) {
+                        let elapsed = meta
+                            .sample_elapsed_ms
+                            .saturating_sub(old_meta.sample_elapsed_ms)
+                            as f64
+                            / 1000.0;
+                        if elapsed > 0.0 {
+                            self.set_runtime_rates(&old, &snapshot, elapsed);
+                            self.runtime.rates_valid = true;
+                            self.record_runtime_rates();
+                        }
                     }
+                    self.runtime.baseline = Some((snapshot.clone(), meta.clone()));
                 }
+                if !valid {
+                    self.runtime.rates_valid = false;
+                }
+            } else {
                 self.runtime.baseline = Some((snapshot.clone(), meta.clone()));
             }
-            if !valid {
-                self.runtime.rates_valid = false;
-            }
             self.runtime.telemetry = Some(meta);
-        } else {
+        } else if compute_rates {
             self.accept_legacy_rates(&name, &snapshot);
         }
         self.runtime.received = Some(Instant::now());
@@ -1171,7 +1254,7 @@ impl Client {
     pub fn record_runtime_rates(&mut self) {
         for index in 0..2 {
             self.runtime.history[index].push_back(self.runtime.rates[index]);
-            if self.runtime.history[index].len() > 64 {
+            while self.runtime.history[index].len() > SPARKLINE_SAMPLES {
                 self.runtime.history[index].pop_front();
             }
         }
@@ -1223,7 +1306,7 @@ impl Client {
         };
         for index in 0..2 {
             self.runtime.history[index].push_back(self.runtime.rates[index]);
-            if self.runtime.history[index].len() > 64 {
+            while self.runtime.history[index].len() > SPARKLINE_SAMPLES {
                 self.runtime.history[index].pop_front();
             }
         }
@@ -1251,13 +1334,10 @@ impl Client {
         if scope == Scope::Live
             && !matches!(
                 self.page,
-                crate::client::navigation::OVERVIEW
-                    | crate::client::navigation::CONNECTIONS
-                    | crate::client::navigation::LOGS
-                    | crate::client::navigation::DNS
+                crate::client::navigation::HOME | crate::client::navigation::ACTIVITY
             )
         {
-            return Some("Open connections or logs first");
+            return Some("Open home or activity view first");
         }
         match id {
             Id::CopyTerminal if self.prompt.is_some() => {
@@ -1305,9 +1385,7 @@ impl Client {
     }
     pub fn terminal_export_profile(&self) -> Option<&Row> {
         if self.page == crate::client::navigation::PROFILES {
-            self.selected()
-                .filter(|r| r.instance.kind == Kind::Core)
-                .or_else(|| self.active_core())
+            self.selected().or_else(|| self.active_core())
         } else {
             self.active_core()
         }
@@ -1677,14 +1755,27 @@ impl Client {
                     }
                 }
             }
-            Id::Undo | Id::Redo => {
+            Id::Undo => {
                 if let Some(editor) = self.active_editor_mut().filter(|editor| editor.browsing()) {
-                    if let Err(error) = editor.restore(id == Id::Redo) {
+                    if editor.is_dirty() {
+                        if let Err(error) = editor.restore(false) {
+                            self.notify_error(format!("{error:#}"));
+                        }
+                        return Input::Idle;
+                    }
+                }
+                return self.ctrl_z_rollback();
+            }
+            Id::Redo => {
+                if let Some(editor) = self.active_editor_mut().filter(|editor| editor.browsing()) {
+                    if let Err(error) = editor.restore(true) {
                         self.notify_error(format!("{error:#}"));
                     }
                 }
                 Input::Idle
             }
+            Id::TransientUndo => self.trigger_transient_undo(),
+            Id::History => self.open_history_picker(),
             Id::Quit => {
                 self.remember_draft();
                 Input::Quit
@@ -1697,11 +1788,7 @@ impl Client {
                 }
             }
             Id::CreateCore => {
-                self.prompt(Prompt::AddName(Kind::Core));
-                Input::Idle
-            }
-            Id::CreateServer => {
-                self.prompt(Prompt::AddName(Kind::Server));
+                self.prompt(Prompt::AddName);
                 Input::Idle
             }
             Id::Shutdown => {
@@ -1739,9 +1826,11 @@ impl Client {
             Id::Search => self.search_current(),
             Id::NextMatch | Id::PreviousMatch => self.find_next(id == Id::PreviousMatch),
             Id::Pause => {
-                if self.page == crate::client::navigation::DNS && self.viewer.is_none() {
-                    self.toggle_dns_pause();
-                    return Input::Idle;
+                if self.page == crate::client::navigation::ACTIVITY && self.viewer.is_none() {
+                    if self.activity.subview == crate::client::activity::ActivitySubview::Dns {
+                        self.toggle_dns_pause();
+                        return Input::Idle;
+                    }
                 }
                 if let Some(viewer) = &mut self.viewer {
                     viewer.toggle_pause();
@@ -1768,3 +1857,6 @@ impl Client {
 #[cfg(test)]
 #[path = "test/state_runtime_test.rs"]
 mod runtime_tests;
+#[cfg(test)]
+#[path = "test/stage2_engine_test.rs"]
+mod stage2_engine_tests;

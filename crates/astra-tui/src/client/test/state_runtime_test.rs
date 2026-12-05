@@ -21,7 +21,7 @@ fn sample(boot: &str, sequence: u64, upload: u64) -> RuntimeView {
 
 #[test]
 fn command_replies_do_not_replace_the_host_rate_baseline() {
-    let mut client = Client::new(Kind::Core);
+    let mut client = Client::new();
     client.accept_runtime_view("proxy".into(), sample("boot", 1, 100));
     client.accept_runtime_view("proxy".into(), sample("boot", 2, 200));
     assert_eq!(client.runtime.rates[0], 100);
@@ -45,7 +45,7 @@ fn command_replies_do_not_replace_the_host_rate_baseline() {
 
 #[test]
 fn telemetry_heartbeats_and_old_samples_do_not_rewrite_rates() {
-    let mut client = Client::new(Kind::Core);
+    let mut client = Client::new();
     client.accept_runtime_view("proxy".into(), sample("boot", 1, 100));
     client.accept_runtime_view("proxy".into(), sample("boot", 2, 200));
     client.accept_runtime_view("proxy".into(), sample("boot", 2, 200));
@@ -61,7 +61,7 @@ fn telemetry_heartbeats_and_old_samples_do_not_rewrite_rates() {
 
 #[test]
 fn reused_pid_on_new_host_boot_resets_rates_and_history() {
-    let mut client = Client::new(Kind::Core);
+    let mut client = Client::new();
     client.accept_runtime_view("proxy".into(), sample("first", 1, 100));
     client.accept_runtime_view("proxy".into(), sample("first", 2, 200));
     client.accept_runtime_view("proxy".into(), sample("second", 1, 10));
@@ -81,11 +81,10 @@ fn contract_b_drafts_activation_toggle_connect_and_command_specs() {
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    let mut client = Client::new(Kind::Core);
+    let mut client = Client::new();
     assert!(!client.has_unsaved_drafts());
 
-    let mut editor = crate::client::editor::Editor::new("proxy".into(), "auto_start=false\n".into())
-        .with_kind(Kind::Core);
+    let mut editor = crate::client::editor::Editor::new("proxy".into(), "auto_start=false\n".into());
     editor.import("auto_start=true\n".into()).unwrap();
     client.editor = Some(editor);
     assert!(client.has_unsaved_drafts());
@@ -95,7 +94,6 @@ fn contract_b_drafts_activation_toggle_connect_and_command_specs() {
         Row {
             instance: Instance {
                 name: "proxy".into(),
-                kind: Kind::Core,
                 config: "proxy.toml".into(),
             },
             pid: None,
@@ -105,9 +103,8 @@ fn contract_b_drafts_activation_toggle_connect_and_command_specs() {
         },
         Row {
             instance: Instance {
-                name: "srv".into(),
-                kind: Kind::Server,
-                config: "srv.toml".into(),
+                name: "other".into(),
+                config: "other.toml".into(),
             },
             pid: Some(7),
             state: "Running".into(),
@@ -127,6 +124,7 @@ fn contract_b_drafts_activation_toggle_connect_and_command_specs() {
             message: "Saved".into(),
             rows: None,
             quit: false,
+            persisted_change: true,
         },
         &save_action,
         crate::client::operations::ApplyContext {
@@ -142,25 +140,25 @@ fn contract_b_drafts_activation_toggle_connect_and_command_specs() {
     assert!(client.take_pending_action().is_none());
     assert!(!client.has_unsaved_drafts());
 
-    // Clean editor_toggle_connect directly toggles Start/Stop.
+    // Clean editor_toggle_connect directly toggles Connect/Disconnect.
     assert!(matches!(
         client.editor_toggle_connect(),
-        Input::Run(Action::Start(name), None) if name == "proxy"
+        Input::Run(Action::Connect { name, .. }, None) if name == "proxy"
     ));
 
-    // Unified rows() + activate_selected switches to Server on Overview.
+    // Unified rows() + activate_selected switches to Home on other profile.
     assert_eq!(client.rows().len(), 2);
     client.selected_profile = 1;
     let _ = client.activate_selected();
-    assert_eq!(client.kind, Kind::Server);
-    assert_eq!(client.page, navigation::OVERVIEW);
+    assert_eq!(client.active_profile.as_deref(), Some("other"));
+    assert_eq!(client.page, navigation::HOME);
 
     // Commands table & shortcut invariants.
     let settings = commands::SPECS
         .iter()
         .find(|s| s.id == commands::Id::Settings)
         .unwrap();
-    assert_eq!(settings.key, "9");
+    assert_eq!(settings.key, ",");
     let restart = commands::SPECS
         .iter()
         .find(|s| s.id == commands::Id::Restart)

@@ -415,6 +415,16 @@ impl Groups {
         Ok(resolved)
     }
     async fn refresh(&self, app: &App, name: &str, force: bool) {
+        self.refresh_with_progress(app, name, force, false).await;
+    }
+
+    async fn refresh_with_progress(
+        &self,
+        app: &App,
+        name: &str,
+        force: bool,
+        emit_progress: bool,
+    ) {
         let group = &app.config.proxy_groups[name];
         if (matches!(group.mode, Mode::Select | Mode::Relay) && !force)
             || !self.active.load(Ordering::Acquire)
@@ -444,6 +454,9 @@ impl Groups {
             return;
         }
         if group.mode == Mode::Relay {
+            if emit_progress {
+                astra_ipc::progress::counted("Testing", format!("{name}: probing relay"), 0, 1);
+            }
             let start = Instant::now();
             let result = tokio::time::timeout(
                 Duration::from_millis(group.timeout_ms),
@@ -459,13 +472,31 @@ impl Groups {
                 .ok()
                 .and_then(Result::ok)
                 .map(|_| start.elapsed().as_millis() as u64);
+            if emit_progress {
+                let detail = delay.map_or_else(
+                    || format!("{name}: unreachable"),
+                    |ms| format!("{name}: {ms} ms"),
+                );
+                astra_ipc::progress::counted("Testing", detail, 1, 1);
+            }
             let mut selections = self.write_selections();
             let selection = selections.entry(name.into()).or_default();
             selection.checked = Some(Instant::now());
             selection.delays = vec![(name.into(), delay)];
             return;
         }
-        let results: Vec<_> = stream::iter(group.members.iter().cloned())
+        let total = group.members.len() as u64;
+        if emit_progress {
+            astra_ipc::progress::counted(
+                "Testing",
+                format!("{name}: testing {total} members"),
+                0,
+                total,
+            );
+        }
+        let mut completed = 0u64;
+        let mut measured = HashMap::with_capacity(group.members.len());
+        let mut probes = stream::iter(group.members.iter().cloned())
             .map(|member| async move {
                 let result = async {
                     let (action, path) = self.cached_path(app, &member, vec![name.to_owned()])?;
@@ -484,9 +515,23 @@ impl Groups {
                 }
                 (member, result.ok())
             })
-            .buffered(4)
-            .collect()
-            .await;
+            .buffer_unordered(4);
+        while let Some((member, delay)) = probes.next().await {
+            completed += 1;
+            if emit_progress {
+                let detail = match delay {
+                    Some(ms) => format!("{name}/{member}: {ms} ms"),
+                    None => format!("{name}/{member}: unreachable"),
+                };
+                astra_ipc::progress::counted("Testing", detail, completed, total);
+            }
+            measured.insert(member, delay);
+        }
+        let results: Vec<_> = group
+            .members
+            .iter()
+            .map(|member| (member.clone(), measured.get(member).copied().flatten()))
+            .collect();
         let mut selections = self.write_selections();
         if !self.active.load(Ordering::Acquire) {
             return;
@@ -587,6 +632,153 @@ impl Groups {
         }
         self.testing.store(false, Ordering::Release);
     }
+    pub async fn test_group(&self, app: &App, name: &str) -> Result<()> {
+        ensure!(
+            app.config.proxy_groups.contains_key(name),
+            "unknown proxy group"
+        );
+        struct InlineTesting<'a>(&'a Groups);
+        impl Drop for InlineTesting<'_> {
+            fn drop(&mut self) {
+                self.0.testing.store(false, Ordering::Release);
+            }
+        }
+        ensure!(
+            self.testing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok(),
+            "a group test is already running"
+        );
+        let _testing = InlineTesting(self);
+        for dependency in &self.order {
+            if dependency == name {
+                break;
+            }
+            self.refresh_with_progress(app, dependency, false, false)
+                .await;
+        }
+        self.refresh_with_progress(app, name, true, true).await;
+        Ok(())
+    }
+
+    pub async fn test_node(&self, app: &App, group: Option<&str>, node: &str) -> Result<()> {
+        let defaults = astra_model::groups::Group::default();
+        let (url, timeout_ms, action, path, target_groups) = if let Some(group_name) = group {
+            let group_cfg = app
+                .config
+                .proxy_groups
+                .get(group_name)
+                .context("unknown proxy group")?;
+            if group_cfg.members.iter().any(|m| m == node) {
+                let (action, path) = self.cached_path(app, node, vec![group_name.to_owned()])?;
+                (
+                    group_cfg.url.clone(),
+                    group_cfg.timeout_ms,
+                    action,
+                    path,
+                    vec![group_name.to_owned()],
+                )
+            } else {
+                ensure!(
+                    astra_model::groups::member_path(&app.config.proxy_groups, group_name, node)
+                        .is_some(),
+                    "node {node} is not a member of group {group_name}"
+                );
+                let (action, path) = self.cached_path(app, node, Vec::new())?;
+                let groups: Vec<String> = app
+                    .config
+                    .proxy_groups
+                    .iter()
+                    .filter(|(_, g)| g.members.iter().any(|m| m == node))
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                (
+                    group_cfg.url.clone(),
+                    group_cfg.timeout_ms,
+                    action,
+                    path,
+                    groups,
+                )
+            }
+        } else {
+            ensure!(
+                app.outbounds.contains_key(node) || app.config.proxy_groups.contains_key(node),
+                "unknown node {node}"
+            );
+            let containing: Vec<String> = app
+                .config
+                .proxy_groups
+                .iter()
+                .filter(|(_, g)| g.members.iter().any(|m| m == node))
+                .map(|(n, _)| n.clone())
+                .collect();
+            let (url, timeout_ms, prefix) = containing
+                .first()
+                .and_then(|gname| {
+                    app.config
+                        .proxy_groups
+                        .get(gname)
+                        .map(|g| (g.url.clone(), g.timeout_ms, vec![gname.clone()]))
+                })
+                .unwrap_or_else(|| (defaults.url, defaults.timeout_ms, Vec::new()));
+            let (action, path) = self.cached_path(app, node, prefix)?;
+            (url, timeout_ms, action, path, containing)
+        };
+        let interface = Self::interface_for_path(app, &path);
+        astra_ipc::progress::counted("Testing", format!("Probing {node}"), 0, 1);
+        let start = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            probe(app, &action, &url, interface.as_deref()),
+        )
+        .await;
+        let delay = match result {
+            Ok(Ok(())) => Some(start.elapsed().as_millis() as u64),
+            Ok(Err(error)) => {
+                tracing::debug!(?group, %node, %error, "single node probe failed");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(?group, %node, "single node probe timed out");
+                None
+            }
+        };
+        let detail = match delay {
+            Some(ms) => format!("{node}: {ms} ms"),
+            None => format!("{node}: unreachable"),
+        };
+        astra_ipc::progress::counted("Testing", detail, 1, 1);
+        let mut selections = self.write_selections();
+        if !self.active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        for gname in target_groups {
+            let selection = selections.entry(gname).or_default();
+            if let Some(entry) = selection.delays.iter_mut().find(|(m, _)| m == node) {
+                entry.1 = delay;
+            } else {
+                selection.delays.push((node.to_owned(), delay));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn fastest_member(&self, group: &str) -> Result<String> {
+        let selections = self.read_selections();
+        selections
+            .get(group)
+            .and_then(|selection| {
+                selection
+                    .delays
+                    .iter()
+                    .filter_map(|(member, delay)| delay.map(|ms| (member, ms)))
+                    .min_by_key(|(_, ms)| *ms)
+                    .map(|(member, _)| member.clone())
+            })
+            .with_context(|| format!("no reachable members in group {group}"))
+    }
+
+    #[allow(dead_code)]
     pub fn request_test(app: std::sync::Arc<App>, name: String) -> Result<()> {
         ensure!(
             app.config.proxy_groups.contains_key(&name),

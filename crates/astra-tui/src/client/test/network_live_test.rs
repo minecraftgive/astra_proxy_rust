@@ -221,7 +221,6 @@ async fn real_agent_and_core_batch_pages_all_tools_and_cancels_without_more_pack
                     operation_id: "add-profile".into(),
                     command: v::Command::Add {
                         name: "fixture".into(),
-                        kind: astra_model::CoreKind::Core,
                         config,
                     },
                 })

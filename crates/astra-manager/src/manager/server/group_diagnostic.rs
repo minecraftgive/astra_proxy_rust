@@ -17,10 +17,7 @@ impl Hub {
         let hub = self.clone();
         self.spawn_legacy(async move {
             let route = hub.route(&name)?;
-            anyhow::ensure!(
-                route.instance.kind == CoreKind::Core && route.pid.is_some(),
-                "Select a running core"
-            );
+            anyhow::ensure!(route.pid.is_some(), "Select a running core");
             anyhow::ensure!(
                 expected_pid.is_none() || expected_pid == route.pid,
                 "Core PID changed before manual group test"

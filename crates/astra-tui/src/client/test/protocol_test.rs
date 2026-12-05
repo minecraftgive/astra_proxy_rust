@@ -10,6 +10,7 @@ fn runtime_wire_fixture() -> astra_model::runtime::RuntimeView {
             connections: vec![Connection {
                 id: 12,
                 source: Some("123".into()),
+                process: None,
                 host: "456".into(),
                 port: 53,
                 network: "udp".into(),
@@ -157,10 +158,9 @@ async fn live_runtime_subscription_decodes_dns_metadata() {
     let (pid, control_socket, boot_id) = crate::client::core_link::resolve_socket(&socket, &name)
         .await
         .unwrap();
-    let first =
-        crate::client::core_link::runtime_view(&control_socket, pid, boot_id.as_deref())
-            .await
-            .unwrap();
+    let first = crate::client::core_link::runtime_view(&control_socket, pid, &boot_id)
+        .await
+        .unwrap();
     assert!(first.snapshot.pid > 0);
     let meta = first
         .telemetry
@@ -179,11 +179,10 @@ fn rows_from_v2_projects_instances_and_details_directly() {
     let snapshot = rows_from_v2(vec![v::Instance {
         id: "uuid-1".into(),
         name: "proxy".into(),
-        kind: astra_model::CoreKind::Core,
         config: PathBuf::from("proxy.toml"),
         pid: Some(42),
         state: "Running".into(),
-        uptime_secs: "123".into(),
+        uptime_secs: 123,
         capabilities: vec!["diagnostics".into()],
         changed: true,
         details: Some(InstanceDetails {
@@ -195,7 +194,6 @@ fn rows_from_v2_projects_instances_and_details_directly() {
     }]);
     assert_eq!(snapshot.rows.len(), 1);
     assert_eq!(snapshot.rows[0].instance.name, "proxy");
-    assert_eq!(snapshot.rows[0].instance.kind, Kind::Core);
     assert_eq!(snapshot.rows[0].uptime, 123);
     assert!(snapshot.rows[0].changed);
     let details = &snapshot.details.as_ref().unwrap()["proxy"];
@@ -209,22 +207,13 @@ fn rows_from_v2_projects_instances_and_details_directly() {
 
 #[tokio::test]
 async fn core_link_monitor_snapshot_returns_stopped_baseline_when_idle() {
-    let sample = crate::client::core_link::monitor_snapshot("proxy", Kind::Core, None, None)
+    let sample = crate::client::core_link::monitor_snapshot("proxy", None, None, None)
         .await
         .unwrap();
     assert_eq!(sample.instance, "proxy");
     assert_eq!(sample.pid, None);
-    assert_eq!(sample.uptime_secs, "0");
+    assert_eq!(sample.uptime_secs, 0);
     assert!(sample.error.is_none());
-
-    let server_sample =
-        crate::client::core_link::monitor_snapshot("server", Kind::Server, None, None)
-            .await
-            .unwrap();
-    assert_eq!(server_sample.instance, "server");
-    assert_eq!(server_sample.pid, None);
-    assert_eq!(server_sample.uptime_secs, "0");
-    assert!(server_sample.error.is_none());
 }
 
 #[tokio::test]
@@ -309,6 +298,7 @@ async fn save_document_surfaces_conflict_api_error_with_save_outcome_details() {
                             operation_id: "op-conflict".into(),
                             message: "File changed on disk; reopen before editing".into(),
                         }),
+                        remedy: None,
                     }),
                 },
             )

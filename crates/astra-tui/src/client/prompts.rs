@@ -6,7 +6,7 @@ impl Client {
     pub fn submit(&mut self, prompt: Prompt, input: String) -> Result<Option<Action>> {
         let cwd = self.working_dir.clone();
         Ok(match prompt {
-            Prompt::AddName(kind) => {
+            Prompt::AddName => {
                 anyhow::ensure!(
                     !input.is_empty()
                         && input.len() <= 24
@@ -15,7 +15,7 @@ impl Client {
                             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
                     t("Name: 1–24 letters, digits, - or _")
                 );
-                Some(Action::Create { name: input, kind })
+                Some(Action::Create { name: input })
             }
             Prompt::Config(name) => Some(Action::SetConfig(name, absolute(&input, &cwd)?)),
             Prompt::Clone(name) => Some(Action::CloneConfig(name, absolute(&input, &cwd)?)),
@@ -36,6 +36,16 @@ impl Client {
             Prompt::ExportNodeDestination { .. } | Prompt::ImportNodeSelection { .. } => None,
             Prompt::Remove(name) if input == "yes" => Some(Action::Remove(name)),
             Prompt::ForceStart(name) if input == "yes" => Some(Action::ForceStart(name)),
+            Prompt::ForceTakeover { instance, .. } if input == "yes" => {
+                Some(Action::ActivateProfile {
+                    name: instance,
+                    force: true,
+                })
+            }
+            Prompt::Remedy(remedy) if input == "yes" => match self.apply_remedy(remedy) {
+                Input::Run(action, _) => Some(action),
+                _ => None,
+            },
             Prompt::Shutdown if input == "yes" => Some(Action::Shutdown),
             Prompt::Discard if input == "yes" => self.discard_current_draft(),
             Prompt::OverwriteConflict { scope, path } if input == "yes" => {
@@ -195,8 +205,7 @@ impl Client {
                     }
                     EditorScope::Config => {
                         let path = crate::client::import::path(&input, &cwd)?;
-                        let imported =
-                            crate::client::import::import_config(&path, self.kind, &current)?;
+                        let imported = crate::client::import::import_config(&path, &current)?;
                         (
                             path.display().to_string(),
                             imported.core_toml,
@@ -421,6 +430,35 @@ impl Prompt {
             Self::ForceStart(name) => Some(format!("{}\n\n{}\n\n{}", name,
                 t("Replace previous session records for this instance. An unreachable previous process may still be running."),
                 t("Active or inaccessible control endpoints still prevent replacement."))),
+            Self::ForceTakeover { instance, stale_pid } => Some(format!(
+                "{instance} 上次未正常退出{}。\n若对应监听端口当前处于空闲状态，可清理残留状态并安全接管启动。",
+                stale_pid.map(|pid| format!(" (PID {pid})")).unwrap_or_default()
+            )),
+            Self::Remove(name) => Some(format!(
+                "配置档 \"{name}\" 将从管理列表中移除，磁盘上的原始配置文件不会被删除。"
+            )),
+            Self::Remedy(Remedy::ReallocatePort {
+                listener,
+                occupied_port,
+                suggested_port,
+                occupant_name,
+                occupant_pid,
+                ..
+            }) => Some(format!(
+                "本地监听端口 {occupied_port} ({listener}) 已被外部进程 \"{}\" (PID {}) 占用。\n按 Enter 改用空闲端口 {suggested_port} 并连接（绝不终止外部进程）。",
+                occupant_name.as_deref().unwrap_or("unknown"),
+                occupant_pid.map_or_else(|| "?".into(), |p| p.to_string())
+            )),
+            Self::Remedy(Remedy::ElevateTun { instance }) => Some(format!(
+                "配置档 {instance} 启用了 TUN 模式，需要管理员权限授权启动。"
+            )),
+            Self::Remedy(Remedy::ForceTakeover { instance, stale_pid }) => Some(format!(
+                "配置档 {instance} 存在残留会话{}，按 Enter 清理状态并接管启动。",
+                stale_pid.map(|pid| format!(" (PID {pid})")).unwrap_or_default()
+            )),
+            Self::Remedy(Remedy::ClearDiagnosticLatch) => {
+                Some("存在未确认的诊断清理锁，按 Enter 清理残留诊断锁。".into())
+            }
             Self::OverwriteConflict { .. } => Some(
                 t("File changed on disk. o overwrite with draft · l reload from disk · n/Esc cancel").into(),
             ),

@@ -15,6 +15,7 @@ pub(crate) struct Session {
     pub(crate) inbound: Inbound,
     pub(crate) source: Option<SocketAddr>,
     pub(crate) strict_interface: bool,
+    pub(crate) metadata: proxy::traffic::FlowMetadata,
 }
 
 impl Session {
@@ -26,16 +27,18 @@ impl Session {
             inbound,
             source,
             strict_interface,
+            metadata,
             ..
         } = self;
         let target = &target;
-        let traffic = proxy::traffic::Traffic::new(
+        let traffic = proxy::traffic::Traffic::new_with_metadata(
             &app.metrics,
             source,
             target,
             inbound,
             Network::Tcp,
             &resolved,
+            metadata,
         );
         if let Some(traffic) = &traffic {
             traffic.set_path(app.describe_chain(&resolved, &lease));
@@ -82,6 +85,7 @@ impl Session {
             source,
             self.action,
             self.lease,
+            self.metadata,
         )
         .await
     }

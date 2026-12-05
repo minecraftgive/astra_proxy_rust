@@ -689,3 +689,83 @@ async fn unhealthy_group_retries_quickly_instead_of_blackholing_for_full_interva
         RouteAction::Proxy("b".into())
     );
 }
+
+#[tokio::test]
+async fn test_node_select_fastest_and_test_group_progress() {
+    let a = stub(90, "a").await;
+    let b = stub(5, "b").await;
+    let mut app = self::app(&a, &b, "select", "a", 0);
+    // Add both a and b directly to main (select group) as well.
+    let main = app.config.proxy_groups.get_mut("main").unwrap();
+    main.members = vec!["a".into(), "b".into()];
+    main.selected = Some("a".into());
+    main.url = "http://example.test/204".into();
+    main.timeout_ms = 1000;
+    let app = Arc::new(app);
+
+    // 1. TestNode probes only the targeted node.
+    app.groups
+        .test_node(&app, Some("main"), "b")
+        .await
+        .unwrap();
+    let snap = app.groups.snapshot(&app);
+    let main_snap = snap.iter().find(|g| g.name == "main").unwrap();
+    let b_member = main_snap.members.iter().find(|m| m.name == "b").unwrap();
+    let a_member = main_snap.members.iter().find(|m| m.name == "a").unwrap();
+    assert_eq!(b_member.alive, Some(true));
+    assert!(b_member.delay_ms.is_some());
+    assert_eq!(a_member.alive, None);
+
+    // 2. TestGroup emits incremental counted Progress over astra_ipc::progress::scope.
+    let (tx, mut rx) = tokio::sync::watch::channel(None);
+    let app_clone = app.clone();
+    let test_fut = astra_ipc::progress::scope(tx, async move {
+        app_clone.groups.test_group(&app_clone, "main").await
+    });
+    tokio::pin!(test_fut);
+    let mut seen_counts = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            changed = rx.changed() => {
+                if changed.is_ok() {
+                    if let Some(progress) = rx.borrow_and_update().clone() {
+                        assert_eq!(progress.phase, "Testing");
+                        assert_eq!(progress.total, Some(2));
+                        if let Some(current) = progress.current {
+                            seen_counts.push(current);
+                        }
+                    }
+                }
+            }
+            res = &mut test_fut => {
+                res.unwrap();
+                if let Some(progress) = rx.borrow_and_update().clone() {
+                    if let Some(current) = progress.current {
+                        if seen_counts.last().copied() != Some(current) {
+                            seen_counts.push(current);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    assert!(seen_counts.contains(&2), "expected final progress 2/2, got {seen_counts:?}");
+    let snap = app.groups.snapshot(&app);
+    let main_snap = snap.iter().find(|g| g.name == "main").unwrap();
+    assert!(!main_snap.testing);
+    assert_eq!(main_snap.members.iter().find(|m| m.name == "a").unwrap().alive, Some(true));
+    assert_eq!(main_snap.members.iter().find(|m| m.name == "b").unwrap().alive, Some(true));
+    assert_eq!(app.groups.fastest_member("main").unwrap(), "b");
+
+    // 3. When b goes unhealthy, fastest_member picks healthy a.
+    b.healthy.store(false, Ordering::SeqCst);
+    app.groups.test_group(&app, "main").await.unwrap();
+    assert_eq!(app.groups.fastest_member("main").unwrap(), "a");
+
+    // 4. When all members are unhealthy, fastest_member fails clearly.
+    a.healthy.store(false, Ordering::SeqCst);
+    app.groups.test_group(&app, "main").await.unwrap();
+    assert!(app.groups.fastest_member("main").is_err());
+}

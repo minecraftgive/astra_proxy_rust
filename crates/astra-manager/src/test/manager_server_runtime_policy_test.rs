@@ -121,7 +121,6 @@ async fn ordinary_dns_telemetry_survives_runtime_query_and_live_subscription() {
             Route {
                 instance: SupervisedInstance {
                     name: "proxy".into(),
-                    kind: CoreKind::Core,
                     config: home.path().join("proxy.toml"),
                 },
                 pid: Some(std::process::id()),
@@ -176,7 +175,6 @@ async fn on_demand_list_probes_status_without_background_polling() {
     manager
         .insert_test_instance(SupervisedInstance {
             name: "core".into(),
-            kind: CoreKind::Core,
             config: config_file,
         })
         .await

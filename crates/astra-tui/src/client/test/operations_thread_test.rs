@@ -6,7 +6,7 @@ fn diagnostics_result_applies_without_entering_a_tokio_runtime() {
         .enable_all()
         .build()
         .unwrap();
-    let mut client = Client::new(Kind::Core);
+    let mut client = Client::new();
     let action = Action::Diagnostics("proxy".into());
     let input = OperationInput::capture(&client);
     let result = runtime.block_on(perform(
@@ -36,7 +36,7 @@ fn stale_diagnostics_result_does_not_open_a_view() {
         .enable_all()
         .build()
         .unwrap();
-    let mut client = Client::new(Kind::Core);
+    let mut client = Client::new();
     let action = Action::Diagnostics("proxy".into());
     let result = runtime.block_on(perform(
         std::path::Path::new("/astra-test-missing-manager"),
@@ -78,7 +78,6 @@ fn start_outcome_handles_started_regenerated_config_and_stale_session() {
                 path: PathBuf::from("proxy.toml"),
                 text: "auto_start = true\n".into(),
                 revision: "rev-1".into(),
-                kind: astra_model::CoreKind::Core,
             }),
             v::StartOutcome::StaleSession {
                 message: "Stale PID present".into(),
@@ -113,7 +112,7 @@ fn start_outcome_handles_started_regenerated_config_and_stale_session() {
     let action = Action::Start("proxy".into());
 
     // 1. Started
-    let mut client = Client::new(Kind::Core);
+    let mut client = Client::new();
     let result = runtime.block_on(perform(
         &socket,
         OperationInput::capture(&client),
@@ -125,7 +124,7 @@ fn start_outcome_handles_started_regenerated_config_and_stale_session() {
     assert!(!client.overlays.operation_failed);
 
     // 2. ConfigRegenerated -> opens editor with regenerated text
-    let mut client = Client::new(Kind::Core);
+    let mut client = Client::new();
     let result = runtime.block_on(perform(
         &socket,
         OperationInput::capture(&client),
@@ -139,8 +138,8 @@ fn start_outcome_handles_started_regenerated_config_and_stale_session() {
         "auto_start = true\n"
     );
 
-    // 3. StaleSession -> opens Prompt::ForceStart
-    let mut client = Client::new(Kind::Core);
+    // 3. StaleSession -> opens Prompt::ForceTakeover
+    let mut client = Client::new();
     let result = runtime.block_on(perform(
         &socket,
         OperationInput::capture(&client),
@@ -148,7 +147,10 @@ fn start_outcome_handles_started_regenerated_config_and_stale_session() {
         None,
     ));
     apply_operation(&mut client, result, &action, ctx);
-    assert!(matches!(&client.prompt, Some(Prompt::ForceStart(name)) if name == "proxy"));
+    assert!(matches!(
+        &client.prompt,
+        Some(Prompt::ForceTakeover { instance, .. }) if instance == "proxy"
+    ));
 
     runtime.block_on(server).unwrap();
 }

@@ -5,7 +5,7 @@ use crate::client::{
     i18n::{language, t, translate, Language},
     intents::EditorAction,
     navigation::*,
-    protocol::{Action, Kind},
+    protocol::Action,
     state::*,
 };
 use astra_model::runtime::{Command, Mode};
@@ -30,7 +30,6 @@ pub enum Intent {
     Runtime(Command),
     Activate {
         name: String,
-        kind: Kind,
     },
     Connect,
     ForceStart,
@@ -112,10 +111,7 @@ impl Client {
         let mut entries = Vec::new();
         for row in &self.rows {
             entries.push(Entry {
-                scope: match row.instance.kind {
-                    Kind::Core => "Profile",
-                    Kind::Server => "Server",
-                },
+                scope: "Profile",
                 label: format!(
                     "{} · {}",
                     row.instance.name,
@@ -131,16 +127,18 @@ impl Client {
                 key: "",
                 run: Intent::Activate {
                     name: row.instance.name.clone(),
-                    kind: row.instance.kind,
                 },
                 unavailable: None,
             });
         }
-        for (index, (page_id, name)) in PAGES.iter().enumerate() {
+        let page_labels = [
+            "Overview", "Proxies", "Activity", "Rules", "Doctor", "Profiles", "Settings",
+        ];
+        for (index, (page_id, _)) in PAGES.iter().enumerate() {
             entries.push(Entry {
                 scope: "Go to",
-                label: translate(name, language).into(),
-                key: ["1", "2", "3", "4", "5", "6", "7", "8", "9"][index],
+                label: translate(page_labels[index], language).into(),
+                key: ["1", "2", "3", "4", "5", "6", ","][index],
                 run: Intent::Page(*page_id),
                 unavailable: None,
             });
@@ -198,9 +196,7 @@ impl Client {
         } else {
             profile
         };
-        if let Some(row) =
-            force_target.filter(|row| row.pid.is_none() && row.instance.kind != Kind::Server)
-        {
+        if let Some(row) = force_target.filter(|row| row.pid.is_none()) {
             add(
                 "Run",
                 &format!(
@@ -515,7 +511,7 @@ impl Client {
                 self.test_selected_group()
             }
             Intent::CloseAllConnections => {
-                self.navigate(CONNECTIONS);
+                self.navigate(ACTIVITY);
                 self.close_all_connections()
             }
             Intent::ExplainRoute => {
@@ -535,28 +531,15 @@ impl Client {
             Intent::NextNodeSource => self.editor_action(EditorAction::NextNodeSource),
             Intent::NewInstance => {
                 self.navigate(PROFILES);
-                self.prompt(Prompt::AddName(self.kind));
+                self.prompt(Prompt::AddName);
                 Input::Idle
             }
             Intent::Op(operation) => self.active_operation(operation),
             Intent::Runtime(command) => self.runtime_action(command),
-            Intent::Activate { name, kind } => {
-                if let Some(index) = self
-                    .rows
-                    .iter()
-                    .position(|r| r.instance.kind == kind && r.instance.name == name)
-                {
+            Intent::Activate { name } => {
+                if let Some(index) = self.rows.iter().position(|r| r.instance.name == name) {
                     self.selected_profile = index;
-                    if kind == Kind::Core {
-                        let input = self.activate_profile(name);
-                        if self.page == PROFILES {
-                            self.kind = Kind::Core;
-                        }
-                        return input;
-                    } else {
-                        self.navigate(PROFILES);
-                        self.kind = kind;
-                    }
+                    return self.activate_profile(name);
                 }
                 Input::Idle
             }

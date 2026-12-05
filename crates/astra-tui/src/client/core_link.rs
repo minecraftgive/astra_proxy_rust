@@ -7,13 +7,14 @@ use std::path::{Path, PathBuf};
 pub async fn resolve_socket(
     manager_socket: &Path,
     instance: &str,
-) -> Result<(Option<u32>, PathBuf, Option<String>)> {
+) -> Result<(u32, PathBuf, String)> {
     let snapshot = crate::client::protocol::instances(manager_socket).await?;
     let pid = snapshot
         .rows
         .iter()
         .find(|row| row.instance.name == instance)
-        .and_then(|row| row.pid);
+        .and_then(|row| row.pid)
+        .context("Instance is not running")?;
     let details = snapshot
         .details
         .and_then(|mut map| map.remove(instance))
@@ -21,7 +22,10 @@ pub async fn resolve_socket(
     let control_socket = details
         .control_socket
         .context("Core control socket unavailable")?;
-    Ok((pid, control_socket, details.boot_id))
+    let boot_id = details
+        .boot_id
+        .context("Core boot identity unavailable")?;
+    Ok((pid, control_socket, boot_id))
 }
 
 pub async fn instance_control(

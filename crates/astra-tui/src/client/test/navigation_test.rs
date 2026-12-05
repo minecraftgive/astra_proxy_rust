@@ -1,13 +1,12 @@
 use super::*;
 use crate::client::protocol::{Instance, Row};
 fn setup() -> Client {
-    let mut ui = Client::new(Kind::Core);
+    let mut ui = Client::new();
     ui.rows = vec![
         Row {
             instance: Instance {
-                name: "server".into(),
-                kind: Kind::Server,
-                config: "server.toml".into(),
+                name: "other".into(),
+                config: "other.toml".into(),
             },
             pid: Some(1),
             state: "Running".into(),
@@ -17,7 +16,6 @@ fn setup() -> Client {
         Row {
             instance: Instance {
                 name: "edge".into(),
-                kind: Kind::Core,
                 config: "edge.toml".into(),
             },
             pid: Some(2),
@@ -33,16 +31,13 @@ fn startup_selects_instance_after_state_arrives_and_does_not_act_on_a_replacemen
     let mut ui = setup();
     let launch = Launch {
         view: Some(View::Logs),
-        instance: Some("server".into()),
-        kind: Some(Kind::Core),
+        instance: Some("other".into()),
     };
-    assert!(matches!(ui.apply_launch(&launch),Some(Action::Logs(name))if name=="server"));
-    assert_eq!(ui.kind, Kind::Server);
-    assert_eq!(ui.selected().unwrap().instance.name, "server");
+    assert!(matches!(ui.apply_launch(&launch),Some(Action::Logs(name))if name=="other"));
+    assert_eq!(ui.selected().unwrap().instance.name, "other");
     let missing = Launch {
         view: Some(View::Diagnostics),
         instance: Some("removed".into()),
-        kind: Some(Kind::Core),
     };
     assert!(ui.apply_launch(&missing).is_none());
     assert!(ui.message.contains("removed"));
@@ -52,8 +47,7 @@ fn startup_selects_instance_after_state_arrives_and_does_not_act_on_a_replacemen
 fn navigation_retains_draft_and_does_not_push_history_when_returning() {
     let mut client = setup();
     client.editor = Some(
-        crate::client::editor::Editor::new("edge".into(), "auto_start=true\n".into())
-            .with_kind(Kind::Core),
+        crate::client::editor::Editor::new("edge".into(), "auto_start=true\n".into()),
     );
     client
         .editor
@@ -63,15 +57,15 @@ fn navigation_retains_draft_and_does_not_push_history_when_returning() {
         .unwrap();
     assert!(matches!(
         client.navigate(crate::client::navigation::PROXIES),
-        Input::Idle
+        Input::Run(Action::ReadNodes { .. }, None)
     ));
     assert!(client.editor.is_none());
     assert_eq!(client.drafts.len(), 1);
     assert!(matches!(
-        client.navigate(crate::client::navigation::DNS),
+        client.navigate(crate::client::navigation::ACTIVITY),
         Input::Idle
     ));
-    assert_eq!(client.page, crate::client::navigation::DNS);
+    assert_eq!(client.page, crate::client::navigation::ACTIVITY);
     assert!(matches!(client.navigate(99), Input::Idle));
     assert_eq!(client.page, crate::client::navigation::SETTINGS);
 }
@@ -79,7 +73,7 @@ fn navigation_retains_draft_and_does_not_push_history_when_returning() {
 #[test]
 fn rules_page_stashes_routing_drafts_detects_conflicts_and_applies_metadata() {
     let mut client = setup();
-    client.kind = Kind::Core;
+    client.activate_profile("edge".into());
     assert!(matches!(
         client.navigate(crate::client::navigation::RULES),
         Input::Run(Action::ReadRouting(ref name), None) if name == "edge"
@@ -110,7 +104,7 @@ fn rules_page_stashes_routing_drafts_detects_conflicts_and_applies_metadata() {
     // Leaving Rules stashes the dirty routing draft separately from core.toml drafts.
     assert!(matches!(
         client.navigate(crate::client::navigation::PROXIES),
-        Input::Idle
+        Input::Run(Action::ReadNodes { .. }, None)
     ));
     assert!(client.drafts.is_empty());
     assert_eq!(client.routing_drafts.len(), 1);
@@ -149,6 +143,7 @@ fn rules_page_stashes_routing_drafts_detects_conflicts_and_applies_metadata() {
             message: "Saved".into(),
             rows: None,
             quit: false,
+            persisted_change: true,
         },
         &Action::SaveRouting {
             name: "edge".into(),
@@ -168,6 +163,6 @@ fn rules_page_stashes_routing_drafts_detects_conflicts_and_applies_metadata() {
 #[test]
 fn page_short_names_align_with_pages() {
     assert_eq!(PAGE_SHORT_NAMES.len(), PAGES.len());
-    assert_eq!(PAGE_SHORT_NAMES[CONNECTIONS], "Conns");
-    assert_eq!(PAGE_SHORT_NAMES[DNS], "DNS");
+    assert_eq!(PAGE_SHORT_NAMES[ACTIVITY], "3:活动");
+    assert_eq!(PAGE_SHORT_NAMES[SETTINGS], ",:设置");
 }

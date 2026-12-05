@@ -1,10 +1,5 @@
 //! Semantic overview state and expiring notices shared by every frontend.
-use crate::client::{
-    i18n::t,
-    protocol::{Kind, Row},
-    state::Client,
-    tr,
-};
+use crate::client::{i18n::t, protocol::Row, state::Client, tr};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,20 +47,14 @@ pub enum ExitLatency {
 
 impl Client {
     pub fn header(&self) -> Header {
-        let row = if self.kind == Kind::Server {
-            self.selected()
-                .filter(|r| r.instance.kind == Kind::Server)
-                .or_else(|| self.rows.iter().find(|r| r.instance.kind == Kind::Server))
-        } else {
-            self.active_core()
-        };
+        let row = self.active_core();
         let snapshot = self.live();
         let (chain, delay_ms, alive) = snapshot
             .map(crate::client::live::exit_chain)
             .unwrap_or_default();
         let connected = row.is_some_and(|row| row.pid.is_some());
         let mode = snapshot.map(|snapshot| snapshot.mode);
-        let exit = chain.last().filter(|_| self.kind != Kind::Server);
+        let exit = chain.last();
         let (exit_ip, exit_latency) = match (row, exit) {
             (Some(row), Some(exit)) => self.exit_probe_fields(&row.instance.name, exit),
             _ => (None, None),
@@ -221,7 +210,7 @@ impl Client {
     }
 
     pub fn next_notice_expiry(&self) -> Option<Instant> {
-        if self.page == crate::client::navigation::OVERVIEW && self.kind != Kind::Server {
+        if self.page == crate::client::navigation::HOME {
             self.overlays.notice_expiry.get()
         } else {
             None
@@ -238,6 +227,179 @@ impl Client {
             true
         } else {
             false
+        }
+    }
+
+    pub fn trigger_dual_exit_probe(&mut self) -> crate::client::state::Input {
+        let Some(name) = self.active_core().map(|r| r.instance.name.clone()) else {
+            return crate::client::state::Input::Idle;
+        };
+        crate::client::state::Input::Run(
+            crate::client::protocol::Action::DualExitProbe {
+                name,
+                force_refresh: true,
+            },
+            None,
+        )
+    }
+
+    pub fn cycle_mode(&mut self) -> crate::client::state::Input {
+        use astra_model::runtime::{Command, Mode};
+        let Some(snapshot) = self.live() else {
+            return crate::client::state::Input::Idle;
+        };
+        let previous_mode = snapshot.mode;
+        let next_mode = match previous_mode {
+            Mode::Rule => Mode::Global,
+            Mode::Global => Mode::Direct,
+            Mode::Direct => Mode::Rule,
+        };
+        let instance = self.runtime.instance.clone();
+        if !instance.is_empty() {
+            self.record_transient_undo(
+                format!(
+                    "已切换路由模式为 {}",
+                    match next_mode {
+                        Mode::Rule => "规则模式",
+                        Mode::Global => "全局代理",
+                        Mode::Direct => "全局直连",
+                    }
+                ),
+                crate::client::undo::InverseRuntimeOp::SetMode {
+                    instance,
+                    previous_mode,
+                },
+            );
+        }
+        self.runtime_action(Command::SetMode(next_mode))
+    }
+
+    fn current_takeover(&self, instance: &str) -> crate::client::protocol::InboundTakeover {
+        if let Some(snapshot) = self.live() {
+            crate::client::protocol::InboundTakeover {
+                system_proxy: snapshot.system_proxy,
+                tun: snapshot.tun,
+                allow_lan: snapshot.allow_lan,
+            }
+        } else {
+            self.details
+                .get(instance)
+                .and_then(|d| d.inbound_takeover)
+                .unwrap_or_default()
+        }
+    }
+
+    pub fn toggle_inbound_system_proxy(&mut self) -> crate::client::state::Input {
+        use astra_model::runtime::Command;
+        let Some(row) = self.active_core() else {
+            return crate::client::state::Input::Idle;
+        };
+        let instance = row.instance.name.clone();
+        let previous = self.current_takeover(&instance);
+        let next = !previous.system_proxy;
+        self.record_transient_undo(
+            if next {
+                "已开启系统代理"
+            } else {
+                "已关闭系统代理"
+            },
+            crate::client::undo::InverseRuntimeOp::InboundTakeover {
+                instance,
+                command: Command::SystemProxy(previous.system_proxy),
+                previous,
+            },
+        );
+        self.runtime_action(Command::SystemProxy(next))
+    }
+
+    pub fn toggle_inbound_tun(&mut self) -> crate::client::state::Input {
+        use astra_model::runtime::Command;
+        let Some(row) = self.active_core() else {
+            return crate::client::state::Input::Idle;
+        };
+        let instance = row.instance.name.clone();
+        let previous = self.current_takeover(&instance);
+        let next = !previous.tun;
+        self.record_transient_undo(
+            if next {
+                "已开启 TUN 模式"
+            } else {
+                "已关闭 TUN 模式"
+            },
+            crate::client::undo::InverseRuntimeOp::InboundTakeover {
+                instance,
+                command: Command::Tun(previous.tun),
+                previous,
+            },
+        );
+        self.runtime_action(Command::Tun(next))
+    }
+
+    pub fn toggle_inbound_allow_lan(&mut self) -> crate::client::state::Input {
+        use astra_model::runtime::Command;
+        let Some(row) = self.active_core() else {
+            return crate::client::state::Input::Idle;
+        };
+        let instance = row.instance.name.clone();
+        let previous = self.current_takeover(&instance);
+        let next = !previous.allow_lan;
+        self.record_transient_undo(
+            if next {
+                "已允许局域网连接"
+            } else {
+                "已关闭局域网连接"
+            },
+            crate::client::undo::InverseRuntimeOp::InboundTakeover {
+                instance,
+                command: Command::AllowLan(previous.allow_lan),
+                previous,
+            },
+        );
+        self.runtime_action(Command::AllowLan(next))
+    }
+
+    pub fn apply_remedy(
+        &mut self,
+        remedy: crate::client::protocol::Remedy,
+    ) -> crate::client::state::Input {
+        use crate::client::protocol::{Action, Remedy};
+        use crate::client::state::Input;
+        match remedy {
+            Remedy::ReallocatePort {
+                instance,
+                listener,
+                suggested_port,
+                ..
+            } => Input::Run(
+                Action::ReallocatePortAndConnect {
+                    name: instance,
+                    listener,
+                    port: suggested_port,
+                },
+                None,
+            ),
+            Remedy::ElevateTun { instance } => {
+                let expected_pid = self
+                    .rows
+                    .iter()
+                    .find(|r| r.instance.name == instance)
+                    .and_then(|r| r.pid);
+                Input::Run(
+                    Action::PrepareElevation {
+                        name: instance,
+                        expected_pid,
+                    },
+                    None,
+                )
+            }
+            Remedy::ForceTakeover { instance, .. } => Input::Run(
+                Action::ActivateProfile {
+                    name: instance,
+                    force: true,
+                },
+                None,
+            ),
+            Remedy::ClearDiagnosticLatch => Input::Run(Action::ClearLatch, None),
         }
     }
 }

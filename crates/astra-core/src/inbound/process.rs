@@ -91,6 +91,7 @@ async fn session(mut stream: LocalStream, app: Arc<App>) -> Result<()> {
         None,
         None,
     )
+    .with_source_pid(header.source_pid)
     .plan(&app, super::FlowPolicy::Bound(header.egress))
     .await?;
     let cancel = app.egress_signal.clone();

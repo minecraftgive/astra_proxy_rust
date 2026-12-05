@@ -137,6 +137,13 @@ impl EmbeddedRules {
         {
             return Err("Invalid route explanation request".to_owned());
         }
+        if let Some(ip) = request.destination_ip {
+            if astra_model::is_fake_ip(ip) {
+                return Err(format!(
+                    "Invalid route explanation request: destination_ip {ip} is a synthetic Fake-IP (198.18.0.0/15)"
+                ));
+            }
+        }
         let decision = self.engine.decision(&request);
         Ok(astra_model::control::RouteExplanation {
             api_version: API_VERSION,
@@ -148,6 +155,7 @@ impl EmbeddedRules {
             path: decision.path.to_string(),
             default_action: self.default_action.clone(),
             condition: self.engine.matched_condition(&decision.path),
+            rule_number: decision.path.rule_number(),
         })
     }
 }

@@ -1,5 +1,5 @@
 //! Independent terminal windows sharing the existing manager, never the UI checkpoint.
-use crate::client::{i18n::Language, protocol::Kind};
+use crate::client::i18n::Language;
 use anyhow::Result;
 use std::{ffi::OsString, path::PathBuf};
 
@@ -7,10 +7,12 @@ use std::{ffi::OsString, path::PathBuf};
 pub enum View {
     Dashboard,
     Proxies,
+    Activity,
     Connections,
     Dns,
     Nodes,
     Rules,
+    Doctor,
     Logs,
     Profiles,
     Settings,
@@ -20,18 +22,18 @@ pub enum View {
 impl View {
     pub fn parse(value: &str) -> Result<Self> {
         Ok(match value {
-            "overview" | "dashboard" => Self::Dashboard,
-            "proxies" => Self::Proxies,
+            "overview" | "dashboard" | "home" => Self::Dashboard,
+            "proxies" | "nodes" => Self::Proxies,
+            "activity" => Self::Activity,
             "connections" => Self::Connections,
             "dns" => Self::Dns,
-            "nodes" => Self::Nodes,
-            // Tools were split into Rules (route queries) and Proxies (diagnostics).
+            // Tools were split into Rules (route queries) and Doctor (diagnostics).
             "rules" | "tools" => Self::Rules,
+            "doctor" | "health" | "diagnostics" => Self::Doctor,
             "logs" => Self::Logs,
             "profiles" => Self::Profiles,
             "settings" => Self::Settings,
             "tui-log" => Self::TuiLog,
-            "diagnostics" => Self::Diagnostics,
             _ => anyhow::bail!("Unknown view: {value}"),
         })
     }
@@ -39,10 +41,12 @@ impl View {
         match self {
             Self::Dashboard => "overview",
             Self::Proxies => "proxies",
+            Self::Activity => "activity",
             Self::Connections => "connections",
             Self::Dns => "dns",
             Self::Nodes => "nodes",
             Self::Rules => "rules",
+            Self::Doctor => "doctor",
             Self::Logs => "logs",
             Self::Profiles => "profiles",
             Self::Settings => "settings",
@@ -50,20 +54,18 @@ impl View {
             Self::Diagnostics => "diagnostics",
         }
     }
-    /// Page index shared by the page bar, 1–9 and Alt+1–9.
+    /// Page index shared by the page bar (`1`–`6`, `,`).
     pub fn page(self) -> Option<usize> {
         use crate::client::navigation;
         match self {
-            Self::Dashboard => Some(navigation::OVERVIEW),
-            Self::Proxies => Some(navigation::PROXIES),
-            Self::Connections => Some(navigation::CONNECTIONS),
-            Self::Dns => Some(navigation::DNS),
-            Self::Nodes => Some(navigation::NODES),
+            Self::Dashboard => Some(navigation::HOME),
+            Self::Proxies | Self::Nodes => Some(navigation::PROXIES),
+            Self::Activity | Self::Connections | Self::Dns | Self::Logs => Some(navigation::ACTIVITY),
             Self::Rules => Some(navigation::RULES),
-            Self::Logs => Some(navigation::LOGS),
+            Self::Doctor | Self::Diagnostics => Some(navigation::DOCTOR),
             Self::Profiles => Some(navigation::PROFILES),
             Self::Settings => Some(navigation::SETTINGS),
-            _ => None,
+            Self::TuiLog => None,
         }
     }
 }
@@ -71,7 +73,6 @@ impl View {
 pub struct Launch {
     pub view: Option<View>,
     pub instance: Option<String>,
-    pub kind: Option<Kind>,
 }
 #[derive(Clone)]
 pub struct Context {
@@ -106,16 +107,6 @@ impl Context {
         }
         if let Some(instance) = &launch.instance {
             args.extend(["--instance".into(), instance.into()]);
-        }
-        if let Some(kind) = launch.kind {
-            args.extend([
-                "--core".into(),
-                match kind {
-                    Kind::Core => "core",
-                    Kind::Server => "server",
-                }
-                .into(),
-            ]);
         }
         args
     }

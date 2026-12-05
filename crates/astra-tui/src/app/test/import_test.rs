@@ -187,10 +187,7 @@ fn quoted_reality_batch_candidates_and_selected_merge_preserve_native_fields() {
         assert!(astra_convert::share::is_share(&batch));
         let candidates = node_candidates_at(&batch, Path::new(".")).unwrap();
         assert_eq!(candidates.tags, ["🌏 香港", "🚀 日本", "🌟 新加坡"]);
-        assert_eq!(
-            links(&batch, Kind::Core, current).unwrap().warnings,
-            candidates.warnings
-        );
+        assert_eq!(links(&batch, current).unwrap().warnings, candidates.warnings);
         let imported =
             merge_selected_nodes(current, &candidates, &[2, 0], MergeMode::Append).unwrap();
         assert!(imported.text.contains("# keep draft"));
@@ -264,7 +261,7 @@ fn node_candidates_reject_bad_sources_and_bound_cumulative_file_sizes() {
 fn share_links_append_without_replacing_draft_or_local_settings() {
     let link = "vless://00000000-0000-4000-8000-000000000001@example.com:443?security=tls&sni=example.com&type=xhttp&mode=auto&path=%2Fhello#new-node";
     let current = "# keep comment\nsocks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='local'\nserver='localhost:1234'\n[subscriptions.local]\nurl='https://example.com/sub'\n";
-    let imported = links(link, Kind::Core, current).unwrap();
+    let imported = links(link, current).unwrap();
     assert!(imported.text.contains("# keep comment"));
     let doc: toml::Value = toml::from_str(&imported.text).unwrap();
     assert_eq!(doc["outbounds"].as_array().unwrap().len(), 2);
@@ -272,8 +269,7 @@ fn share_links_append_without_replacing_draft_or_local_settings() {
         doc["subscriptions"]["local"]["url"].as_str(),
         Some("https://example.com/sub")
     );
-    assert!(links(link, Kind::Core, &imported.text).is_err());
-    assert!(links(link, Kind::Server, current).is_err());
+    assert!(links(link, &imported.text).is_err());
 }
 #[test]
 fn fragment_helpers_append_nodes_rules_and_sets_with_conflict_checks() {
@@ -299,8 +295,8 @@ fn fragment_helpers_append_nodes_rules_and_sets_with_conflict_checks() {
 fn appended_native_nodes_keep_nested_tables_with_their_node() {
     let link = "vless://00000000-0000-4000-8000-000000000001@example.com:443?security=tls&sni=example.com&type=xhttp&mode=auto&path=%2Fhello#first";
     let current = "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='native'\ntag='existing'\n[outbounds.config]\nprotocol='vless'\nserver='old.example:443'\n[outbounds.config.tls]\nenabled=true\nserver_name='old.example'\n";
-    let first = links(link, Kind::Core, current).unwrap();
-    let second = links(&link.replace("#first", "#second"), Kind::Core, &first.text).unwrap();
+    let first = links(link, current).unwrap();
+    let second = links(&link.replace("#first", "#second"), &first.text).unwrap();
     let doc: toml::Value = toml::from_str(&second.text).unwrap();
     let nodes = doc["outbounds"].as_array().unwrap();
     assert_eq!(nodes.len(), 3);
@@ -344,7 +340,7 @@ fn native_import_strips_routing_with_warning_and_routing_file_imports_all_format
         "[routing.rule_sets]\nlocal={path='lists/local.yaml'}\n",
     ] {
         let path = fixture.write("核心 TOML.toml", format!("\u{feff}# keep me\nsocks5_listen='127.0.0.1:1080'\n[routing]\ndefault_action='direct'\ngeoip_database='Country.mmdb'\ngeosite_database='geosite.dat'\n{sets}"));
-        let core_imported = load(&path, Kind::Core, "").unwrap();
+        let core_imported = load(&path, "").unwrap();
         assert!(core_imported.text.contains("# keep me"));
         let core_doc: toml::Value = toml::from_str(&core_imported.text).unwrap();
         assert!(core_doc.get("routing").is_none());
@@ -381,7 +377,7 @@ fn native_import_strips_routing_with_warning_and_routing_file_imports_all_format
 fn mihomo_import_splits_core_and_routing_and_stays_offline() {
     let fixture = Fixture::new();
     let path = fixture.write("配置.yml", "socks-port: 1088\nproxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080}\nrule-providers:\n  local: {type: file, behavior: domain, path: './local.yaml'}\nrules:\n  - RULE-SET,local,edge\n  - GEOSITE,cn,DIRECT\n  - MATCH,edge\n");
-    let imported = load(&path, Kind::Core, "").unwrap();
+    let imported = load(&path, "").unwrap();
     assert!(!imported.warnings.is_empty());
     let core: toml::Value = toml::from_str(&imported.text).unwrap();
     assert_eq!(core["outbounds"][0]["tag"].as_str(), Some("edge"));
@@ -399,39 +395,21 @@ fn mihomo_import_splits_core_and_routing_and_stays_offline() {
 #[test]
 fn invalid_wrong_core_large_and_unsupported_inputs_are_rejected() {
     let fixture = Fixture::new();
-    for (name, text, kind) in [
-        (
-            "legacy_rule.toml",
-            "socket='r'\ndefault_action='direct'\n",
-            Kind::Core,
-        ),
+    for (name, text) in [
+        ("legacy_rule.toml", "socket='r'\ndefault_action='direct'\n"),
         (
             "server.toml",
             "[[listeners]]\ntag='a'\nprotocol='socks5'\nlisten='127.0.0.1:1080'\n",
-            Kind::Core,
         ),
-        (
-            "wrong_server.toml",
-            "socks5_listen='127.0.0.1:1080'\n",
-            Kind::Server,
-        ),
-        ("bad.toml", "[routing\n", Kind::Core),
-        ("empty.yaml", "", Kind::Core),
-        ("bad.yml", "rules: ['UNSUPPORTED,test,DIRECT']", Kind::Core),
-        ("invalid_content.txt", "this is not valid toml or yaml [", Kind::Core),
+        ("bad.toml", "[routing\n"),
+        ("empty.yaml", ""),
+        ("bad.yml", "rules: ['UNSUPPORTED,test,DIRECT']"),
+        ("invalid_content.txt", "this is not valid toml or yaml ["),
     ] {
-        assert!(
-            load(&fixture.write(name, text), kind, "").is_err(),
-            "{name}"
-        );
+        assert!(load(&fixture.write(name, text), "").is_err(), "{name}");
     }
-    assert!(load(
-        &fixture.write("large.toml", vec![b'a'; LIMIT + 1]),
-        Kind::Core,
-        ""
-    )
-    .is_err());
-    assert!(load(&fixture.write("binary.toml", [0xff, 0xfe]), Kind::Core, "").is_err());
+    assert!(load(&fixture.write("large.toml", vec![b'a'; LIMIT + 1]), "").is_err());
+    assert!(load(&fixture.write("binary.toml", [0xff, 0xfe]), "").is_err());
 }
 
 #[test]
@@ -470,7 +448,7 @@ fn import_config_splits_mihomo_three_file_bundle_and_nodes_file_at_imports_nodes
         "clash.yaml",
         "mixed-port: 7890\nproxies:\n  - { name: hk-1, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: pw }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: [hk-1] }\nrules:\n  - DOMAIN,example.com,Proxy\n  - MATCH,DIRECT\n",
     );
-    let bundle = import_config(&yml, Kind::Core, "").unwrap();
+    let bundle = import_config(&yml, "").unwrap();
     assert!(bundle.core_toml.contains("proxy_groups"));
     assert!(!bundle.core_toml.contains("[[outbounds]]"));
     let nodes = bundle.nodes_toml.expect("expected nodes.toml");
@@ -494,9 +472,9 @@ fn suffix_free_content_detection_supports_txt_extensionless_and_space_filenames(
     // 1. Valid TOML stored in `.txt` and extensionless files is accepted purely by content.
     for filename in ["data.txt", "raw_core"] {
         let toml_path = fixture.write(filename, "socks5_listen='127.0.0.1:1080'\n");
-        let loaded = load(&toml_path, Kind::Core, "").unwrap();
+        let loaded = load(&toml_path, "").unwrap();
         assert!(loaded.text.contains("socks5_listen"), "{filename}");
-        let cfg = import_config(&toml_path, Kind::Core, "").unwrap();
+        let cfg = import_config(&toml_path, "").unwrap();
         assert!(cfg.core_toml.contains("socks5_listen"), "{filename}");
     }
 
@@ -552,7 +530,7 @@ fn share_links_support_crlf_bare_cr_batch_warnings_append_and_config_import() {
     let cr_batch = format!("{link1}\r{bad_vmess}\r\n{link2}");
     let txt_path = fixture.write("proxy_links.txt", &cr_batch);
     let current = "socks5_listen='127.0.0.1:1080'\n";
-    let imported = import_config(&txt_path, Kind::Core, current).unwrap();
+    let imported = import_config(&txt_path, current).unwrap();
     assert_eq!(imported.core_toml, current);
     let nodes_toml = imported.nodes_toml.expect("expected nodes_toml from share links");
     let nodes_val: toml::Value = toml::from_str(&nodes_toml).unwrap();
@@ -592,7 +570,7 @@ kind = 'socks5'
 server = '127.0.0.1:2080'
 ",
     );
-    let imported = import_config(&legacy, Kind::Core, "").unwrap();
+    let imported = import_config(&legacy, "").unwrap();
     let core_val: toml::Value = toml::from_str(&imported.core_toml).unwrap();
     assert!(core_val.get("subscriptions").is_none());
     assert!(core_val.get("node_files").is_none());

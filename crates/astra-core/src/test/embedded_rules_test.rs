@@ -120,14 +120,16 @@ async fn config_reload_increments_revision_and_invalidates_decision_cache() {
     cached.run_pending_tasks();
     assert_eq!(cached.entry_count(), 1);
     assert_eq!(
-        cached.get(&CacheKeyRef {
-            destination_ip: None,
-            target: &example,
-            revision: 1,
-            network: Network::Tcp,
-            inbound: Inbound::Socks5,
-            process: None,
-        }),
+        cached
+            .get(&CacheKeyRef {
+                destination_ip: None,
+                target: &example,
+                revision: 1,
+                network: Network::Tcp,
+                inbound: Inbound::Socks5,
+                process: None,
+            })
+            .map(|entry| entry.action),
         Some(RouteAction::Proxy("PROXY".into()))
     );
 
@@ -409,6 +411,83 @@ async fn fake_ip_restores_domain_for_tcp_and_udp_routing() {
                 .await
                 .unwrap(),
             RouteAction::Block
+        );
+    }
+}
+
+#[tokio::test]
+async fn explain_route_populates_one_based_rule_number_and_rejects_fake_ip() {
+    let dir = TempDir::new("astra-explain-rule-number");
+    let core_path = dir.path().join("core.toml");
+    let core_text = "socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='edge'\nserver='127.0.0.1:1081'\n[proxy_groups.PROXY]\nmembers=['edge']\n".to_owned();
+    let routing_text = "default_action='direct'\ndirect_local=false\n[[rules]]\nkind='domain_exact'\nvalue='first.example'\naction='proxy:PROXY'\n[[rules]]\nkind='domain_suffix'\nvalue='second.example'\naction='block'\n".to_owned();
+    let app = App::from_texts(&core_path, core_text, Some(routing_text)).unwrap();
+
+    let first = app
+        .rules
+        .explain_route(RouteRequest {
+            destination_ip: None,
+            target: Target {
+                host: "first.example".into(),
+                port: 443,
+            },
+            network: Network::Tcp,
+            inbound: Inbound::Socks5,
+            process: None,
+        })
+        .unwrap();
+    assert_eq!(first.rule_number, Some(1));
+    assert_eq!(first.action, RouteAction::Proxy("PROXY".into()));
+
+    let second = app
+        .rules
+        .explain_route(RouteRequest {
+            destination_ip: Some("1.1.1.1".parse().unwrap()),
+            target: Target {
+                host: "sub.second.example".into(),
+                port: 443,
+            },
+            network: Network::Tcp,
+            inbound: Inbound::Socks5,
+            process: None,
+        })
+        .unwrap();
+    assert_eq!(second.rule_number, Some(2));
+    assert_eq!(second.action, RouteAction::Block);
+
+    let fallback = app
+        .rules
+        .explain_route(RouteRequest {
+            destination_ip: None,
+            target: Target {
+                host: "unmatched.example".into(),
+                port: 443,
+            },
+            network: Network::Tcp,
+            inbound: Inbound::Socks5,
+            process: None,
+        })
+        .unwrap();
+    assert_eq!(fallback.rule_number, None);
+    assert_eq!(fallback.action, RouteAction::Direct);
+
+    for fake_ip in ["198.18.0.45", "198.19.255.1"] {
+        let err = app
+            .rules
+            .explain_route(RouteRequest {
+                destination_ip: Some(fake_ip.parse().unwrap()),
+                target: Target {
+                    host: "example.com".into(),
+                    port: 443,
+                },
+                network: Network::Tcp,
+                inbound: Inbound::Tun,
+                process: None,
+            })
+            .unwrap_err();
+        assert!(
+            err.contains("Fake-IP") || err.contains("198.18.0.0/15"),
+            "{err}"
         );
     }
 }

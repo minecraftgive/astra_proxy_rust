@@ -46,13 +46,6 @@ impl AgentService {
                     "Target instance not found".into(),
                 )
             })?;
-        if row.kind != CoreKind::Core {
-            return Err((
-                CoreQueryStatus::Unsupported,
-                "Network core observation requires a core instance".into(),
-            )
-                .into());
-        }
         let pid = row.pid.ok_or_else(|| {
             (
                 CoreQueryStatus::CoreError,

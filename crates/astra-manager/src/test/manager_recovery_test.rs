@@ -21,7 +21,6 @@ async fn force_session_replacement_retains_records_until_endpoint_is_available()
     manager
         .insert_test_instance(SupervisedInstance {
             name: "proxy".into(),
-            kind: CoreKind::Core,
             config: root.path().join("proxy.toml"),
         })
         .await
@@ -67,7 +66,6 @@ async fn force_start_keeps_blocked_session_when_configuration_cannot_be_read() {
     manager
         .insert_test_instance(SupervisedInstance {
             name: "core".into(),
-            kind: CoreKind::Core,
             config: root.path().join("missing.toml"),
         })
         .await
@@ -129,7 +127,6 @@ async fn restart_adopts_verified_boot_and_rejects_changed_boot_without_killing_i
     manager
         .insert_test_instance(SupervisedInstance {
             name: "proxy".into(),
-            kind: CoreKind::Core,
             config: config.clone(),
         })
         .await
@@ -184,7 +181,6 @@ async fn restart_adopts_verified_boot_and_rejects_changed_boot_without_killing_i
     restored
         .insert_test_instance(SupervisedInstance {
             name: "stalled".into(),
-            kind: CoreKind::Core,
             config: record.config.clone(),
         })
         .await

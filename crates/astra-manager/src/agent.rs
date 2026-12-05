@@ -6,11 +6,12 @@ use anyhow::{Context, Result};
 use astra_ipc::management::{config::ManagerConfig, v2::*};
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
     sync::Arc,
 };
-use tokio::{io::AsyncWriteExt, sync::Mutex as AsyncMutex};
+use tokio::sync::Mutex as AsyncMutex;
 mod core_network;
+mod dual_exit;
+mod logs;
 mod network_batch;
 #[cfg(test)]
 #[path = "test/agent_test.rs"]
@@ -31,7 +32,7 @@ fn program_info() -> ProgramInfo {
                 "instances",
                 "Instance management",
                 true,
-                "Manage core and server instances; core binaries are installed separately.",
+                "Manage client core instances; core binaries are installed separately.",
             ),
             Feature::new(
                 "documents",
@@ -71,122 +72,7 @@ pub struct AgentService {
     capacity: tokio::sync::Semaphore,
     native: std::sync::OnceLock<InstanceSupervisor>,
     uncertain: std::sync::Mutex<std::collections::HashMap<String, Task>>,
-}
-// A started server remains a transaction-owned candidate until readiness is
-// committed. Cancellation must not leave it alive while this manager survives.
-struct ServerCandidate(Option<std::process::Child>);
-impl ServerCandidate {
-    fn kill_and_wait(mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-impl std::ops::Deref for ServerCandidate {
-    type Target = std::process::Child;
-    fn deref(&self) -> &Self::Target {
-        self.0.as_ref().unwrap()
-    }
-}
-impl std::ops::DerefMut for ServerCandidate {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.0.as_mut().unwrap()
-    }
-}
-impl Drop for ServerCandidate {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-    }
-}
-
-/// Process lifecycle endpoints and bookkeeping files for one registered `astra-server-core`.
-struct ServerSlot {
-    endpoint: PathBuf,
-    record: PathBuf,
-    exit_record: PathBuf,
-}
-
-impl ServerSlot {
-    async fn call(
-        &self,
-        action: astra_ipc::management::server::Action,
-    ) -> Result<astra_ipc::management::server::Reply> {
-        astra_ipc::management::server::call(&self.endpoint, action).await
-    }
-
-    fn read_record(&self) -> Result<Option<astra_model::control::Identity>> {
-        match astra_platform::storage::read_bounded(&self.record, 64 * 1024) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    fn write_record(&self, identity: &astra_model::control::Identity) -> Result<()> {
-        astra_platform::storage::write_json(&self.record, identity).map_err(Into::into)
-    }
-
-    fn remove_record(&self) -> Result<()> {
-        match std::fs::remove_file(&self.record) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    fn recover_stale_endpoint(&self) -> Result<bool> {
-        if self.endpoint.exists() {
-            return astra_platform::platform::recover_stale_endpoint(&self.endpoint)
-                .map_err(Into::into);
-        }
-        Ok(false)
-    }
-
-    fn snapshot_from_reply(reply: &astra_ipc::management::server::Reply) -> ServerSnapshot {
-        ServerSnapshot {
-            pid: reply.pid,
-            uptime_secs: reply.uptime_secs.to_string(),
-            active: reply.active.to_string(),
-            accepted: reply.accepted.to_string(),
-            rejected: reply.rejected.to_string(),
-            upload: reply.upload.to_string(),
-            download: reply.download.to_string(),
-            listeners: reply.listeners.clone(),
-        }
-    }
-
-    async fn wait_exit(
-        process: &astra_model::control::ProcessIdentity,
-        limit: std::time::Duration,
-    ) -> std::result::Result<std::io::Result<()>, tokio::time::error::Elapsed> {
-        tokio::time::timeout(limit, async {
-            while astra_platform::lifecycle::matches_live(process)? {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-            Ok(())
-        })
-        .await
-    }
-
-    fn spawn_exit_reaper(self, mut child: std::process::Child, boot_id: String) {
-        std::thread::spawn(move || {
-            let result = child.wait();
-            let _ = astra_platform::storage::write_json(
-                &self.exit_record,
-                &serde_json::json!({
-                    "boot_id": boot_id,
-                    "exit": result.map(|status| status.to_string()).unwrap_or_else(|e| e.to_string()),
-                    "timestamp_ms": registry::now()
-                }),
-            );
-        });
-    }
+    dual_exit: dual_exit::DualExitCache,
 }
 
 impl AgentService {
@@ -220,6 +106,7 @@ impl AgentService {
             capacity,
             native: std::sync::OnceLock::new(),
             uncertain: Default::default(),
+            dual_exit: Default::default(),
         }))
     }
     pub async fn start_native(&self) -> Result<tokio::task::JoinHandle<Result<()>>> {
@@ -245,59 +132,6 @@ impl AgentService {
     }
     pub(crate) fn supervisor(&self) -> Result<&InstanceSupervisor> {
         self.native.get().context("Native actor not initialized")
-    }
-    fn servers(&self) -> Result<Vec<(String, PathBuf)>> {
-        self.registry.servers()
-    }
-    fn server_path(&self, name: &str) -> Result<Option<PathBuf>> {
-        Ok(self
-            .servers()?
-            .into_iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, p)| p))
-    }
-    fn server_endpoint(&self, name: &str) -> PathBuf {
-        self.config.state_dir.join(format!("server-{name}.sock"))
-    }
-    fn server_record(&self, name: &str) -> PathBuf {
-        self.config
-            .state_dir
-            .join(format!("server-{name}.process.json"))
-    }
-    fn server_slot(&self, name: &str) -> ServerSlot {
-        ServerSlot {
-            endpoint: self.server_endpoint(name),
-            record: self.server_record(name),
-            exit_record: self
-                .config
-                .state_dir
-                .join(format!("server-{name}.exit.json")),
-        }
-    }
-    fn server_binary(&self) -> PathBuf {
-        self.config
-            .bin_dir
-            .join(astra_platform::platform::executable("astra-server-core"))
-    }
-    fn server_command_builder(&self) -> tokio::process::Command {
-        let mut command = tokio::process::Command::new(self.server_binary());
-        command.envs(
-            self.config
-                .runtime_dir
-                .as_ref()
-                .map(|path| ("ASTRA_RUNTIME_DIR", path)),
-        );
-        command
-    }
-    fn server_std_command(&self) -> std::process::Command {
-        let mut command = std::process::Command::new(self.server_binary());
-        command.envs(
-            self.config
-                .runtime_dir
-                .as_ref()
-                .map(|path| ("ASTRA_RUNTIME_DIR", path)),
-        );
-        command
     }
     pub async fn handle(&self, request: Request) -> Response {
         // Keep the dispatch state out of callers such as the reconnect handshake.
@@ -397,7 +231,11 @@ impl AgentService {
             | Query::SubscriptionNodes { instance }
             | Query::DiagnosticTargets { instance }
             | Query::ExitProbe { instance, .. }
-            | Query::LogLevel { instance } => {
+            | Query::LogLevel { instance }
+            | Query::InspectProfile { instance }
+            | Query::ConfigHistory { instance }
+            | Query::Health { instance }
+            | Query::DualExitProbe { instance, .. } => {
                 *instance = self.registry.resolve(instance)?;
             }
             _ => {}
@@ -421,10 +259,7 @@ impl AgentService {
                         )
                     ));
                 }
-                ResponseBody::NetworkReport(
-                    self.registry
-                        .network_report(&operation_id, cursor.as_deref())?,
-                )
+                ResponseBody::NetworkReport(self.registry.network_report(&operation_id, cursor)?)
             }
             Query::Hello => ResponseBody::Hello(Hello {
                 version: VERSION,
@@ -439,27 +274,11 @@ impl AgentService {
                 ResponseBody::Document(self.routing_document(&instance).await?)
             }
             Query::NodeSources { instance } => {
-                anyhow::ensure!(
-                    self.server_path(&instance)?.is_none(),
-                    crate::error::message(
-                        ErrorCode::Unsupported,
-                        "Server instances do not have node configuration"
-                    )
-                );
                 ResponseBody::NodeSources(self.supervisor()?.node_sources(&instance).await?)
             }
-            Query::NodesDocument { instance, path } => {
-                anyhow::ensure!(
-                    self.server_path(&instance)?.is_none(),
-                    crate::error::message(
-                        ErrorCode::Unsupported,
-                        "Server instances do not have node configuration"
-                    )
-                );
-                ResponseBody::NodesDocument(
-                    self.supervisor()?.nodes_document(&instance, path).await?,
-                )
-            }
+            Query::NodesDocument { instance, path } => ResponseBody::NodesDocument(
+                self.supervisor()?.nodes_document(&instance, path).await?,
+            ),
             Query::NodeTags { instance } => {
                 ResponseBody::NodeTags(self.supervisor()?.node_tags(&instance).await?)
             }
@@ -486,13 +305,6 @@ impl AgentService {
                 ResponseBody::ExitProbe(serde_json::to_value(probe)?)
             }
             Query::LogLevel { instance } => {
-                anyhow::ensure!(
-                    self.server_path(&instance)?.is_none(),
-                    crate::error::message(
-                        astra_ipc::management::v2::ErrorCode::Unsupported,
-                        "Unsupported: server cores do not expose a configurable log capture level"
-                    )
-                );
                 ResponseBody::LogLevel(self.supervisor()?.log_level(&instance).await?)
             }
             Query::StoragePaths => ResponseBody::StoragePaths(StoragePaths {
@@ -514,7 +326,123 @@ impl AgentService {
                     None => self.registry.task(&operation_id)?,
                 })
             }
+            Query::Events { cursor, wait_ms } => {
+                ResponseBody::Events(self.events_long_poll(cursor, wait_ms).await?)
+            }
+            Query::InspectProfile { instance } => {
+                match self
+                    .supervisor()?
+                    .execute(SupervisorCommand::InspectProfile(instance))
+                    .await?
+                {
+                    SupervisorResult::ProfileInspection(inspection) => {
+                        ResponseBody::ProfileInspection(inspection)
+                    }
+                    _ => anyhow::bail!("Unexpected supervisor inspect response"),
+                }
+            }
+            Query::PreviewImport { source } => {
+                ResponseBody::ImportPreview(crate::manager::import::preview_import(source).await?)
+            }
+            Query::ConfigHistory { instance } => {
+                match self
+                    .supervisor()?
+                    .execute(SupervisorCommand::ConfigHistory(instance))
+                    .await?
+                {
+                    SupervisorResult::ConfigHistory(history) => ResponseBody::ConfigHistory(history),
+                    _ => anyhow::bail!("Unexpected supervisor history response"),
+                }
+            }
+            Query::Health { instance } => {
+                match self
+                    .supervisor()?
+                    .execute(SupervisorCommand::Health(instance))
+                    .await?
+                {
+                    SupervisorResult::Health(report) => ResponseBody::Health(report),
+                    _ => anyhow::bail!("Unexpected supervisor health response"),
+                }
+            }
+            Query::DualExitProbe {
+                instance,
+                force_refresh,
+            } => {
+                let status = self
+                    .dual_exit_probe_arc(instance, force_refresh)
+                    .await?;
+                ResponseBody::DualExitProbe(status)
+            }
+            Query::LogChunk {
+                source,
+                session,
+                cursor,
+                limit_bytes,
+                filter,
+            } => {
+                let state_dir = self.config.state_dir.clone();
+                let registry = self.registry.clone();
+                let reply = tokio::task::spawn_blocking(move || {
+                    logs::read_log_chunk(
+                        &state_dir,
+                        &registry,
+                        &source,
+                        session.as_deref(),
+                        cursor,
+                        limit_bytes,
+                        filter.as_deref(),
+                    )
+                })
+                .await??;
+                ResponseBody::LogChunk(reply)
+            }
         })
+    }
+    async fn events_long_poll(&self, cursor: u64, wait_ms: u64) -> Result<EventBatch> {
+        let wait = std::time::Duration::from_millis(wait_ms.min(30_000));
+        let mut rx = self.registry.subscribe_events();
+        let batch = self.registry.events(cursor, 128)?;
+        if !batch.events.is_empty() || batch.resync_required || wait.is_zero() {
+            return Ok(batch);
+        }
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return self.registry.events(cursor, 128);
+            }
+            match tokio::time::timeout(remaining, rx.changed()).await {
+                Ok(Ok(())) => {
+                    let _ = rx.borrow_and_update();
+                    let batch = self.registry.events(cursor, 128)?;
+                    if !batch.events.is_empty() || batch.resync_required {
+                        return Ok(batch);
+                    }
+                }
+                Ok(Err(_)) | Err(_) => return self.registry.events(cursor, 128),
+            }
+        }
+    }
+    async fn dual_exit_probe_arc(
+        &self,
+        instance: String,
+        force_refresh: bool,
+    ) -> Result<DualExitStatus> {
+        let instance = self.registry.resolve(&instance)?;
+        let stored = self.registry.instance(&instance)?;
+        let socket = self.config.state_dir.join(format!("{instance}.sock"));
+        let (outbound, interface) =
+            dual_exit::resolve_probe_target_pub(&socket, &stored.config).await;
+        self.dual_exit
+            .probe(
+                self.supervisor()?.clone(),
+                self.registry.clone(),
+                instance,
+                outbound,
+                interface,
+                force_refresh,
+            )
+            .await
     }
     async fn instances(&self) -> Result<Vec<Instance>> {
         let supervised = self.supervisor()?.list().await?;
@@ -534,20 +462,16 @@ impl AgentService {
                     "set_config".into(),
                     "clone_config".into(),
                     "log_level".into(),
+                    "subscriptions".into(),
+                    "nodes".into(),
                 ];
-                if r.details.runtime_supported && r.instance.kind == astra_model::CoreKind::Core {
+                if r.details.runtime_supported {
                     capabilities.push("runtime".into());
                 }
-                if r.details.diagnostics_supported && r.instance.kind == astra_model::CoreKind::Core
-                {
+                if r.details.diagnostics_supported {
                     capabilities.push("diagnostics".into());
                 }
-                if r.instance.kind == astra_model::CoreKind::Core {
-                    capabilities.push("subscriptions".into());
-                    capabilities.push("nodes".into());
-                }
-                if r.instance.kind == astra_model::CoreKind::Core && r.details.explanation_supported
-                {
+                if r.details.explanation_supported {
                     capabilities.push("explain_route".into());
                 }
                 Instance {
@@ -555,74 +479,14 @@ impl AgentService {
                     changed: r.changed,
                     id: r.instance.name.clone(),
                     name: r.instance.name,
-                    kind: r.instance.kind,
                     config: r.instance.config,
                     pid: r.pid,
                     state: r.state,
-                    uptime_secs: r.uptime.to_string(),
+                    uptime_secs: r.uptime,
                     capabilities,
                 }
             })
             .collect();
-        for (name, config) in self.servers()? {
-            let slot = self.server_slot(&name);
-            let status = slot
-                .call(astra_ipc::management::server::Action::Status)
-                .await
-                .ok();
-            let state = if status.is_some() {
-                "Running"
-            } else if slot.endpoint.exists() {
-                "Unreachable"
-            } else {
-                "Stopped"
-            };
-            let config_path = config.clone();
-            let auto_start = tokio::task::spawn_blocking(move || {
-                crate::manager::read_config_auto_start(&config_path, astra_model::CoreKind::Server)
-            })
-            .await
-            .unwrap_or_else(|error| Err(error.into()));
-            rows.push(Instance {
-                details: Some(InstanceDetails {
-                    config_unavailable: auto_start.is_err(),
-                    auto_start: auto_start.unwrap_or(false),
-                    listeners: status
-                        .as_ref()
-                        .map(|r| r.listeners.clone())
-                        .unwrap_or_default(),
-                    server_status: status.as_ref().map(ServerSlot::snapshot_from_reply),
-                    control_socket: Some(slot.endpoint.clone()),
-                    boot_id: status
-                        .as_ref()
-                        .and_then(|s| s.identity.as_ref())
-                        .map(|id| id.boot_id.clone()),
-                    ..Default::default()
-                }),
-                changed: false,
-                id: name.clone(),
-                name,
-                kind: CoreKind::Server,
-                config,
-                pid: status.as_ref().map(|s| s.pid),
-                state: state.into(),
-                uptime_secs: status.map_or(0, |s| s.uptime_secs).to_string(),
-                capabilities: vec![
-                    "document".into(),
-                    "monitor".into(),
-                    "start".into(),
-                    "stop".into(),
-                    "reload".into(),
-                    "logs".into(),
-                    "server_status".into(),
-                    "restart".into(),
-                    "validate".into(),
-                    "remove".into(),
-                    "set_config".into(),
-                    "clone_config".into(),
-                ],
-            });
-        }
         for row in &mut rows {
             row.id = self.registry.identity(&row.name)?;
         }
@@ -631,38 +495,6 @@ impl AgentService {
     async fn document(&self, name: &str) -> Result<Document> {
         let resolved = self.registry.resolve(name)?;
         let name = resolved.as_str();
-        let (path, kind) = if let Some(path) = self.server_path(name)? {
-            (path, CoreKind::Server)
-        } else {
-            let row = self
-                .supervisor()?
-                .list()
-                .await?
-                .into_iter()
-                .find(|r| r.instance.name == name)
-                .ok_or_else(|| crate::error::message(ErrorCode::NotFound, "instance not found"))?;
-            (row.instance.config, row.instance.kind)
-        };
-        let path = std::fs::canonicalize(path)?;
-        let text = bounded_text(&path)?;
-        Ok(Document {
-            instance: self.registry.identity(name)?,
-            path,
-            revision: registry::revision(&text),
-            text,
-            kind,
-        })
-    }
-    async fn routing_document(&self, name: &str) -> Result<Document> {
-        let resolved = self.registry.resolve(name)?;
-        let name = resolved.as_str();
-        anyhow::ensure!(
-            self.server_path(name)?.is_none(),
-            crate::error::message(
-                ErrorCode::Unsupported,
-                "Server instances do not have routing configuration"
-            )
-        );
         let row = self
             .supervisor()?
             .list()
@@ -670,13 +502,25 @@ impl AgentService {
             .into_iter()
             .find(|r| r.instance.name == name)
             .ok_or_else(|| crate::error::message(ErrorCode::NotFound, "instance not found"))?;
-        anyhow::ensure!(
-            row.instance.kind == astra_model::CoreKind::Core,
-            crate::error::message(
-                ErrorCode::Unsupported,
-                "Server instances do not have routing configuration"
-            )
-        );
+        let path = std::fs::canonicalize(row.instance.config)?;
+        let text = bounded_text(&path)?;
+        Ok(Document {
+            instance: self.registry.identity(name)?,
+            path,
+            revision: registry::revision(&text),
+            text,
+        })
+    }
+    async fn routing_document(&self, name: &str) -> Result<Document> {
+        let resolved = self.registry.resolve(name)?;
+        let name = resolved.as_str();
+        let row = self
+            .supervisor()?
+            .list()
+            .await?
+            .into_iter()
+            .find(|r| r.instance.name == name)
+            .ok_or_else(|| crate::error::message(ErrorCode::NotFound, "instance not found"))?;
         let core_path = row.instance.config;
         let routing_path =
             tokio::task::spawn_blocking(move || crate::manager::ensure_routing_config(&core_path))
@@ -688,7 +532,6 @@ impl AgentService {
             path,
             revision: registry::revision(&text),
             text,
-            kind: CoreKind::Core,
         })
     }
     async fn submit_network(&self, id: String, command: Command) -> Result<Task> {
@@ -749,7 +592,7 @@ impl AgentService {
                 changed=updates.changed()=>{
                     if changed.is_ok(){
                         let event=updates.borrow_and_update().clone();
-                        if let Some(event)=event{if let Err(error)=self.registry.event(Some(&id),&event.phase,&event.detail) {eprintln!("Operation {id} progress persistence failed; execution continues: {error:#}");}}
+                        if let Some(event)=event{if let Err(error)=self.registry.emit_event(Some(&id),&event.phase,&event.detail, Some(EventPayload::TaskProgress { operation_id: id.clone(), message: format!("{}: {}", event.phase, event.detail) })) {eprintln!("Operation {id} progress persistence failed; execution continues: {error:#}");}}
                     }
                 }
             }
@@ -761,7 +604,15 @@ impl AgentService {
             .then(|| updates.borrow_and_update().clone())
             .flatten();
         if let Some(event) = last {
-            if let Err(error) = self.registry.event(Some(&id), &event.phase, &event.detail) {
+            if let Err(error) = self.registry.emit_event(
+                Some(&id),
+                &event.phase,
+                &event.detail,
+                Some(EventPayload::TaskProgress {
+                    operation_id: id.clone(),
+                    message: format!("{}: {}", event.phase, event.detail),
+                }),
+            ) {
                 eprintln!("Operation {id} progress persistence failed: {error:#}");
             }
         }
@@ -820,35 +671,22 @@ impl AgentService {
             | Command::SaveConfig { instance, .. }
             | Command::SaveRouting { instance, .. }
             | Command::SaveNodes { instance, .. }
-            | Command::SaveBundle { instance, .. } => {
+            | Command::SaveBundle { instance, .. }
+            | Command::Connect { instance, .. }
+            | Command::Disconnect { instance }
+            | Command::ActivateProfile { instance, .. }
+            | Command::SetAutoStart { instance, .. }
+            | Command::Import { instance, .. }
+            | Command::AddRule { instance, .. }
+            | Command::MoveRule { instance, .. }
+            | Command::UpdateRule { instance, .. }
+            | Command::DeleteRule { instance, .. }
+            | Command::DryRunSave { instance, .. }
+            | Command::Rollback { instance, .. }
+            | Command::ApplyFix { instance, .. } => {
                 *instance = self.registry.resolve(instance)?;
             }
             _ => {}
-        }
-        let target = match &command {
-            Command::Remove { instance }
-            | Command::Start { instance }
-            | Command::StartSilent { instance }
-            | Command::ForceStart { instance }
-            | Command::Stop { instance }
-            | Command::Restart { instance }
-            | Command::Reload { instance }
-            | Command::Validate { instance }
-            | Command::CloneConfig { instance, .. }
-            | Command::SetConfig { instance, .. }
-            | Command::SaveConfig { instance, .. }
-            | Command::SaveRouting { instance, .. }
-            | Command::SaveNodes { instance, .. }
-            | Command::SaveBundle { instance, .. }
-            | Command::SetLogLevel { instance, .. } => Some(instance.clone()),
-            _ => None,
-        };
-        if let Some(name) = target {
-            if let Some(path) = self.server_path(&name)? {
-                return self
-                    .server_command(&name, &path, command, operation_id)
-                    .await;
-            }
         }
         let is_save = matches!(
             command,
@@ -856,7 +694,17 @@ impl AgentService {
                 | Command::SaveRouting { .. }
                 | Command::SaveNodes { .. }
                 | Command::SaveBundle { .. }
+                | Command::AddRule { .. }
+                | Command::MoveRule { .. }
+                | Command::UpdateRule { .. }
+                | Command::DeleteRule { .. }
+                | Command::Rollback { .. }
+                | Command::ApplyFix { .. }
         );
+        let synced_sub_instance = match &command {
+            Command::UpdateSubscriptions { instance } => Some(instance.clone()),
+            _ => None,
+        };
         let action = match command {
             Command::NetworkDiagnostics { .. } | Command::NetworkDiagnosticsBatch { .. } => {
                 anyhow::bail!("Network diagnostics must use the background scheduler")
@@ -876,46 +724,13 @@ impl AgentService {
                     },
                 ));
             }
-            Command::Create {
-                name,
-                kind: CoreKind::Server,
-            } => {
-                validate_name(&name)?;
+            Command::Create { name } => {
                 self.ensure_unused(&name).await?;
-                let path = self.config.config_dir.join(format!("{name}.server.toml"));
-                let output = self
-                    .server_command_builder()
-                    .arg("--init")
-                    .arg(&path)
-                    .output()
-                    .await?;
-                check_output(output)?;
-                self.registry.add_server(&name, &path)?;
-                return Ok(ResponseBody::Done {
-                    message: "Server configuration created".into(),
-                });
+                SupervisorCommand::Create { name }
             }
-            Command::Add {
-                name,
-                kind: CoreKind::Server,
-                config,
-            } => {
-                validate_name(&name)?;
+            Command::Add { name, config } => {
                 self.ensure_unused(&name).await?;
-                let path = std::fs::canonicalize(config)?;
-                self.validate_server(&path, &bounded_text(&path)?).await?;
-                self.registry.add_server(&name, &path)?;
-                return Ok(ResponseBody::Done {
-                    message: "Server registered".into(),
-                });
-            }
-            Command::Create { name, kind } => {
-                self.ensure_unused(&name).await?;
-                SupervisorCommand::Create { name, kind }
-            }
-            Command::Add { name, kind, config } => {
-                self.ensure_unused(&name).await?;
-                SupervisorCommand::Add(SupervisedInstance { name, kind, config })
+                SupervisorCommand::Add(SupervisedInstance { name, config })
             }
             Command::Remove { instance } => SupervisorCommand::Remove(instance),
             Command::Start { instance } => SupervisorCommand::Start(instance),
@@ -1003,33 +818,93 @@ impl AgentService {
                 name: instance,
                 files,
             },
+            Command::Connect {
+                instance,
+                takeover,
+                force,
+            } => SupervisorCommand::Connect {
+                name: instance,
+                takeover,
+                force,
+            },
+            Command::Disconnect { instance } => SupervisorCommand::Disconnect(instance),
+            Command::ActivateProfile { instance, force } => SupervisorCommand::ActivateProfile {
+                name: instance,
+                force,
+            },
+            Command::SetAutoStart { instance, enabled } => SupervisorCommand::SetAutoStart {
+                name: instance,
+                enabled,
+            },
+            Command::Import {
+                instance,
+                source,
+                activate,
+            } => SupervisorCommand::Import {
+                name: instance,
+                source,
+                activate,
+            },
+            Command::AddRule {
+                instance,
+                rule,
+                position,
+            } => SupervisorCommand::AddRule {
+                name: instance,
+                rule,
+                position,
+            },
+            Command::MoveRule {
+                instance,
+                from_index,
+                to_index,
+            } => SupervisorCommand::MoveRule {
+                name: instance,
+                from_index,
+                to_index,
+            },
+            Command::UpdateRule {
+                instance,
+                index,
+                rule,
+            } => SupervisorCommand::UpdateRule {
+                name: instance,
+                index,
+                rule,
+            },
+            Command::DeleteRule { instance, index } => SupervisorCommand::DeleteRule {
+                name: instance,
+                index,
+            },
+            Command::DryRunSave { instance, files } => SupervisorCommand::DryRunSave {
+                name: instance,
+                files,
+            },
+            Command::Rollback { instance, revision } => SupervisorCommand::Rollback {
+                name: instance,
+                revision,
+            },
+            Command::ApplyFix { instance, fix_id } => SupervisorCommand::ApplyFix {
+                name: instance,
+                fix_id,
+            },
+            Command::ClearLatch => {
+                let cleared = self.diagnostics.clear_latch();
+                return Ok(ResponseBody::Done {
+                    message: if cleared.is_some() {
+                        "Diagnostic cleanup latch cleared".into()
+                    } else {
+                        "No diagnostic cleanup latch active".into()
+                    },
+                });
+            }
             Command::Shutdown => {
-                let mut failures = Vec::new();
-                if let Err(error) = self.shutdown_servers().await {
-                    failures.push(error.context("servers"));
-                }
                 let native = match self.supervisor() {
                     Ok(supervisor) => supervisor.shutdown().await.map(|_| ()),
                     Err(error) => Err(error),
                 };
                 if let Err(error) = native {
-                    failures.push(error.context("native instances"));
-                }
-                if let Some(position) = failures
-                    .iter()
-                    .position(|error| {
-                        matches!(crate::error::code(error), ErrorCode::OutcomeUnknown)
-                    })
-                    .or_else(|| (!failures.is_empty()).then_some(0))
-                {
-                    let message = failures
-                        .iter()
-                        .map(|error| format!("{error:#}"))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    return Err(failures
-                        .swap_remove(position)
-                        .context(format!("Shutdown incomplete: {message}")));
+                    return Err(error.context("Shutdown incomplete: native instances"));
                 }
                 return Ok(ResponseBody::Done {
                     message: "All instances stopped".into(),
@@ -1037,12 +912,38 @@ impl AgentService {
             }
         };
         let response = match self.supervisor()?.execute(action).await {
-            Ok(SupervisorResult::Done(message)) => ResponseBody::Done { message },
+            Ok(SupervisorResult::Done(message)) => {
+                if let Some(sub_instance) = synced_sub_instance {
+                    let count = self
+                        .supervisor()?
+                        .subscription_nodes(&sub_instance)
+                        .await
+                        .map(|m| m.values().map(|v| v.tags.len()).sum())
+                        .unwrap_or(0);
+                    let _ = self.registry.emit_event(
+                        Some(operation_id),
+                        "subscription_synced",
+                        &format!("Subscriptions updated for {sub_instance}"),
+                        Some(EventPayload::SubscriptionSynced {
+                            instance: sub_instance,
+                            count,
+                        }),
+                    );
+                }
+                ResponseBody::Done { message }
+            }
             Ok(SupervisorResult::Start(outcome)) => ResponseBody::StartOutcome(outcome),
             Ok(SupervisorResult::Save(mut outcome)) => {
                 outcome.operation_id = operation_id.into();
                 ResponseBody::SaveOutcome(outcome)
             }
+            Ok(SupervisorResult::Import(outcome)) => ResponseBody::ImportOutcome(outcome),
+            Ok(SupervisorResult::DryRun(outcome)) => ResponseBody::DryRunOutcome(outcome),
+            Ok(SupervisorResult::ProfileInspection(inspection)) => {
+                ResponseBody::ProfileInspection(inspection)
+            }
+            Ok(SupervisorResult::ConfigHistory(history)) => ResponseBody::ConfigHistory(history),
+            Ok(SupervisorResult::Health(health)) => ResponseBody::Health(health),
             Ok(SupervisorResult::Runtime(_) | SupervisorResult::ElevationOffer(_)) => {
                 anyhow::bail!("Unexpected supervisor command response")
             }
@@ -1068,400 +969,6 @@ impl AgentService {
         );
         Ok(())
     }
-    async fn server_command(
-        &self,
-        name: &str,
-        path: &Path,
-        command: Command,
-        operation_id: &str,
-    ) -> Result<ResponseBody> {
-        let slot = self.server_slot(name);
-        if matches!(&command, Command::Remove { .. } | Command::SetConfig { .. }) {
-            slot.recover_stale_endpoint()?;
-        }
-        match command {
-            Command::Start { .. } => {
-                self.start_server(name, path).await?;
-                return Ok(ResponseBody::StartOutcome(StartOutcome::Started {
-                    message: "Server operation completed".into(),
-                }));
-            }
-            Command::StartSilent { .. } => self.start_server(name, path).await?,
-            Command::Stop { .. } => {
-                self.stop_server(name).await?;
-            }
-            Command::Reload { .. } => {
-                self.reload_server(name).await?;
-            }
-            Command::Restart { .. } => {
-                self.stop_server(name).await?;
-                self.start_server(name, path).await?;
-            }
-            Command::Validate { .. } => self.validate_server(path, &bounded_text(path)?).await?,
-            Command::SetLogLevel { .. } => {
-                anyhow::bail!(crate::error::message(
-                    astra_ipc::management::v2::ErrorCode::Unsupported,
-                    "Unsupported: server cores do not expose a configurable log capture level"
-                ));
-            }
-            Command::SetConfig { path: new_path, .. } => {
-                let new_path = std::fs::canonicalize(new_path)?;
-                self.validate_server(&new_path, &bounded_text(&new_path)?)
-                    .await?;
-                anyhow::ensure!(
-                    !slot.endpoint.exists(),
-                    "Stop server before changing its configuration binding"
-                );
-                self.registry.set_server_config(name, &new_path)?;
-            }
-            Command::SaveConfig { original, text, .. } => {
-                let mut outcome = self
-                    .save_server_config(name, path, &original, &text)
-                    .await
-                    .map_err(|error| crate::save::for_operation(error, operation_id))?;
-                outcome.operation_id = operation_id.into();
-                return Ok(ResponseBody::SaveOutcome(outcome));
-            }
-            Command::CloneConfig { destination, .. } => {
-                use astra_platform::platform::OpenOptionsExt;
-                use std::io::Write;
-                let text = bounded_text(path)?;
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&destination)?;
-                file.write_all(text.as_bytes())?;
-                file.sync_all()?;
-                return Ok(ResponseBody::Done {
-                    message: destination.display().to_string(),
-                });
-            }
-            Command::Remove { .. } => {
-                anyhow::ensure!(
-                    !slot.endpoint.exists(),
-                    "Stop server before removing its registration"
-                );
-                self.registry.remove_server(name)?;
-            }
-            _ => anyhow::bail!(crate::error::message(
-                ErrorCode::Unsupported,
-                "Unsupported server operation"
-            )),
-        }
-        Ok(ResponseBody::Done {
-            message: "Server operation completed".into(),
-        })
-    }
-    async fn start_server(&self, name: &str, path: &Path) -> Result<()> {
-        let slot = self.server_slot(name);
-        slot.recover_stale_endpoint()?;
-        anyhow::ensure!(
-            !slot.endpoint.exists(),
-            "Server endpoint exists; inspect the running instance before starting"
-        );
-        if let Some(identity) = slot.read_record()? {
-            anyhow::ensure!(
-                !astra_platform::lifecycle::matches_live(&identity.process)?,
-                "Recorded server is still alive; an unresponsive endpoint does not authorize a duplicate start"
-            );
-        }
-        self.validate_server(path, &bounded_text(path)?).await?;
-        use astra_platform::platform::OpenOptionsExt;
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(astra_platform::log_sessions::new_session(
-                &self.config.state_dir,
-                &format!("server-{name}"),
-            )?)?;
-        let mut command = self.server_std_command();
-        command
-            .arg("--config")
-            .arg(path)
-            .arg("--control")
-            .arg(&slot.endpoint)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log);
-        command.env(
-            "ASTRA_SERVICE_OWNER",
-            serde_json::to_string(&astra_platform::lifecycle::capture(std::process::id())?)?,
-        );
-        astra_platform::platform::background_command(&mut command, true);
-        let mut child = ServerCandidate(Some(command.spawn()?));
-        for _ in 0..100 {
-            if let Ok(status) = slot
-                .call(astra_ipc::management::server::Action::Status)
-                .await
-            {
-                let ready = (|| -> Result<_> {
-                    let identity = status
-                        .identity
-                        .context("Server does not support lifecycle identity")?;
-                    anyhow::ensure!(
-                        identity.process.pid == child.id()
-                            && astra_platform::lifecycle::matches_live(&identity.process)?,
-                        "Server identity changed during readiness"
-                    );
-                    slot.write_record(&identity)?;
-                    Ok(identity)
-                })();
-                let identity = match ready {
-                    Ok(identity) => identity,
-                    Err(error) => {
-                        child.kill_and_wait();
-                        return Err(error);
-                    }
-                };
-                if let Err(error) = slot
-                    .call(astra_ipc::management::server::Action::CommitService {
-                        boot_id: identity.boot_id.clone(),
-                    })
-                    .await
-                {
-                    child.kill_and_wait();
-                    return Err(error);
-                }
-                let raw_child = child.0.take().unwrap();
-                slot.spawn_exit_reaper(raw_child, identity.boot_id);
-                return Ok(());
-            }
-            if let Some(status) = child.try_wait()? {
-                anyhow::bail!("Server exited during startup: {status}");
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        child.kill_and_wait();
-        anyhow::bail!(
-            "Server did not confirm readiness; candidate stopped, inspect its retained log"
-        )
-    }
-    async fn reload_server(&self, name: &str) -> Result<()> {
-        let slot = self.server_slot(name);
-        let previous = self.verify_server(name).await?;
-        let reply = slot
-            .call(astra_ipc::management::server::Action::Reload { path: None })
-            .await?;
-        let identity = reply.identity.ok_or_else(|| {
-            crate::error::message(
-                ErrorCode::OutcomeUnknown,
-                "Reload response has no lifecycle identity",
-            )
-        })?;
-        anyhow::ensure!(
-            identity.boot_id == previous.boot_id && identity.process == previous.process,
-            crate::error::message(
-                ErrorCode::OutcomeUnknown,
-                "Outcome unknown: server identity changed during reload"
-            )
-        );
-        slot.write_record(&identity).map_err(|error| {
-            crate::error::classified(
-                ErrorCode::OutcomeUnknown,
-                error.context("Reload completed but process record checkpoint failed"),
-            )
-        })?;
-        Ok(())
-    }
-    async fn verify_server(&self, name: &str) -> Result<astra_model::control::Identity> {
-        let slot = self.server_slot(name);
-        let recorded = slot
-            .read_record()?
-            .context("Server process record missing")?;
-        anyhow::ensure!(
-            astra_platform::lifecycle::matches_live(&recorded.process)?,
-            "Recorded server process has exited"
-        );
-        let status = slot
-            .call(astra_ipc::management::server::Action::Status)
-            .await?;
-        let actual = status
-            .identity
-            .context("Server lifecycle identity unavailable")?;
-        anyhow::ensure!(
-            actual.boot_id == recorded.boot_id && actual.process == recorded.process,
-            "Server boot identity mismatch; operation rejected"
-        );
-        let path = self
-            .server_path(name)?
-            .context("Server registration missing")?;
-        anyhow::ensure!(
-            actual.applied.as_ref().is_some_and(
-                |a| std::fs::canonicalize(&a.path).ok() == std::fs::canonicalize(&path).ok()
-            ),
-            "Server configuration binding mismatch"
-        );
-        slot.write_record(&actual)?;
-        Ok(actual)
-    }
-    async fn stop_server(&self, name: &str) -> Result<()> {
-        let slot = self.server_slot(name);
-        match slot.read_record()? {
-            Some(identity) => {
-                if !astra_platform::lifecycle::matches_live(&identity.process)? {
-                    slot.recover_stale_endpoint()?;
-                    slot.remove_record()?;
-                    return Ok(());
-                }
-            }
-            None if !slot.endpoint.exists() => return Ok(()),
-            None => {}
-        }
-        let identity = self.verify_server(name).await?;
-        slot.call(astra_ipc::management::server::Action::StopIdentified {
-            boot_id: identity.boot_id.clone(),
-            force: false,
-        })
-        .await?;
-        let stopped =
-            ServerSlot::wait_exit(&identity.process, std::time::Duration::from_secs(30)).await;
-        if let Ok(result) = &stopped {
-            result
-                .as_ref()
-                .map_err(|error| anyhow::anyhow!("Could not observe server exit: {error}"))?;
-        }
-        if stopped.is_err() {
-            slot.call(astra_ipc::management::server::Action::StopIdentified {
-                boot_id: identity.boot_id,
-                force: true,
-            })
-            .await?;
-            ServerSlot::wait_exit(&identity.process, std::time::Duration::from_secs(5)).await??;
-        }
-        slot.recover_stale_endpoint()?;
-        slot.remove_record()?;
-        Ok(())
-    }
-    pub(crate) async fn shutdown_servers(&self) -> Result<()> {
-        let names = self.servers()?;
-        let results = futures_util::future::join_all(
-            names
-                .iter()
-                .map(|(name, _)| async move { (name, self.stop_server(name).await) }),
-        )
-        .await;
-        let errors: Vec<_> = results
-            .into_iter()
-            .filter_map(|(name, result)| result.err().map(|error| format!("{name}: {error:#}")))
-            .collect();
-        anyhow::ensure!(
-            errors.is_empty(),
-            "Server shutdown incomplete: {}",
-            errors.join("; ")
-        );
-        Ok(())
-    }
-    async fn validate_server(&self, path: &Path, text: &str) -> Result<()> {
-        let mut child = self
-            .server_command_builder()
-            .arg("--check-stdin")
-            .arg(path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        child
-            .stdin
-            .take()
-            .context("validation stdin")?
-            .write_all(text.as_bytes())
-            .await?;
-        let output =
-            tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output())
-                .await??;
-        check_output(output)
-    }
-    async fn save_server_config(
-        &self,
-        instance: &str,
-        path: &Path,
-        original: &str,
-        text: &str,
-    ) -> Result<SaveOutcome> {
-        anyhow::ensure!(
-            text.len() <= 480 * 1024,
-            crate::error::message(ErrorCode::InvalidRequest, "Configuration exceeds 480 KiB")
-        );
-        anyhow::ensure!(
-            bounded_text(path)? == original,
-            crate::error::message(
-                ErrorCode::Conflict,
-                "Conflict: source configuration changed"
-            )
-        );
-        astra_model::config::validate_core_text(astra_model::CoreKind::Server, text)?;
-        self.validate_server(path, text).await?;
-        anyhow::ensure!(
-            bounded_text(path)? == original,
-            crate::error::message(
-                ErrorCode::Conflict,
-                "Conflict: source changed during validation"
-            )
-        );
-        let slot = self.server_slot(instance);
-        if slot.endpoint.exists() {
-            self.verify_server(instance).await?;
-        }
-        let backups = self.config.state_dir.join("backups");
-        crate::private_dir(&backups)?;
-        crate::atomic_write(
-            &backups.join(format!("{instance}.server.toml.bak")),
-            original.as_bytes(),
-        )?;
-        crate::atomic_write(path, text.as_bytes())?;
-        let running = slot.endpoint.exists();
-        if running {
-            if let Err(error) = self.reload_server(instance).await {
-                if let Err(restore) = crate::atomic_write(path, original.as_bytes()) {
-                    return Err(crate::save::failed(
-                        SaveState::RecoveryFailed,
-                        None,
-                        None,
-                        format!("Server reload failed: {error:#}; restoring source failed: {restore:#}; backup retained"),
-                    ));
-                }
-                if let Err(restore) = self.reload_server(instance).await {
-                    return Err(crate::save::failed(
-                        SaveState::OutcomeUnknown,
-                        Some(false),
-                        None,
-                        format!("Server reload failed: {error:#}; source restored but runtime could not be confirmed: {restore:#}"),
-                    ));
-                }
-                let mut failure = crate::save::outcome(
-                    SaveState::Restored,
-                    Some(false),
-                    Some(false),
-                    format!(
-                        "Server reload failed: {error:#}; previous source and runtime restored"
-                    ),
-                );
-                failure.recovery = Some("Previous source and runtime confirmed".into());
-                return Err(crate::save::SaveFailure {
-                    outcome: failure,
-                    source: None,
-                }
-                .into());
-            }
-        }
-        Ok(crate::save::outcome(
-            if running {
-                SaveState::Applied
-            } else {
-                SaveState::NextStart
-            },
-            Some(true),
-            Some(running),
-            if running {
-                "Server configuration saved and applied"
-            } else {
-                "Server configuration saved; applies on next start"
-            },
-        ))
-    }
 }
 pub(crate) fn bounded_text(path: &Path) -> Result<String> {
     use std::io::Read;
@@ -1475,14 +982,6 @@ pub(crate) fn bounded_text(path: &Path) -> Result<String> {
     );
     Ok(text)
 }
-fn check_output(output: std::process::Output) -> Result<()> {
-    anyhow::ensure!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(())
-}
 
 #[cfg(test)]
 #[path = "test/network_agent_test.rs"]
@@ -1491,3 +990,7 @@ mod network_tests;
 #[cfg(test)]
 #[path = "test/network_state_test.rs"]
 mod network_state_tests;
+
+#[cfg(test)]
+#[path = "test/v8_features_test.rs"]
+mod v8_features_tests;

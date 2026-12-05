@@ -63,28 +63,44 @@ pub enum StartPage {
     #[default]
     Overview,
     Proxies,
+    Activity,
     Connections,
     Dns,
     Nodes,
     Rules,
+    Doctor,
     Logs,
     Profiles,
     Settings,
 }
 impl StartPage {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 7] = [
         Self::Overview,
         Self::Proxies,
-        Self::Connections,
-        Self::Dns,
-        Self::Nodes,
+        Self::Activity,
         Self::Rules,
-        Self::Logs,
+        Self::Doctor,
         Self::Profiles,
         Self::Settings,
     ];
     pub fn page(self) -> usize {
-        Self::ALL.iter().position(|p| *p == self).unwrap_or(0)
+        use crate::client::navigation;
+        match self {
+            Self::Overview => navigation::HOME,
+            Self::Proxies | Self::Nodes => navigation::PROXIES,
+            Self::Activity | Self::Connections | Self::Dns | Self::Logs => navigation::ACTIVITY,
+            Self::Rules => navigation::RULES,
+            Self::Doctor => navigation::DOCTOR,
+            Self::Profiles => navigation::PROFILES,
+            Self::Settings => navigation::SETTINGS,
+        }
+    }
+    pub fn choice_index(self) -> usize {
+        let target = self.page();
+        Self::ALL
+            .iter()
+            .position(|p| p.page() == target)
+            .unwrap_or(0)
     }
 }
 

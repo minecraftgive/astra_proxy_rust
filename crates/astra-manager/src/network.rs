@@ -163,6 +163,9 @@ impl Scheduler {
             outcome_failures: Default::default(),
         })
     }
+    pub(crate) fn clear_latch(&self) -> Option<String> {
+        self.cleanup_failure.lock().unwrap().take()
+    }
     pub(crate) fn record_legacy_cleanup<T>(&self, result: &Result<T>) {
         if let Some(error) = result
             .as_ref()
@@ -614,17 +617,8 @@ pub(crate) fn validate(request: &NetworkDiagnosticsRequest) -> Result<()> {
     use astra_model::nettool::{Egress, Probe, MAX_COUNT};
     anyhow::ensure!(
         (1..=MAX_COUNT).contains(&request.count)
-            && (100..=30_000).contains(&request.timeout_ms.parse::<u64>().map_err(|error| {
-                crate::error::classified(ErrorCode::InvalidRequest, error.into())
-            })?)
-            && request
-                .interval_ms
-                .parse::<u64>()
-                .map_err(|error| crate::error::classified(
-                    ErrorCode::InvalidRequest,
-                    error.into()
-                ))?
-                <= 10_000,
+            && (100..=30_000).contains(&request.timeout_ms)
+            && request.interval_ms <= 10_000,
         crate::error::message(ErrorCode::InvalidRequest, "Network probe limits exceeded")
     );
     let valid_text = |s: &str| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control);
@@ -726,7 +720,7 @@ pub(crate) fn validate(request: &NetworkDiagnosticsRequest) -> Result<()> {
             max_hops,
             probes_per_hop,
         } => {
-            anyhow::ensure!(valid_text(host) && (1..=30).contains(max_hops) && (1..=3).contains(probes_per_hop) && request.count == 1 && request.timeout_ms.parse::<u64>().map_err(|error| crate::error::classified(ErrorCode::InvalidRequest, error.into()))? <= 1000, crate::error::message(ErrorCode::InvalidRequest, "Trace requires 1–30 hops, 1–3 samples per hop, count=1 and timeout at most 1000 ms"));
+            anyhow::ensure!(valid_text(host) && (1..=30).contains(max_hops) && (1..=3).contains(probes_per_hop) && request.count == 1 && request.timeout_ms <= 1000, crate::error::message(ErrorCode::InvalidRequest, "Trace requires 1–30 hops, 1–3 samples per hop, count=1 and timeout at most 1000 ms"));
         }
     }
     Ok(())

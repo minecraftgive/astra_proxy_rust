@@ -1,15 +1,15 @@
 use super::*;
 use crate::client::{
-    protocol::{Instance, Kind, Row},
-    state::Operation,
+    connections::{ConnectionRowKey, ConnectionTarget},
+    protocol::{Instance, Row},
+    state::{Client, Input},
 };
 use astra_model::runtime::{Connection, Group, Member};
 fn client() -> Client {
-    let mut client = Client::new(Kind::Core);
+    let mut client = Client::new();
     client.rows = vec![Row {
         instance: Instance {
             name: "proxy".into(),
-            kind: Kind::Core,
             config: "proxy.toml".into(),
         },
         pid: Some(42),
@@ -44,6 +44,7 @@ fn client() -> Client {
                 host: "example.com".into(),
                 port: 443,
                 source: None,
+                process: None,
                 network: "Tcp".into(),
                 inbound: "mixed".into(),
                 outbound: "first".into(),
@@ -150,33 +151,7 @@ fn paused_connection_keeps_identity_and_revalidates_against_current_live_sample(
         Input::Idle
     ));
 }
-#[test]
-fn server_actions_never_fall_back_to_an_active_core() {
-    let mut client = client();
-    assert!(matches!(
-        client.server_action(crate::client::intents::ServerAction::Toggle),
-        Input::Idle
-    ));
-    client.rows.push(Row {
-        instance: Instance {
-            name: "server".into(),
-            kind: Kind::Server,
-            config: "server.toml".into(),
-        },
-        pid: Some(9),
-        state: "Running".into(),
-        uptime: 0,
-        changed: false,
-    });
-    client.select_instance(Kind::Server, "server");
-    assert!(
-        matches!(client.server_action(crate::client::intents::ServerAction::Toggle),Input::Run(Action::Stop(name),_)if name=="server")
-    );
-    assert!(client.operations().iter().all(|operation| !matches!(
-        operation,
-        Operation::Explain | Operation::Diagnostics | Operation::NetTools | Operation::ForceStart
-    )));
-}
+// Server actions removed in pure-client cleanup.
 
 #[test]
 fn formatting_supports_days_tib_and_shared_byte_formatting() {

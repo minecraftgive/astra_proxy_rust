@@ -1,13 +1,14 @@
-use crate::client::protocol::{Action, LogLevel};
+use crate::client::protocol::{self, Action, LogLevel};
 use crate::client::{i18n::t, tr};
 use anyhow::Result;
+use astra_ipc::management::v2;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
     collections::VecDeque,
     io::{Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 
@@ -17,16 +18,47 @@ const CHUNK: usize = 128 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogSession {
     pub id: String,
-    pub started_ms: String,
-    pub size: String,
+    pub started_ms: u64,
+    pub size: u64,
     pub current: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl From<v2::LogSessionInfo> for LogSession {
+    fn from(value: v2::LogSessionInfo) -> Self {
+        Self {
+            id: value.id,
+            started_ms: value.started_ms,
+            size: value.size,
+            current: value.current,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogCursor {
-    pub device: String,
-    pub inode: String,
-    pub offset: String,
+    pub device: u64,
+    pub inode: u64,
+    pub offset: u64,
+}
+
+impl From<v2::LogCursor> for LogCursor {
+    fn from(value: v2::LogCursor) -> Self {
+        Self {
+            device: value.device,
+            inode: value.inode,
+            offset: value.offset,
+        }
+    }
+}
+
+impl From<LogCursor> for v2::LogCursor {
+    fn from(value: LogCursor) -> Self {
+        Self {
+            device: value.device,
+            inode: value.inode,
+            offset: value.offset,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +70,7 @@ pub enum LogChunk {
         reset: bool,
         skip_prefix: bool,
         more: bool,
+        sessions: Option<Vec<LogSession>>,
     },
     Error(String),
 }
@@ -48,8 +81,8 @@ pub fn list_sessions(home: &Path, source: &str) -> Vec<LogSession> {
         .into_iter()
         .map(|session| LogSession {
             id: session.id,
-            started_ms: session.started_ms.to_string(),
-            size: session.size.to_string(),
+            started_ms: session.started_ms,
+            size: session.size,
             current: current.as_ref() == Some(&session.path),
         })
         .collect()
@@ -69,14 +102,6 @@ fn read_source_chunk(
             None => return Ok(LogChunk::Waiting),
         },
     };
-    let parsed_cursor = cursor
-        .map(|c| {
-            let device = c.device.parse::<u64>()?;
-            let inode = c.inode.parse::<u64>()?;
-            let offset = c.offset.parse::<u64>()?;
-            Ok::<_, anyhow::Error>((device, inode, offset))
-        })
-        .transpose()?;
     let mut file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -88,15 +113,15 @@ fn read_source_chunk(
     anyhow::ensure!(metadata.is_file(), "Log path is not a regular file");
     let (device, inode) = astra_platform::platform::file_identity_sync(&file)?;
     let len = metadata.len();
-    let same_file = parsed_cursor.is_some_and(|(d, i, _)| d == device && i == inode);
-    let reset = !same_file || parsed_cursor.is_some_and(|(_, _, o)| o > len);
-    let offset = match parsed_cursor {
-        Some((_, _, o)) if same_file && o <= len => o,
+    let same_file = cursor.is_some_and(|c| c.device == device && c.inode == inode);
+    let reset = !same_file || cursor.is_some_and(|c| c.offset > len);
+    let offset = match cursor {
+        Some(c) if same_file && c.offset <= len => c.offset,
         Some(_) => 0,
         None => len.saturating_sub(INITIAL_WINDOW),
     };
     let mut skip_prefix = false;
-    if parsed_cursor.is_none() && offset > 0 {
+    if cursor.is_none() && offset > 0 {
         file.seek(SeekFrom::Start(offset - 1))?;
         let mut prev = [0u8; 1];
         file.read_exact(&mut prev)?;
@@ -107,9 +132,9 @@ fn read_source_chunk(
     let n = (&mut file).take(CHUNK as u64).read_to_end(&mut bytes)?;
     let next_offset = offset + n as u64;
     let next = LogCursor {
-        device: device.to_string(),
-        inode: inode.to_string(),
-        offset: next_offset.to_string(),
+        device,
+        inode,
+        offset: next_offset,
     };
     let more = next_offset < len;
     Ok(LogChunk::Data {
@@ -118,6 +143,7 @@ fn read_source_chunk(
         reset,
         skip_prefix,
         more,
+        sessions: None,
     })
 }
 
@@ -250,6 +276,7 @@ pub struct Viewer {
     pub sessions: Vec<LogSession>,
     /// Local directory holding this source's session files (display only).
     pub source_dir: std::path::PathBuf,
+    pub manager_socket: Option<PathBuf>,
     pub frozen: Option<(VecDeque<Record>, String)>,
     pub revision: u64,
     vim_g: bool,
@@ -260,6 +287,10 @@ pub struct Viewer {
 impl Viewer {
     pub fn with_notify(mut self, notify: std::sync::Arc<tokio::sync::Notify>) -> Self {
         self.notify = notify;
+        self
+    }
+    pub fn with_manager_socket(mut self, socket: PathBuf) -> Self {
+        self.manager_socket = Some(socket);
         self
     }
     pub fn new(name: String, mut settings: Settings) -> Self {
@@ -294,6 +325,7 @@ impl Viewer {
             source: Default::default(),
             sessions: vec![],
             source_dir: Default::default(),
+            manager_socket: None,
             frozen: None,
             revision: 0,
             vim_g: false,
@@ -303,6 +335,18 @@ impl Viewer {
         }
     }
     pub async fn connect(&mut self, home_or_socket: &Path) -> Result<()> {
+        let is_tui = crate::client::tui_log::source_name(&self.name).is_some();
+        let rpc_socket = if is_tui {
+            None
+        } else if let Some(socket) = &self.manager_socket {
+            Some(socket.clone())
+        } else if let Some(remote) = protocol::target() {
+            Some(remote)
+        } else if !home_or_socket.is_dir() && !home_or_socket.as_os_str().is_empty() {
+            Some(home_or_socket.to_path_buf())
+        } else {
+            None
+        };
         let (home, source) = if !self.source_dir.as_os_str().is_empty() {
             let source = self
                 .source_dir
@@ -345,37 +389,73 @@ impl Viewer {
             self.source_dir = astra_platform::log_sessions::session_dir(&home, &source);
             (home, source)
         };
-        if self.sessions.is_empty() {
+        if self.sessions.is_empty() && rpc_socket.is_none() {
             self.sessions = list_sessions(&home, &source);
         }
         self.update_source();
         let (sender, receiver) = mpsc::channel(16);
         let notify = self.notify.clone();
         let session = self.settings.session.clone();
-        let mut cursor = self.cursor.clone();
+        let mut cursor = self.cursor;
         let task = tokio::spawn(async move {
             let mut sent_waiting = false;
             loop {
-                let home_arg = home.clone();
-                let source_arg = source.clone();
-                let session_arg = session.clone();
-                let cursor_arg = cursor.clone();
-                let chunk = match tokio::task::spawn_blocking(move || {
-                    read_source_chunk(
-                        &home_arg,
-                        &source_arg,
-                        session_arg.as_deref(),
-                        cursor_arg.as_ref(),
+                let chunk = if let Some(socket) = &rpc_socket {
+                    match protocol::log_chunk(
+                        socket,
+                        source.clone(),
+                        session.clone(),
+                        cursor.map(Into::into),
+                        Some(CHUNK),
+                        None,
                     )
-                })
-                .await
-                {
-                    Ok(Ok(chunk)) => chunk,
-                    Ok(Err(error)) => {
-                        LogChunk::Error(tr!("Log disconnected: {}", format!("{error:#}")))
+                    .await
+                    {
+                        Ok(reply) if reply.waiting => LogChunk::Waiting,
+                        Ok(reply) => {
+                            let sessions = if reply.sessions.is_empty() {
+                                None
+                            } else {
+                                Some(reply.sessions.into_iter().map(Into::into).collect())
+                            };
+                            match reply.cursor {
+                                Some(next) => LogChunk::Data {
+                                    bytes: reply.text.into_bytes(),
+                                    cursor: next.into(),
+                                    reset: reply.reset,
+                                    skip_prefix: reply.skip_prefix,
+                                    more: reply.more,
+                                    sessions,
+                                },
+                                None => LogChunk::Waiting,
+                            }
+                        }
+                        Err(error) => {
+                            LogChunk::Error(tr!("Log disconnected: {}", format!("{error:#}")))
+                        }
                     }
-                    Err(error) => {
-                        LogChunk::Error(tr!("Log disconnected: {}", error.to_string()))
+                } else {
+                    let home_arg = home.clone();
+                    let source_arg = source.clone();
+                    let session_arg = session.clone();
+                    let cursor_arg = cursor;
+                    match tokio::task::spawn_blocking(move || {
+                        read_source_chunk(
+                            &home_arg,
+                            &source_arg,
+                            session_arg.as_deref(),
+                            cursor_arg.as_ref(),
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(chunk)) => chunk,
+                        Ok(Err(error)) => {
+                            LogChunk::Error(tr!("Log disconnected: {}", format!("{error:#}")))
+                        }
+                        Err(error) => {
+                            LogChunk::Error(tr!("Log disconnected: {}", error.to_string()))
+                        }
                     }
                 };
                 match &chunk {
@@ -397,12 +477,14 @@ impl Viewer {
                         cursor: next,
                         reset,
                         more,
+                        sessions,
                         ..
                     } => {
                         sent_waiting = false;
-                        let unchanged = cursor.is_some() && bytes.is_empty() && !*reset;
+                        let unchanged =
+                            cursor.is_some() && bytes.is_empty() && !*reset && sessions.is_none();
                         let backlog = *more;
-                        cursor = Some(next.clone());
+                        cursor = Some(*next);
                         if !unchanged {
                             let sent = sender.send(chunk).await;
                             notify.notify_one();
@@ -471,8 +553,8 @@ impl Viewer {
         self.sessions
             .iter()
             .map(|session| {
-                let size = crate::client::format::format_bytes(session.size.parse().unwrap_or(0));
-                let start = session_time(&session.started_ms);
+                let size = crate::client::format::format_bytes(session.size);
+                let start = session_time(session.started_ms);
                 if session.current {
                     tr!("本次会话 · {} · {}", start, size)
                 } else {
@@ -488,11 +570,11 @@ impl Viewer {
             self.sessions.get(self.selected_session_index()),
         ) {
             (None, Some(session)) => {
-                tr!("会话：本次（{}）", session_time(&session.started_ms))
+                tr!("会话：本次（{}）", session_time(session.started_ms))
             }
             (None, None) => t("会话：本次").into(),
             (Some(_), Some(session)) => {
-                tr!("会话：历史（{}）", session_time(&session.started_ms))
+                tr!("会话：历史（{}）", session_time(session.started_ms))
             }
             (Some(id), None) => tr!("会话：历史（{}）", id),
         }
@@ -590,8 +672,13 @@ impl Viewer {
                 cursor,
                 reset,
                 skip_prefix,
+                sessions,
                 ..
             } => {
+                if let Some(sessions) = sessions {
+                    self.sessions = sessions;
+                    self.update_source();
+                }
                 if reset {
                     if self.cursor.is_some() {
                         self.push(
@@ -1162,14 +1249,14 @@ impl crate::client::state::Client {
 #[path = "test/observability_test.rs"]
 mod observability_tests;
 
-/// Local start time of a session, `MM-DD HH:MM:SS`.
-pub fn session_time(started_ms: &str) -> String {
-    let ms = started_ms.parse::<i64>().unwrap_or(0);
+/// Local start time of a session, `YYYY-MM-DD HH:MM:SS`.
+pub fn session_time(started_ms: u64) -> String {
+    let ms = i64::try_from(started_ms).unwrap_or(0);
     chrono::DateTime::from_timestamp_millis(ms)
         .map(|time| {
             time.with_timezone(&chrono::Local)
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string()
         })
-        .unwrap_or_else(|| started_ms.to_owned())
+        .unwrap_or_else(|| started_ms.to_string())
 }

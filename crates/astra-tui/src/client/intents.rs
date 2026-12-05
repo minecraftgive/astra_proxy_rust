@@ -6,9 +6,7 @@ use anyhow::{Context, Result};
 impl Client {
     pub fn operations_for(&self, row: &Row) -> Vec<Operation> {
         let mut ops = row_operations(row);
-        if row.instance.kind == Kind::Core
-            && self.active_core().map(|r| &r.instance.name) != Some(&row.instance.name)
-        {
+        if self.active_core().map(|r| &r.instance.name) != Some(&row.instance.name) {
             ops.insert(1.min(ops.len()), Operation::Activate);
         }
         ops
@@ -17,9 +15,6 @@ impl Client {
         self.selected()
             .map(|row| self.operations_for(row))
             .unwrap_or_default()
-    }
-    pub fn switch_core(&mut self, kind: Kind) {
-        self.kind = kind;
     }
     pub fn operation(&mut self, operation: Operation) -> Input {
         let Some(row) = self.selected().cloned() else {
@@ -36,19 +31,26 @@ impl Client {
                     self.message = "Already running".into();
                     None
                 } else {
-                    Some(Action::Start(name))
+                    Some(Action::Connect {
+                        name: name.clone(),
+                        takeover: self
+                            .details
+                            .get(&name)
+                            .and_then(|d| d.inbound_takeover),
+                        force: false,
+                    })
                 }
             }
             Operation::Stop => {
                 if running {
-                    Some(Action::Stop(name))
+                    Some(Action::Disconnect(name))
                 } else {
                     self.message = "Already stopped".into();
                     None
                 }
             }
             Operation::ForceStart => {
-                if !running && row.instance.kind != Kind::Server {
+                if !running {
                     self.prompt(Prompt::ForceStart(name));
                 }
                 None
@@ -56,7 +58,14 @@ impl Client {
             Operation::Restart => Some(if running {
                 Action::Restart(name)
             } else {
-                Action::Start(name)
+                Action::Connect {
+                    name: name.clone(),
+                    takeover: self
+                        .details
+                        .get(&name)
+                        .and_then(|d| d.inbound_takeover),
+                    force: false,
+                }
             }),
             Operation::UpdateSubscriptions => Some(Action::UpdateSubscriptions(name)),
             Operation::Reload => {
@@ -68,12 +77,9 @@ impl Client {
                 }
             }
             Operation::Activate => {
-                if row.instance.kind == Kind::Core {
-                    let input = self.activate_profile(name.clone());
-                    self.message = tr!("Active profile switched to {}", name);
-                    return input;
-                }
-                None
+                let input = self.activate_profile(name.clone());
+                self.message = tr!("Active profile switched to {}", name);
+                return input;
             }
             Operation::Edit => {
                 self.suspend_editor();
@@ -84,9 +90,6 @@ impl Client {
             }
             Operation::Logs => return self.open_logs(name),
             Operation::Diagnostics | Operation::NetTools => {
-                if row.instance.kind != Kind::Core {
-                    return Input::Idle;
-                }
                 if !self
                     .details
                     .get(&name)
@@ -100,7 +103,7 @@ impl Client {
                 }
             }
             Operation::Explain => {
-                if row.instance.kind != Kind::Core || !running {
+                if !running {
                     return Input::Idle;
                 }
                 if !self
@@ -149,10 +152,7 @@ impl Client {
             .unwrap_or(Input::Idle)
     }
     pub fn cores_count(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|r| r.instance.kind == Kind::Core)
-            .count()
+        self.rows.len()
     }
     pub fn close_viewer(&mut self) {
         if let Some(mut viewer) = self.viewer.take() {
@@ -164,7 +164,8 @@ impl Client {
         self.active_log = None;
     }
     pub fn open_logs(&mut self, name: String) -> Input {
-        self.page = LOGS;
+        self.page = ACTIVITY;
+        self.activity.subview = crate::client::activity::ActivitySubview::Logs;
         if self.viewer.as_ref().is_some_and(|v| v.name == name) {
             return Input::Idle;
         }
@@ -173,42 +174,35 @@ impl Client {
     }
     pub fn toggle_active(&mut self) -> Input {
         let Some(row) = self.active_core() else {
-            self.message = t("No profile yet · 8 then n to create one").into();
+            self.message = t("No profile yet · 6 then n to create one").into();
             return Input::Idle;
         };
         let name = row.instance.name.clone();
         Input::Run(
             if row.pid.is_some() {
-                Action::Stop(name)
+                Action::Disconnect(name)
             } else {
-                Action::Start(name)
+                Action::Connect {
+                    name: name.clone(),
+                    takeover: self
+                        .details
+                        .get(&name)
+                        .and_then(|d| d.inbound_takeover),
+                    force: false,
+                }
             },
             None,
         )
     }
     pub fn active_operation(&mut self, operation: Operation) -> Input {
-        if self.kind == Kind::Server {
-            return self.operation(operation);
-        }
         let Some(row) = self.active_core().cloned() else {
-            self.message = t("No profile yet · 8 then n to create one").into();
+            self.message = t("No profile yet · 6 then n to create one").into();
             return Input::Idle;
         };
-        self.kind = Kind::Core;
         self.operate_on(&row, operation)
     }
     pub fn core_operation(&mut self, operation: Operation) -> Input {
-        let Some(row) = self.active_core().cloned() else {
-            self.message = t("No profile yet · 8 then n to create one").into();
-            return Input::Idle;
-        };
-        let previous_kind = self.kind;
-        self.kind = Kind::Core;
-        let input = self.operate_on(&row, operation);
-        if !matches!(operation, Operation::Edit) {
-            self.kind = previous_kind;
-        }
-        input
+        self.active_operation(operation)
     }
     pub fn explain_active_route(&mut self) -> Input {
         let Some(row) = self.active_core() else {
@@ -231,47 +225,45 @@ impl Client {
     }
     pub fn edit_nodes(&mut self) -> Input {
         if self.active_core().is_none() {
-            self.message = t("No profile yet · 8 then n to create one").into();
+            self.message = t("No profile yet · 6 then n to create one").into();
             return Input::Idle;
         }
         self.suspend_editor();
-        self.kind = Kind::Core;
-        self.navigate(NODES)
+        self.proxies.subview = crate::client::proxies::ProxiesSubview::Sources;
+        self.navigate(PROXIES)
     }
     pub fn node_search(&mut self) -> Input {
         if self.active_core().is_none() {
-            self.message = t("No profile yet · 8 then n to create one").into();
+            self.message = t("No profile yet · 6 then n to create one").into();
             return Input::Idle;
         }
         self.suspend_editor();
-        self.kind = Kind::Core;
-        if self.page == NODES && self.editor.is_none() {
+        self.proxies.subview = crate::client::proxies::ProxiesSubview::Sources;
+        if self.page == PROXIES && self.editor.is_none() {
             if let Some(editor) = self.node_editor.as_mut() {
                 editor.begin_search();
                 return Input::Idle;
             }
         }
         self.overlays.search_on_open = true;
-        let input = self.navigate(NODES);
+        let input = self.navigate(PROXIES);
         self.apply_pending_search();
         input
     }
     pub fn edit_rules(&mut self) -> Input {
         if self.active_core().is_none() {
-            self.message = t("No profile yet · 8 then n to create one").into();
+            self.message = t("No profile yet · 6 then n to create one").into();
             return Input::Idle;
         }
         self.suspend_editor();
-        self.kind = Kind::Core;
         self.navigate(RULES)
     }
     pub fn rule_search(&mut self) -> Input {
         if self.active_core().is_none() {
-            self.message = t("No profile yet · 8 then n to create one").into();
+            self.message = t("No profile yet · 6 then n to create one").into();
             return Input::Idle;
         }
         self.suspend_editor();
-        self.kind = Kind::Core;
         if self.page == RULES && self.editor.is_none() {
             if let Some(editor) = self.rule_editor.as_mut() {
                 editor.begin_search();
@@ -356,13 +348,9 @@ impl Client {
             return false;
         };
         self.selected_profile = index;
-        self.kind = self.rows[index].instance.kind;
         true
     }
     pub fn log_source(&self) -> Option<String> {
-        if self.kind == Kind::Server {
-            return self.selected().map(|row| row.instance.name.clone());
-        }
         self.active_core().map(|row| row.instance.name.clone())
     }
 }
@@ -371,15 +359,20 @@ impl Client {
     pub fn activate_profile(&mut self, name: String) -> Input {
         self.runtime.pending_proxy_selection = None;
         self.suspend_editor();
-        self.active_profile = Some(name);
+        self.active_profile = Some(name.clone());
         self.runtime_picker = None;
-        if self.page == crate::client::navigation::LOGS {
+        self.activity.clear_inspection();
+        if self.page == ACTIVITY && self.activity.subview == crate::client::activity::ActivitySubview::Logs {
             self.close_viewer();
         }
-        if self.page == NODES {
+        if self.page == PROXIES {
             self.ensure_node_editor()
-        } else {
+        } else if self.page == RULES {
             self.ensure_rule_editor()
+        } else if self.page == DOCTOR {
+            self.recheck_health()
+        } else {
+            Input::Run(Action::ActivateProfile { name, force: false }, None)
         }
     }
 }
@@ -435,40 +428,6 @@ impl Client {
         }
         Input::Idle
     }
-    pub fn server_action(&mut self, action: ServerAction) -> Input {
-        if !matches!(action, ServerAction::Quit)
-            && !self
-                .selected()
-                .is_some_and(|row| row.instance.kind == Kind::Server)
-        {
-            return Input::Idle;
-        }
-        match action {
-            ServerAction::Quit => self.run_command(crate::client::commands::Id::Quit),
-            ServerAction::Toggle => {
-                self.operation(if self.selected().is_some_and(|r| r.pid.is_some()) {
-                    Operation::Stop
-                } else {
-                    Operation::Start
-                })
-            }
-            ServerAction::Reload => self.operation(Operation::Reload),
-            ServerAction::Edit => self.operation(Operation::Edit),
-            ServerAction::Logs => self.operation(Operation::Logs),
-            ServerAction::Validate => self.selected().map_or(Input::Idle, |row| {
-                Input::Run(Action::Validate(row.instance.name.clone()), None)
-            }),
-        }
-    }
-}
-#[derive(Clone, Copy)]
-pub enum ServerAction {
-    Quit,
-    Toggle,
-    Reload,
-    Edit,
-    Logs,
-    Validate,
 }
 
 impl Client {
@@ -478,14 +437,15 @@ impl Client {
         self.page = page;
         match id {
             Id::Search => {
-                if page == crate::client::navigation::LOGS {
+                if page == ACTIVITY && self.activity.subview == crate::client::activity::ActivitySubview::Logs {
                     if let Some(viewer) = &mut self.viewer {
                         viewer.begin_search();
                     }
-                } else if matches!(page, OVERVIEW | CONNECTIONS) {
-                    self.page = CONNECTIONS;
+                } else if matches!(page, HOME | ACTIVITY) {
+                    self.page = ACTIVITY;
+                    self.activity.subview = crate::client::activity::ActivitySubview::Connections;
                     self.live_state.connection_filtering = true;
-                } else if page == NODES {
+                } else if page == PROXIES {
                     return self.node_search();
                 } else if page == RULES {
                     return self.rule_search();
@@ -498,13 +458,13 @@ impl Client {
                 let backwards = id == Id::PreviousMatch;
                 if let Some(editor) = self.active_editor_mut().filter(|e| e.browsing()) {
                     let _ = editor.find_again(backwards);
-                } else if page == crate::client::navigation::LOGS {
+                } else if page == ACTIVITY && self.activity.subview == crate::client::activity::ActivitySubview::Logs {
                     if let Some(viewer) = &mut self.viewer {
                         if viewer.browsing() {
                             viewer.find_again(backwards);
                         }
                     }
-                } else if page == CONNECTIONS && !self.live_state.connection_filter.is_empty() {
+                } else if page == ACTIVITY && !self.live_state.connection_filter.is_empty() {
                     let count = self.connection_rows().len();
                     if count > 0 {
                         let current = self.live_state.connection_selection.min(count - 1);
@@ -523,10 +483,13 @@ impl Client {
                 Input::Idle
             }
             Id::Pause => {
-                if page == crate::client::navigation::LOGS {
+                if page == ACTIVITY && self.activity.subview == crate::client::activity::ActivitySubview::Logs {
                     if let Some(viewer) = &mut self.viewer {
                         viewer.toggle_pause();
                     }
+                    Input::Idle
+                } else if page == ACTIVITY && self.activity.subview == crate::client::activity::ActivitySubview::Dns {
+                    self.toggle_dns_pause();
                     Input::Idle
                 } else {
                     self.toggle_live_pause()
@@ -540,15 +503,18 @@ impl Client {
             editor.begin_search();
         } else if let Some(viewer) = &mut self.viewer {
             viewer.begin_search();
-        } else if matches!(self.page, OVERVIEW | CONNECTIONS) {
-            self.page = CONNECTIONS;
-            self.live_state.connection_filtering = true;
-        } else if self.page == crate::client::navigation::DNS {
-            self.dns_state.filtering = true;
-            self.dns_state.query_open = false;
-            self.dns_state.status_open = false;
-            self.dns_state.detail = false;
-        } else if self.page == NODES {
+        } else if matches!(self.page, HOME | ACTIVITY) {
+            if self.page == ACTIVITY && self.activity.subview == crate::client::activity::ActivitySubview::Dns {
+                self.dns_state.filtering = true;
+                self.dns_state.query_open = false;
+                self.dns_state.status_open = false;
+                self.dns_state.detail = false;
+            } else {
+                self.page = ACTIVITY;
+                self.activity.subview = crate::client::activity::ActivitySubview::Connections;
+                self.live_state.connection_filtering = true;
+            }
+        } else if self.page == PROXIES {
             return self.node_search();
         } else if self.page == RULES {
             return self.rule_search();
@@ -566,7 +532,7 @@ impl Client {
             if viewer.browsing() {
                 viewer.find_again(backwards);
             }
-        } else if self.page == CONNECTIONS && !self.live_state.connection_filter.is_empty() {
+        } else if self.page == ACTIVITY && !self.live_state.connection_filter.is_empty() {
             let count = self.connection_rows().len();
             if count > 0 {
                 let current = self.live_state.connection_selection.min(count - 1);
@@ -585,7 +551,7 @@ impl Client {
         Input::Idle
     }
     pub fn monitor_target_row(&self) -> Option<&Row> {
-        if self.page == PROFILES || self.kind == Kind::Server {
+        if self.page == PROFILES {
             self.selected()
         } else {
             self.active_core().or_else(|| self.selected())
@@ -597,15 +563,12 @@ impl Client {
     }
     pub fn open_monitor(&mut self) {
         if let Some(row) = self.monitor_target_row().cloned() {
-            let control_socket = self
-                .details
-                .get(&row.instance.name)
-                .and_then(|d| d.control_socket.clone());
-            let mut monitor = crate::client::monitor::View::new(row.instance.name).with_target(
-                row.instance.kind,
-                row.pid,
-                control_socket,
-            );
+            let details = self.details.get(&row.instance.name);
+            let control_socket = details.and_then(|d| d.control_socket.clone());
+            let boot_id = details.and_then(|d| d.boot_id.clone());
+            let mut monitor = crate::client::monitor::View::new(row.instance.name)
+                .with_target(row.pid, control_socket)
+                .with_boot_id(boot_id);
             monitor.notify = self.notify.clone();
             self.overlays.monitor = Some(monitor);
         } else {
@@ -660,7 +623,7 @@ impl Client {
     pub fn profile_action(&mut self, action: ProfileAction) -> Input {
         match action {
             ProfileAction::Create => {
-                self.prompt(Prompt::AddName(self.kind));
+                self.prompt(Prompt::AddName);
                 Input::Idle
             }
             ProfileAction::Toggle => {
@@ -678,7 +641,6 @@ impl Client {
         }
     }
     pub fn editor_action(&mut self, action: EditorAction) -> Input {
-        let kind = self.kind;
         match action {
             EditorAction::PrevNodeSource => return self.cycle_node_source(-1),
             EditorAction::NextNodeSource => return self.cycle_node_source(1),
@@ -820,13 +782,12 @@ impl Client {
                         self.message = t("Select a rule to export").into();
                     }
                 }
-                crate::client::editor::EditorScope::Nodes if kind == Kind::Core => {
+                crate::client::editor::EditorScope::Nodes => {
                     return self.start_node_export(share);
                 }
                 crate::client::editor::EditorScope::Config => {
                     self.message = t("Manage nodes on the Nodes page (5)").into();
                 }
-                _ => {}
             },
             EditorAction::SplitInlineNodes if editor.browsing() => {
                 let name = editor.name.clone();
@@ -881,15 +842,10 @@ impl Client {
 }
 
 impl Client {
-    pub fn select_instance(&mut self, kind: Kind, name: &str) -> bool {
-        let Some(index) = self
-            .rows
-            .iter()
-            .position(|row| row.instance.kind == kind && row.instance.name == name)
-        else {
+    pub fn select_instance(&mut self, name: &str) -> bool {
+        let Some(index) = self.rows.iter().position(|row| row.instance.name == name) else {
             return false;
         };
-        self.kind = kind;
         self.selected_profile = index;
         true
     }
@@ -899,26 +855,21 @@ pub fn row_operations(row: &Row) -> Vec<Operation> {
     let mut operations = if row.pid.is_some() {
         vec![Operation::Stop, Operation::Restart, Operation::Reload]
     } else {
-        vec![Operation::Start]
+        vec![Operation::Start, Operation::ForceStart]
     };
-    if row.pid.is_none() && row.instance.kind != Kind::Server {
-        operations.push(Operation::ForceStart);
-    }
-    operations.extend([Operation::Edit, Operation::Logs, Operation::ExportConfig]);
-    if row.instance.kind != Kind::Server {
-        operations.extend([
-            Operation::Config,
-            Operation::Copy,
-            Operation::ExportTerminal,
-        ]);
-    }
-    if row.instance.kind == Kind::Core {
-        operations.push(Operation::Diagnostics);
-        operations.push(Operation::NetTools);
-        operations.push(Operation::UpdateSubscriptions);
-        if row.pid.is_some() {
-            operations.push(Operation::Explain);
-        }
+    operations.extend([
+        Operation::Edit,
+        Operation::Logs,
+        Operation::ExportConfig,
+        Operation::Config,
+        Operation::Copy,
+        Operation::ExportTerminal,
+        Operation::Diagnostics,
+        Operation::NetTools,
+        Operation::UpdateSubscriptions,
+    ]);
+    if row.pid.is_some() {
+        operations.push(Operation::Explain);
     }
     if row.pid.is_none() {
         operations.push(Operation::Remove);
@@ -931,7 +882,7 @@ mod command_tests {
     use super::*;
     #[test]
     fn document_undo_does_not_replace_an_open_search_input() {
-        let mut client = Client::new(Kind::Core);
+        let mut client = Client::new();
         let mut editor = Editor::new("proxy".into(), "socks5_listen='127.0.0.1:1080'\n".into());
         editor
             .import("socks5_listen='127.0.0.1:1081'\n".into())

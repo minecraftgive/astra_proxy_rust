@@ -6,8 +6,8 @@ use crate::client::{
 
 const NODES: &str = "[[outbounds]]\ntag='first'\nkind='socks5'\nserver='127.0.0.1:1080'\n[[outbounds]]\ntag='second'\nkind='socks5'\nserver='127.0.0.1:1081'\n";
 fn client() -> Client {
-    let mut client = Client::new(Kind::Core);
-    client.page = crate::client::navigation::NODES;
+    let mut client = Client::new();
+    client.page = crate::client::navigation::PROXIES;
     client.node_editor = Some(
         Editor::new_nodes(
             "proxy".into(),
@@ -23,7 +23,6 @@ fn semantic_import_rejects_stale_targets_and_keeps_atomic_undo() {
     client.rows.push(Row {
         instance: Instance {
             name: "proxy".into(),
-            kind: Kind::Core,
             config: "first.toml".into(),
         },
         pid: None,

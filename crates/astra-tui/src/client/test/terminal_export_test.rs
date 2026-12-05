@@ -12,12 +12,11 @@ impl Config {
         Self(path)
     }
     fn ui(&self) -> Client {
-        let mut ui = Client::new(Kind::Core);
+        let mut ui = Client::new();
         ui.page = PROFILES;
         ui.rows.push(Row {
             instance: Instance {
                 name: "proxy".into(),
-                kind: Kind::Core,
                 config: self.0.clone(),
             },
             pid: None,

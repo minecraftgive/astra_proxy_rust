@@ -78,6 +78,36 @@ pub enum DecisionPath<'a> {
     Local,
     Default,
 }
+impl DecisionPath<'_> {
+    pub fn rule_number(&self) -> Option<usize> {
+        match self {
+            Self::Rule { source, .. } => Some(source.index),
+            Self::Local | Self::Default => None,
+        }
+    }
+
+    pub fn rule_summary(&self) -> Option<String> {
+        match self {
+            Self::Rule { source, .. } => Some(format!("{}({})", source.kind, source.value)),
+            Self::Local => Some("direct_local".into()),
+            Self::Default => Some("MATCH".into()),
+        }
+    }
+
+    pub fn expanded_index(&self) -> Option<usize> {
+        match self {
+            Self::Rule { expanded_index, .. } => Some(*expanded_index),
+            Self::Local | Self::Default => None,
+        }
+    }
+
+    pub fn source_condition(&self) -> Option<(String, String)> {
+        match self {
+            Self::Rule { source, .. } => Some((source.kind.clone(), source.value.clone())),
+            Self::Local | Self::Default => None,
+        }
+    }
+}
 impl std::fmt::Display for DecisionPath<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -926,7 +956,11 @@ impl RuleEngine {
         let DecisionPath::Rule { expanded_index, .. } = path else {
             return None;
         };
-        let index = expanded_index - 1;
+        self.condition_at(*expanded_index)
+    }
+
+    pub fn condition_at(&self, expanded_index: usize) -> Option<(String, String)> {
+        let index = expanded_index.checked_sub(1)?;
         for (kind, entries) in [
             ("domain_exact", &self.exact),
             ("domain_suffix", &self.suffix),

@@ -134,9 +134,6 @@ pub async fn run_config(mut config: ManagerConfig) -> Result<()> {
         let _ = native.await;
     }
     let _diagnostic_pause = diagnostic_cleanup?;
-    if result.is_ok() {
-        agent.shutdown_servers().await?;
-    }
     result
 }
 
@@ -172,7 +169,7 @@ async fn serve_local(
             };
             let response = agent.handle(request).await;
             let _ = tokio::time::timeout(
-                Duration::from_secs(5),
+                Duration::from_secs(35),
                 astra_ipc::management::client::send(&mut stream, &response),
             )
             .await;

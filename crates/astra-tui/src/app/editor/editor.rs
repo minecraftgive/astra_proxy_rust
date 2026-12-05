@@ -2,7 +2,6 @@
 use crate::app::edit::*;
 use crate::app::i18n::{t, tr};
 use anyhow::{bail, Context, Result};
-use astra_model::CoreKind;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 #[cfg(test)]
 use toml_edit::ArrayOfTables;
@@ -96,7 +95,6 @@ pub struct Editor {
     /// Uncommitted source input is part of the draft, including invalid TOML.
     pub source_buffer: Option<String>,
     pub name: String,
-    pub kind: Option<CoreKind>,
     pub scope: EditorScope,
     pub form: Form,
     pub node_tags: Vec<String>,
@@ -354,7 +352,7 @@ impl Editor {
     }
     pub fn requests_subscription_update(&self, key: KeyEvent) -> bool {
         let allowed = match self.scope {
-            EditorScope::Config => self.document().is_ok_and(|doc| self.is_core(&doc)),
+            EditorScope::Config => self.document().is_ok(),
             EditorScope::Nodes => self
                 .document()
                 .is_ok_and(|doc| doc.get("subscription").is_some()),
@@ -806,21 +804,18 @@ impl Editor {
             .map(|choices| choices.into_iter().map(|c| c.value).collect())
     }
     pub fn new(name: String, text: String) -> Self {
-        Self::new_config(name, text, None)
+        Self::new_config(name, text)
     }
-    pub fn new_config(name: String, text: String, kind: Option<CoreKind>) -> Self {
+    pub fn new_config(name: String, text: String) -> Self {
         let mut editor = Self::from_source(name, text);
-        editor.kind = kind;
-        if kind != Some(CoreKind::Server) {
-            match astra_platform::config_migration::core(&editor.original) {
-                Ok(std::borrow::Cow::Owned(migrated)) => {
-                    editor.lines = migrated.split('\n').map(str::to_owned).collect();
-                }
-                Ok(std::borrow::Cow::Borrowed(_)) => {}
-                Err(error) => {
-                    editor.migration_error = Some(error.to_string());
-                    editor.banner_error.clone_from(&editor.migration_error);
-                }
+        match astra_platform::config_migration::core(&editor.original) {
+            Ok(std::borrow::Cow::Owned(migrated)) => {
+                editor.lines = migrated.split('\n').map(str::to_owned).collect();
+            }
+            Ok(std::borrow::Cow::Borrowed(_)) => {}
+            Err(error) => {
+                editor.migration_error = Some(error.to_string());
+                editor.banner_error.clone_from(&editor.migration_error);
             }
         }
         editor.saved_document = editor.document().ok().map(std::sync::Arc::new);
@@ -839,13 +834,13 @@ impl Editor {
         }
     }
     pub fn new_nodes(name: String, text: String) -> Self {
-        let mut editor = Self::from_source(name, text).with_kind(CoreKind::Core);
+        let mut editor = Self::from_source(name, text);
         editor.scope = EditorScope::Nodes;
         editor.saved_document = editor.document().ok().map(std::sync::Arc::new);
         editor
     }
     pub fn new_routing(name: String, text: String) -> Self {
-        let mut editor = Self::from_source(name, text).with_kind(CoreKind::Core);
+        let mut editor = Self::from_source(name, text);
         editor.scope = EditorScope::Routing;
         editor.form.expanded_collections = vec!["rules".into()];
         if let Ok(doc) = editor.document() {
@@ -859,14 +854,9 @@ impl Editor {
         }
         editor
     }
-    pub fn new_for_scope(
-        name: String,
-        text: String,
-        kind: Option<CoreKind>,
-        scope: EditorScope,
-    ) -> Self {
+    pub fn new_for_scope(name: String, text: String, scope: EditorScope) -> Self {
         match scope {
-            EditorScope::Config => Self::new_config(name, text, kind),
+            EditorScope::Config => Self::new_config(name, text),
             EditorScope::Nodes => Self::new_nodes(name, text),
             EditorScope::Routing => Self::new_routing(name, text),
         }
@@ -876,21 +866,15 @@ impl Editor {
         if text == self.original {
             return;
         }
-        let base = Self::new_for_scope(String::new(), text, self.kind, self.scope);
+        let base = Self::new_for_scope(String::new(), text, self.scope);
         self.original = base.original;
         self.saved_document = base.saved_document;
     }
     pub fn text(&self) -> String {
         self.lines.join("\n")
     }
-    pub fn with_kind(mut self, kind: CoreKind) -> Self {
-        self.kind = Some(kind);
-        self
-    }
-    pub fn is_core(&self, doc: &DocumentMut) -> bool {
-        self.kind
-            .map(|k| k == CoreKind::Core)
-            .unwrap_or_else(|| doc.get("listeners").is_none())
+    pub fn is_core(&self, _doc: &DocumentMut) -> bool {
+        true
     }
     pub fn document(&self) -> Result<DocumentMut> {
         let text = self.text();
@@ -899,15 +883,13 @@ impl Editor {
                 bail!("{error}");
             }
         }
-        let parsed: DocumentMut = text
+        let _: DocumentMut = text
             .parse()
             .context(t("配置格式无法解析。原草稿已保留，请修复配置后重新打开"))?;
         match self.scope {
             EditorScope::Routing => crate::app::edit::parse_routing_editor_document(&text, t),
             EditorScope::Nodes => crate::app::edit::parse_nodes_editor_document(&text, t),
-            EditorScope::Config => {
-                crate::app::edit::parse_editor_document(&text, self.is_core(&parsed), t)
-            }
+            EditorScope::Config => crate::app::edit::parse_editor_document(&text, true, t),
         }
     }
     pub fn update(&mut self, mut doc: DocumentMut) {
@@ -944,7 +926,7 @@ impl Editor {
             );
             return Ok(());
         };
-        let text = if self.scope == EditorScope::Config && self.kind != Some(CoreKind::Server) {
+        let text = if self.scope == EditorScope::Config {
             astra_platform::config_migration::core(text)?
         } else {
             std::borrow::Cow::Borrowed(text.as_str())
@@ -1081,9 +1063,7 @@ impl Editor {
         )
     }
     pub fn import(&mut self, text: String) -> Result<()> {
-        let mut candidate =
-            Self::new_for_scope(self.name.clone(), text, self.kind, self.scope);
-        candidate.kind = self.kind;
+        let mut candidate = Self::new_for_scope(self.name.clone(), text, self.scope);
         candidate.scope = self.scope;
         candidate.interfaces = self.interfaces.clone();
         candidate.node_tags = self.node_tags.clone();
@@ -1229,11 +1209,6 @@ impl Editor {
         crate::app::schema::rows_for_scope(
             doc,
             path,
-            self.kind.unwrap_or(if self.is_core(doc) {
-                CoreKind::Core
-            } else {
-                CoreKind::Server
-            }),
             self.scope,
             astra_model::document::Platform::current(),
             t,

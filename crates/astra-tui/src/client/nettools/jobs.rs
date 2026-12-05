@@ -102,11 +102,11 @@ async fn observe(
     notify: &std::sync::Arc<tokio::sync::Notify>,
 ) -> anyhow::Result<()> {
     let cancellation_id = operation_id();
-    let mut cursor = None;
+    let mut cursor: Option<u64> = None;
     let mut cancel_confirmed = false;
     let mut retained_bytes = 0_usize;
     loop {
-        let page = tokio::time::timeout(Duration::from_secs(8), client.report(id, cursor.clone()))
+        let page = tokio::time::timeout(Duration::from_secs(8), client.report(id, cursor))
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("report query timed out")));
         match page {
@@ -118,7 +118,7 @@ async fn observe(
                     retained_bytes <= v::NETWORK_REPORT_BYTES,
                     "报告超过 2 MiB；已停止观察并保留原任务标识，没有重新执行或取消任务"
                 );
-                cursor = Some(report.cursor.clone());
+                cursor = Some(report.cursor);
                 let more = report.has_more;
                 let done = report.state.terminal() && !more;
                 send(sender, notify, Update::Report(report)).await?;
@@ -248,10 +248,12 @@ impl View {
                     match async {
                         let (pid, control_socket, boot_id) =
                             crate::client::core_link::instance_control(&client, &instance).await?;
+                        let pid = pid.ok_or_else(|| anyhow::anyhow!("实例未运行"))?;
+                        let boot_id = boot_id.ok_or_else(|| anyhow::anyhow!("核心身份 boot_id 缺失"))?;
                         let view = crate::client::core_link::runtime_view(
                             &control_socket,
                             pid,
-                            boot_id.as_deref(),
+                            &boot_id,
                         )
                         .await?;
                         Ok::<_, anyhow::Error>(serde_json::to_value(view)?)

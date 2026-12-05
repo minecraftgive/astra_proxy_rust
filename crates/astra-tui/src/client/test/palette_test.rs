@@ -23,7 +23,7 @@ impl std::ops::DerefMut for Ui {
 impl Ui {
     fn new() -> Self {
         Self {
-            client: Client::new(Kind::Core),
+            client: Client::new(),
             palette: None,
         }
     }
@@ -41,16 +41,10 @@ impl Ui {
 }
 fn profile_ui() -> Ui {
     let mut ui = Ui::new();
-    for (name, kind) in [
-        ("proxy-a", Kind::Core),
-        ("proxy-b", Kind::Core),
-        ("server-a", Kind::Server),
-        ("server-b", Kind::Server),
-    ] {
+    for name in ["proxy-a", "proxy-b"] {
         ui.rows.push(Row {
             instance: Instance {
                 name: name.into(),
-                kind,
                 config: format!("{name}.toml").into(),
             },
             pid: None,
@@ -146,12 +140,8 @@ fn palette_searches_dynamic_labels_in_both_languages() {
 #[test]
 fn force_start_palette_targets_the_selected_core_or_active_profile() {
     let mut ui = profile_ui();
-    for (page, kind, expected) in [
-        (PROFILES, Kind::Core, "proxy-a"),
-        (OVERVIEW, Kind::Core, "proxy-b"),
-    ] {
+    for (page, expected) in [(PROFILES, "proxy-a"), (OVERVIEW, "proxy-b")] {
         ui.page = page;
-        ui.kind = kind;
         ui.palette = Some(Palette::default());
         let entries = ui.palette_matches();
         let index = entries
@@ -165,13 +155,6 @@ fn force_start_palette_targets_the_selected_core_or_active_profile() {
         ui.cancel_prompt();
     }
     ui.page = PROFILES;
-    ui.kind = Kind::Server;
-    ui.selected_profile = 2;
-    assert!(!ui
-        .palette_entries()
-        .iter()
-        .any(|entry| matches!(entry.run, Intent::ForceStart)));
-    ui.kind = Kind::Core;
     ui.selected_profile = 0;
     ui.rows.iter_mut().for_each(|row| row.pid = Some(42));
     assert!(!ui

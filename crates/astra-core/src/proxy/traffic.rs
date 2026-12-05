@@ -76,6 +76,42 @@ impl Metrics {
             }
         }
     }
+
+    pub fn inspect_connection(
+        &self,
+        id: u64,
+        rules: &crate::routing::Rules,
+    ) -> std::result::Result<astra_model::control::ConnectionInspection, String> {
+        let flow = self
+            .flows()
+            .get(&id)
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| format!("Connection {id} no longer exists"))?;
+        let connection = flow.to_connection();
+        let condition = rules.resolve_condition(
+            flow.metadata.rule_revision,
+            flow.metadata.expanded_index,
+            flow.metadata.source_condition.as_ref(),
+        );
+        let chain = flow
+            .path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Ok(astra_model::control::ConnectionInspection {
+            pid: std::process::id(),
+            boot_id: astra_platform::lifecycle::boot_id().to_owned(),
+            connection,
+            fake_ip: flow.metadata.fake_ip,
+            real_destination: flow.metadata.real_destination.clone(),
+            original_domain: flow.metadata.original_domain.clone(),
+            rule_number: flow.metadata.rule_number,
+            rule_summary: flow.metadata.rule_summary.clone(),
+            condition,
+            chain,
+        })
+    }
+
     pub fn snapshot(&self) -> astra_model::runtime::Snapshot {
         let flows = self.flows();
         let mut snapshot = astra_model::runtime::Snapshot {
@@ -94,22 +130,7 @@ impl Metrics {
             .rev()
             .filter_map(Weak::upgrade)
             .take(128)
-            .map(|flow| astra_model::runtime::Connection {
-                id: flow.id,
-                source: flow.source.map(|s| s.to_string()),
-                host: flow.target.host.chars().take(253).collect(),
-                port: flow.target.port,
-                network: format!("{:?}", flow.network),
-                inbound: format!("{:?}", flow.inbound),
-                outbound: match &flow.action {
-                    RouteAction::Direct => "DIRECT".into(),
-                    RouteAction::Block => "REJECT".into(),
-                    RouteAction::Proxy(tag) => tag.chars().take(256).collect(),
-                },
-                upload: flow.up.load(Ordering::Relaxed),
-                download: flow.down.load(Ordering::Relaxed),
-                elapsed_ms: flow.started.elapsed().as_millis() as u64,
-            })
+            .map(|flow| flow.to_connection())
             .collect();
         snapshot
     }
@@ -139,6 +160,19 @@ impl std::ops::Deref for Traffic {
         &self.flow
     }
 }
+#[derive(Clone, Default)]
+pub(crate) struct FlowMetadata {
+    pub(crate) process: Option<astra_model::ProcessInfo>,
+    pub(crate) fake_ip: Option<std::net::IpAddr>,
+    pub(crate) real_destination: Option<String>,
+    pub(crate) original_domain: Option<String>,
+    pub(crate) rule_number: Option<usize>,
+    pub(crate) rule_summary: Option<String>,
+    pub(crate) source_condition: Option<(String, String)>,
+    pub(crate) rule_revision: Option<u64>,
+    pub(crate) expanded_index: Option<usize>,
+}
+
 pub(crate) struct Flow {
     id: u64,
     source: Option<SocketAddr>,
@@ -146,6 +180,7 @@ pub(crate) struct Flow {
     inbound: Inbound,
     network: Network,
     action: RouteAction,
+    metadata: FlowMetadata,
     path: Mutex<Option<astra_model::runtime::ChainPath>>,
     started: Instant,
     up: AtomicU64,
@@ -156,6 +191,27 @@ pub(crate) struct Flow {
     connected: AtomicBool,
     cancel: tokio::sync::watch::Sender<bool>,
 }
+impl Flow {
+    fn to_connection(&self) -> astra_model::runtime::Connection {
+        astra_model::runtime::Connection {
+            id: self.id,
+            source: self.source.map(|s| s.to_string()),
+            host: self.target.host.chars().take(253).collect(),
+            port: self.target.port,
+            network: format!("{:?}", self.network),
+            inbound: format!("{:?}", self.inbound),
+            outbound: match &self.action {
+                RouteAction::Direct => "DIRECT".into(),
+                RouteAction::Block => "REJECT".into(),
+                RouteAction::Proxy(tag) => tag.chars().take(256).collect(),
+            },
+            upload: self.up.load(Ordering::Relaxed),
+            download: self.down.load(Ordering::Relaxed),
+            elapsed_ms: self.started.elapsed().as_millis() as u64,
+            process: self.metadata.process.clone(),
+        }
+    }
+}
 impl Traffic {
     pub(crate) fn set_path(&self, path: astra_model::runtime::ChainPath) {
         *self
@@ -165,6 +221,7 @@ impl Traffic {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
     }
 
+    #[cfg(test)]
     pub(crate) fn new(
         metrics: &Arc<Metrics>,
         source: Option<SocketAddr>,
@@ -172,6 +229,26 @@ impl Traffic {
         inbound: Inbound,
         network: Network,
         action: &RouteAction,
+    ) -> Option<Self> {
+        Self::new_with_metadata(
+            metrics,
+            source,
+            target,
+            inbound,
+            network,
+            action,
+            FlowMetadata::default(),
+        )
+    }
+
+    pub(crate) fn new_with_metadata(
+        metrics: &Arc<Metrics>,
+        source: Option<SocketAddr>,
+        target: &Target,
+        inbound: Inbound,
+        network: Network,
+        action: &RouteAction,
+        metadata: FlowMetadata,
     ) -> Option<Self> {
         let id = metrics.next.fetch_add(1, Ordering::Relaxed) + 1;
         let flow = Arc::new(Flow {
@@ -181,6 +258,7 @@ impl Traffic {
             inbound,
             network,
             action: action.clone(),
+            metadata,
             path: Mutex::new(None),
             started: Instant::now(),
             up: AtomicU64::new(0),

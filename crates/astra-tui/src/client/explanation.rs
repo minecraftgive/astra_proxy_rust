@@ -18,11 +18,25 @@ pub fn request(input: &str) -> Result<RouteRequest> {
         t("Enter host[:port] [tcp|udp] [process name or path]")
     );
     let (host, port) = if let Ok(address) = endpoint.parse::<std::net::SocketAddr>() {
+        ensure!(
+            !astra_model::is_fake_ip(address.ip()),
+            t("198.18.0.0/15 is a Fake-IP range; enter a real domain or real destination IP")
+        );
         (address.ip().to_string(), address.port())
     } else if let Ok(address) = endpoint.parse::<std::net::IpAddr>() {
+        ensure!(
+            !astra_model::is_fake_ip(address),
+            t("198.18.0.0/15 is a Fake-IP range; enter a real domain or real destination IP")
+        );
         (address.to_string(), 443)
     } else if let Some((host, port)) = endpoint.rsplit_once(':') {
         ensure!(!host.contains(':'), t("Use [IPv6]:port for an IPv6 target"));
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            ensure!(
+                !astra_model::is_fake_ip(ip),
+                t("198.18.0.0/15 is a Fake-IP range; enter a real domain or real destination IP")
+            );
+        }
         (
             host.to_owned(),
             port.parse::<u16>().context(t("Invalid target port"))?,
@@ -144,6 +158,9 @@ impl View {
                 report.revision
             ),
         ];
+        if let Some(number) = report.rule_number {
+            lines.push(tr!("Matched rule: #{}", number));
+        }
         if let Some((kind, value)) = &report.condition {
             lines.push(tr!("Matched condition: {} {}", kind, value));
         }

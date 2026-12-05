@@ -1,4 +1,5 @@
-use crate::routing::Query;
+use crate::proxy::traffic::FlowMetadata;
+use crate::routing::{Query, RouteDecision};
 use crate::{
     proxy::session::{Binding, Session},
     App,
@@ -29,6 +30,7 @@ pub(crate) struct Flow<'a> {
     network: Network,
     source: Option<SocketAddr>,
     local: Option<SocketAddr>,
+    source_pid: Option<u32>,
 }
 
 pub(crate) enum FlowPolicy {
@@ -52,22 +54,37 @@ impl<'a> Flow<'a> {
             network,
             source,
             local,
+            source_pid: None,
         }
     }
 
+    pub(crate) fn with_source_pid(mut self, pid: u32) -> Self {
+        self.source_pid = Some(pid);
+        self
+    }
+
     async fn owner(&self) -> Option<ProcessInfo> {
+        if let Some(pid) = self.source_pid {
+            if let Some(info) = crate::platform::process_info_by_pid(pid).await {
+                return Some(info);
+            }
+        }
         if let (Some(source), Some(local)) = (self.source, self.local) {
             return crate::platform::process::lookup(self.network, source, local).await;
         }
         None
     }
 
-    async fn decision(&self, app: &App, target: &Target) -> Result<RouteAction> {
+    fn decision(
+        &self,
+        app: &App,
+        target: &Target,
+        process: Option<&ProcessInfo>,
+    ) -> Result<RouteDecision> {
         let explicit = matches!(
             self.inbound,
             Inbound::Socks5 | Inbound::HttpConnect | Inbound::Mixed
         );
-        let process = self.owner().await;
         if self.inbound == Inbound::Tun
             && process
                 .as_ref()
@@ -85,11 +102,11 @@ impl<'a> Flow<'a> {
             target,
             inbound: self.inbound,
             network: self.network,
-            process: process.as_ref(),
+            process,
             destination_ip,
         };
         app.rules
-            .decide(app.overrides.load().mode, app.cache.as_ref(), query)
+            .decide_detailed(app.overrides.load().mode, app.cache.as_ref(), query)
     }
 
     pub(crate) async fn plan(self, app: &App, policy: FlowPolicy) -> Result<Session> {
@@ -101,6 +118,8 @@ impl<'a> Flow<'a> {
     }
 
     async fn plan_inner(self, app: &App, policy: FlowPolicy) -> Result<Session> {
+        let original_ip = self.original.host.parse::<std::net::IpAddr>().ok();
+        let fake_ip = original_ip.filter(|ip| app.synthetic_ip(*ip));
         let (target, routing_target, binding) = match policy {
             FlowPolicy::RecoverName(hostname) => {
                 let (route, dial) = super::target::select(app, self.original, hostname)?;
@@ -116,6 +135,18 @@ impl<'a> Flow<'a> {
             .is_some_and(|route| route.host != self.original.host);
         let strict_interface = matches!(binding, Some(Binding::Interface { .. }));
         let route = routing_target.as_ref().unwrap_or(&target);
+        let original_domain = if route.host.parse::<std::net::IpAddr>().is_err() {
+            Some(route.host.clone())
+        } else {
+            None
+        };
+        let real_destination = if fake_ip.is_some() {
+            Some(format!("{}:{}", target.host, target.port))
+        } else if original_ip.is_some() {
+            Some(format!("{}:{}", self.original.host, self.original.port))
+        } else {
+            Some(format!("{}:{}", target.host, target.port))
+        };
         let explicit = matches!(
             self.inbound,
             Inbound::Socks5 | Inbound::HttpConnect | Inbound::Mixed
@@ -125,18 +156,49 @@ impl<'a> Flow<'a> {
                 .source
                 .is_some_and(|s| !s.ip().to_canonical().is_loopback())
             && loopback_target(&route.host);
+        let process = if local_service {
+            None
+        } else {
+            self.owner().await
+        };
+        let has_binding = binding.is_some();
+        let mut route_decision: Option<RouteDecision> = None;
         let (action, lease) = if local_service {
             astra_model::observe::counter!("routing.block", "路由：拦截决策").add(1);
             (RouteAction::Block, app.groups.sessions.lease(&[]))
         } else if let Some(binding) = binding {
             app.resolve_binding(binding).await?
         } else {
-            let action = self.decision(app, route).await?;
+            let decision = self.decision(app, route, process.as_ref())?;
+            let action = decision.action.clone();
+            route_decision = Some(decision);
             if explicit && self.network == Network::Tcp && action == RouteAction::Block {
                 (action, app.groups.sessions.lease(&[]))
             } else {
                 app.resolve_session(&action).await?
             }
+        };
+        let metadata = FlowMetadata {
+            process,
+            fake_ip,
+            real_destination,
+            original_domain,
+            rule_number: route_decision.as_ref().and_then(|d| d.rule_number),
+            rule_summary: route_decision
+                .as_ref()
+                .and_then(|d| d.rule_summary.clone())
+                .or_else(|| {
+                    if strict_interface || has_binding {
+                        Some("process_binding".into())
+                    } else {
+                        None
+                    }
+                }),
+            source_condition: route_decision
+                .as_ref()
+                .and_then(|d| d.source_condition.clone()),
+            rule_revision: route_decision.as_ref().and_then(|d| d.rule_revision),
+            expanded_index: route_decision.as_ref().and_then(|d| d.expanded_index),
         };
         Ok(Session {
             target,
@@ -146,6 +208,7 @@ impl<'a> Flow<'a> {
             inbound: self.inbound,
             source: self.source,
             strict_interface,
+            metadata,
         })
     }
 }

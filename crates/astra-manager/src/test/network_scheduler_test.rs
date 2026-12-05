@@ -354,8 +354,8 @@ fn unsupported_paths_do_not_claim_resolver_or_tun_safety() {
             port: 80,
         },
         count: 1,
-        timeout_ms: "100".into(),
-        interval_ms: "0".into(),
+        timeout_ms: 100,
+        interval_ms: 0,
         resolver: None,
         family: None,
     };
@@ -387,8 +387,8 @@ fn diagnostic_endpoint_validation_rejects_url_credentials_without_echoing_them()
             server: "https://resolver.invalid/private?token=private-query".into(),
         },
         count: 1,
-        interval_ms: "0".into(),
-        timeout_ms: "100".into(),
+        interval_ms: 0,
+        timeout_ms: 100,
         resolver: None,
         family: None,
     };
@@ -532,7 +532,7 @@ fn trace_rejects_excessive_per_probe_timeout_before_admission() {
     }
     .into();
     validate(&request).unwrap();
-    request.timeout_ms = "1001".into();
+    request.timeout_ms = 1001;
     assert!(validate(&request).is_err());
 }
 
@@ -661,8 +661,8 @@ fn validation_distinguishes_bad_parameters_from_unsupported_transport() {
             server: "udp://127.0.0.1".into(),
         },
         count: 1,
-        interval_ms: "0".into(),
-        timeout_ms: "invalid".into(),
+        interval_ms: 0,
+        timeout_ms: 0,
         resolver: None,
         family: None,
     };
@@ -670,7 +670,7 @@ fn validation_distinguishes_bad_parameters_from_unsupported_transport() {
         crate::error::code(&validate(&request).unwrap_err()),
         ErrorCode::InvalidRequest
     ));
-    request.timeout_ms = "100".into();
+    request.timeout_ms = 100;
     if let astra_model::nettool::Probe::Dns { server, .. } = &mut request.probe {
         *server = "ftp://127.0.0.1".into();
     }

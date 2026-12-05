@@ -4,6 +4,7 @@ fn connection(id: u64, host: &str, upload: u64, download: u64) -> Connection {
     Connection {
         id,
         source: Some(format!("127.0.0.1:{}", 4000 + id)),
+        process: None,
         host: host.into(),
         port: 443,
         network: "Tcp".into(),

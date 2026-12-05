@@ -1,14 +1,13 @@
 use super::*;
-use crate::client::protocol::{Instance, Kind, Row};
+use crate::client::protocol::{Instance, Row};
 use astra_model::runtime::{Coverage, DnsResolverStatus, RuntimeTelemetry, RuntimeView, Snapshot};
 use std::{path::Path, time::Duration};
 
 fn client() -> Client {
-    let mut client = Client::new(Kind::Core);
+    let mut client = Client::new();
     client.rows = vec![Row {
         instance: Instance {
             name: "dns-profile".into(),
-            kind: Kind::Core,
             config: "dns.toml".into(),
         },
         pid: Some(123),
@@ -199,7 +198,7 @@ async fn query_dispatches_once_to_agent_and_retains_dns_answer() {
                         id: operation_id,
                         state: v::TaskState::Running,
                         message: "accepted".into(),
-                        started_ms: "1".into(),
+                        started_ms: 1,
                         finished_ms: None,
                     })
                 }
@@ -220,22 +219,22 @@ async fn query_dispatches_once_to_agent_and_retains_dns_answer() {
                     .enumerate()
                     .map(|(index, event)| v::NetworkResult {
                         id: (index + 1).to_string(),
-                        sampled_at_ms: "1".into(),
+                        sampled_at_ms: 1,
                         data: serde_json::to_value(event).unwrap(),
                     })
                     .collect();
                     v::ResponseBody::NetworkReport(v::NetworkReport {
                         operation_id,
                         schema_version: 1,
-                        revision: "1".into(),
+                        revision: 1,
                         state: v::NetworkState::Complete,
                         message: "done".into(),
-                        started_ms: "1".into(),
-                        finished_ms: Some("2".into()),
+                        started_ms: 1,
+                        finished_ms: Some(2),
                         truncated: false,
                         expired: false,
                         items,
-                        cursor: "3".into(),
+                        cursor: 3,
                         has_more: false,
                     })
                 }

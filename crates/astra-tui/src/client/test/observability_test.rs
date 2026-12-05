@@ -1,14 +1,13 @@
 use super::*;
 use crate::client::{
     commands::Id,
-    protocol::Kind,
     state::{Client, Input},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 #[test]
 fn page_commands_do_not_edit_hidden_documents_or_logs() {
-    let mut client = Client::new(Kind::Core);
+    let mut client = Client::new();
     client.editor = Some(crate::client::editor::Editor::new(
         "profile".into(),
         "auto_start=true\n".into(),
@@ -18,13 +17,14 @@ fn page_commands_do_not_edit_hidden_documents_or_logs() {
     assert!(client.live_state.connection_filtering);
     assert!(client.editor.as_ref().unwrap().browsing());
     assert!(client.viewer.as_ref().unwrap().browsing());
+    client.activity.subview = crate::client::activity::ActivitySubview::Logs;
     client.run_page_command(crate::client::navigation::LOGS, Id::Pause);
     assert!(client.viewer.as_ref().unwrap().paused());
     assert!(client.editor.as_ref().unwrap().browsing());
 }
 #[test]
 fn log_controls_validate_limits_and_keep_frontend_source_independent() {
-    let mut client = Client::new(Kind::Core);
+    let mut client = Client::new();
     client.viewer = Some(Viewer::new("profile".into(), Settings::default()));
     let mut frontend = Viewer::new("@tui".into(), Settings::default());
     for text in ["INFO one", "ERROR needle", "INFO three"] {
@@ -111,7 +111,7 @@ fn nettools_form_changes_keep_requests_valid_and_preserve_host() {
 fn monitor_series_preserves_missing_samples_and_bounds_history() {
     let mut view = crate::client::monitor::View::new("p".into());
     for n in 0..125 {
-        let snapshot=serde_json::from_value(serde_json::json!({"sampled_at_ms":(n*1000).to_string(),"instance":"p","pid":42,"uptime_secs":n.to_string(),"cpu_percent":if n==124{None}else{Some(25.0)},"memory_bytes":"2048","virtual_memory_bytes":"4096","upload_bytes":(n*100).to_string(),"download_bytes":(n*200).to_string()})).unwrap();
+        let snapshot=serde_json::from_value(serde_json::json!({"sampled_at_ms":n*1000,"instance":"p","pid":42,"uptime_secs":n,"cpu_percent":if n==124{None}else{Some(25.0)},"memory_bytes":2048,"virtual_memory_bytes":4096,"upload_bytes":n*100,"download_bytes":n*200})).unwrap();
         view.accept(snapshot);
     }
     let series = view.series();

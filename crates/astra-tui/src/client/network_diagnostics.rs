@@ -1,23 +1,11 @@
 //! Shared asynchronous diagnostic API. Dropping an observer never cancels its task.
+pub use crate::client::protocol::ApiFailure;
 use anyhow::{ensure, Result};
 use astra_ipc::management::{v2 as v, ManagerClient};
 use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
-
-/// Keep the server's structured error available to callers. Transport and
-/// protocol failures deliberately remain distinct from a rejected submission.
-#[derive(Debug)]
-pub struct ApiFailure(pub v::ApiError);
-
-impl std::fmt::Display for ApiFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{:?}: {}", self.0.code, self.0.message)
-    }
-}
-
-impl std::error::Error for ApiFailure {}
 
 pub(crate) fn submission_rejected(error: &anyhow::Error) -> bool {
     error.downcast_ref::<ApiFailure>().is_some_and(|error| {
@@ -137,9 +125,8 @@ impl Client {
     pub async fn report(
         &self,
         operation_id: &str,
-        cursor: Option<String>,
+        cursor: Option<u64>,
     ) -> Result<v::NetworkReport> {
-        let previous = cursor.clone();
         let response = self
             .request(v::RequestBody::Query(v::Query::NetworkReport {
                 operation_id: operation_id.into(),
@@ -147,7 +134,7 @@ impl Client {
             }))
             .await?;
         let report = report_response(response, operation_id)?;
-        validate_page(&report, previous.as_deref())?;
+        validate_page(&report, cursor)?;
         Ok(report)
     }
 
@@ -191,15 +178,9 @@ impl Client {
 
 /// Reject malformed pagination before any UI can retain duplicate evidence or
 /// spin through an unbounded sequence of non-advancing pages.
-pub(crate) fn validate_page(report: &v::NetworkReport, previous: Option<&str>) -> Result<()> {
-    let before = previous
-        .unwrap_or("0")
-        .parse::<u64>()
-        .map_err(|_| anyhow::anyhow!("Protocol error: invalid prior diagnostic cursor"))?;
-    let after = report
-        .cursor
-        .parse::<u64>()
-        .map_err(|_| anyhow::anyhow!("Protocol error: invalid diagnostic page cursor"))?;
+pub(crate) fn validate_page(report: &v::NetworkReport, previous: Option<u64>) -> Result<()> {
+    let before = previous.unwrap_or(0);
+    let after = report.cursor;
     ensure!(
         after >= before && (!report.has_more || after > before),
         "Protocol error: diagnostic pagination did not advance"

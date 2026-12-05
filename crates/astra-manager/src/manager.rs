@@ -131,13 +131,21 @@ async fn pipe_events<E: serde::de::DeserializeOwned>(
     anyhow::ensure!(done, "{incompatible}");
     Ok(())
 }
+mod history;
+pub(crate) mod import;
+mod orchestration;
 mod probes;
 mod recovery;
+mod rules;
 mod server;
 use anyhow::{bail, Context, Result};
 use astra_ipc::control;
-use astra_ipc::management::v2::{Document, InstanceDetails, LogLevel, SaveOutcome, StartOutcome};
-use astra_model::{control::Command, CoreKind};
+use astra_ipc::management::v2::{
+    BundleFileWrite, ConfigRevisionInfo, Document, DryRunOutcome, HealthReport, ImportOutcome,
+    ImportSource, InboundTakeover, InstanceDetails, LogLevel, ProfileInspection, RuleSpec,
+    SaveOutcome, StartOutcome,
+};
+use astra_model::control::Command;
 use astra_platform::platform::set_private;
 use astra_platform::platform::DirBuilderExt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -159,10 +167,15 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+pub(super) const CORE_BINARY: &str = "astra-core";
+
+pub(super) fn core_binary_path(bin: &Path) -> PathBuf {
+    bin.join(astra_platform::platform::executable(CORE_BINARY))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SupervisedInstance {
     pub name: String,
-    pub kind: CoreKind,
     pub config: PathBuf,
 }
 
@@ -180,7 +193,6 @@ pub(crate) struct SupervisedRow {
 pub(crate) enum SupervisorCommand {
     Create {
         name: String,
-        kind: CoreKind,
     },
     Add(SupervisedInstance),
     Remove(String),
@@ -237,6 +249,59 @@ pub(crate) enum SupervisorCommand {
         name: String,
         files: Vec<astra_ipc::management::v2::BundleFileWrite>,
     },
+    InspectProfile(String),
+    Connect {
+        name: String,
+        takeover: Option<InboundTakeover>,
+        force: bool,
+    },
+    Disconnect(String),
+    ActivateProfile {
+        name: String,
+        force: bool,
+    },
+    SetAutoStart {
+        name: String,
+        enabled: bool,
+    },
+    Import {
+        name: String,
+        source: ImportSource,
+        activate: bool,
+    },
+    AddRule {
+        name: String,
+        rule: RuleSpec,
+        position: Option<usize>,
+    },
+    MoveRule {
+        name: String,
+        from_index: usize,
+        to_index: usize,
+    },
+    UpdateRule {
+        name: String,
+        index: usize,
+        rule: RuleSpec,
+    },
+    DeleteRule {
+        name: String,
+        index: usize,
+    },
+    DryRunSave {
+        name: String,
+        files: Vec<BundleFileWrite>,
+    },
+    ConfigHistory(String),
+    Rollback {
+        name: String,
+        revision: u64,
+    },
+    Health(String),
+    ApplyFix {
+        name: String,
+        fix_id: String,
+    },
     Reap,
     Shutdown,
 }
@@ -244,7 +309,7 @@ pub(crate) enum SupervisorCommand {
 impl SupervisorCommand {
     pub(crate) fn description(&self) -> String {
         match self {
-            Self::Create { name, .. } => format!("Create {name}"),
+            Self::Create { name } => format!("Create {name}"),
             Self::Add(i) => format!("Add {}", i.name),
             Self::Remove(name) => format!("Remove {name}"),
             Self::Start(name) => format!("Start {name}"),
@@ -267,6 +332,21 @@ impl SupervisorCommand {
             Self::SaveRouting { name, .. } => format!("Save routing configuration for {name}"),
             Self::SaveNodes { name, .. } => format!("Save nodes configuration for {name}"),
             Self::SaveBundle { name, .. } => format!("Save configuration bundle for {name}"),
+            Self::InspectProfile(name) => format!("Inspect profile {name}"),
+            Self::Connect { name, .. } => format!("Connect {name}"),
+            Self::Disconnect(name) => format!("Disconnect {name}"),
+            Self::ActivateProfile { name, .. } => format!("Activate profile {name}"),
+            Self::SetAutoStart { name, enabled } => format!("Set auto_start={enabled} for {name}"),
+            Self::Import { name, .. } => format!("Import nodes for {name}"),
+            Self::AddRule { name, .. } => format!("Add routing rule for {name}"),
+            Self::MoveRule { name, .. } => format!("Move routing rule for {name}"),
+            Self::UpdateRule { name, .. } => format!("Update routing rule for {name}"),
+            Self::DeleteRule { name, .. } => format!("Delete routing rule for {name}"),
+            Self::DryRunSave { name, .. } => format!("Dry-run save for {name}"),
+            Self::ConfigHistory(name) => format!("Read config history for {name}"),
+            Self::Rollback { name, revision } => format!("Rollback {name} to r{revision}"),
+            Self::Health(name) => format!("Health check for {name}"),
+            Self::ApplyFix { name, fix_id } => format!("Apply fix {fix_id} for {name}"),
             Self::Reap => "Reap exited cores".into(),
             Self::Shutdown => "Shutdown manager".into(),
         }
@@ -280,6 +360,11 @@ pub(crate) enum SupervisorResult {
     Runtime(astra_model::runtime::Snapshot),
     Save(SaveOutcome),
     ElevationOffer(serde_json::Value),
+    ProfileInspection(ProfileInspection),
+    Import(ImportOutcome),
+    DryRun(DryRunOutcome),
+    ConfigHistory(Vec<ConfigRevisionInfo>),
+    Health(HealthReport),
 }
 
 #[derive(Debug)]
@@ -742,14 +827,12 @@ fn read_config(path: &Path) -> Result<String> {
     Ok(text)
 }
 
-fn read_effective_config(path: &Path, kind: CoreKind) -> Result<String> {
+fn read_effective_config(path: &Path) -> Result<String> {
     let text = read_config(path)?;
-    if kind == CoreKind::Core {
-        if let std::borrow::Cow::Owned(converted) =
-            astra_platform::config_migration::core_for_host(&text)?.0
-        {
-            return Ok(converted);
-        }
+    if let std::borrow::Cow::Owned(converted) =
+        astra_platform::config_migration::core_for_host(&text)?.0
+    {
+        return Ok(converted);
     }
     Ok(text)
 }
@@ -776,17 +859,27 @@ fn validation_warnings(output: &std::process::Output) -> String {
     warnings
 }
 
-pub(crate) fn read_config_auto_start(path: &Path, kind: CoreKind) -> Result<bool> {
-    let config: toml::Value = toml::from_str(&read_effective_config(path, kind)?)?;
+pub(crate) fn read_config_auto_start(path: &Path) -> Result<bool> {
+    let config: toml::Value = toml::from_str(&read_effective_config(path)?)?;
     Ok(config_auto_start(&config))
 }
 
+pub(crate) fn read_config_outbound_hint(path: &Path) -> Option<String> {
+    let effective = read_effective_config(path).ok()?;
+    let groups = nodes::collect_proxy_groups_best_effort(path, &effective, None);
+    if groups.contains_key("PROXY") {
+        return Some("PROXY".into());
+    }
+    if let Some((first_group, _)) = groups.iter().next() {
+        return Some(first_group.clone());
+    }
+    nodes::collect_outbound_tags_best_effort(path, &effective, None)
+        .into_iter()
+        .next()
+}
+
 /// Only NotFound creates a template; permission errors and existing files are preserved.
-fn ensure_config(kind: CoreKind, path: &Path) -> Result<bool> {
-    anyhow::ensure!(
-        kind != CoreKind::Server,
-        "Server instances require the v2 server adapter"
-    );
+fn ensure_config(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => return Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -820,7 +913,7 @@ fn ensure_config(kind: CoreKind, path: &Path) -> Result<bool> {
         set_private(parent, 0o700)?;
     }
     set_private(path, 0o600)?;
-    let template = astra_model::config::template(kind);
+    let template = astra_model::config::template();
     if let Err(error) = file
         .write_all(template.as_bytes())
         .and_then(|()| file.sync_all())
@@ -828,22 +921,20 @@ fn ensure_config(kind: CoreKind, path: &Path) -> Result<bool> {
         let _ = fs::remove_file(path);
         return Err(error).context("Write default configuration");
     }
-    if kind == CoreKind::Core {
-        let nodes_existed = astra_model::config::nodes::nodes_path_for(path).exists();
-        let nodes_path = match nodes::ensure_nodes_config(path) {
-            Ok(nodes_path) => nodes_path,
-            Err(error) => {
-                let _ = fs::remove_file(path);
-                return Err(error);
-            }
-        };
-        if let Err(error) = ensure_routing_config(path) {
+    let nodes_existed = astra_model::config::nodes::nodes_path_for(path).exists();
+    let nodes_path = match nodes::ensure_nodes_config(path) {
+        Ok(nodes_path) => nodes_path,
+        Err(error) => {
             let _ = fs::remove_file(path);
-            if !nodes_existed {
-                let _ = fs::remove_file(nodes_path);
-            }
             return Err(error);
         }
+    };
+    if let Err(error) = ensure_routing_config(path) {
+        let _ = fs::remove_file(path);
+        if !nodes_existed {
+            let _ = fs::remove_file(nodes_path);
+        }
+        return Err(error);
     }
     Ok(true)
 }
@@ -951,27 +1042,16 @@ pub(super) fn instance_changed(
     let Ok(core_text) = read_config(&instance.config) else {
         return true;
     };
-    let (routing_text, node_files) = match instance.kind {
-        CoreKind::Core => {
-            let Ok(routing) = read_routing_text_if_needed(&instance.config, &core_text) else {
-                return true;
-            };
-            let Ok(nodes) = nodes::collect_node_snapshots_strict(&instance.config, &core_text) else {
-                return true;
-            };
-            (routing, nodes)
-        }
-        CoreKind::Server => (None, Vec::new()),
+    let Ok(routing_text) = read_routing_text_if_needed(&instance.config, &core_text) else {
+        return true;
+    };
+    let Ok(node_files) = nodes::collect_node_snapshots_strict(&instance.config, &core_text) else {
+        return true;
     };
     if let Some(applied) = applied {
         let canonical =
             fs::canonicalize(&instance.config).unwrap_or_else(|_| instance.config.clone());
-        let digest = match instance.kind {
-            CoreKind::Core => {
-                control::bundle_config_digest(&core_text, &node_files, routing_text.as_deref())
-            }
-            CoreKind::Server => control::config_digest(&core_text),
-        };
+        let digest = control::bundle_config_digest(&core_text, &node_files, routing_text.as_deref());
         applied.path != canonical || applied.digest != digest
     } else {
         core_text != running.config
@@ -995,13 +1075,6 @@ impl Manager {
         name: &str,
     ) -> Result<Vec<astra_ipc::management::v2::NodeSourceInfo>> {
         let instance = self.instance(name)?;
-        anyhow::ensure!(
-            instance.kind == CoreKind::Core,
-            crate::error::message(
-                astra_ipc::management::v2::ErrorCode::Unsupported,
-                "Server instances do not have node configuration"
-            )
-        );
         nodes::migrate_legacy_subscriptions_if_needed(
             &instance.config,
             &self.home,
@@ -1017,14 +1090,7 @@ impl Manager {
         path: Option<PathBuf>,
     ) -> Result<astra_ipc::management::v2::NodesDocument> {
         let instance = self.instance(name)?;
-        anyhow::ensure!(
-            instance.kind == CoreKind::Core,
-            crate::error::message(
-                astra_ipc::management::v2::ErrorCode::Unsupported,
-                "Server instances do not have node configuration"
-            )
-        );
-        let core_effective = read_effective_config(&instance.config, CoreKind::Core)?;
+        let core_effective = read_effective_config(&instance.config)?;
         let allowed = nodes::node_files_entries(&core_effective);
         let (target_path, _kind, writable) = nodes::resolve_instance_node_path(
             &instance.config,
@@ -1052,7 +1118,6 @@ impl Manager {
         snapshot: Option<&astra_model::control::ConfigSnapshot>,
     ) -> Result<Vec<String>> {
         let instance = self.instance(name)?;
-        anyhow::ensure!(instance.kind == CoreKind::Core, "Select a core instance");
         let mut tags = std::collections::BTreeSet::new();
         let (core_path, effective_text, snapshots) = match snapshot {
             Some(snap) => {
@@ -1067,7 +1132,7 @@ impl Manager {
                 )
             }
             None => {
-                let Ok(text) = read_effective_config(&instance.config, instance.kind) else {
+                let Ok(text) = read_effective_config(&instance.config) else {
                     return Ok(Vec::new());
                 };
                 (instance.config.as_path(), text, None)
@@ -1089,15 +1154,11 @@ impl Manager {
     }
     fn diagnostic_plan(&self, name: &str) -> Result<DiagnosticPlan> {
         let instance = self.instance(name)?;
-        anyhow::ensure!(
-            instance.kind == CoreKind::Core,
-            "Select a core instance for diagnostics"
-        );
         let running = self.running.get(name);
         Ok(DiagnosticPlan {
             runtime_dir: self.runtime_dir.clone(),
             log_path: self.log(name)?,
-            executable: self.bin.join(CoreKind::Core.binary()),
+            executable: core_binary_path(&self.bin),
             diagnostic_executable: default_diagnostic_executable(&self.bin)?,
             config_path: running
                 .map(|r| r.config_path.clone())
@@ -1148,13 +1209,9 @@ impl Manager {
         let mut instances = Vec::new();
         let mut log_levels = HashMap::new();
         for item in stored {
-            if item.kind == CoreKind::Server {
-                continue;
-            }
             validate_name(&item.name)?;
             instances.push(SupervisedInstance {
                 name: item.name.clone(),
-                kind: item.kind,
                 config: item.config,
             });
             log_levels.insert(item.name, item.log_level);
@@ -1183,9 +1240,9 @@ impl Manager {
     async fn insert_test_instance(&mut self, instance: SupervisedInstance) -> Result<()> {
         self.state.add_instance(crate::registry::StoredInstance {
             name: instance.name.clone(),
-            kind: instance.kind,
             config: instance.config.clone(),
             log_level: self.level(&instance.name),
+            inbound_takeover: Default::default(),
         })?;
         self.registry.instances.push(instance);
         Ok(())
@@ -1246,14 +1303,14 @@ impl Manager {
         }
         Ok(reaped)
     }
-    async fn validate(&self, kind: CoreKind, path: &Path) -> Result<String> {
-        self.validate_text(kind, path, &read_config(path)?).await
+    async fn validate(&self, path: &Path) -> Result<String> {
+        self.validate_text(path, &read_config(path)?).await
     }
-    async fn validate_text(&self, kind: CoreKind, path: &Path, text: &str) -> Result<String> {
+    async fn validate_text(&self, path: &Path, text: &str) -> Result<String> {
         astra_ipc::progress::report("Validate configuration", path.display().to_string());
         use tokio::io::AsyncWriteExt;
         let output = timeout(Duration::from_secs(20), async {
-            let mut child = core_process(self.bin.join(kind.binary()), &self.runtime_dir)
+            let mut child = core_process(core_binary_path(&self.bin), &self.runtime_dir)
                 .arg("--check-stdin")
                 .arg(path)
                 .env_remove("ASTRA_CONTROL_SOCKET")
@@ -1287,7 +1344,7 @@ impl Manager {
         );
         use tokio::io::AsyncWriteExt;
         let output = timeout(Duration::from_secs(20), async {
-            let mut child = core_process(self.bin.join(CoreKind::Core.binary()), &self.runtime_dir)
+            let mut child = core_process(core_binary_path(&self.bin), &self.runtime_dir)
                 .arg("--check-routing-stdin")
                 .arg(core_path)
                 .env_remove("ASTRA_CONTROL_SOCKET")
@@ -1326,7 +1383,7 @@ impl Manager {
         );
         use tokio::io::AsyncWriteExt;
         let output = timeout(Duration::from_secs(20), async {
-            let mut command = core_process(self.bin.join(CoreKind::Core.binary()), &self.runtime_dir);
+            let mut command = core_process(core_binary_path(&self.bin), &self.runtime_dir);
             command.arg("--check-nodes-stdin").arg(core_path);
             if let Some(node_file) = node_file {
                 command.arg("--node-file").arg(node_file);
@@ -1391,7 +1448,7 @@ impl Manager {
         })?;
         use tokio::io::AsyncWriteExt;
         let output = timeout(Duration::from_secs(20), async {
-            let mut child = core_process(self.bin.join(CoreKind::Core.binary()), &self.runtime_dir)
+            let mut child = core_process(core_binary_path(&self.bin), &self.runtime_dir)
                 .arg("--check-bundle-stdin")
                 .arg(core_path)
                 .env_remove("ASTRA_CONTROL_SOCKET")
@@ -1451,16 +1508,14 @@ impl Manager {
             allow_uac || !self.needs_elevation(&instance)? || Self::elevation_service_installed()?,
             "Silent startup requires manual action: {name} needs administrator permission for TUN; register the Windows privilege service or start it in the TUI"
         );
-        if instance.kind == CoreKind::Core {
-            nodes::migrate_legacy_subscriptions_if_needed(
-                &instance.config,
-                &self.home,
-                &self.config_home,
-                &self.runtime_dir,
-                Some(name),
-            )?;
-        }
-        let warnings = self.validate(instance.kind, &instance.config).await?;
+        nodes::migrate_legacy_subscriptions_if_needed(
+            &instance.config,
+            &self.home,
+            &self.config_home,
+            &self.runtime_dir,
+            Some(name),
+        )?;
+        let warnings = self.validate(&instance.config).await?;
         astra_ipc::progress::counted("Start instance", name.to_owned(), 0, 1);
         self.start_with_options(name, None, force, allow_uac)
             .await?;
@@ -1469,11 +1524,12 @@ impl Manager {
     }
     fn needs_elevation(&self, instance: &SupervisedInstance) -> Result<bool> {
         #[cfg(windows)]
-        return Ok(instance.kind == CoreKind::Core
-            && astra_platform::runtime::load_overrides_in(&self.runtime_dir, &instance.config)?
+        return Ok(
+            astra_platform::runtime::load_overrides_in(&self.runtime_dir, &instance.config)?
                 .tun
                 == Some(true)
-            && !astra_platform::elevation::is_elevated()?);
+                && !astra_platform::elevation::is_elevated()?,
+        );
         #[cfg(not(windows))]
         {
             let _ = instance;
@@ -1500,7 +1556,7 @@ impl Manager {
         allow_uac: bool,
     ) -> Result<ManagedChild> {
         let instance = self.instance(name)?;
-        let exe = self.bin.join(instance.kind.binary());
+        let exe = core_binary_path(&self.bin);
         // A replacement is a new process: give it its own session, which is
         // dropped again if authorization is refused before it writes.
         let session = replaces.map(|_| self.new_log(name)).transpose()?;
@@ -1606,7 +1662,7 @@ impl Manager {
             child
         } else {
             ManagedChild::Normal(Box::new(OwnedChild::new(
-                core_process(self.bin.join(instance.kind.binary()), &self.runtime_dir)
+                core_process(core_binary_path(&self.bin), &self.runtime_dir)
                     .arg(&instance.config)
                     .env("ASTRA_CONTROL_SOCKET", &socket)
                     .env("ASTRA_LOG_LEVEL", self.level(name).as_str())
@@ -1623,18 +1679,10 @@ impl Manager {
                     .spawn()?,
             )))
         };
-        let routing_config = if instance.kind == CoreKind::Core {
-            read_routing_text_if_needed(&instance.config, &config)
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-        let node_files = if instance.kind == CoreKind::Core {
-            nodes::collect_node_snapshots_best_effort(&instance.config, &config)
-        } else {
-            Vec::new()
-        };
+        let routing_config = read_routing_text_if_needed(&instance.config, &config)
+            .ok()
+            .flatten();
+        let node_files = nodes::collect_node_snapshots_best_effort(&instance.config, &config);
         self.running.insert(
             name.to_owned(),
             Running {
@@ -1682,8 +1730,8 @@ impl Manager {
     }
     async fn reload(&mut self, name: &str, path: &Path) -> Result<()> {
         astra_ipc::progress::report("Reload core", name.to_owned());
-        let i = self.instance(name)?;
-        self.validate(i.kind, path).await?;
+        self.instance(name)?;
+        self.validate(path).await?;
         let status = control::request(
             &self.socket(name),
             Command::Reload {
@@ -1692,16 +1740,8 @@ impl Manager {
         )
         .await?;
         let core_text = read_config(path)?;
-        let routing_config = if i.kind == CoreKind::Core {
-            read_routing_text_if_needed(path, &core_text).ok().flatten()
-        } else {
-            None
-        };
-        let node_files = if i.kind == CoreKind::Core {
-            nodes::collect_node_snapshots_best_effort(path, &core_text)
-        } else {
-            Vec::new()
-        };
+        let routing_config = read_routing_text_if_needed(path, &core_text).ok().flatten();
+        let node_files = nodes::collect_node_snapshots_best_effort(path, &core_text);
         let run = self
             .running
             .get_mut(name)
@@ -1870,9 +1910,8 @@ impl Manager {
         let Some(previous_pid) = self.running.get(name).and_then(|r| r.child.id()) else {
             return Ok(false);
         };
-        if instance.kind != CoreKind::Core
-            || astra_platform::runtime::load_overrides_in(&self.runtime_dir, &instance.config)?.tun
-                != Some(true)
+        if astra_platform::runtime::load_overrides_in(&self.runtime_dir, &instance.config)?.tun
+            != Some(true)
             || astra_platform::elevation::is_elevated()?
         {
             return Ok(false);
@@ -1911,7 +1950,7 @@ impl Manager {
             .registry
             .instances
             .iter()
-            .filter(|i| i.kind == CoreKind::Core && self.running.contains_key(&i.name))
+            .filter(|i| self.running.contains_key(&i.name))
             .map(|i| i.name.clone())
             .collect();
         let endpoints: Vec<_> = names
@@ -1990,19 +2029,15 @@ impl Manager {
         Ok(())
     }
     async fn add(&mut self, mut i: SupervisedInstance) -> Result<String> {
-        anyhow::ensure!(
-            i.kind != CoreKind::Server,
-            "Server instances require the v2 server adapter"
-        );
         self.check_name(&i.name)?;
-        ensure_config(i.kind, &i.config)?;
+        ensure_config(&i.config)?;
         i.config = fs::canonicalize(&i.config)?;
-        self.validate(i.kind, &i.config).await?;
+        self.validate(&i.config).await?;
         let stored = crate::registry::StoredInstance {
             name: i.name.clone(),
-            kind: i.kind,
             config: i.config.clone(),
             log_level: self.level(&i.name),
+            inbound_takeover: Default::default(),
         };
         self.registry.instances.push(i);
         if let Err(e) = self.state.add_instance(stored) {
@@ -2012,17 +2047,13 @@ impl Manager {
         self.notify();
         Ok("Instance added".into())
     }
-    async fn create(&mut self, name: String, kind: CoreKind) -> Result<String> {
-        anyhow::ensure!(
-            kind != CoreKind::Server,
-            "Server instances require the v2 server adapter"
-        );
+    async fn create(&mut self, name: String) -> Result<String> {
         self.check_name(&name)?;
         let directory = self.config_home.join("configs");
         private_dir(&directory)?;
         let config = directory.join(format!("{name}.toml"));
-        ensure_config(kind, &config)?;
-        self.add(SupervisedInstance { name, kind, config }).await
+        ensure_config(&config)?;
+        self.add(SupervisedInstance { name, config }).await
     }
     async fn save_typed(
         &mut self,
@@ -2045,31 +2076,19 @@ impl Manager {
                 "Conflict: file changed on disk; reopen before editing"
             )
         );
-        let text = if instance.kind == CoreKind::Core {
-            astra_platform::config_migration::core(&text)?
-        } else {
-            std::borrow::Cow::Borrowed(text.as_str())
-        };
+        let text = astra_platform::config_migration::core(&text)?;
         anyhow::ensure!(text.len() <= CONFIG_LIMIT, "Configuration exceeds 480 KiB");
-        let (validation_text, warning) = if instance.kind == CoreKind::Core {
-            astra_platform::config_migration::core_for_host(&text)?
-        } else {
-            (std::borrow::Cow::Borrowed(text.as_ref()), None)
-        };
-        let validation_result = if instance.kind == CoreKind::Core {
-            nodes::validate_merged_bundle_in_memory(&instance.config, &validation_text, None)
-        } else {
-            astra_model::config::validate_core_text(instance.kind, &validation_text)
-        };
+        let (validation_text, warning) =
+            astra_platform::config_migration::core_for_host(&text)?;
+        let validation_result =
+            nodes::validate_merged_bundle_in_memory(&instance.config, &validation_text, None);
         if let Err(error) = validation_result {
             return Err(match warning {
                 Some(warning) => error.context(format!("WARN {warning}")),
                 None => error,
             });
         }
-        let warnings = self
-            .validate_text(instance.kind, &instance.config, &text)
-            .await?;
+        let warnings = self.validate_text(&instance.config, &text).await?;
         anyhow::ensure!(
             read_config(&instance.config)? == original,
             crate::error::message(
@@ -2081,6 +2100,13 @@ impl Manager {
             "Save configuration",
             "Validation passed; writing private backup and atomic replacement",
         );
+        history::record_snapshot(
+            &self.home,
+            &name,
+            &instance.config,
+            "SaveConfig",
+            &[(astra_ipc::management::v2::FileScope::Config, instance.config.clone())],
+        )?;
         let backups = self.home.join("backups");
         private_dir(&backups)?;
         atomic_write(
@@ -2092,6 +2118,14 @@ impl Manager {
             .reload_or_rollback(&name, &instance.config, &instance.config, Some(&original))
             .await?;
         outcome.message.push_str(&warnings);
+        let _ = self.state.emit_event(
+            None,
+            "health_changed",
+            &format!("Configuration saved for {name}"),
+            Some(astra_ipc::management::v2::EventPayload::HealthChanged {
+                instance: name.clone(),
+            }),
+        );
         Ok(outcome)
     }
     async fn save_routing(
@@ -2108,13 +2142,6 @@ impl Manager {
             )
         );
         let instance = self.instance(&name)?;
-        anyhow::ensure!(
-            instance.kind == CoreKind::Core,
-            crate::error::message(
-                astra_ipc::management::v2::ErrorCode::Unsupported,
-                "Server instances do not have routing configuration"
-            )
-        );
         let routing_path = astra_model::config::routing::routing_path_for(&instance.config);
         anyhow::ensure!(
             read_config(&routing_path)? == original,
@@ -2136,6 +2163,13 @@ impl Manager {
             "Save routing configuration",
             "Validation passed; writing private backup and atomic replacement",
         );
+        history::record_snapshot(
+            &self.home,
+            &name,
+            &instance.config,
+            "SaveRouting",
+            &[(astra_ipc::management::v2::FileScope::Routing, routing_path.clone())],
+        )?;
         let backups = self.home.join("backups");
         private_dir(&backups)?;
         atomic_write(
@@ -2147,6 +2181,14 @@ impl Manager {
             .reload_or_rollback(&name, &instance.config, &routing_path, Some(&original))
             .await?;
         outcome.message.push_str(&warnings);
+        let _ = self.state.emit_event(
+            None,
+            "health_changed",
+            &format!("Routing configuration saved for {name}"),
+            Some(astra_ipc::management::v2::EventPayload::HealthChanged {
+                instance: name.clone(),
+            }),
+        );
         Ok(outcome)
     }
     async fn save_nodes(
@@ -2165,14 +2207,7 @@ impl Manager {
             )
         );
         let instance = self.instance(&name)?;
-        anyhow::ensure!(
-            instance.kind == CoreKind::Core,
-            crate::error::message(
-                ErrorCode::Unsupported,
-                "Server instances do not have node configuration"
-            )
-        );
-        let core_effective = read_effective_config(&instance.config, CoreKind::Core)?;
+        let core_effective = read_effective_config(&instance.config)?;
         let allowed = nodes::node_files_entries(&core_effective);
         let (target_path, kind, writable) = nodes::resolve_instance_node_path(
             &instance.config,
@@ -2206,6 +2241,13 @@ impl Manager {
             "Save nodes configuration",
             "Validation passed; writing private backup and atomic replacement",
         );
+        history::record_snapshot(
+            &self.home,
+            &name,
+            &instance.config,
+            "SaveNodes",
+            &[(FileScope::Nodes, target_path.clone())],
+        )?;
         let companion = nodes::canonicalize_or_normalize(&astra_model::config::nodes::nodes_path_for(
             &fs::canonicalize(&instance.config)?,
         ))?;
@@ -2224,6 +2266,14 @@ impl Manager {
             .reload_or_rollback(&name, &instance.config, &target_path, original.as_deref())
             .await?;
         outcome.message.push_str(&warnings);
+        let _ = self.state.emit_event(
+            None,
+            "health_changed",
+            &format!("Nodes configuration saved for {name}"),
+            Some(astra_ipc::management::v2::EventPayload::HealthChanged {
+                instance: name.clone(),
+            }),
+        );
         Ok(outcome)
     }
     async fn save_bundle(
@@ -2240,16 +2290,9 @@ impl Manager {
             )
         );
         let instance = self.instance(&name)?;
-        anyhow::ensure!(
-            instance.kind == CoreKind::Core,
-            crate::error::message(
-                ErrorCode::Unsupported,
-                "Server instances do not support bundle saves"
-            )
-        );
         let (canonical_core, core_dir, canonical_config_home) =
             nodes::canonical_config_dirs(&instance.config, &self.config_home)?;
-        let disk_core_effective = read_effective_config(&canonical_core, CoreKind::Core)?;
+        let disk_core_effective = read_effective_config(&canonical_core)?;
         let candidate_core_raw = files
             .iter()
             .filter(|f| f.scope == FileScope::Config)
@@ -2470,6 +2513,17 @@ impl Manager {
             "Save configuration bundle",
             "Validation passed; writing private backups and atomic replacements",
         );
+        let snapshot_targets: Vec<(FileScope, PathBuf)> = prepared
+            .iter()
+            .map(|item| (item.scope, item.path.clone()))
+            .collect();
+        history::record_snapshot(
+            &self.home,
+            &name,
+            &canonical_core,
+            "SaveBundle",
+            &snapshot_targets,
+        )?;
         let backups = self.home.join("backups");
         private_dir(&backups)?;
         for item in &prepared {
@@ -2537,6 +2591,14 @@ impl Manager {
             }
         }
         self.notify();
+        let _ = self.state.emit_event(
+            None,
+            "health_changed",
+            &format!("Configuration bundle saved for {name}"),
+            Some(astra_ipc::management::v2::EventPayload::HealthChanged {
+                instance: name.clone(),
+            }),
+        );
         let mut message = if !running {
             "Validated and saved; instance stopped; configuration applies on next start. Previous files: state directory backups/".to_owned()
         } else {
@@ -2684,8 +2746,8 @@ impl Manager {
                 self.execute_cancel_elevation(name, ticket).await?,
             )),
             SupervisorCommand::Add(i) => Ok(SupervisorResult::Done(self.add(i).await?)),
-            SupervisorCommand::Create { name, kind } => {
-                Ok(SupervisorResult::Done(self.create(name, kind).await?))
+            SupervisorCommand::Create { name } => {
+                Ok(SupervisorResult::Done(self.create(name).await?))
             }
             SupervisorCommand::SetLogLevel { name, level } => Ok(SupervisorResult::Done(
                 self.execute_set_log_level(name, level).await?,
@@ -2749,6 +2811,77 @@ impl Manager {
             SupervisorCommand::Validate(name) => {
                 Ok(SupervisorResult::Done(self.execute_validate(name).await?))
             }
+            SupervisorCommand::InspectProfile(name) => {
+                Ok(SupervisorResult::ProfileInspection(self.inspect_profile(&name)?))
+            }
+            SupervisorCommand::Connect {
+                name,
+                takeover,
+                force,
+            } => Ok(SupervisorResult::Start(
+                self.connect_profile(&name, takeover, force).await?,
+            )),
+            SupervisorCommand::Disconnect(name) => {
+                Ok(SupervisorResult::Done(self.disconnect_profile(&name).await?))
+            }
+            SupervisorCommand::ActivateProfile { name, force } => {
+                Ok(SupervisorResult::Start(self.activate_profile(&name, force).await?))
+            }
+            SupervisorCommand::SetAutoStart { name, enabled } => Ok(SupervisorResult::Done(
+                self.set_auto_start(&name, enabled).await?,
+            )),
+            SupervisorCommand::Import {
+                name,
+                source,
+                activate,
+            } => Ok(SupervisorResult::Import(
+                self.import_nodes(name, source, activate).await?,
+            )),
+            SupervisorCommand::AddRule {
+                name,
+                rule,
+                position,
+            } => Ok(SupervisorResult::Save(
+                self.mutate_rule(&name, rules::RuleOp::Add { rule, position })
+                    .await?,
+            )),
+            SupervisorCommand::MoveRule {
+                name,
+                from_index,
+                to_index,
+            } => Ok(SupervisorResult::Save(
+                self.mutate_rule(
+                    &name,
+                    rules::RuleOp::Move {
+                        from_index,
+                        to_index,
+                    },
+                )
+                .await?,
+            )),
+            SupervisorCommand::UpdateRule { name, index, rule } => Ok(SupervisorResult::Save(
+                self.mutate_rule(&name, rules::RuleOp::Update { index, rule })
+                    .await?,
+            )),
+            SupervisorCommand::DeleteRule { name, index } => Ok(SupervisorResult::Save(
+                self.mutate_rule(&name, rules::RuleOp::Delete { index })
+                    .await?,
+            )),
+            SupervisorCommand::DryRunSave { name, files } => {
+                Ok(SupervisorResult::DryRun(self.dry_run_save(&name, files)?))
+            }
+            SupervisorCommand::ConfigHistory(name) => {
+                Ok(SupervisorResult::ConfigHistory(self.config_history(&name)?))
+            }
+            SupervisorCommand::Rollback { name, revision } => {
+                Ok(SupervisorResult::Save(self.rollback(&name, revision).await?))
+            }
+            SupervisorCommand::Health(name) => {
+                Ok(SupervisorResult::Health(self.health_report(&name).await?))
+            }
+            SupervisorCommand::ApplyFix { name, fix_id } => {
+                Ok(SupervisorResult::Save(self.apply_fix(&name, &fix_id).await?))
+            }
             SupervisorCommand::Shutdown => {
                 Ok(SupervisorResult::Done(self.execute_shutdown().await?))
             }
@@ -2774,11 +2907,7 @@ impl Manager {
     ) -> Result<astra_model::runtime::Snapshot> {
         #[cfg(not(windows))]
         let _ = allow_uac;
-        let instance = self.instance(&name)?;
-        anyhow::ensure!(
-            instance.kind == CoreKind::Core,
-            "Runtime controls require a core instance"
-        );
+        self.instance(&name)?;
         let running = self.running.get(&name).context("Instance is not running")?;
         let expected = running.child.id();
         anyhow::ensure!(
@@ -2946,7 +3075,7 @@ impl Manager {
                 ),
             });
         }
-        if ensure_config(instance.kind, &instance.config)? {
+        if ensure_config(&instance.config)? {
             let path = fs::canonicalize(&instance.config)?;
             let text = read_config(&path)?;
             let revision = crate::registry::revision(&text);
@@ -2955,7 +3084,6 @@ impl Manager {
                 path,
                 text,
                 revision,
-                kind: instance.kind,
             }));
         }
         match self.start(&name).await {
@@ -2985,10 +3113,6 @@ impl Manager {
 
     async fn execute_update_subscriptions(&mut self, name: String) -> Result<String> {
         let instance = self.instance(&name)?;
-        anyhow::ensure!(
-            instance.kind == CoreKind::Core,
-            "Select a core instance"
-        );
         let migrated = nodes::migrate_legacy_subscriptions_if_needed(
             &instance.config,
             &self.home,
@@ -3020,7 +3144,7 @@ impl Manager {
     async fn execute_restart(&mut self, name: String) -> Result<String> {
         let i = self.instance(&name)?;
         // Validate before stopping so a bad file never causes downtime.
-        let warnings = self.validate(i.kind, &i.config).await?;
+        let warnings = self.validate(&i.config).await?;
         #[cfg(windows)]
         if self.restart_elevated(&name).await? {
             return Ok(format!("Restarted with current configuration{warnings}"));
@@ -3032,9 +3156,9 @@ impl Manager {
 
     async fn execute_set_config(&mut self, name: String, path: PathBuf) -> Result<String> {
         let i = self.instance(&name)?;
-        ensure_config(i.kind, &path)?;
+        ensure_config(&path)?;
         let path = fs::canonicalize(path)?;
-        let warnings = self.validate(i.kind, &path).await?;
+        let warnings = self.validate(&path).await?;
         let index = self
             .registry
             .instances
@@ -3077,7 +3201,7 @@ impl Manager {
             "Clone into the same directory to preserve relative asset paths"
         );
         let core_bytes = read_config(&i.config)?;
-        let (routing_bytes, nodes_bytes) = if i.kind == CoreKind::Core {
+        let (routing_bytes, nodes_bytes) = {
             let src_routing = astra_model::config::routing::routing_path_for(&i.config);
             let routing = match fs::symlink_metadata(&src_routing) {
                 Ok(_) => Some(read_config(&src_routing)?),
@@ -3087,8 +3211,6 @@ impl Manager {
             let src_nodes = astra_model::config::nodes::nodes_path_for(&i.config);
             let nodes = nodes::read_nodes_if_exists(&src_nodes)?;
             (routing, nodes)
-        } else {
-            (None, None)
         };
         let mut created: Vec<PathBuf> = Vec::new();
         let write_clone = |dst: &Path, data: &[u8], created: &mut Vec<PathBuf>| -> Result<()> {
@@ -3125,7 +3247,7 @@ impl Manager {
 
     async fn execute_validate(&mut self, name: String) -> Result<String> {
         let i = self.instance(&name)?;
-        let warnings = self.validate(i.kind, &i.config).await?;
+        let warnings = self.validate(&i.config).await?;
         Ok(format!("Configuration valid{warnings}"))
     }
 
@@ -3158,8 +3280,7 @@ impl Manager {
             text
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let elevation_supported = instance.kind == CoreKind::Core
-            && elevation::supported()
+        let elevation_supported = elevation::supported()
             && self
                 .running
                 .get(&instance.name)
@@ -3186,6 +3307,7 @@ impl Manager {
             elevation_supported,
             explanation_supported: true,
             log_level: self.level(&instance.name),
+            inbound_takeover: self.state.instance(&instance.name).ok().map(|s| s.inbound_takeover),
             control_socket: Some(self.socket(&instance.name)),
             boot_id: self
                 .running
@@ -3196,13 +3318,9 @@ impl Manager {
         let running = self.running.get(&instance.name);
         let (config_text, node_snapshots) = match running {
             Some(run) if run.config_path == instance.config => {
-                let migrated = if instance.kind == CoreKind::Core {
-                    astra_platform::config_migration::core_for_host(&run.config)
-                        .map(|(cow, _)| cow.into_owned())
-                        .ok()
-                } else {
-                    Some(run.config.clone())
-                };
+                let migrated = astra_platform::config_migration::core_for_host(&run.config)
+                    .map(|(cow, _)| cow.into_owned())
+                    .ok();
                 match migrated {
                     Some(text) => (text, Some(run.node_files.as_slice())),
                     None => {
@@ -3212,7 +3330,7 @@ impl Manager {
                 }
             }
             _ => {
-                let Ok(text) = read_effective_config(&instance.config, instance.kind) else {
+                let Ok(text) = read_effective_config(&instance.config) else {
                     details.config_unavailable = true;
                     return details;
                 };
@@ -3256,7 +3374,7 @@ impl Manager {
                 details.modes.push(mode.into());
             }
         }
-        if instance.kind == CoreKind::Core {
+        {
             let outbound_tags = nodes::collect_outbound_tags_best_effort(
                 &instance.config,
                 &config_text,
@@ -3287,40 +3405,6 @@ impl Manager {
                     format!("{} [{}]", preview(name, 64), mode)
                 }));
             if !merged_groups.contains_key("PROXY") {
-                details.outbound_count += 1;
-                details.outbounds.push("PROXY [select]".into());
-            }
-        } else {
-            if let Some(outbounds) = config.get("outbounds").and_then(toml::Value::as_array) {
-                details.outbound_count = outbounds.len();
-                details.outbounds = outbounds
-                    .iter()
-                    .filter_map(|outbound| {
-                        outbound
-                            .get("tag")
-                            .and_then(toml::Value::as_str)
-                            .map(|tag| preview(tag, 96))
-                    })
-                    .take(4)
-                    .collect();
-            }
-            if let Some(groups) = config.get("proxy_groups").and_then(toml::Value::as_table) {
-                details.outbound_count += groups.len();
-                details
-                    .outbounds
-                    .extend(groups.iter().take(4).map(|(name, group)| {
-                        let mode = group
-                            .get("mode")
-                            .and_then(toml::Value::as_str)
-                            .unwrap_or("select");
-                        format!("{} [{}]", preview(name, 64), mode)
-                    }));
-            }
-            if !config
-                .get("proxy_groups")
-                .and_then(toml::Value::as_table)
-                .is_some_and(|g| g.contains_key("PROXY"))
-            {
                 details.outbound_count += 1;
                 details.outbounds.push("PROXY [select]".into());
             }

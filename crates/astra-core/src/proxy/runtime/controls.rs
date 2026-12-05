@@ -165,8 +165,34 @@ impl State {
                 return Ok(self.runtime_snapshot());
             }
             Command::TestGroup(name) => {
-                crate::proxy::groups::Groups::request_test(app, name)?;
+                app.groups.test_group(&app, &name).await?;
                 return Ok(self.runtime_snapshot());
+            }
+            Command::TestNode { group, node } => {
+                app.groups.test_node(&app, group.as_deref(), &node).await?;
+                return Ok(self.runtime_snapshot());
+            }
+            Command::SelectFastest { group } => {
+                let config = app
+                    .config
+                    .proxy_groups
+                    .get(&group)
+                    .context("unknown proxy group")?;
+                anyhow::ensure!(
+                    config.mode == astra_model::groups::Mode::Select,
+                    "only select groups accept manual choices"
+                );
+                app.groups.test_group(&app, &group).await?;
+                let fastest = app.groups.fastest_member(&group)?;
+                let current = previous
+                    .selected
+                    .get(&group)
+                    .or(config.selected.as_ref())
+                    .or_else(|| config.members.first());
+                if config.disconnect_on_manual && current != Some(&fastest) {
+                    disconnect = Some(group.clone());
+                }
+                next.selected.insert(group, fastest);
             }
             Command::SetMode(mode) => next.mode = mode,
             Command::AllowLan(enabled) => {

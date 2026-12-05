@@ -16,7 +16,6 @@ pub enum Id {
     Quit,
     Restart,
     CreateCore,
-    CreateServer,
     Shutdown,
     Import,
     ExternalEditor,
@@ -25,6 +24,8 @@ pub enum Id {
     OverwriteConflict,
     Undo,
     Redo,
+    TransientUndo,
+    History,
     Pause,
     MotionFull,
     MotionReduced,
@@ -135,22 +136,15 @@ pub const SPECS: &[Spec] = &[
     },
     Spec {
         id: Id::CreateCore,
-        label: "New core profile",
-        key: "",
-        scope: Scope::Global,
-        repeat: Repeat::Once,
-    },
-    Spec {
-        id: Id::CreateServer,
-        label: "New server",
+        label: "New client profile",
         key: "",
         scope: Scope::Global,
         repeat: Repeat::Once,
     },
     Spec {
         id: Id::Shutdown,
-        label: "Stop all instances and manager",
-        key: "",
+        label: "Disconnect all and stop manager",
+        key: "Q",
         scope: Scope::Global,
         repeat: Repeat::Once,
     },
@@ -191,9 +185,9 @@ pub const SPECS: &[Spec] = &[
     },
     Spec {
         id: Id::Undo,
-        label: "Undo draft edit",
+        label: "Rollback configuration / undo draft",
         key: "Ctrl-Z",
-        scope: Scope::Editor,
+        scope: Scope::Global,
         repeat: Repeat::Once,
     },
     Spec {
@@ -201,6 +195,20 @@ pub const SPECS: &[Spec] = &[
         label: "Redo draft edit",
         key: "Ctrl-Y",
         scope: Scope::Editor,
+        repeat: Repeat::Once,
+    },
+    Spec {
+        id: Id::TransientUndo,
+        label: "Undo last runtime action (8s)",
+        key: "u",
+        scope: Scope::Live,
+        repeat: Repeat::Once,
+    },
+    Spec {
+        id: Id::History,
+        label: "Configuration history rollback",
+        key: "H",
+        scope: Scope::Global,
         repeat: Repeat::Once,
     },
     Spec {
@@ -213,7 +221,7 @@ pub const SPECS: &[Spec] = &[
     Spec {
         id: Id::Settings,
         label: "Open settings",
-        key: "9",
+        key: ",",
         scope: Scope::Global,
         repeat: Repeat::Once,
     },
@@ -266,24 +274,29 @@ pub fn repeatable(key: KeyEvent) -> bool {
     })
 }
 pub fn help() -> String {
-    let mut text = String::from(t("Tab / Shift-Tab  Focus region\n↑↓ / hjkl / gg / G / Ctrl-D / Ctrl-U  Navigate & scroll\nEnter  Activate focused item\nEsc  Back; configuration drafts are retained\n1–9  Pages (outside text input)\n:  Command palette\nzc / zo / zM / zR  Fold / expand section in editor\nCtrl-Z / Ctrl-Y  Undo / redo draft\ny / n  Confirm / cancel prompt\n\n"));
+    let mut text = String::from(t("Tab / h / l  Switch left/right pane focus\n↑↓ / jk / gg / G / Ctrl-D / Ctrl-U  Navigate & scroll\nEnter  Activate / confirm / apply fix\nEsc  Back; configuration drafts are retained\n1–6 / ,  Main views & Settings (outside text input)\n: / Ctrl-K  Command palette\nu  Undo recent runtime switch (8s window)\nCtrl-Z / H  Discard draft or rollback persisted configuration\nq / Q  Quit UI (keep running) / Disconnect all & stop\n\n"));
     for spec in SPECS.iter().filter(|s| !s.key.is_empty()) {
         text.push_str(&format!("{}  {}\n", spec.key, t(spec.label)));
     }
     text.push_str(&format!(
         "\n{}\n{}\n",
-        t("Logs"),
-        t(crate::client::logs::KEY_HELP)
+        t("Proxies"),
+        t("w subview (Nodes / Sources) · Enter select · t test node · T test group · s sort · U update subscriptions · E chain editor")
     ));
     text.push_str(&format!(
         "\n{}\n{}\n",
-        t("Nodes"),
-        t("n add node · Enter fold/edit · [ ] source · A attach · S sub · X detach · v/V mark · y duplicate · d delete · K/J move · / search · Ctrl-I import · Ctrl-E export · Ctrl-S save")
+        t("Activity"),
+        t("[ / ] / w switch (Connections / DNS / Logs) · / filter · Space pause · m suffix/process · p PROXY · o DIRECT · b REJECT · x close · e jump to rule")
     ));
     text.push_str(&format!(
         "\n{}\n{}\n",
         t("Rules"),
-        t("n add rule · Enter edit · d delete · K/J move · v/V mark · m move · e toggle rule_set · r rename rule_set · / search · t test route · Ctrl-I import rules · Ctrl-E export rule · Ctrl-S save")
+        t("e subview (Structured / TOML / Diff) · n add · d delete · J/K move · H history · Ctrl-S save")
+    ));
+    text.push_str(&format!(
+        "\n{}\n{}\n",
+        t("Doctor"),
+        t("a toggle Health / A/B comparison · Enter apply fix · x ignore · d detail · r re-check")
     ));
     text.push_str(t("\nAll other actions are in the command palette.\n"));
     text

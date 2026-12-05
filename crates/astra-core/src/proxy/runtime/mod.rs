@@ -29,6 +29,7 @@ impl Drop for Listener {
 pub struct State {
     consistency: Arc<std::sync::OnceLock<String>>,
     generation: u64,
+    generation_counter: Arc<std::sync::atomic::AtomicU64>,
     path: PathBuf,
     text: String,
     node_files: Vec<astra_model::control::ConfigFileSnapshot>,
@@ -458,6 +459,8 @@ impl State {
         self.node_files = node_files;
         self.routing_text = routing_text;
         self.generation = self.generation.wrapping_add(1);
+        self.generation_counter
+            .store(self.generation, std::sync::atomic::Ordering::Release);
         astra_ipc::control::applied_bundle(
             &self.path,
             &self.text,
@@ -596,9 +599,11 @@ async fn run_inner(
     let _resolver = crate::dns::HostResolverGuard::install(move || {
         hook_current.upgrade().map(|current| current.load_full())
     });
+    let generation_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut state = State {
         consistency: Default::default(),
         generation: 0,
+        generation_counter: generation_counter.clone(),
         system_journal,
         text: String::new(),
         node_files: Vec::new(),
@@ -1020,48 +1025,66 @@ async fn run_inner(
                 .collect()
         }
     });
-    let control = {
-        let state = state.clone();
+    let build_runtime_view = {
+        let current = current.clone();
+        let generation_counter = generation_counter.clone();
         let started = std::time::Instant::now();
         let sequence = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        control.with_runtime_telemetry(move || {
-            let state = state.clone();
-            let sequence = sequence.clone();
-            async move {
-                use astra_model::runtime::{
-                    Coverage, DnsResolverStatus, RuntimeTelemetry, RuntimeView,
-                };
-                let state = state.lock().await;
-                let app = state.current.load_full();
-                let view = RuntimeView {
-                    snapshot: controls::app_snapshot(&app),
-                    telemetry: Some(RuntimeTelemetry {
-                        host_boot_id: astra_platform::lifecycle::boot_id().into(),
-                        active_generation: Some(state.generation),
-                        sample_sequence: sequence
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                            + 1,
-                        sample_elapsed_ms: started.elapsed().as_millis() as u64,
-                        coverage: Coverage::Complete,
-                        dns: Some(Box::new(
-                            app.dns
-                                .as_ref()
-                                .map(|dns| dns.query_log())
-                                .unwrap_or_default(),
-                        )),
-                        chains: Some(Box::new(app.chain_telemetry())),
-                        dns_resolver: Some(Box::new(DnsResolverStatus::from_config(
-                            app.config.dns.as_ref(),
-                        ))),
-                        egress: Some(Box::new(crate::egress::to_status(
-                            &app.config.egress,
-                            app.config.tun.is_some(),
-                        ))),
-                        ..Default::default()
-                    }),
-                };
-                serde_json::to_string(&view).map_err(|error| error.to_string())
+        move || {
+            use astra_model::runtime::{
+                Coverage, DnsResolverStatus, RuntimeTelemetry, RuntimeView,
+            };
+            let app = current.load_full();
+            RuntimeView {
+                snapshot: controls::app_snapshot(&app),
+                telemetry: Some(RuntimeTelemetry {
+                    host_boot_id: astra_platform::lifecycle::boot_id().into(),
+                    active_generation: Some(
+                        generation_counter.load(std::sync::atomic::Ordering::Acquire),
+                    ),
+                    sample_sequence: sequence
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1,
+                    sample_elapsed_ms: started.elapsed().as_millis() as u64,
+                    coverage: Coverage::Complete,
+                    dns: Some(Box::new(
+                        app.dns
+                            .as_ref()
+                            .map(|dns| dns.query_log())
+                            .unwrap_or_default(),
+                    )),
+                    chains: Some(Box::new(app.chain_telemetry())),
+                    dns_resolver: Some(Box::new(DnsResolverStatus::from_config(
+                        app.config.dns.as_ref(),
+                    ))),
+                    egress: Some(Box::new(crate::egress::to_status(
+                        &app.config.egress,
+                        app.config.tun.is_some(),
+                    ))),
+                    ..Default::default()
+                }),
             }
+        }
+    };
+    let control = {
+        let build_view = build_runtime_view.clone();
+        control.with_runtime_telemetry(move || {
+            let view = build_view();
+            async move { serde_json::to_string(&view).map_err(|error| error.to_string()) }
+        })
+    };
+    let control = {
+        let build_view = build_runtime_view;
+        control.with_telemetry_view(move || {
+            let view = build_view();
+            async move { Ok(view) }
+        })
+    };
+    let control = {
+        let inspect_current = current.clone();
+        control.with_inspect_connection(move |connection_id| {
+            let app = inspect_current.load_full();
+            async move { app.metrics.inspect_connection(connection_id, &app.rules) }
         })
     };
     let service = control.run_with_runtime(
@@ -1110,15 +1133,59 @@ async fn run_inner(
             let state = state.clone();
             let current = current.clone();
             async move {
-                if matches!(command, astra_model::runtime::Command::Snapshot) {
-                    return Ok(controls::snapshot(&current));
+                match command {
+                    astra_model::runtime::Command::Snapshot => Ok(controls::snapshot(&current)),
+                    astra_model::runtime::Command::TestGroup(name) => {
+                        let app = current.load_full();
+                        app.groups
+                            .test_group(&app, &name)
+                            .await
+                            .map_err(|error| format!("{error:#}"))?;
+                        Ok(controls::app_snapshot(&current.load_full()))
+                    }
+                    astra_model::runtime::Command::TestNode { group, node } => {
+                        let app = current.load_full();
+                        app.groups
+                            .test_node(&app, group.as_deref(), &node)
+                            .await
+                            .map_err(|error| format!("{error:#}"))?;
+                        Ok(controls::app_snapshot(&current.load_full()))
+                    }
+                    astra_model::runtime::Command::SelectFastest { group } => {
+                        let app = current.load_full();
+                        let config = app
+                            .config
+                            .proxy_groups
+                            .get(&group)
+                            .ok_or_else(|| "unknown proxy group".to_owned())?;
+                        if config.mode != astra_model::groups::Mode::Select {
+                            return Err("only select groups accept manual choices".into());
+                        }
+                        app.groups
+                            .test_group(&app, &group)
+                            .await
+                            .map_err(|error| format!("{error:#}"))?;
+                        let fastest = app
+                            .groups
+                            .fastest_member(&group)
+                            .map_err(|error| format!("{error:#}"))?;
+                        state
+                            .lock()
+                            .await
+                            .runtime_control(astra_model::runtime::Command::Select {
+                                group,
+                                member: fastest,
+                            })
+                            .await
+                            .map_err(|error| format!("{error:#}"))
+                    }
+                    other => state
+                        .lock()
+                        .await
+                        .runtime_control(other)
+                        .await
+                        .map_err(|error| format!("{error:#}")),
                 }
-                state
-                    .lock()
-                    .await
-                    .runtime_control(command)
-                    .await
-                    .map_err(|error| format!("{error:#}"))
             }
         },
     );
@@ -1447,6 +1514,7 @@ mod watch_tests {
         let mut state = State {
             consistency: Default::default(),
             generation: 1,
+            generation_counter: Default::default(),
             path: core_path.clone(),
             text: core_text.into(),
             node_files: app.node_file_snapshots(),

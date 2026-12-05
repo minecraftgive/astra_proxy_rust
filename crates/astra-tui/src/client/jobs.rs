@@ -17,7 +17,7 @@ use tokio::{
 #[derive(Clone)]
 pub struct Origin {
     pub selected: Option<String>,
-    pub view_context: (usize, Kind, Option<String>),
+    pub view_context: (usize, Option<String>),
     pub overlay_epoch: u64,
 }
 impl Origin {
@@ -50,7 +50,7 @@ pub struct Job {
     pub progress: watch::Receiver<Option<Progress>>,
     pub handle: JoinHandle<JobResult>,
     pub progress_wake: JoinHandle<()>,
-    pub view_context: (usize, Kind, Option<String>),
+    pub view_context: (usize, Option<String>),
     pub overlay_epoch: u64,
 }
 pub struct Jobs {

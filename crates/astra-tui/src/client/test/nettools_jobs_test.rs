@@ -38,15 +38,15 @@ fn report(id: &str, state: v::NetworkState) -> v::NetworkReport {
     v::NetworkReport {
         operation_id: id.into(),
         schema_version: 1,
-        revision: "1".into(),
+        revision: 1,
         state,
         message: "fixture outcome".into(),
-        started_ms: "1".into(),
-        finished_ms: state.terminal().then(|| "2".into()),
+        started_ms: 1,
+        finished_ms: state.terminal().then_some(2),
         truncated: false,
         expired: false,
         items: vec![],
-        cursor: "0".into(),
+        cursor: 0,
         has_more: false,
     }
 }
@@ -98,7 +98,7 @@ async fn accept_job(listener: &astra_platform::platform::LocalListener, lost: bo
                 id: id.clone(),
                 state: v::TaskState::Running,
                 message: "accepted".into(),
-                started_ms: "1".into(),
+                started_ms: 1,
                 finished_ms: None,
             }),
         )
@@ -405,8 +405,8 @@ async fn lost_acceptance_and_report_replies_query_original_identity_without_reex
             matches!(&request.body,v::RequestBody::Query(v::Query::NetworkReport {operation_id,cursor:None}) if operation_id==&id)
         );
         let mut report = report(&id, v::NetworkState::Complete);
-        report.items.push(v::NetworkResult {id:"1".into(),sampled_at_ms:"2".into(),data:json!({"event":"dns","seq":"1","detail":{"kind":"response","outcome":"resolved"}})});
-        report.cursor = "1".into();
+        report.items.push(v::NetworkResult {id:"1".into(),sampled_at_ms:2,data:json!({"event":"dns","seq":1,"detail":{"kind":"response","outcome":"resolved"}})});
+        report.cursor = 1;
         reply(stream, request, v::ResponseBody::NetworkReport(report)).await;
         id
     });

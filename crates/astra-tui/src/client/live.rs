@@ -2,7 +2,6 @@
 use crate::client::{
     connections::{self, ConnectionRow, ConnectionRowKey, ConnectionTarget},
     i18n::t,
-    navigation::CONNECTIONS,
     protocol::Action,
     state::{Client, Input, Prompt},
     tr,
@@ -580,9 +579,14 @@ impl Client {
         let Some(group) = group else {
             return Input::Idle;
         };
-        let (select, count) = (group.mode == "select", group.members.len());
+        let (select, count, previous_member) = (
+            group.mode == "select",
+            group.members.len(),
+            group.selected.clone(),
+        );
+        let group_name = group.name.clone();
         let command = group.members.get(index).map(|member| Command::Select {
-            group: group.name.clone(),
+            group: group_name.clone(),
             member: member.name.clone(),
         });
         if !select {
@@ -596,6 +600,19 @@ impl Client {
             if let Some((_, cursor)) = self.runtime_picker.as_mut() {
                 *cursor = index;
             }
+            if let (Some(prev), Command::Select { member, .. }) = (previous_member, &command) {
+                let instance = self.runtime.instance.clone();
+                if !instance.is_empty() && prev != *member {
+                    self.record_transient_undo(
+                        format!("已切换主出站节点至 {member}"),
+                        crate::client::undo::InverseRuntimeOp::Select {
+                            instance,
+                            group: group_name,
+                            previous_member: prev,
+                        },
+                    );
+                }
+            }
             return self.runtime_action(command);
         }
         Input::Idle
@@ -605,7 +622,7 @@ impl Client {
         self.visible_connections_at(self.page)
     }
     pub fn visible_connections_at(&self, page: usize) -> Vec<&astra_model::runtime::Connection> {
-        let filter = if page == CONNECTIONS {
+        let filter = if page == crate::client::navigation::ACTIVITY {
             self.live_state.connection_filter.to_lowercase()
         } else {
             String::new()

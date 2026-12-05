@@ -7,6 +7,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     process::{Child, Stdio},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -614,4 +615,356 @@ async fn missing_system_proxy_listener_rejects_runtime_change_without_touching_p
     assert!(!after.system_proxy);
     assert!(!after.tun);
     core.unchanged();
+}
+
+async fn probe_proxy(delay_ms: u64, healthy: Arc<std::sync::atomic::AtomicBool>) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let healthy = healthy.clone();
+            tokio::spawn(async move {
+                let req = header(&mut socket).await;
+                if !req.starts_with(b"CONNECT ") {
+                    return;
+                }
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .await;
+                let mut peek = [0u8; 9];
+                if socket.read_exact(&mut peek).await.is_err() {
+                    return;
+                }
+                if &peek == b"GET /204 " {
+                    let _ = header(&mut socket).await;
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let status = if healthy.load(std::sync::atomic::Ordering::SeqCst) {
+                        204
+                    } else {
+                        503
+                    };
+                    let _ = socket
+                        .write_all(
+                            format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .as_bytes(),
+                        )
+                        .await;
+                } else {
+                    if socket.write_all(&peek).await.is_err() {
+                        return;
+                    }
+                    let mut buf = [0u8; 64];
+                    while let Ok(n) = socket.read(&mut buf).await {
+                        if n == 0 || socket.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    Server { address, task }
+}
+
+#[tokio::test]
+async fn v7_watch_telemetry_inspect_connection_fake_ip_and_group_probe_commands() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let a_healthy = Arc::new(AtomicBool::new(true));
+    let b_healthy = Arc::new(AtomicBool::new(true));
+    let a = probe_proxy(120, a_healthy.clone()).await;
+    let b = probe_proxy(5, b_healthy.clone()).await;
+
+    let temp = if cfg!(target_os = "macos") {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let root = temp.join(format!(
+        "artv7-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ));
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    let socks_reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = socks_reserved.local_addr().unwrap();
+    drop(socks_reserved);
+    let dns_reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dns_port = dns_reserved.local_addr().unwrap().port();
+    drop(dns_reserved);
+
+    // Stub tunnel server for holding an active SOCKS5 connection open while inspecting.
+    let hold_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hold_addr = hold_listener.local_addr().unwrap();
+    let hold_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = hold_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+
+    let source = format!(
+        "mixed_listen='{address}'\n[dns]\nlisten=['127.0.0.1:{dns_port}']\nfake_ip=true\nproxy_nameserver=['https://resolver.example/dns-query']\nfallback=['tls://1.1.1.1']\nplaintext_bypass=true\n[[outbounds]]\nkind='http'\ntag='a'\nserver='{}'\n[[outbounds]]\nkind='http'\ntag='b'\nserver='{}'\n[proxy_groups.main]\nmode='select'\nmembers=['a','b']\nselected='a'\nurl='http://example.test/204'\ntimeout_ms=1000\n",
+        a.address, b.address
+    );
+    let routing = "default_action='direct'\ndirect_local=false\n[[rules]]\nkind='domain_exact'\nvalue='mapped.example'\naction='proxy:main'\n";
+    std::fs::write(root.join("config/proxy.toml"), &source).unwrap();
+    std::fs::write(root.join("config/proxy.routing.toml"), routing).unwrap();
+    let socket = root.join("state/core.sock");
+    let child = Core::spawn(&root, &socket);
+    let core = Core {
+        child,
+        root,
+        socket,
+        address,
+        source,
+    };
+    core.ready().await;
+
+    let id = control::identity(&core.socket).await.unwrap();
+    let pid = id.process.pid;
+    let boot_id = id.boot_id.clone();
+
+    // Verify WatchTelemetry stream + RSS/CPU + throughput fields.
+    let mut telemetry = astra_ipc::instance::watch_telemetry(&core.socket, pid, &boot_id, 50)
+        .await
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(3), telemetry.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.view.snapshot.pid, pid);
+    assert!(frame.process.rss_bytes.is_some());
+    drop(telemetry);
+
+    // Verify Fake-IP allocation + SOCKS5 connection + InspectConnection.
+    let query = astra_dns::wire::query("mapped.example", hickory_proto::rr::RecordType::A)
+        .unwrap()
+        .to_vec()
+        .unwrap();
+    let mut dns = TcpStream::connect(("127.0.0.1", dns_port)).await.unwrap();
+    dns.write_u16(query.len() as u16).await.unwrap();
+    dns.write_all(&query).await.unwrap();
+    let size = dns.read_u16().await.unwrap();
+    let mut answer = vec![0; size as usize];
+    dns.read_exact(&mut answer).await.unwrap();
+    drop(dns);
+    let reply = hickory_proto::op::Message::from_vec(&answer).unwrap();
+    let hickory_proto::rr::RData::A(fake_v4) = reply.answers[0].data else {
+        panic!("expected A record for Fake-IP");
+    };
+    assert!(astra_model::is_fake_ip(std::net::IpAddr::V4(fake_v4.0)));
+
+    // Open a direct SOCKS5 connection to hold_addr and exchange bytes.
+    let mut direct_conn = socks(&core, hold_addr, false).await;
+    direct_conn.write_all(b"ping").await.unwrap();
+    let mut pong = [0u8; 4];
+    direct_conn.read_exact(&mut pong).await.unwrap();
+    assert_eq!(&pong, b"ping");
+
+    let snap = astra_ipc::instance::runtime_view(&core.socket, pid, &boot_id)
+        .await
+        .unwrap()
+        .snapshot;
+    let conn_id = snap.connections[0].id;
+    let inspected = astra_ipc::instance::inspect_connection(&core.socket, pid, &boot_id, conn_id)
+        .await
+        .unwrap();
+    assert_eq!(inspected.pid, pid);
+    assert_eq!(inspected.boot_id, boot_id);
+    assert_eq!(inspected.rule_number, None); // fell through to default_action
+    assert!(inspected.chain.is_some());
+
+    // Open a SOCKS5 connection targeting the allocated Fake-IP (matching rule #1 -> proxy:main).
+    let mut fake_conn = TcpStream::connect(core.address).await.unwrap();
+    fake_conn.write_all(&[5, 1, 0]).await.unwrap();
+    let mut greeting = [0; 2];
+    fake_conn.read_exact(&mut greeting).await.unwrap();
+    let mut req = vec![5, 1, 0, 1];
+    req.extend_from_slice(&fake_v4.0.octets());
+    req.extend_from_slice(&hold_addr.port().to_be_bytes());
+    fake_conn.write_all(&req).await.unwrap();
+    let mut socks_reply = [0; 10];
+    fake_conn.read_exact(&mut socks_reply).await.unwrap();
+    assert_eq!(&socks_reply[..2], &[5, 0]);
+    fake_conn.write_all(b"123456789").await.unwrap();
+    let mut echo = [0u8; 9];
+    fake_conn.read_exact(&mut echo).await.unwrap();
+    assert_eq!(&echo, b"123456789");
+
+    let snap2 = astra_ipc::instance::runtime_view(&core.socket, pid, &boot_id)
+        .await
+        .unwrap()
+        .snapshot;
+    let fake_flow = snap2
+        .connections
+        .iter()
+        .find(|c| c.host == "mapped.example")
+        .unwrap();
+    let fake_inspected =
+        astra_ipc::instance::inspect_connection(&core.socket, pid, &boot_id, fake_flow.id)
+            .await
+            .unwrap();
+    assert_eq!(fake_inspected.fake_ip, Some(std::net::IpAddr::V4(fake_v4.0)));
+    assert_eq!(
+        fake_inspected.original_domain.as_deref(),
+        Some("mapped.example")
+    );
+    assert_eq!(
+        fake_inspected.real_destination.as_deref(),
+        Some(format!("mapped.example:{}", hold_addr.port()).as_str())
+    );
+    assert_eq!(fake_inspected.rule_number, Some(1));
+    assert_eq!(
+        fake_inspected.condition,
+        Some(("domain_exact".into(), "mapped.example".into()))
+    );
+    assert_eq!(
+        fake_inspected
+            .chain
+            .as_ref()
+            .and_then(|c| c.hops.first())
+            .map(|h| h.name.as_str()),
+        Some("a")
+    );
+    drop(fake_conn);
+
+    // Test ExplainRoute + Fake-IP rejection.
+    let explain = astra_ipc::instance::explain_route(
+        &core.socket,
+        pid,
+        &boot_id,
+        astra_model::RouteRequest {
+            destination_ip: None,
+            target: astra_model::Target {
+                host: "mapped.example".into(),
+                port: 443,
+            },
+            network: astra_model::Network::Tcp,
+            inbound: astra_model::Inbound::Socks5,
+            process: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(explain.rule_number, Some(1));
+    assert!(astra_ipc::instance::explain_route(
+        &core.socket,
+        pid,
+        &boot_id,
+        astra_model::RouteRequest {
+            destination_ip: Some(std::net::IpAddr::V4(fake_v4.0)),
+            target: astra_model::Target {
+                host: "mapped.example".into(),
+                port: 443,
+            },
+            network: astra_model::Network::Tcp,
+            inbound: astra_model::Inbound::Tun,
+            process: None,
+        },
+    )
+    .await
+    .is_err());
+
+    // Verify TestNode.
+    let after_node = astra_ipc::instance::test_node(
+        &core.socket,
+        pid,
+        &boot_id,
+        Some("main".into()),
+        "b".into(),
+    )
+    .await
+    .unwrap();
+    let main_group = after_node.groups.iter().find(|g| g.name == "main").unwrap();
+    assert_eq!(
+        main_group.members.iter().find(|m| m.name == "b").unwrap().alive,
+        Some(true)
+    );
+    assert_eq!(
+        main_group.members.iter().find(|m| m.name == "a").unwrap().alive,
+        None
+    );
+
+    // Verify TestGroup with incremental Progress.
+    let (tx, mut rx) = tokio::sync::watch::channel(None);
+    let after_group = astra_ipc::instance::test_group_with_progress(
+        &core.socket,
+        pid,
+        &boot_id,
+        "main".into(),
+        tx,
+    )
+    .await
+    .unwrap();
+    let progress = rx.borrow_and_update().clone().unwrap();
+    assert_eq!(progress.phase, "Testing");
+    assert_eq!(progress.total, Some(2));
+    let main_group = after_group.groups.iter().find(|g| g.name == "main").unwrap();
+    assert_eq!(
+        main_group.members.iter().find(|m| m.name == "a").unwrap().alive,
+        Some(true)
+    );
+
+    // Verify SelectFastest selects b (5ms < 120ms).
+    let fastest = astra_ipc::instance::select_fastest(&core.socket, pid, &boot_id, "main".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        fastest
+            .groups
+            .iter()
+            .find(|g| g.name == "main")
+            .unwrap()
+            .selected
+            .as_deref(),
+        Some("b")
+    );
+
+    // Verify SelectFastest falls back to a when b becomes unhealthy, and errors when both fail.
+    b_healthy.store(false, Ordering::SeqCst);
+    let fallback =
+        astra_ipc::instance::select_fastest(&core.socket, pid, &boot_id, "main".into())
+            .await
+            .unwrap();
+    assert_eq!(
+        fallback
+            .groups
+            .iter()
+            .find(|g| g.name == "main")
+            .unwrap()
+            .selected
+            .as_deref(),
+        Some("a")
+    );
+    a_healthy.store(false, Ordering::SeqCst);
+    assert!(
+        astra_ipc::instance::select_fastest(&core.socket, pid, &boot_id, "main".into())
+            .await
+            .is_err()
+    );
+
+    drop(direct_conn);
+    hold_task.abort();
+    assert_eq!(
+        std::fs::read_to_string(core.root.join("config/proxy.toml")).unwrap(),
+        core.source
+    );
+    assert_eq!(
+        std::fs::read_to_string(core.root.join("config/proxy.routing.toml")).unwrap(),
+        routing
+    );
 }

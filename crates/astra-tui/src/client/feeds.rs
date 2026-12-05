@@ -33,6 +33,7 @@ impl<T> Feed<T> {
     }
 }
 
+#[cfg(test)]
 impl<T: Clone + Send + Sync + 'static> Feed<T> {
     fn spawn(
         socket: PathBuf,
@@ -126,7 +127,9 @@ impl<T: Clone + Send + Sync + 'static> Feed<T> {
             handle,
         }
     }
+}
 
+impl<T: Clone + Send + Sync + 'static> Feed<T> {
     pub fn take(&mut self) -> Option<Result<T, String>> {
         if self.receiver.has_changed().unwrap_or(false) {
             self.receiver.borrow_and_update().clone()
@@ -150,22 +153,13 @@ fn slice_eq<T>(a: &[T], b: &[T], mut eq: impl FnMut(&T, &T) -> bool) -> bool {
 
 fn details_eq(a: &v2::InstanceDetails, b: &v2::InstanceDetails) -> bool {
     a.auto_start == b.auto_start
+        && a.inbound_takeover == b.inbound_takeover
         && option_eq(&a.network_recovery, &b.network_recovery, |x, y| {
             x.state == y.state
                 && x.timestamp_ms == y.timestamp_ms
                 && x.message == y.message
                 && x.journal == y.journal
                 && x.boot_id == y.boot_id
-        })
-        && option_eq(&a.server_status, &b.server_status, |x, y| {
-            x.pid == y.pid
-                && x.uptime_secs == y.uptime_secs
-                && x.active == y.active
-                && x.accepted == y.accepted
-                && x.rejected == y.rejected
-                && x.upload == y.upload
-                && x.download == y.download
-                && x.listeners == y.listeners
         })
         && a.modes == b.modes
         && a.listeners == b.listeners
@@ -230,6 +224,7 @@ fn runtime_view_eq(
                 && x.upload == y.upload
                 && x.download == y.download
                 && x.elapsed_ms == y.elapsed_ms
+                && x.process == y.process
         })
         && slice_eq(&sa.groups, &sb.groups, |x, y| {
             x.name == y.name
@@ -292,28 +287,177 @@ fn runtime_view_eq(
         })
 }
 
+fn telemetry_frame_eq(
+    a: &astra_model::runtime::TelemetryFrame,
+    b: &astra_model::runtime::TelemetryFrame,
+) -> bool {
+    a.sampled_at_ms == b.sampled_at_ms
+        && a.upload_bps == b.upload_bps
+        && a.download_bps == b.download_bps
+        && a.process == b.process
+        && runtime_view_eq(&a.view, &b.view)
+}
+
+const EVENTS_LONG_POLL_WAIT_MS: u64 = 25_000;
+
 impl Feed<RowsSnapshot> {
     pub fn instances(socket: PathBuf, notify: Arc<Notify>) -> Self {
-        Self::spawn(
-            socket,
-            "instance state",
-            Duration::from_millis(500),
-            notify,
-            rows_snapshot_eq,
-            |socket| {
-                Box::pin(async move {
-                    match query(socket, v2::Query::Instances).await? {
-                        v2::ResponseBody::Instances(items) => Ok(rows_from_v2(items)),
-                        other => anyhow::bail!("Expected instances, received {other:?}"),
+        Self::instances_with_events(socket, notify, None)
+    }
+
+    pub fn instances_with_events(
+        socket: PathBuf,
+        notify: Arc<Notify>,
+        events_tx: Option<tokio::sync::mpsc::UnboundedSender<v2::Event>>,
+    ) -> Self {
+        let (sender, receiver) = watch::channel(None);
+        let nudge = Arc::new(Notify::new());
+        let task_nudge = nudge.clone();
+        let handle = tokio::spawn(async move {
+            let mut delay = INITIAL_RECONNECT_DELAY_MS;
+            let mut previous: Option<RowsSnapshot> = None;
+            let mut cursor: Option<u64> = None;
+            let log = socket
+                .parent()
+                .and_then(|p| crate::client::tui_log::Log::frontend(p).ok());
+            let mut online = false;
+            if let Some(log) = &log {
+                log.write("connection", "connecting instance state (events)");
+            }
+            loop {
+                // Step 1: Fetch full Instances snapshot on initial connect, resync, or after ProfileState/nudge.
+                let snapshot = match tokio::time::timeout(
+                    Duration::from_secs(7),
+                    query(&socket, v2::Query::Instances),
+                )
+                .await
+                {
+                    Ok(Ok(v2::ResponseBody::Instances(items))) => Ok(rows_from_v2(items)),
+                    Ok(Ok(other)) => Err(anyhow::anyhow!("Expected instances, received {other:?}")),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(anyhow::anyhow!("timed out")),
+                };
+                match snapshot {
+                    Ok(value) => {
+                        if !online {
+                            if let Some(log) = &log {
+                                log.write("connection", "connected instance state (events)");
+                            }
+                            online = true;
+                        }
+                        if !previous.as_ref().is_some_and(|old| rows_snapshot_eq(old, &value)) {
+                            previous = Some(value.clone());
+                            sender.send_replace(Some(Ok(value)));
+                            notify.notify_one();
+                        }
+                        delay = INITIAL_RECONNECT_DELAY_MS;
                     }
-                })
-            },
-        )
+                    Err(error) => {
+                        previous = None;
+                        cursor = None;
+                        if online {
+                            if let Some(log) = &log {
+                                log.write(
+                                    "connection",
+                                    "disconnected instance state; reconnecting",
+                                );
+                            }
+                            online = false;
+                        }
+                        sender.send_replace(Some(Err(format!("连接中断，自动重连：{error:#}"))));
+                        notify.notify_one();
+                        let mut nudged = false;
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                            _ = task_nudge.notified() => { nudged = true; }
+                        }
+                        delay = if nudged {
+                            INITIAL_RECONNECT_DELAY_MS
+                        } else {
+                            (delay * 2).min(MAX_RECONNECT_DELAY_MS)
+                        };
+                        continue;
+                    }
+                }
+
+                // Step 2: Long-poll `Query::Events { cursor, wait_ms: 25_000 }` until a state-changing
+                // event, `resync_required`, or local `nudge` requires a snapshot refresh.
+                loop {
+                    let current_cursor = cursor.unwrap_or(0);
+                    let batch = tokio::select! {
+                        biased;
+                        _ = task_nudge.notified() => {
+                            // Local mutation completed; immediately re-sync Instances.
+                            break;
+                        }
+                        result = events(&socket, current_cursor, EVENTS_LONG_POLL_WAIT_MS) => result,
+                    };
+                    match batch {
+                        Ok(batch) => {
+                            cursor = Some(batch.cursor);
+                            let mut refresh_instances = batch.resync_required;
+                            for event in batch.events {
+                                if matches!(
+                                    event.payload,
+                                    Some(
+                                        v2::EventPayload::ProfileState { .. }
+                                            | v2::EventPayload::SubscriptionSynced { .. }
+                                    )
+                                ) {
+                                    refresh_instances = true;
+                                }
+                                if let Some(tx) = &events_tx {
+                                    let _ = tx.send(event);
+                                    notify.notify_one();
+                                }
+                            }
+                            if refresh_instances {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            // Fallback cleanly if connected to an older manager or transient disconnect.
+                            previous = None;
+                            cursor = None;
+                            if online {
+                                if let Some(log) = &log {
+                                    log.write(
+                                        "connection",
+                                        "disconnected event stream; reconnecting",
+                                    );
+                                }
+                                online = false;
+                            }
+                            sender.send_replace(Some(Err(format!(
+                                "连接中断，自动重连：{error:#}"
+                            ))));
+                            notify.notify_one();
+                            let mut nudged = false;
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                                _ = task_nudge.notified() => { nudged = true; }
+                            }
+                            delay = if nudged {
+                                INITIAL_RECONNECT_DELAY_MS
+                            } else {
+                                (delay * 2).min(MAX_RECONNECT_DELAY_MS)
+                            };
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            receiver,
+            nudge,
+            handle,
+        }
     }
 }
 
-impl Feed<astra_model::runtime::RuntimeView> {
-    pub fn runtime(
+impl Feed<astra_model::runtime::TelemetryFrame> {
+    pub fn telemetry(
         log_socket: PathBuf,
         control_socket: Option<PathBuf>,
         expected_pid: u32,
@@ -321,28 +465,116 @@ impl Feed<astra_model::runtime::RuntimeView> {
         interval_ms: u64,
         notify: Arc<Notify>,
     ) -> Self {
-        Self::spawn(
-            log_socket,
-            "core runtime",
-            Duration::from_millis(interval_ms.max(50)),
-            notify,
-            runtime_view_eq,
-            move |_| {
-                let control_socket = control_socket.clone();
-                let expected_boot_id = expected_boot_id.clone();
-                Box::pin(async move {
+        let (sender, receiver) = watch::channel(None);
+        let nudge = Arc::new(Notify::new());
+        let task_nudge = nudge.clone();
+        let interval_ms = interval_ms.clamp(100, 5000);
+        let handle = tokio::spawn(async move {
+            let mut delay = INITIAL_RECONNECT_DELAY_MS;
+            let mut previous: Option<astra_model::runtime::TelemetryFrame> = None;
+            let log = log_socket
+                .parent()
+                .and_then(|p| crate::client::tui_log::Log::frontend(p).ok());
+            let mut online = false;
+            loop {
+                let outcome: Result<()> = async {
                     let socket = control_socket
                         .as_deref()
                         .ok_or_else(|| anyhow::anyhow!("Core control socket unavailable"))?;
-                    crate::client::core_link::runtime_view(
+                    let boot_id = match &expected_boot_id {
+                        Some(id) if !id.is_empty() => id.clone(),
+                        _ => {
+                            let identity = astra_ipc::control::identity(socket).await?;
+                            anyhow::ensure!(
+                                identity.process.pid == expected_pid,
+                                "Core PID mismatch ({} != {})",
+                                identity.process.pid,
+                                expected_pid
+                            );
+                            identity.boot_id
+                        }
+                    };
+                    let mut stream = crate::client::core_link::watch_telemetry(
                         socket,
-                        Some(expected_pid),
-                        expected_boot_id.as_deref(),
+                        expected_pid,
+                        &boot_id,
+                        interval_ms,
                     )
-                    .await
-                })
-            },
-        )
+                    .await?;
+                    if !online {
+                        if let Some(log) = &log {
+                            log.write("connection", "connected core telemetry stream");
+                        }
+                        online = true;
+                    }
+                    delay = INITIAL_RECONNECT_DELAY_MS;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = task_nudge.notified() => {
+                                // Pull an immediate view on local nudge so UI updates without waiting for the next tick.
+                                if let Ok(frame_res) = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    crate::client::core_link::runtime_view(socket, expected_pid, &boot_id),
+                                ).await {
+                                    if let Ok(view) = frame_res {
+                                        let mut frame = previous.clone().unwrap_or_default();
+                                        frame.view = view;
+                                        if !previous.as_ref().is_some_and(|old| telemetry_frame_eq(old, &frame)) {
+                                            previous = Some(frame.clone());
+                                            sender.send_replace(Some(Ok(frame)));
+                                            notify.notify_one();
+                                        }
+                                    }
+                                }
+                            }
+                            next = tokio::time::timeout(
+                                Duration::from_millis(interval_ms.saturating_add(5000)),
+                                stream.next(),
+                            ) => {
+                                let frame = next.map_err(|_| anyhow::anyhow!("WatchTelemetry timed out"))??;
+                                anyhow::ensure!(
+                                    frame.view.snapshot.pid == expected_pid,
+                                    "Core PID changed during WatchTelemetry"
+                                );
+                                if !previous.as_ref().is_some_and(|old| telemetry_frame_eq(old, &frame)) {
+                                    previous = Some(frame.clone());
+                                    sender.send_replace(Some(Ok(frame)));
+                                    notify.notify_one();
+                                }
+                            }
+                        }
+                    }
+                }
+                .await;
+                previous = None;
+                if online {
+                    if let Some(log) = &log {
+                        log.write("connection", "disconnected core telemetry stream; reconnecting");
+                    }
+                    online = false;
+                }
+                if let Err(error) = outcome {
+                    sender.send_replace(Some(Err(format!("连接中断，自动重连：{error:#}"))));
+                    notify.notify_one();
+                }
+                let mut nudged = false;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                    _ = task_nudge.notified() => { nudged = true; }
+                }
+                delay = if nudged {
+                    INITIAL_RECONNECT_DELAY_MS
+                } else {
+                    (delay * 2).min(MAX_RECONNECT_DELAY_MS)
+                };
+            }
+        });
+        Self {
+            receiver,
+            nudge,
+            handle,
+        }
     }
 }
 
@@ -408,7 +640,8 @@ pub struct Feeds {
     pub ready: bool,
     socket: PathBuf,
     list: Feed<RowsSnapshot>,
-    runtime: Option<(RuntimeKey, Feed<astra_model::runtime::RuntimeView>)>,
+    events_rx: tokio::sync::mpsc::UnboundedReceiver<v2::Event>,
+    runtime: Option<(RuntimeKey, Feed<astra_model::runtime::TelemetryFrame>)>,
     metadata: Option<(String, JoinHandle<operations::Metadata>)>,
     metadata_time: Instant,
     program_info: Option<JoinHandle<Result<v2::ProgramInfo, String>>>,
@@ -448,7 +681,8 @@ impl Drop for Feeds {
 
 impl Feeds {
     pub fn new(socket: &std::path::Path, notify: Arc<Notify>) -> Self {
-        let list = Feed::instances(socket.into(), notify.clone());
+        let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let list = Feed::instances_with_events(socket.into(), notify.clone(), Some(events_tx));
         let targets = Arc::new(Mutex::new(NudgeTargets {
             list: Arc::downgrade(&list.nudge),
             runtime: None,
@@ -463,6 +697,7 @@ impl Feeds {
         Self {
             socket: socket.into(),
             list,
+            events_rx,
             notify,
             targets,
             local_build: astra_platform::build_info!(),
@@ -516,6 +751,35 @@ impl Feeds {
                 }
             }
         }
+        while let Ok(event) = self.events_rx.try_recv() {
+            update.changed = true;
+            if let Some(payload) = event.payload {
+                match payload {
+                    v2::EventPayload::DualExit(status) => {
+                        if ui.active_core().is_some_and(|r| r.instance.name == status.instance) {
+                            ui.runtime.dual_exit = Some(status);
+                        }
+                    }
+                    v2::EventPayload::TaskProgress { message, .. } => {
+                        ui.tasks.notice_message(&message);
+                    }
+                    v2::EventPayload::SubscriptionSynced { instance, count } => {
+                        ui.tasks.notice_message(&crate::client::tr!(
+                            "Subscription synced for {} ({} nodes)",
+                            instance,
+                            count
+                        ));
+                    }
+                    v2::EventPayload::HealthChanged { instance } => {
+                        if ui.active_core().is_some_and(|r| r.instance.name == instance) {
+                            ui.doctor.error = None;
+                        }
+                    }
+                    v2::EventPayload::ProfileState { .. }
+                    | v2::EventPayload::Diagnostics(_) => {}
+                }
+            }
+        }
         update.changed |= self.poll_program_info(ui).await;
         // Runtime data always follows the active profile, whatever Profiles shows.
         let key = ui.active_core().and_then(|r| {
@@ -539,7 +803,7 @@ impl Feeds {
             }
             self.runtime = key.map(|key| {
                 let (_, pid, ref control_socket, ref boot_id) = key;
-                let feed = Feed::runtime(
+                let feed = Feed::telemetry(
                     self.socket.clone(),
                     control_socket.clone(),
                     pid,
@@ -562,8 +826,8 @@ impl Feeds {
             if let Some(result) = feed.take() {
                 update.changed = true;
                 match result {
-                    Ok(view) if view.snapshot.pid == *pid => {
-                        ui.accept_runtime_view(name.clone(), view);
+                    Ok(frame) if frame.view.snapshot.pid == *pid => {
+                        ui.accept_telemetry_frame(name.clone(), frame);
                         update.runtime_updated = true;
                     }
                     Ok(_) => ui.runtime_disconnected(t("Runtime identity changed").into()),

@@ -1,18 +1,11 @@
 //! Configuration-node import and export intent, shared by every frontend.
 pub use crate::app::editor::node_transfer::*;
-use crate::client::{
-    protocol::Kind,
-    state::{Client, Input, Prompt},
-};
+use crate::client::state::{Client, Input, Prompt};
 use anyhow::{Context, Result};
 
 impl Client {
     pub fn start_node_export(&mut self, share: bool) -> Input {
         let result = (|| {
-            anyhow::ensure!(
-                self.kind == Kind::Core,
-                "Configuration does not match this core"
-            );
             let editor = self.active_editor().context("Missing editor")?;
             anyhow::ensure!(
                 editor.scope == crate::client::editor::EditorScope::Nodes,
@@ -45,10 +38,7 @@ impl Client {
         input: &str,
         mode: crate::client::import::MergeMode,
     ) -> Result<()> {
-        anyhow::ensure!(
-            self.kind == Kind::Core,
-            "Configuration does not match this core"
-        );
+
         let editor = self.active_editor().context("Missing editor")?;
         anyhow::ensure!(
             editor.scope == crate::client::editor::EditorScope::Nodes,
@@ -268,7 +258,7 @@ impl Client {
             .and_then(|editor| editor.source_path.clone())
             .unwrap_or_else(|| self.default_nodes_path(name));
         anyhow::ensure!(
-            self.kind == Kind::Core && current_path == *path,
+            current_path == *path,
             "Import target changed; reopen node import"
         );
         let editor = self.active_editor_mut().context("Missing editor")?;

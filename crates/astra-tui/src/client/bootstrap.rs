@@ -15,11 +15,7 @@ pub fn manager_executable(executable: &Path) -> PathBuf {
     executable.to_owned()
 }
 
-pub fn finish_launch(launch: &mut windows::Launch, default_kind: Option<protocol::Kind>) {
-    if launch.view.is_none() && default_kind == Some(protocol::Kind::Server) {
-        launch.view = Some(windows::View::Profiles);
-    }
-}
+pub fn finish_launch(_launch: &mut windows::Launch) {}
 
 pub fn headless_options(args: &[std::ffi::OsString]) -> (bool, bool) {
     let mut silent = false;
@@ -87,10 +83,7 @@ pub struct Options {
     pub help: bool,
 }
 impl Options {
-    pub fn parse(
-        default_kind: Option<protocol::Kind>,
-        arguments: impl IntoIterator<Item = String>,
-    ) -> Result<Self> {
+    pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Self> {
         let executable = std::env::current_exe()?;
         let mut home = astra_platform::platform::home_dir()?.join(".astra/tui");
         let mut config_home = astra_platform::platform::home_dir()?.join(".astra/config");
@@ -101,10 +94,7 @@ impl Options {
         let mut daemon = false;
         let mut shutdown = false;
         let mut endpoint = None;
-        let mut launch = windows::Launch {
-            kind: default_kind,
-            ..Default::default()
-        };
+        let mut launch = windows::Launch::default();
         let mut native_console = false;
         let mut terminal_child = false;
         let mut terminal_native = false;
@@ -142,17 +132,11 @@ impl Options {
                     launch.instance = Some(args.next().context("--instance requires a name")?)
                 }
                 "--core" => {
-                    launch.kind = Some(
-                        match args
-                            .next()
-                            .context("--core requires core or server")?
-                            .as_str()
-                        {
-                            "core" => protocol::Kind::Core,
-                            "server" => protocol::Kind::Server,
-                            _ => anyhow::bail!("--core requires core or server"),
-                        },
-                    )
+                    let value = args.next().context("--core requires core")?;
+                    anyhow::ensure!(
+                        value == "core",
+                        "Server mode has been removed; only client core profiles are supported"
+                    );
                 }
                 "--native-console" => native_console = true,
                 "--terminal-child" => terminal_child = true,
@@ -182,7 +166,7 @@ impl Options {
             "--here is not supported on Windows; use --native-console"
         );
         validate_silent_launch(silent, daemon, shutdown, native_console, &launch)?;
-        finish_launch(&mut launch, default_kind);
+        finish_launch(&mut launch);
         #[cfg(not(windows))]
         let _ = native_console;
         Ok(Self {

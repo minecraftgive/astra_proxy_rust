@@ -1,10 +1,11 @@
 //! Internal error classification. Display text is never part of the protocol contract.
-use astra_ipc::management::v2::{ApiError, ErrorCode, Response};
+use astra_ipc::management::v2::{ApiError, ErrorCode, Remedy, Response};
 
 #[derive(Debug)]
 pub(crate) struct AgentError {
     pub code: ErrorCode,
     pub source: anyhow::Error,
+    pub remedy: Option<Remedy>,
 }
 
 impl std::fmt::Display for AgentError {
@@ -20,11 +21,29 @@ impl std::error::Error for AgentError {
 }
 
 pub(crate) fn classified(code: ErrorCode, source: anyhow::Error) -> anyhow::Error {
-    AgentError { code, source }.into()
+    AgentError {
+        code,
+        source,
+        remedy: None,
+    }
+    .into()
 }
 
 pub(crate) fn message(code: ErrorCode, message: impl Into<String>) -> anyhow::Error {
     classified(code, anyhow::Error::msg(message.into()))
+}
+
+pub(crate) fn with_remedy(
+    code: ErrorCode,
+    message: impl Into<String>,
+    remedy: Remedy,
+) -> anyhow::Error {
+    AgentError {
+        code,
+        source: anyhow::Error::msg(message.into()),
+        remedy: Some(remedy),
+    }
+    .into()
 }
 
 pub(crate) fn code(error: &anyhow::Error) -> ErrorCode {
@@ -55,6 +74,10 @@ pub(crate) fn api_error(error: &anyhow::Error) -> ApiError {
             .chain()
             .find_map(|cause| cause.downcast_ref::<crate::save::SaveFailure>())
             .map(|failure| failure.outcome.clone()),
+        remedy: error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<AgentError>())
+            .and_then(|err| err.remedy.clone()),
     }
 }
 

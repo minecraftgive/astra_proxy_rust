@@ -16,6 +16,7 @@ fn only_structured_existing_rejection_codes_are_definitive() {
             code,
             message: "Unsupported: misleading human-readable text".into(),
             details: None,
+            remedy: None,
         }))
         .context("outer request context");
         assert_eq!(submission_rejected(&error), rejected, "{error:#}");
@@ -58,15 +59,15 @@ fn report_pages_reject_stalls_duplicate_items_and_oversized_evidence() {
     assert!(validate_page(&page, None).is_ok());
     page.has_more = true;
     assert!(validate_page(&page, None).is_err());
-    page.cursor = "1".into();
+    page.cursor = 1;
     assert!(validate_page(&page, None).is_err());
     page.items.push(v::NetworkResult {
         id: "1".into(),
-        sampled_at_ms: "2".into(),
+        sampled_at_ms: 2,
         data: serde_json::json!({"event":"done"}),
     });
     assert!(validate_page(&page, None).is_ok());
-    assert!(validate_page(&page, Some("1")).is_err());
+    assert!(validate_page(&page, Some(1)).is_err());
     page.items.push(page.items[0].clone());
     assert!(validate_page(&page, None).is_err());
     page.items.pop();
@@ -99,7 +100,7 @@ fn task(state: v::TaskState) -> v::Task {
         id: "job-1".into(),
         state,
         message: "Diagnostic queued".into(),
-        started_ms: "1".into(),
+        started_ms: 1,
         finished_ms: None,
     }
 }
@@ -107,15 +108,15 @@ fn report(state: v::NetworkState) -> v::NetworkReport {
     v::NetworkReport {
         operation_id: "job-1".into(),
         schema_version: 1,
-        revision: "1".into(),
+        revision: 1,
         state,
         message: "test".into(),
-        started_ms: "1".into(),
-        finished_ms: state.terminal().then(|| "2".into()),
+        started_ms: 1,
+        finished_ms: state.terminal().then_some(2),
         truncated: false,
         expired: false,
         items: vec![],
-        cursor: "0".into(),
+        cursor: 0,
         has_more: false,
     }
 }
@@ -127,8 +128,8 @@ fn probe() -> v::NetworkDiagnosticsRequest {
             port: 80,
         },
         count: 1,
-        interval_ms: "0".into(),
-        timeout_ms: "100".into(),
+        interval_ms: 0,
+        timeout_ms: 100,
         resolver: None,
         family: None,
     }
@@ -221,10 +222,10 @@ async fn acceptance_retains_operation_and_target_and_is_not_completion() {
         let (stream, request) = next(&listener).await;
         assert!(
             matches!(&request.body, v::RequestBody::Query(v::Query::NetworkReport { operation_id, cursor })
-            if operation_id == "job-1" && cursor.as_deref() == Some("7"))
+            if operation_id == "job-1" && *cursor == Some(7))
         );
         let mut page = report(v::NetworkState::Running);
-        page.cursor = "7".into();
+        page.cursor = 7;
         reply(stream, request, v::ResponseBody::NetworkReport(page)).await;
     });
     for _ in 0..2 {
@@ -235,7 +236,7 @@ async fn acceptance_retains_operation_and_target_and_is_not_completion() {
         assert_eq!(accepted.id, "job-1");
         assert!(matches!(accepted.state, v::TaskState::Running));
     }
-    let page = client.report("job-1", Some("7".into())).await.unwrap();
+    let page = client.report("job-1", Some(7)).await.unwrap();
     assert!(!page.state.terminal());
     server.await.unwrap();
 }

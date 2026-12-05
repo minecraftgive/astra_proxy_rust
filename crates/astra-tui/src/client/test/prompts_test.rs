@@ -1,27 +1,27 @@
 use super::*;
 #[test]
 fn invalid_prompt_stays_open_with_exact_input_for_inline_correction() {
-    let mut client = Client::new(Kind::Core);
-    client.prompt(Prompt::AddName(Kind::Core));
+    let mut client = Client::new();
+    client.prompt(Prompt::AddName);
     let error = client
         .submit_prompt("name with spaces".into())
         .err()
         .expect("invalid name");
-    assert!(matches!(error.prompt, Prompt::AddName(Kind::Core)));
+    assert!(matches!(error.prompt, Prompt::AddName));
     assert_eq!(error.input, "name with spaces");
-    assert!(matches!(client.prompt, Some(Prompt::AddName(Kind::Core))));
+    assert!(matches!(client.prompt, Some(Prompt::AddName)));
     assert!(client.prompt_error.is_some());
     assert_eq!(client.input, "name with spaces");
     let input = client.submit_prompt("core".into()).ok().unwrap();
     assert!(
-        matches!(input,Input::Run(Action::Create {name,kind:Kind::Core},Some(origin)) if name=="core" && matches!(origin.0,Prompt::AddName(Kind::Core)) && origin.1=="core")
+        matches!(input,Input::Run(Action::Create {name},Some(origin)) if name=="core" && matches!(origin.0,Prompt::AddName) && origin.1=="core")
     );
     assert!(client.prompt.is_none());
     assert!(client.prompt_error.is_none());
 }
 #[test]
 fn close_all_submission_keeps_the_confirmed_instance_and_pid() {
-    let mut client = Client::new(Kind::Core);
+    let mut client = Client::new();
     client.prompt(Prompt::CloseAll {
         name: "original".into(),
         pid: Some(41),
@@ -34,7 +34,7 @@ fn close_all_submission_keeps_the_confirmed_instance_and_pid() {
 }
 #[test]
 fn notify_error_preserves_current_draft_and_sets_editor_banner() {
-    let mut client = Client::new(Kind::Core);
+    let mut client = Client::new();
     client.editor = Some(crate::client::editor::Editor::new(
         "proxy".into(),
         "auto_start=true\n".into(),
@@ -51,16 +51,14 @@ fn notify_error_preserves_current_draft_and_sets_editor_banner() {
 
 #[test]
 fn overwrite_conflict_and_quit_unsaved_prompts_handle_confirmation_and_reload() {
-    let mut client = Client::new(Kind::Core);
-    let mut editor =
-        crate::client::editor::Editor::new("proxy".into(), "old=1\n".into()).with_kind(Kind::Core);
+    let mut client = Client::new();
+    let mut editor = crate::client::editor::Editor::new("proxy".into(), "old=1\n".into());
     editor.import("new=2\n".into()).unwrap();
     client.editor = Some(editor);
     let (key, path) = client.draft_key("proxy");
     client.drafts.insert(
         key,
         crate::client::drafts::Draft {
-            kind: Kind::Core,
             path,
             editor: client.editor.clone().unwrap(),
             conflict: true,
@@ -92,7 +90,7 @@ fn overwrite_conflict_and_quit_unsaved_prompts_handle_confirmation_and_reload() 
 
 #[test]
 fn picker_submit_validates_before_dismissing_and_retains_the_draft_on_error() {
-    let mut client = Client::new(Kind::Core);
+    let mut client = Client::new();
     client.page = crate::client::navigation::NODES;
     client.node_editor = Some(
         crate::client::editor::Editor::new_nodes("proxy".into(), String::new())
@@ -124,11 +122,11 @@ fn picker_submit_validates_before_dismissing_and_retains_the_draft_on_error() {
 #[test]
 fn routing_import_works_on_rule_editor_and_rules_are_rejected_in_config_modal() {
     crate::client::i18n::with_language(crate::client::i18n::Language::English, || {
-        let mut client = Client::new(Kind::Core);
-        client.editor = Some(
-            crate::client::editor::Editor::new("proxy".into(), "auto_start=false\n".into())
-                .with_kind(Kind::Core),
-        );
+        let mut client = Client::new();
+        client.editor = Some(crate::client::editor::Editor::new(
+            "proxy".into(),
+            "auto_start=false\n".into(),
+        ));
         assert!(matches!(
             client.editor_action(crate::client::intents::EditorAction::ImportItems { rules: true }),
             Input::Idle
@@ -179,7 +177,7 @@ fn routing_import_works_on_rule_editor_and_rules_are_rejected_in_config_modal() 
 
 #[test]
 fn save_routing_error_preserves_rule_draft_and_editor_error() {
-    let mut client = Client::new(Kind::Core);
+    let mut client = Client::new();
     client.page = crate::client::navigation::RULES;
     client.rule_editor = Some(crate::client::editor::Editor::new_routing(
         "proxy".into(),
@@ -221,7 +219,7 @@ fn overwrite_conflict_body_mentions_only_bound_o_key() {
 fn paste_prompt_normalizes_cr_and_auto_splits_consecutive_share_links() {
     let link1 = "ss://YWVzLTEyOC1nY206cGFzcw@1.1.1.1:8388#one";
     let link2 = "vless://00000000-0000-4000-8000-000000000001@2.2.2.2:443#two";
-    let mut client = Client::new(Kind::Core);
+    let mut client = Client::new();
 
     // Consecutive pastes in ImportNode auto-prepend `\n` and normalize `\r\n` / bare `\r`.
     client.prompt(Prompt::ImportNode(crate::client::import::MergeMode::Append));
@@ -248,11 +246,10 @@ fn paste_prompt_normalizes_cr_and_auto_splits_consecutive_share_links() {
 
 #[test]
 fn add_subscription_prompt_parses_url_or_name_and_url() {
-    let mut client = Client::new(Kind::Core);
+    let mut client = Client::new();
     client.rows.push(crate::client::protocol::Row {
         instance: crate::client::protocol::Instance {
             name: "proxy".into(),
-            kind: Kind::Core,
             config: "proxy.toml".into(),
         },
         pid: None,
