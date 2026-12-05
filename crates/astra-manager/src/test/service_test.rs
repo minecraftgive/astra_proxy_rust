@@ -199,7 +199,15 @@ async fn live_accepted_execute_survives_frontend_disconnect_and_is_not_replayed(
         serde_json::to_value(finished).unwrap(),
         "reconciliation must preserve the original durable outcome"
     );
-    assert_eq!(std::fs::read_to_string(&source).unwrap(), text);
+    assert_eq!(
+        std::fs::read_to_string(temporary.path().join("state/backups/proxy.toml.bak")).unwrap(),
+        text
+    );
+    assert!(
+        std::fs::read_to_string(temporary.path().join("proxy.remote.nodes.toml"))
+            .unwrap()
+            .contains("fetched")
+    );
     request(
         &client,
         "shutdown",

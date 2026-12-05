@@ -345,9 +345,17 @@ impl Ui {
                 return Input::Idle;
             }
         }
-        if key.modifiers.intersects(
-            KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
-        ) {
+        let allow_alt_newline = key.modifiers == KeyModifiers::ALT
+            && key.code == KeyCode::Enter
+            && self
+                .prompt
+                .as_ref()
+                .is_some_and(Prompt::allows_multiline_input);
+        if !allow_alt_newline
+            && key.modifiers.intersects(
+                KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
+            )
+        {
             return Input::Idle;
         }
         let out = self.key_with_layers(key);
@@ -355,13 +363,42 @@ impl Ui {
         out
     }
 
+    fn insert_prompt_newline(&mut self) {
+        if self.overlays.prefilled_input {
+            self.input.clear();
+            self.input_cursor = 0;
+            self.overlays.prefilled_input = false;
+        }
+        let byte = self.prompt_byte();
+        self.input.insert(byte, '\n');
+        self.input_cursor += 1;
+        self.prompt_error = None;
+    }
+
     pub(super) fn key_text_prompt(&mut self, key: event::KeyEvent) -> Input {
+        let multiline = self
+            .prompt
+            .as_ref()
+            .is_some_and(Prompt::allows_multiline_input);
         match key.code {
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.input.clear();
                 self.input_cursor = 0;
                 self.prompt_error = None;
                 self.overlays.prefilled_input = false;
+            }
+            KeyCode::Char('j')
+                if multiline && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.insert_prompt_newline();
+            }
+            KeyCode::Enter
+                if multiline
+                    && key
+                        .modifiers
+                        .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                self.insert_prompt_newline();
             }
             KeyCode::Esc => {
                 self.prompt_error = None;
@@ -463,8 +500,13 @@ impl Ui {
                 _ => {}
             }
         }
-        let action = if config && editor.requests_subscription_update(key) {
+        let action = if (config || nodes) && editor.requests_subscription_update(key) {
             Some(EditorAction::UpdateSubscriptions)
+        } else if config
+            && editor.browsing()
+            && editor.requests_migrate_subscriptions(key)
+        {
+            Some(EditorAction::MigrateSubscriptions)
         } else if config
             && editor.browsing()
             && editor.requests_split_inline_nodes(key)
@@ -476,6 +518,8 @@ impl Ui {
             Some(EditorAction::NextNodeSource)
         } else if nodes && editor.browsing() && no_ctrl_alt && key.code == KeyCode::Char('A') {
             Some(EditorAction::AttachNodeFile)
+        } else if nodes && editor.browsing() && no_ctrl_alt && key.code == KeyCode::Char('S') {
+            Some(EditorAction::AddSubscriptionNodeFile)
         } else if nodes && editor.browsing() && no_ctrl_alt && key.code == KeyCode::Char('X') {
             Some(EditorAction::DetachNodeFile)
         } else if ctrl && key.code == KeyCode::Char('o') {
@@ -704,12 +748,12 @@ impl Ui {
         }
         let content_area = self.render_frame(f);
         let list_page = self.page == PROFILES && self.editor.is_none() && self.viewer.is_none();
-        let detail_height = if let Some(prompt) = &self.prompt {
-            if !prompt.confirmation() && !prompt.picker() && self.prompt_error.is_some() {
-                4
-            } else {
-                3
-            }
+        let prompt_view = self
+            .prompt
+            .as_ref()
+            .map(|prompt| self.prompt_detail(prompt, content_area.height));
+        let detail_height = if let Some((_, height, _)) = &prompt_view {
+            *height
         } else if list_page {
             (Paragraph::new(self.selection_status())
                 .wrap(Wrap { trim: false })
@@ -723,7 +767,7 @@ impl Ui {
             .constraints([Constraint::Min(3), Constraint::Length(detail_height)])
             .split(content_area);
         self.render_content(f, chunks[0]);
-        self.render_detail(f, chunks[1], list_page);
+        self.render_detail(f, chunks[1], list_page, prompt_view);
         self.render_confirm_popup(f);
         self.render_node_transfer(f);
         if let Some(view) = &self.overlays.diagnostics {
@@ -761,49 +805,104 @@ impl Ui {
         }
     }
 
-    fn render_detail(&self, f: &mut Frame<'_>, area: ratatui::layout::Rect, list_page: bool) {
-        let detail: Text = if let Some(prompt) = &self.prompt {
-            if prompt.picker() {
-                prompt.title().into()
-            } else if prompt.confirmation() {
-                format!("{}\n{}", prompt.title(), Self::confirm_footer(prompt)).into()
-            } else {
-                let byte = self.prompt_byte();
-                let mut lines = vec![
-                    Line::styled(
-                        prompt.title().to_owned(),
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(ratatui::style::Modifier::BOLD),
-                    ),
-                    Line::from(vec![
-                        Span::styled("› ", Style::default().fg(crate::kit::theme::FOCUS)),
-                        Span::raw(format!("{}▏{}", &self.input[..byte], &self.input[byte..])),
-                    ]),
-                ];
-                if let Some(error) = &self.prompt_error {
-                    lines.push(Line::styled(
-                        format!("{} {error}", crate::kit::theme::Tone::Danger.icon()),
-                        Style::default().fg(Color::Red),
-                    ));
-                }
-                Text::from(lines)
-            }
-        } else if list_page {
-            self.selection_status()
+    fn prompt_detail(&self, prompt: &Prompt, content_height: u16) -> (Text<'static>, u16, bool) {
+        if prompt.picker() {
+            return (prompt.title().to_owned().into(), 3, true);
+        }
+        if prompt.confirmation() {
+            let height = if self.prompt_error.is_some() { 4 } else { 3 };
+            return (
+                format!("{}\n{}", prompt.title(), Self::confirm_footer(prompt)).into(),
+                height,
+                true,
+            );
+        }
+        let byte = self.prompt_byte();
+        let combined = format!("{}▏{}", &self.input[..byte], &self.input[byte..]);
+        let raw_lines: Vec<&str> = combined.split('\n').collect();
+        let total = raw_lines.len();
+        let err_lines = usize::from(self.prompt_error.is_some());
+        let cursor_line = self.input[..byte].bytes().filter(|&b| b == b'\n').count();
+        let title = if total > 1 {
+            format!("{} ({})", prompt.title(), tr!("{} lines entered", total))
         } else {
-            Text::default()
+            prompt.title().to_owned()
         };
-        f.render_widget(
-            Paragraph::new(detail)
-                .wrap(Wrap { trim: false })
-                .style(if self.prompt.is_some() {
-                    Style::default().fg(Color::Yellow)
+        let mut lines = vec![Line::styled(
+            title,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(ratatui::style::Modifier::BOLD),
+        )];
+        let (height, wrap) = if total <= 1 {
+            lines.push(Line::from(vec![
+                Span::styled("› ", Style::default().fg(crate::kit::theme::FOCUS)),
+                Span::raw(raw_lines[0].to_owned()),
+            ]));
+            if let Some(error) = &self.prompt_error {
+                lines.push(Line::styled(
+                    format!("{} {error}", crate::kit::theme::Tone::Danger.icon()),
+                    Style::default().fg(Color::Red),
+                ));
+            }
+            (3 + err_lines as u16, true)
+        } else {
+            let max_detail = (content_height / 2).max(4) as usize;
+            let max_show = max_detail
+                .saturating_sub(1 + err_lines)
+                .clamp(1, 8)
+                .min(total);
+            let mut start = cursor_line.saturating_sub(max_show / 2);
+            if start + max_show > total {
+                start = total.saturating_sub(max_show);
+            }
+            let end = (start + max_show).min(total);
+            for (idx, text) in raw_lines.iter().enumerate().take(end).skip(start) {
+                let prefix = if idx == cursor_line {
+                    Span::styled("› ", Style::default().fg(crate::kit::theme::FOCUS))
                 } else {
-                    Style::default()
-                }),
-            area,
-        );
+                    Span::styled("│ ", Style::default().fg(Color::DarkGray))
+                };
+                lines.push(Line::from(vec![prefix, Span::raw((*text).to_owned())]));
+            }
+            if let Some(error) = &self.prompt_error {
+                lines.push(Line::styled(
+                    format!("{} {error}", crate::kit::theme::Tone::Danger.icon()),
+                    Style::default().fg(Color::Red),
+                ));
+            }
+            let max_allowed = content_height.saturating_sub(3).max(3) as usize;
+            let computed = (1 + (end - start) + err_lines).clamp(3, max_allowed) as u16;
+            (computed, false)
+        };
+        (Text::from(lines), height, wrap)
+    }
+
+    fn render_detail(
+        &self,
+        f: &mut Frame<'_>,
+        area: ratatui::layout::Rect,
+        list_page: bool,
+        prompt_view: Option<(Text<'static>, u16, bool)>,
+    ) {
+        let (detail, wrap): (Text, bool) = if let Some((detail, _, wrap)) = prompt_view {
+            (detail, wrap)
+        } else if list_page {
+            (self.selection_status(), true)
+        } else {
+            (Text::default(), true)
+        };
+        let widget = Paragraph::new(detail).style(if self.prompt.is_some() {
+            Style::default().fg(Color::Yellow)
+        } else {
+            Style::default()
+        });
+        let widget = if wrap {
+            widget.wrap(Wrap { trim: false })
+        } else {
+            widget
+        };
+        f.render_widget(widget, area);
     }
 
     fn render_page_help(&self, f: &mut Frame<'_>) {

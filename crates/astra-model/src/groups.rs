@@ -306,6 +306,7 @@ fn validate_group_fields(
     group: &Group,
     nodes: &HashSet<String>,
     total: &mut usize,
+    allow_empty_members: bool,
 ) -> Result<(), String> {
     if group.interface.as_ref().is_some_and(|iface| {
         iface.trim().is_empty() || iface.len() > 256 || iface.chars().any(char::is_control)
@@ -325,7 +326,8 @@ fn validate_group_fields(
     if (group.members.is_empty()
         && !group.include_all
         && !group.include_all_groups
-        && group.subscription.is_none())
+        && group.subscription.is_none()
+        && (!allow_empty_members || group.mode == Mode::Relay))
         || group.members.len() > 1024
         || *total > 4096
     {
@@ -390,21 +392,27 @@ fn validate_group_cycles(groups: &BTreeMap<String, Group>) -> Result<Vec<String>
     Ok(order)
 }
 
-/// Local syntax and group-level validation without failing when referenced outbounds live in external node files.
-pub fn validate_local(
+fn validate_local_inner(
     groups: &BTreeMap<String, Group>,
     inline_nodes: &HashSet<String>,
+    allow_empty_members: bool,
+    forbid_builtin: bool,
 ) -> Result<(), String> {
     if groups.len() > 128 {
         return Err("at most 128 proxy groups are supported".into());
     }
     let mut total = 0;
     for (name, group) in groups {
+        if forbid_builtin && builtin(name) {
+            return Err(format!(
+                "invalid, reserved or duplicate proxy group name: {name}"
+            ));
+        }
         validate_relay_flags(name, group)?;
         validate_filter_pattern(&group.filter).map_err(|e| format!("proxy group {name}: {e}"))?;
         validate_filter_pattern(&group.exclude_filter)
             .map_err(|e| format!("proxy group {name}: {e}"))?;
-        validate_group_fields(name, group, inline_nodes, &mut total)?;
+        validate_group_fields(name, group, inline_nodes, &mut total, allow_empty_members)?;
         let mut seen = HashSet::new();
         for member in &group.members {
             if !seen.insert(member) || (member == name && !builtin(name)) {
@@ -425,6 +433,23 @@ pub fn validate_local(
     Ok(())
 }
 
+/// Local syntax and group-level validation without failing when referenced outbounds live in external node files.
+pub fn validate_local(
+    groups: &BTreeMap<String, Group>,
+    inline_nodes: &HashSet<String>,
+) -> Result<(), String> {
+    validate_local_inner(groups, inline_nodes, false, false)
+}
+
+/// Local syntax and group-level validation for standalone `.nodes.toml` documents.
+pub fn validate_nodes_groups(
+    groups: &BTreeMap<String, Group>,
+    outbounds: &HashSet<String>,
+    has_subscription: bool,
+) -> Result<(), String> {
+    validate_local_inner(groups, outbounds, has_subscription, true)
+}
+
 /// Child groups precede their parents; cycles and ambiguous references are rejected.
 pub fn validate(
     groups: &BTreeMap<String, Group>,
@@ -442,7 +467,7 @@ fn validate_expanded(
     }
     let mut total = 0;
     for (name, group) in groups {
-        validate_group_fields(name, group, nodes, &mut total)?;
+        validate_group_fields(name, group, nodes, &mut total, false)?;
         let mut seen = HashSet::new();
         for member in &group.members {
             if !seen.insert(member)

@@ -91,6 +91,16 @@ pub enum Action {
         name: String,
         entry: String,
     },
+    AddSubscriptionNodeFile {
+        name: String,
+        sub_name: String,
+        url: String,
+    },
+    MigrateSubscriptions {
+        name: String,
+        original: String,
+        text: String,
+    },
     DetachNodeFile {
         name: String,
         path: PathBuf,
@@ -157,6 +167,8 @@ impl Action {
             Self::SaveBundle { .. } => "Save configuration bundle",
             Self::SplitInlineNodes { .. } => "Split inline outbounds",
             Self::AttachNodeFile { .. } => "Attach external node file",
+            Self::AddSubscriptionNodeFile { .. } => "Add subscription node file",
+            Self::MigrateSubscriptions { .. } => "Migrate subscriptions to node files",
             Self::DetachNodeFile { .. } => "Detach external node file",
             Self::ImportBundle { .. } => "Import profile bundle",
             Self::CloneConfig(_, _) => "Copy config",

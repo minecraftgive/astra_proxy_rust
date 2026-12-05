@@ -380,3 +380,54 @@ server = '127.0.0.1:1081'
     let node_json = serde_json::to_value(pinned.node.unwrap()).unwrap();
     assert_eq!(node_json["config"]["tls"]["ca_file"], expected_ca);
 }
+
+#[test]
+fn rebuild_with_nodes_merges_node_file_proxy_groups() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(root.path()).unwrap();
+    let core_path = dir.join("core.toml");
+    let ext_path = dir.join("nodes/group.nodes.toml");
+    std::fs::create_dir_all(ext_path.parent().unwrap()).unwrap();
+
+    let core_text = "\
+socks5_listen = '127.0.0.1:1080'
+node_files = ['nodes/group.nodes.toml']
+[proxy_groups.PROXY]
+mode = 'select'
+members = ['NODE-GROUP']
+";
+    let ext_text = "\
+[proxy_groups.NODE-GROUP]
+mode = 'select'
+members = ['ext-node']
+
+[[outbounds]]
+tag = 'ext-node'
+kind = 'socks5'
+server = '127.0.0.1:1081'
+";
+    std::fs::write(&core_path, core_text).unwrap();
+    std::fs::write(&ext_path, ext_text).unwrap();
+
+    let snap = Snapshot {
+        pid: std::process::id(),
+        tun: false,
+        groups: vec![
+            group("PROXY", "select", "NODE-GROUP", &["NODE-GROUP"]),
+            group("NODE-GROUP", "select", "ext-node", &["ext-node"]),
+        ],
+        ..Default::default()
+    };
+
+    let pinned = rebuild_with_nodes(
+        Some(&core_path),
+        core_text,
+        None,
+        "PROXY",
+        Some(&snap),
+        Some(&egress(Some("en0"))),
+    )
+    .unwrap();
+    assert_eq!(pinned.leaf_tag, "ext-node");
+    assert_eq!(pinned.selection_chain.len(), 2);
+}

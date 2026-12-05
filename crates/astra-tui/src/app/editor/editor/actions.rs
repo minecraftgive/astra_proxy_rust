@@ -16,8 +16,13 @@ impl Editor {
             .and_then(|r| proxy_group_name(&r.path()).map(str::to_owned))
         {
             self.form.path = vec![Part::Key("proxy_groups".into())];
+            let forbidden = if self.scope == super::EditorScope::Nodes {
+                astra_model::groups::builtin(&name)
+            } else {
+                astra_model::groups::reserved(&name)
+            };
             anyhow::ensure!(
-                !astra_model::groups::reserved(&name),
+                !forbidden,
                 t("Built-in groups PROXY, DIRECT and REJECT cannot be renamed or deleted")
             );
             self.form.rename_proxy_group = Some(name.clone());
@@ -58,6 +63,20 @@ impl Editor {
         let selected = self.visible_rows(&doc).get(self.form.selected).cloned();
 
         let path = selected.as_ref().map(FlatRow::path).unwrap_or_default();
+        if self.scope == super::EditorScope::Nodes
+            && path.first() == Some(&Part::Key("subscription".into()))
+        {
+            let mut doc = doc;
+            let sub_path = vec![Part::Key("subscription".into())];
+            if doc.get("subscription").is_none() {
+                let mut sub = Table::new();
+                sub["url"] = value("");
+                sub["interval"] = value(3600);
+                doc.insert("subscription", Item::Table(sub));
+                self.update(doc);
+            }
+            return self.open_field(sub_path, "url");
+        }
         if path.first() == Some(&Part::Key("subscriptions".into())) {
             self.form.path = vec![Part::Key("subscriptions".into())];
             self.form.mode = Mode::Header(TextInput::default());
@@ -176,16 +195,31 @@ impl Editor {
                     }
                 } else {
                     if let Some(name) = proxy_group_name(&path) {
+                        let forbidden = if self.scope == super::EditorScope::Nodes {
+                            astra_model::groups::builtin(name)
+                        } else {
+                            astra_model::groups::reserved(name)
+                        };
                         anyhow::ensure!(
-                            !astra_model::groups::reserved(name),
+                            !forbidden,
                             t("Built-in groups PROXY, DIRECT and REJECT cannot be renamed or deleted")
                         );
                         anyhow::ensure!(!proxy_references(&doc, name), t("Proxy target is referenced; change its groups or default before deleting"));
                     }
-                    anyhow::ensure!(
-                        path != vec![Part::Key("proxy_groups".into())],
-                        t("Built-in groups PROXY, DIRECT and REJECT cannot be renamed or deleted")
-                    );
+                    if path == vec![Part::Key("proxy_groups".into())] {
+                        anyhow::ensure!(
+                            self.scope == super::EditorScope::Nodes,
+                            t("Built-in groups PROXY, DIRECT and REJECT cannot be renamed or deleted")
+                        );
+                        anyhow::ensure!(
+                            !doc.get("proxy_groups")
+                                .and_then(Item::as_table_like)
+                                .is_some_and(|groups| groups
+                                    .iter()
+                                    .any(|(name, _)| proxy_references(&doc, name))),
+                            t("Proxy target is referenced; change its groups or default before deleting")
+                        );
+                    }
                     if path == vec![Part::Key("outbounds".into())] {
                         anyhow::ensure!(!collection(&doc, &path).is_some_and(|nodes| nodes.iter().filter_map(|n| n.get("tag").and_then(Item::as_str)).any(|tag| proxy_references(&doc, tag))), t("Proxy target is referenced; change its groups or default before deleting"));
                     }
@@ -361,20 +395,33 @@ impl Editor {
             return Ok(());
         }
         if last_key(&self.form.path) == Some("proxy_groups") {
+            let disallowed = if self.scope == super::EditorScope::Nodes {
+                astra_model::groups::builtin(&key)
+            } else {
+                astra_model::groups::reserved(&key)
+            };
             anyhow::ensure!(
                 !key.is_empty()
                     && key.len() <= 64
                     && !key.chars().any(char::is_control)
-                    && !astra_model::groups::reserved(&key),
+                    && !disallowed,
                 t("Enter a proxy group name")
             );
             let mut doc = self.document()?;
             let previous = self.form.rename_proxy_group.clone();
             let creating = previous.is_none();
+            let exists_in_doc = if self.scope == super::EditorScope::Nodes {
+                doc_outbound_tags(&doc).contains(&key)
+                    || doc
+                        .get("proxy_groups")
+                        .and_then(Item::as_table_like)
+                        .is_some_and(|groups| groups.contains_key(&key))
+            } else {
+                proxy_targets(&doc).contains(&key)
+            };
             anyhow::ensure!(
                 previous.as_deref() == Some(&key)
-                    || (!proxy_targets(&doc).contains(&key)
-                        && !self.other_node_tags.contains(&key)),
+                    || (!exists_in_doc && !self.other_node_tags.contains(&key)),
                 t("Proxy target name already exists")
             );
             let groups = table_at_mut(doc.as_table_mut(), &self.form.path)?;
@@ -467,7 +514,10 @@ impl Editor {
             ["include_all", "include_all_groups"]
                 .iter()
                 .any(|key| group.get(key).and_then(Item::as_bool) == Some(true))
-        });
+        }) || (self.scope == super::EditorScope::Nodes
+            && self
+                .document()
+                .is_ok_and(|d| d.get("subscription").is_some()));
         anyhow::ensure!(
             !chosen.is_empty() || dynamic,
             t("Choose at least one group member")
@@ -485,8 +535,8 @@ impl Editor {
             ),
         );
         let name = proxy_group_name(&self.form.path).unwrap();
-        let groups =
-            expanded_proxy_groups_with_tags(&doc, &self.subscription_nodes, &self.node_tags)?;
+        let extra = self.known_node_tags();
+        let groups = expanded_proxy_groups_with_tags(&doc, &self.subscription_nodes, &extra)?;
         if let Some(effective) = groups.get(name) {
             if effective
                 .selected

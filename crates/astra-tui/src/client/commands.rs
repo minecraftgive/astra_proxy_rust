@@ -278,7 +278,7 @@ pub fn help() -> String {
     text.push_str(&format!(
         "\n{}\n{}\n",
         t("Nodes"),
-        t("n add node · Enter fold/edit · [ ] source · A attach · X detach · v/V mark · y duplicate · d delete · K/J move · / search · Ctrl-I import · Ctrl-E export · Ctrl-S save")
+        t("n add node · Enter fold/edit · [ ] source · A attach · S sub · X detach · v/V mark · y duplicate · d delete · K/J move · / search · Ctrl-I import · Ctrl-E export · Ctrl-S save")
     ));
     text.push_str(&format!(
         "\n{}\n{}\n",

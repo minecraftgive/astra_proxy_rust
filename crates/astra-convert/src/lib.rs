@@ -131,7 +131,7 @@ fn address(host: &str, port: u16) -> String {
     }
 }
 
-fn node(v: &Y, warnings: &mut Vec<String>) -> Result<Table> {
+pub(crate) fn node(v: &Y, warnings: &mut Vec<String>) -> Result<Table> {
     let tag = required(v, "name")?;
     // Rule Core's action frame permits at most 64 bytes of tag data.
     ensure!(tag.len() <= 64, "节点名称超过 64 字节");
@@ -497,15 +497,103 @@ pub(crate) struct ConvertedParts {
     pub(crate) rule_count: usize,
 }
 
+pub(crate) fn format_proxy_groups_table(
+    proxy_groups: BTreeMap<String, astra_model::groups::Group>,
+) -> Result<Table> {
+    let defaults = Table::try_from(astra_model::groups::Group::default())?;
+    let mut tables = Table::new();
+    for (name, group) in proxy_groups {
+        let mut fields = Table::try_from(group)?;
+        // Keep the group definition readable, including an intentionally empty member list.
+        fields.retain(|key, value| {
+            matches!(key, "mode" | "members") || defaults.get(key) != Some(value)
+        });
+        tables.insert(name, T::Table(fields));
+    }
+    Ok(tables)
+}
+
 pub(crate) fn serialize_nodes_table(outbounds: Vec<T>) -> Result<String> {
-    if outbounds.is_empty() {
+    serialize_nodes_document(None, BTreeMap::new(), outbounds)
+}
+
+pub(crate) fn serialize_nodes_document(
+    subscription: Option<astra_model::config::subscription::Subscription>,
+    proxy_groups: BTreeMap<String, astra_model::groups::Group>,
+    outbounds: Vec<T>,
+) -> Result<String> {
+    if subscription.is_none() && proxy_groups.is_empty() && outbounds.is_empty() {
         return Ok(String::new());
     }
     let mut table = Table::new();
-    table.insert("outbounds".into(), T::Array(outbounds));
+    if let Some(sub) = subscription {
+        table.insert("subscription".into(), T::try_from(sub)?);
+    }
+    if !proxy_groups.is_empty() {
+        table.insert(
+            "proxy_groups".into(),
+            T::Table(format_proxy_groups_table(proxy_groups)?),
+        );
+    }
+    if !outbounds.is_empty() {
+        table.insert("outbounds".into(), T::Array(outbounds));
+    }
     let nodes_toml = toml::to_string_pretty(&table)?;
     astra_model::config::nodes::validate_nodes_text(&nodes_toml).map_err(anyhow::Error::msg)?;
     Ok(nodes_toml)
+}
+
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn is_reserved_node_tag(name: &str) -> bool {
+    matches!(name, "PROXY" | "DIRECT" | "REJECT" | "REJECT-DROP")
+}
+
+pub(crate) fn disambiguate_node_tag(
+    raw: &str,
+    used: &HashSet<String>,
+) -> (String, Option<String>) {
+    if raw.len() <= 64 && !is_reserved_node_tag(raw) && !used.contains(raw) {
+        return (raw.to_owned(), None);
+    }
+    if !is_reserved_node_tag(raw) && raw.len() > 64 {
+        let truncated = truncate_utf8(raw, 64);
+        if !truncated.is_empty() && !is_reserved_node_tag(truncated) && !used.contains(truncated) {
+            return (
+                truncated.to_owned(),
+                Some(format!("节点 {raw} 名称超过 64 字节，已截断为 {truncated}")),
+            );
+        }
+    }
+    let mut index = 2usize;
+    loop {
+        let suffix = format!("-{index}");
+        let stem = truncate_utf8(raw, 64usize.saturating_sub(suffix.len()));
+        let candidate = format!("{stem}{suffix}");
+        if !is_reserved_node_tag(&candidate) && !used.contains(&candidate) {
+            let reason = if is_reserved_node_tag(raw) {
+                "与内置策略重名"
+            } else if raw.len() > 64 {
+                "名称超长或重名"
+            } else {
+                "名称重复"
+            };
+            return (
+                candidate.clone(),
+                Some(format!("节点 {raw} {reason}，已重命名为 {candidate}")),
+            );
+        }
+        index += 1;
+    }
 }
 
 pub(crate) fn bundle_from_parts(parts: ConvertedParts) -> Result<(ConvertedBundle, usize, usize)> {
@@ -550,6 +638,82 @@ pub fn convert_nodes_only(input: &str, options: &Options) -> Result<ConvertedNod
     subscription::convert_nodes_only(input, options, &user_agent)
 }
 
+/// Convert share links or Clash/Mihomo YAML (including `proxy-groups` and `proxy-providers`)
+/// into `NodesConfig` TOML (`[proxy_groups]` + `[[outbounds]]`).
+pub fn convert_node_group_file(input: &str, options: &Options) -> Result<ConvertedNodes> {
+    let user_agent = subscription::Subscription::default().user_agent;
+    subscription::convert_node_group_file_with_ua(input, options, &user_agent)
+}
+
+struct ExtractedProxies {
+    nodes: HashSet<String>,
+    outbounds: Vec<T>,
+    aliases: BTreeMap<String, String>,
+}
+
+fn extract_proxies_from_yaml_root(
+    root: &Y,
+    fail_on_invalid_node: bool,
+    warnings: &mut Vec<String>,
+) -> Result<ExtractedProxies> {
+    let mut nodes = HashSet::new();
+    let mut outbounds = Vec::new();
+    let mut aliases = BTreeMap::new();
+    for (i, v) in seq(root, "proxies").iter().enumerate() {
+        let configured_name = s(v, "name").filter(|name| !name.is_empty());
+        let raw_name = configured_name
+            .clone()
+            .unwrap_or_else(|| format!("proxies[{i}]"));
+        match s(v, "type").as_deref() {
+            Some("direct") => {
+                aliases.insert(raw_name, "direct".into());
+                continue;
+            }
+            Some("reject") => {
+                aliases.insert(raw_name, "block".into());
+                continue;
+            }
+            _ => {}
+        }
+        let (final_name, rename_warning) = disambiguate_node_tag(&raw_name, &nodes);
+        let rewritten;
+        let entry_v = if final_name != raw_name || configured_name.is_none() {
+            if let Some(mut map) = v.as_mapping().cloned() {
+                map.insert(Y::String("name".into()), Y::String(final_name.clone()));
+                rewritten = Y::Mapping(map);
+                &rewritten
+            } else {
+                v
+            }
+        } else {
+            v
+        };
+        let mut node_warnings = Vec::new();
+        match node(entry_v, &mut node_warnings) {
+            Ok(outbound) => {
+                nodes.insert(final_name);
+                if let Some(w) = rename_warning {
+                    warnings.push(w);
+                }
+                warnings.extend(node_warnings);
+                outbounds.push(T::Table(outbound));
+            }
+            Err(err) => {
+                warnings.extend(node_warnings);
+                if fail_on_invalid_node {
+                    return Err(err).with_context(|| format!("节点 {raw_name}"));
+                }
+                warnings.push(format!("跳过节点 {raw_name}: {err}"));
+            }
+        }
+    }
+    Ok(ExtractedProxies {
+        nodes,
+        outbounds,
+        aliases,
+    })
+}
+
 pub(crate) fn extract_nodes_from_yaml(input: &str, fail_on_invalid_node: bool) -> Result<ConvertedNodes> {
     let mut root: Y = serde_yaml::from_str(input).context("无法解析 mihomo YAML")?;
     root.apply_merge().context("无效 YAML 合并键")?;
@@ -559,38 +723,89 @@ pub(crate) fn extract_nodes_from_yaml(input: &str, fail_on_invalid_node: bool) -
         "proxies 必须是数组"
     );
     let mut warnings = vec!["仅转换有对应能力的字段；其他字段忽略，未执行节点连通性检查".into()];
-    let mut names = HashSet::new();
-    let mut outbounds = Vec::new();
-    for (i, v) in seq(&root, "proxies").iter().enumerate() {
-        let configured_name = s(v, "name").filter(|name| !name.is_empty());
-        let name = configured_name
-            .unwrap_or_else(|| format!("proxies[{i}]"));
-        ensure!(names.insert(name.clone()), "重复名称 {name}");
+    let extracted = extract_proxies_from_yaml_root(&root, fail_on_invalid_node, &mut warnings)?;
+    let node_count = extracted.outbounds.len();
+    let nodes_toml = serialize_nodes_table(extracted.outbounds)?;
+    Ok(ConvertedNodes {
+        nodes_toml,
+        warnings,
+        nodes: node_count,
+    })
+}
+
+pub(crate) fn extract_node_group_from_yaml(
+    input: &str,
+    options: &Options,
+) -> Result<ConvertedNodes> {
+    let mut root: Y = serde_yaml::from_str(input).context("无法解析 mihomo YAML")?;
+    root.apply_merge().context("无效 YAML 合并键")?;
+    ensure!(root.is_mapping(), "配置根节点必须是映射");
+    for key in ["proxies", "proxy-groups"] {
         ensure!(
-            !matches!(name.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP" | "PROXY"),
-            "名称与内置策略冲突 {name}"
+            get(&root, key).is_null() || get(&root, key).is_sequence(),
+            "{key} 必须是数组"
         );
-        match s(v, "type").as_deref() {
-            Some("direct" | "reject") => continue,
-            _ => {}
-        }
-        let mut node_warnings = Vec::new();
-        match node(v, &mut node_warnings) {
-            Ok(outbound) => {
-                warnings.extend(node_warnings);
-                outbounds.push(T::Table(outbound));
+    }
+    let mut warnings = vec!["仅转换有对应能力的字段；其他字段忽略，未执行节点连通性检查".into()];
+    let extracted = extract_proxies_from_yaml_root(&root, false, &mut warnings)?;
+    let nodes = extracted.nodes;
+    let outbounds = extracted.outbounds;
+    let aliases = extracted.aliases;
+
+    let mut names = nodes.clone();
+    let mut groups = BTreeMap::new();
+    for group in seq(&root, "proxy-groups") {
+        if let Some(name) = s(group, "name").filter(|n| !n.trim().is_empty()) {
+            if matches!(name.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP")
+                || name.len() > 64
+                || name.chars().any(char::is_control)
+            {
+                warnings.push(format!("跳过代理组 {name}: 名称无效或与内置策略冲突"));
+                continue;
             }
-            Err(err) => {
-                warnings.extend(node_warnings);
-                if fail_on_invalid_node {
-                    return Err(err).with_context(|| format!("节点 {name}"));
-                }
-                warnings.push(format!("跳过节点 {name}: {err}"));
+            if !names.insert(name.clone()) {
+                warnings.push(format!("跳过代理组 {name}: 与已有节点或代理组重名"));
+                continue;
             }
+            groups.insert(name, group);
+        } else {
+            warnings.push("跳过无名称代理组".into());
         }
     }
+
+    let mut resolver = Resolver {
+        nodes: &nodes,
+        aliases,
+        groups,
+        options,
+        preserved: HashSet::new(),
+    };
+    let (proxy_groups, group_errors) = native_groups(&resolver);
+    for (name, source) in &resolver.groups {
+        if s(source, "type").as_deref() == Some("load-balance")
+            && s(source, "strategy").as_deref() != Some("round-robin")
+        {
+            warnings.push(format!("代理组 {name}: load-balance 使用健康节点轮询，未保留 consistent-hashing / sticky-sessions 策略"));
+        }
+    }
+    resolver.preserved.extend(proxy_groups.keys().cloned());
+    for (name, error) in group_errors {
+        warnings.push(format!("代理组 {name} 无法保留: {error}"));
+    }
+    for name in resolver.groups.keys() {
+        if resolver.preserved.contains(name) {
+            continue;
+        }
+        warnings.push(match resolver.action(name) {
+            Some(action) => {
+                format!("代理组 {name} 固定为 {action}，不保留测速/故障转移/负载均衡")
+            }
+            None => format!("跳过代理组 {name}: 无可用成员、循环或类型不支持"),
+        });
+    }
+
     let node_count = outbounds.len();
-    let nodes_toml = serialize_nodes_table(outbounds)?;
+    let nodes_toml = serialize_nodes_document(None, proxy_groups, outbounds)?;
     Ok(ConvertedNodes {
         nodes_toml,
         warnings,
@@ -1110,17 +1325,10 @@ pub(crate) fn convert_parts(
     }
     let rule_count = routing.rules.len();
     if !proxy_groups.is_empty() {
-        let defaults = Table::try_from(astra_model::groups::Group::default())?;
-        let mut tables = Table::new();
-        for (name, group) in proxy_groups {
-            let mut fields = Table::try_from(group)?;
-            // Keep the group definition readable, including an intentionally empty member list.
-            fields.retain(|key, value| {
-                matches!(key, "mode" | "members") || defaults.get(key) != Some(value)
-            });
-            tables.insert(name, T::Table(fields));
-        }
-        core.insert("proxy_groups".into(), T::Table(tables));
+        core.insert(
+            "proxy_groups".into(),
+            T::Table(format_proxy_groups_table(proxy_groups)?),
+        );
     }
     Ok(ConvertedParts {
         core,

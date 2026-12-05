@@ -429,8 +429,9 @@ pub fn parse_nodes_editor_document(text: &str, t: fn(&str) -> &str) -> Result<Do
         .parse()
         .context(t("配置格式无法解析。原草稿已保留，请修复配置后重新打开"))?;
     anyhow::ensure!(
-        doc.iter().all(|(key, _)| key == "outbounds"),
-        t("Nodes configuration only supports [[outbounds]]")
+        doc.iter()
+            .all(|(key, _)| matches!(key, "subscription" | "proxy_groups" | "outbounds")),
+        t("Nodes configuration only supports [subscription], [proxy_groups] and [[outbounds]]")
     );
     if let Some(array) = doc.get("outbounds").and_then(Item::as_array) {
         let mut tables = ArrayOfTables::new();

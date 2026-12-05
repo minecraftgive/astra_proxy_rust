@@ -543,23 +543,18 @@ fn cli_defaults_to_nodes_only_for_files_stdin_and_bound_subscriptions() {
             fs::remove_file(output.join("core.nodes.toml")).unwrap();
             fs::remove_file(output.join("core.routing.toml")).unwrap();
         } else if mode == "subscription" {
-            let core = toml(&fs::read_to_string(output.join("core.toml")).unwrap());
-            assert!(core.get("routing").is_none());
-            assert_eq!(core["outbounds"].as_array().unwrap().len(), 7);
+            assert!(!output.join("core.toml").exists());
             assert!(!output.join("core.routing.toml").exists());
-            assert!(core.get("dns").is_none());
-            assert!(core.get("mixed_listen").is_none());
-            assert!(core["proxy_groups"].get("Proxy").is_none());
-            assert!(core.get("subscription").is_none());
-            assert_eq!(
-                core["subscriptions"]["primary"]["import_groups"].as_bool(),
-                Some(false)
-            );
-            assert_eq!(
-                core["subscriptions"]["primary"]["user_agent"].as_str(),
-                Some("mihomo/1.19.0")
-            );
-            fs::remove_file(output.join("core.toml")).unwrap();
+            let nodes_text = fs::read_to_string(output.join("core.nodes.toml")).unwrap();
+            let nodes_cfg = astra_model::config::nodes::validate_nodes_text(&nodes_text).unwrap();
+            assert_eq!(nodes_cfg.outbounds.len(), 7);
+            assert!(nodes_cfg.proxy_groups.is_empty());
+            let sub = nodes_cfg.subscription.as_ref().expect("subscription table");
+            assert_eq!(sub.url, "https://example.com/subscription");
+            assert!(!sub.import_groups);
+            assert_eq!(sub.user_agent, "mihomo/1.19.0");
+            assert_eq!(sub.managed_nodes.len(), 7);
+            fs::remove_file(output.join("core.nodes.toml")).unwrap();
         } else {
             assert!(!output.join("core.toml").exists());
             assert!(!output.join("core.routing.toml").exists());
@@ -1426,4 +1421,125 @@ fn repository_example_configs_validate_against_astra_model() {
         });
         core.validate_with_routing(routing.as_ref()).unwrap();
     }
+}
+
+#[test]
+fn convert_node_group_file_extracts_clash_proxies_and_proxy_groups_and_cli_ignores_extension() {
+    let clash_yaml = r#"
+mixed-port: 7890
+allow-lan: false
+mode: rule
+proxies:
+  - name: "My-Server-REALITY"
+    type: vless
+    server: 43.128.224.194
+    port: 24443
+    uuid: "f8a41755-2261-4a31-b9e3-f4a71f188696"
+    network: tcp
+    tls: true
+    flow: xtls-rprx-vision
+    servername: www.microsoft.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: "o_ldxcij128KHMpKT7hQU9p1KVlaJ_mdQNqpIPB2RCU"
+      short-id: "c7125020"
+  - name: "My-Server-REALITY-IPv6"
+    type: vless
+    server: 240d:c000:f06f:8d00:1e10:5c0:a072:0
+    port: 24443
+    uuid: "f8a41755-2261-4a31-b9e3-f4a71f188696"
+    network: tcp
+    tls: true
+    flow: xtls-rprx-vision
+    servername: www.microsoft.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: "o_ldxcij128KHMpKT7hQU9p1KVlaJ_mdQNqpIPB2RCU"
+      short-id: "c7125020"
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies:
+      - "AUTO-IPv4-First"
+      - "My-Server-REALITY"
+      - "My-Server-REALITY-IPv6"
+  - name: "AUTO-IPv4-First"
+    type: fallback
+    proxies:
+      - "My-Server-REALITY"
+      - "My-Server-REALITY-IPv6"
+    url: https://www.gstatic.com/generate_204
+    interval: 60
+    lazy: false
+rules:
+  - IP-CIDR,0.0.0.0/8,DIRECT,no-resolve
+  - MATCH,PROXY
+"#;
+
+    let converted = astra_convert::convert_node_group_file(clash_yaml, &Options::default()).unwrap();
+    assert_eq!(converted.nodes, 2);
+    let parsed = astra_model::config::nodes::validate_nodes_text(&converted.nodes_toml).unwrap();
+    assert_eq!(parsed.outbounds.len(), 2);
+    assert_eq!(parsed.proxy_groups.len(), 2);
+    assert_eq!(
+        parsed.proxy_groups["PROXY"].members,
+        ["AUTO-IPv4-First", "My-Server-REALITY", "My-Server-REALITY-IPv6"]
+    );
+    assert_eq!(
+        parsed.proxy_groups["AUTO-IPv4-First"].mode,
+        astra_model::groups::Mode::Fallback
+    );
+    assert_eq!(parsed.proxy_groups["AUTO-IPv4-First"].interval, 60);
+    assert!(!parsed.proxy_groups.contains_key("DIRECT"));
+    assert!(!parsed.proxy_groups.contains_key("REJECT"));
+
+    // Duplicate & reserved node names in extract_nodes_from_yaml / convert_nodes_only are disambiguated.
+    let dup_yaml = r#"
+proxies:
+  - {name: "PROXY", type: socks5, server: 127.0.0.1, port: 1081}
+  - {name: "HK", type: socks5, server: 127.0.0.1, port: 1082}
+  - {name: "HK", type: socks5, server: 127.0.0.1, port: 1083}
+"#;
+    let dup_nodes = convert_nodes_only(dup_yaml, &Options::default()).unwrap();
+    assert_eq!(dup_nodes.nodes, 3);
+    let dup_parsed = astra_model::config::nodes::validate_nodes_text(&dup_nodes.nodes_toml).unwrap();
+    let tags: Vec<&str> = dup_parsed.outbounds.iter().map(|o| o.tag()).collect();
+    assert_eq!(tags, ["PROXY-2", "HK", "HK-2"]);
+
+    // CLI --include-config --subscribe emits core.toml referencing core.primary.nodes.toml,
+    // and accepts extensionless / space-in-filename YAML files.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("astra-node-group-cli-{}-{nonce}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let input_path = dir.join("clash-verge ");
+    let out_dir = dir.join("out");
+    fs::write(&input_path, clash_yaml).unwrap();
+    let res = Command::new(env!("CARGO_BIN_EXE_astra-convert"))
+        .arg(&input_path)
+        .args(["--include-config", "--subscribe", "https://example.com/sub", "-o"])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let core_text = fs::read_to_string(out_dir.join("core.toml")).unwrap();
+    let sub_nodes_text = fs::read_to_string(out_dir.join("core.primary.nodes.toml")).unwrap();
+    let routing_text = fs::read_to_string(out_dir.join("core.routing.toml")).unwrap();
+    let core_cfg: astra_model::config::proxy::ProxyConfig = ::toml::from_str(&core_text).unwrap();
+    assert!(core_cfg.subscriptions.is_empty());
+    assert_eq!(core_cfg.node_files, ["core.primary.nodes.toml"]);
+    let sub_nodes = astra_model::config::nodes::validate_nodes_text(&sub_nodes_text).unwrap();
+    assert_eq!(sub_nodes.outbounds.len(), 2);
+    assert!(sub_nodes.subscription.as_ref().unwrap().import_groups);
+    assert!(sub_nodes.proxy_groups.contains_key("AUTO-IPv4-First"));
+    assert!(!out_dir.join("core.nodes.toml").exists());
+    let _routing_cfg: astra_model::config::routing::RoutingConfig =
+        ::toml::from_str(&routing_text).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
 }

@@ -370,6 +370,41 @@ pub fn convert_nodes_only(
     }
     Ok(result)
 }
+
+/// Convert share links or Clash/Mihomo YAML (including providers and `proxy-groups`)
+/// into `NodesConfig` TOML (`[proxy_groups]` + `[[outbounds]]`).
+pub fn convert_node_group_file_with_ua(
+    input: &str,
+    options: &Options,
+    user_agent: &str,
+) -> Result<ConvertedNodes> {
+    if crate::share::is_share(input) {
+        return crate::share::convert_links_nodes(input, options);
+    }
+    let mut root: Y = serde_yaml::from_str(input).context("invalid Clash YAML")?;
+    root.apply_merge()?;
+    let root = root
+        .as_mapping()
+        .context("Clash configuration must be a mapping")?;
+    let mut filtered = serde_yaml::Mapping::new();
+    for key in ["proxies", "proxy-providers", "proxy-groups"] {
+        if let Some(value) = root.get(Y::String(key.into())) {
+            filtered.insert(Y::String(key.into()), value.clone());
+        }
+    }
+    let (expanded_yaml, expanded) = expand_providers(
+        &serde_yaml::to_string(&filtered)?,
+        options,
+        user_agent,
+        &download,
+        true,
+    )?;
+    let mut result = crate::extract_node_group_from_yaml(&expanded_yaml, options)?;
+    if expanded {
+        result.warnings.insert(0, "已展开 proxy-providers".into());
+    }
+    Ok(result)
+}
 /// Subscription imports deliberately ignore DNS, inbound and routing configuration.
 pub fn convert_nodes(
     input: &str,
@@ -862,4 +897,352 @@ fn finalize_groups(document: &mut toml::Table) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigratedSubscriptionNodeFile {
+    pub name: String,
+    pub file_name: String,
+    pub nodes_toml: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscriptionMigrationResult {
+    pub core_toml: String,
+    pub node_files: Vec<MigratedSubscriptionNodeFile>,
+}
+
+fn sanitize_file_component(raw: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_control()
+            || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            || ch.is_whitespace()
+        {
+            if !out.ends_with('-') {
+                out.push('-');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim_matches(['.', '-']);
+    let base = if trimmed.is_empty() { fallback } else { trimmed };
+    let truncated = crate::truncate_utf8(base, 64).trim_matches(['.', '-']);
+    if truncated.is_empty() {
+        fallback.to_owned()
+    } else {
+        truncated.to_owned()
+    }
+}
+
+pub fn subscription_node_file_name(
+    core_stem: &str,
+    sub_name: &str,
+    reserved_file_names: &HashSet<String>,
+) -> String {
+    let stem = if core_stem.trim().is_empty() {
+        "core"
+    } else {
+        core_stem.trim()
+    };
+    let sub = sanitize_file_component(sub_name, "subscription");
+    let companion = format!("{stem}.nodes.toml");
+    let is_reserved = |candidate: &str| {
+        candidate.eq_ignore_ascii_case(&companion)
+            || reserved_file_names
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(candidate))
+    };
+    let initial = format!("{stem}.{sub}.nodes.toml");
+    if !is_reserved(&initial) {
+        return initial;
+    }
+    let mut index = 2usize;
+    loop {
+        let candidate = format!("{stem}.{sub}-{index}.nodes.toml");
+        if !is_reserved(&candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+fn serialize_migrated_nodes_config(
+    nodes_cfg: &astra_model::config::nodes::NodesConfig,
+) -> Result<String> {
+    let mut table = toml::Table::new();
+    if let Some(sub) = &nodes_cfg.subscription {
+        table.insert("subscription".into(), toml::Value::try_from(sub)?);
+    }
+    if !nodes_cfg.proxy_groups.is_empty() {
+        table.insert(
+            "proxy_groups".into(),
+            toml::Value::Table(crate::format_proxy_groups_table(
+                nodes_cfg.proxy_groups.clone(),
+            )?),
+        );
+    }
+    if !nodes_cfg.outbounds.is_empty() {
+        table.insert(
+            "outbounds".into(),
+            toml::Value::try_from(&nodes_cfg.outbounds)?,
+        );
+    }
+    let text = toml::to_string_pretty(&table)?;
+    astra_model::config::nodes::validate_nodes_text(&text).map_err(anyhow::Error::msg)?;
+    Ok(text)
+}
+
+fn remove_migrated_outbounds_from_doc(
+    doc: &mut toml_edit::DocumentMut,
+    moved_tags: &HashSet<String>,
+) {
+    if moved_tags.is_empty() {
+        return;
+    }
+    let Some(item) = doc.get_mut("outbounds") else {
+        return;
+    };
+    let empty = match item {
+        toml_edit::Item::ArrayOfTables(aot) => {
+            let kept: Vec<_> = aot
+                .iter()
+                .filter(|t| {
+                    t.get("tag")
+                        .and_then(|v| v.as_str())
+                        .is_none_or(|tag| !moved_tags.contains(tag))
+                })
+                .cloned()
+                .collect();
+            aot.clear();
+            for table in kept {
+                aot.push(table);
+            }
+            aot.is_empty()
+        }
+        toml_edit::Item::Value(toml_edit::Value::Array(arr)) => {
+            arr.retain(|v| {
+                v.as_inline_table()
+                    .and_then(|t| t.get("tag"))
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|tag| !moved_tags.contains(tag))
+            });
+            arr.is_empty()
+        }
+        _ => false,
+    };
+    if empty {
+        doc.remove("outbounds");
+    }
+}
+
+fn append_node_files_preserving_format(
+    doc: &mut toml_edit::DocumentMut,
+    new_files: &[String],
+) -> Result<()> {
+    if new_files.is_empty() {
+        return Ok(());
+    }
+    if let Some(item) = doc.get_mut("node_files") {
+        let arr = item
+            .as_array_mut()
+            .context("node_files in core config must be an array")?;
+        for file_name in new_files {
+            if !arr
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| s == file_name))
+            {
+                arr.push(file_name.as_str());
+            }
+        }
+        return Ok(());
+    }
+
+    let mut arr = toml_edit::Array::new();
+    for file_name in new_files {
+        arr.push(file_name.as_str());
+    }
+    // Insert at root before any [table] / [[array_of_tables]] entries so TOML remains valid.
+    let first_table_idx = doc
+        .as_table()
+        .iter()
+        .position(|(_, v)| {
+            matches!(
+                v,
+                toml_edit::Item::Table(_) | toml_edit::Item::ArrayOfTables(_)
+            )
+        });
+    doc.insert("node_files", toml_edit::Item::Value(toml_edit::Value::Array(arr)));
+    if let Some(table_idx) = first_table_idx {
+        let mut ordered = toml_edit::Table::new();
+        let keys: Vec<String> = doc
+            .as_table()
+            .iter()
+            .map(|(k, _)| k.to_owned())
+            .collect();
+        let mut root_items = Vec::new();
+        for key in keys {
+            if let Some((k, v)) = doc.as_table_mut().remove_entry(&key) {
+                root_items.push((k, v));
+            }
+        }
+        let mut node_files_entry = Some(root_items.pop().expect("just inserted node_files"));
+        for (idx, (k, v)) in root_items.into_iter().enumerate() {
+            if idx == table_idx {
+                if let Some((nk, nv)) = node_files_entry.take() {
+                    ordered.insert_formatted(&nk, nv);
+                }
+            }
+            ordered.insert_formatted(&k, v);
+        }
+        if let Some((nk, nv)) = node_files_entry.take() {
+            ordered.insert_formatted(&nk, nv);
+        }
+        *doc.as_table_mut() = ordered;
+    }
+    Ok(())
+}
+
+pub fn migrate_subscriptions_to_node_files(
+    core_stem: &str,
+    core_toml: &str,
+    reserved_file_names: &HashSet<String>,
+    overlay: Option<&astra_model::config::subscription::SubscriptionOverlayCache>,
+) -> Result<Option<SubscriptionMigrationResult>> {
+    let mut doc: toml_edit::DocumentMut = core_toml.parse().context("parse core TOML")?;
+    let has_legacy = doc.contains_key("subscription");
+    let has_subs = doc
+        .get("subscriptions")
+        .and_then(|item| item.as_table_like())
+        .is_some_and(|table| !table.is_empty());
+    if !has_legacy && !has_subs {
+        return Ok(None);
+    }
+    if has_legacy {
+        migrate_legacy_source(&mut doc)?;
+    }
+
+    let parsed_core: astra_model::config::proxy::ProxyConfig =
+        toml::from_str(&doc.to_string()).context("parse core configuration")?;
+    if parsed_core.subscriptions.is_empty() {
+        return Ok(None);
+    }
+
+    let mut taken_files = reserved_file_names.clone();
+    for existing in &parsed_core.node_files {
+        taken_files.insert(existing.clone());
+    }
+
+    let mut node_files = Vec::with_capacity(parsed_core.subscriptions.len());
+    let mut new_file_names = Vec::with_capacity(parsed_core.subscriptions.len());
+    let mut moved_group_names = Vec::new();
+    let mut moved_outbound_tags = HashSet::new();
+
+    for (sub_name, mut sub_cfg) in parsed_core.subscriptions.clone() {
+        sub_cfg
+            .validate()
+            .with_context(|| format!("validate subscription {sub_name}"))?;
+        let file_name = subscription_node_file_name(core_stem, &sub_name, &taken_files);
+        taken_files.insert(file_name.clone());
+
+        let mut nodes_cfg = astra_model::config::nodes::NodesConfig::default();
+        if let Some(entry) = overlay.and_then(|cache| cache.subscriptions.get(&sub_name)) {
+            nodes_cfg.outbounds = entry.outbounds.clone();
+            if !entry.managed_nodes.is_empty() {
+                sub_cfg.managed_nodes = entry.managed_nodes.clone();
+            } else if !entry.outbounds.is_empty() {
+                sub_cfg.managed_nodes = entry
+                    .outbounds
+                    .iter()
+                    .map(|ob| ob.tag().to_owned())
+                    .collect();
+            }
+            if !entry.managed_groups.is_empty() {
+                sub_cfg.managed_groups = entry.managed_groups.clone();
+            }
+            for (gname, mut group) in entry.groups.clone() {
+                group.subscription = None;
+                nodes_cfg.proxy_groups.insert(gname, group);
+            }
+        }
+
+        if nodes_cfg.outbounds.is_empty()
+            && !sub_cfg.managed_nodes.is_empty()
+            && !parsed_core.outbounds.is_empty()
+        {
+            let owned: HashSet<&str> = sub_cfg.managed_nodes.iter().map(String::as_str).collect();
+            for ob in &parsed_core.outbounds {
+                if owned.contains(ob.tag()) {
+                    moved_outbound_tags.insert(ob.tag().to_owned());
+                    nodes_cfg.outbounds.push(ob.clone());
+                }
+            }
+        }
+
+        for (gname, group) in &parsed_core.proxy_groups {
+            if group.subscription.as_deref() != Some(sub_name.as_str()) {
+                continue;
+            }
+            moved_group_names.push(gname.clone());
+            let mut moved = group.clone();
+            moved.subscription = None;
+            if moved.members.is_empty() {
+                if let Some(cached) = nodes_cfg
+                    .proxy_groups
+                    .get(gname)
+                    .filter(|g| !g.members.is_empty())
+                {
+                    moved.members = cached.members.clone();
+                } else if !nodes_cfg.outbounds.is_empty() {
+                    let cached_tags: Vec<String> = nodes_cfg
+                        .outbounds
+                        .iter()
+                        .map(|ob| ob.tag().to_owned())
+                        .collect();
+                    moved.members = cached_tags;
+                } else if moved.mode != astra_model::groups::Mode::Relay {
+                    moved.include_all = true;
+                }
+            }
+            nodes_cfg.proxy_groups.insert(gname.clone(), moved);
+        }
+
+        nodes_cfg.subscription = Some(sub_cfg);
+        let nodes_toml = serialize_migrated_nodes_config(&nodes_cfg)?;
+        new_file_names.push(file_name.clone());
+        node_files.push(MigratedSubscriptionNodeFile {
+            name: sub_name,
+            file_name,
+            nodes_toml,
+        });
+    }
+
+    doc.remove("subscriptions");
+    doc.remove("subscription");
+    if let Some(groups_item) = doc.get_mut("proxy_groups") {
+        if let Some(groups_table) = groups_item.as_table_like_mut() {
+            for gname in &moved_group_names {
+                groups_table.remove(gname);
+            }
+            if groups_table.is_empty() {
+                doc.remove("proxy_groups");
+            }
+        }
+    }
+    remove_migrated_outbounds_from_doc(&mut doc, &moved_outbound_tags);
+    append_node_files_preserving_format(&mut doc, &new_file_names)?;
+
+    let core_out = doc.to_string();
+    ensure!(
+        core_out.len() <= astra_model::config::DOCUMENT_LIMIT,
+        "migrated core configuration exceeds 1 MiB"
+    );
+    let _: astra_model::config::proxy::ProxyConfig =
+        toml::from_str(&core_out).context("migrated core configuration is invalid")?;
+
+    Ok(Some(SubscriptionMigrationResult {
+        core_toml: core_out,
+        node_files,
+    }))
 }

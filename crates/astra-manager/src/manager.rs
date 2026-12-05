@@ -1002,6 +1002,13 @@ impl Manager {
                 "Server instances do not have node configuration"
             )
         );
+        nodes::migrate_legacy_subscriptions_if_needed(
+            &instance.config,
+            &self.home,
+            &self.config_home,
+            &self.runtime_dir,
+            Some(name),
+        )?;
         nodes::node_sources_for(&instance.config, &self.config_home)
     }
     pub(super) fn nodes_document(
@@ -1066,20 +1073,16 @@ impl Manager {
                 (instance.config.as_path(), text, None)
             }
         };
-        if let Ok(config) = toml::from_str::<toml::Value>(&effective_text) {
+        if let Ok(_config) = toml::from_str::<toml::Value>(&effective_text) {
             tags.extend(nodes::collect_outbound_tags_best_effort(
                 core_path,
                 &effective_text,
                 snapshots,
             ));
-            if let Some(groups) = config.get("proxy_groups").and_then(toml::Value::as_table) {
-                tags.extend(
-                    groups
-                        .keys()
-                        .filter(|name| !astra_model::groups::builtin(name))
-                        .cloned(),
-                );
-            }
+            tags.extend(
+                nodes::collect_proxy_groups_best_effort(core_path, &effective_text, snapshots)
+                    .into_keys(),
+            );
             tags.insert("PROXY".into());
         }
         Ok(tags.into_iter().collect())
@@ -1448,6 +1451,15 @@ impl Manager {
             allow_uac || !self.needs_elevation(&instance)? || Self::elevation_service_installed()?,
             "Silent startup requires manual action: {name} needs administrator permission for TUN; register the Windows privilege service or start it in the TUI"
         );
+        if instance.kind == CoreKind::Core {
+            nodes::migrate_legacy_subscriptions_if_needed(
+                &instance.config,
+                &self.home,
+                &self.config_home,
+                &self.runtime_dir,
+                Some(name),
+            )?;
+        }
         let warnings = self.validate(instance.kind, &instance.config).await?;
         astra_ipc::progress::counted("Start instance", name.to_owned(), 0, 1);
         self.start_with_options(name, None, force, allow_uac)
@@ -2044,8 +2056,12 @@ impl Manager {
         } else {
             (std::borrow::Cow::Borrowed(text.as_ref()), None)
         };
-        if let Err(error) = astra_model::config::validate_core_text(instance.kind, &validation_text)
-        {
+        let validation_result = if instance.kind == CoreKind::Core {
+            nodes::validate_merged_bundle_in_memory(&instance.config, &validation_text, None)
+        } else {
+            astra_model::config::validate_core_text(instance.kind, &validation_text)
+        };
+        if let Err(error) = validation_result {
             return Err(match warning {
                 Some(warning) => error.context(format!("WARN {warning}")),
                 None => error,
@@ -2174,6 +2190,13 @@ impl Manager {
         Self::verify_original_state(&target_path, original.as_deref(), nodes::read_nodes_text, "on disk")?;
         astra_model::config::nodes::validate_nodes_text(&text)
             .map_err(|err| crate::error::message(ErrorCode::InvalidRequest, err))?;
+        let snapshots = nodes::overlay_bundle_node_snapshots(
+            &instance.config,
+            &core_effective,
+            &[(target_path.clone(), text.clone())],
+        )?;
+        nodes::validate_merged_bundle_in_memory(&instance.config, &core_effective, Some(&snapshots))
+            .map_err(|err| crate::error::message(ErrorCode::InvalidRequest, format!("{err:#}")))?;
         let cli_node_file = matches!(kind, NodeSourceKind::External).then_some(target_path.as_path());
         let warnings = self
             .validate_nodes_text_cli(&instance.config, cli_node_file, &text)
@@ -2256,9 +2279,10 @@ impl Manager {
         let candidate_core_effective = if let Some(migrated) = &candidate_core_migrated {
             let (validation_text, warning) =
                 astra_platform::config_migration::core_for_host(migrated)?;
-            if let Err(error) =
-                astra_model::config::validate_core_text(CoreKind::Core, &validation_text)
-            {
+            let local_validation = toml::from_str::<astra_model::config::proxy::ProxyConfig>(&validation_text)
+                .context("invalid TOML configuration")
+                .and_then(|cfg| cfg.validate_local());
+            if let Err(error) = local_validation {
                 return Err(match warning {
                     Some(warning) => error.context(format!("WARN {warning}")),
                     None => error,
@@ -2402,6 +2426,26 @@ impl Manager {
         };
 
         verify_all("on disk")?;
+
+        let merged_core_effective = candidate_core_effective
+            .as_deref()
+            .unwrap_or(disk_core_effective.as_str());
+        let node_overrides: Vec<(PathBuf, String)> = prepared
+            .iter()
+            .filter(|item| item.scope == FileScope::Nodes)
+            .map(|item| (item.path.clone(), item.write_text.clone()))
+            .collect();
+        let bundle_snapshots = nodes::overlay_bundle_node_snapshots(
+            &canonical_core,
+            merged_core_effective,
+            &node_overrides,
+        )?;
+        nodes::validate_merged_bundle_in_memory(
+            &canonical_core,
+            merged_core_effective,
+            Some(&bundle_snapshots),
+        )
+        .map_err(|err| crate::error::message(ErrorCode::InvalidRequest, format!("{err:#}")))?;
 
         let core_arg = prepared
             .iter()
@@ -2940,12 +2984,28 @@ impl Manager {
     }
 
     async fn execute_update_subscriptions(&mut self, name: String) -> Result<String> {
+        let instance = self.instance(&name)?;
         anyhow::ensure!(
-            self.instance(&name)?.kind == CoreKind::Core,
+            instance.kind == CoreKind::Core,
             "Select a core instance"
         );
+        let migrated = nodes::migrate_legacy_subscriptions_if_needed(
+            &instance.config,
+            &self.home,
+            &self.config_home,
+            &self.runtime_dir,
+            Some(&name),
+        )?;
         if !self.running.contains_key(&name) {
             return self.diagnostic_plan(&name)?.run_refresh().await;
+        }
+        let running_had_legacy = self.running.get(&name).is_some_and(|run| {
+            toml::from_str::<toml::Value>(&run.config)
+                .ok()
+                .is_some_and(|val| val.get("subscriptions").is_some() || val.get("subscription").is_some())
+        });
+        if migrated || running_had_legacy {
+            self.reload(&name, &instance.config).await?;
         }
         astra_ipc::control::request(&self.socket(&name), Command::UpdateSubscriptions).await?;
         Ok("Subscription update scheduled".into())
@@ -3208,38 +3268,62 @@ impl Manager {
                 .take(4)
                 .map(|tag| preview(&tag, 96))
                 .collect();
-        } else if let Some(outbounds) = config.get("outbounds").and_then(toml::Value::as_array) {
-            details.outbound_count = outbounds.len();
-            details.outbounds = outbounds
-                .iter()
-                .filter_map(|outbound| {
-                    outbound
-                        .get("tag")
-                        .and_then(toml::Value::as_str)
-                        .map(|tag| preview(tag, 96))
-                })
-                .take(4)
-                .collect();
-        }
-        if let Some(groups) = config.get("proxy_groups").and_then(toml::Value::as_table) {
-            details.outbound_count += groups.len();
+            let merged_groups = nodes::collect_proxy_groups_best_effort(
+                &instance.config,
+                &config_text,
+                node_snapshots,
+            );
+            details.outbound_count += merged_groups.len();
             details
                 .outbounds
-                .extend(groups.iter().take(4).map(|(name, group)| {
-                    let mode = group
-                        .get("mode")
-                        .and_then(toml::Value::as_str)
-                        .unwrap_or("select");
+                .extend(merged_groups.iter().take(4).map(|(name, group)| {
+                    let mode = match group.mode {
+                        astra_model::groups::Mode::Select => "select",
+                        astra_model::groups::Mode::Auto => "url-test",
+                        astra_model::groups::Mode::Fallback => "fallback",
+                        astra_model::groups::Mode::LoadBalance => "load-balance",
+                        astra_model::groups::Mode::Relay => "relay",
+                    };
                     format!("{} [{}]", preview(name, 64), mode)
                 }));
-        }
-        if !config
-            .get("proxy_groups")
-            .and_then(toml::Value::as_table)
-            .is_some_and(|g| g.contains_key("PROXY"))
-        {
-            details.outbound_count += 1;
-            details.outbounds.push("PROXY [select]".into());
+            if !merged_groups.contains_key("PROXY") {
+                details.outbound_count += 1;
+                details.outbounds.push("PROXY [select]".into());
+            }
+        } else {
+            if let Some(outbounds) = config.get("outbounds").and_then(toml::Value::as_array) {
+                details.outbound_count = outbounds.len();
+                details.outbounds = outbounds
+                    .iter()
+                    .filter_map(|outbound| {
+                        outbound
+                            .get("tag")
+                            .and_then(toml::Value::as_str)
+                            .map(|tag| preview(tag, 96))
+                    })
+                    .take(4)
+                    .collect();
+            }
+            if let Some(groups) = config.get("proxy_groups").and_then(toml::Value::as_table) {
+                details.outbound_count += groups.len();
+                details
+                    .outbounds
+                    .extend(groups.iter().take(4).map(|(name, group)| {
+                        let mode = group
+                            .get("mode")
+                            .and_then(toml::Value::as_str)
+                            .unwrap_or("select");
+                        format!("{} [{}]", preview(name, 64), mode)
+                    }));
+            }
+            if !config
+                .get("proxy_groups")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|g| g.contains_key("PROXY"))
+            {
+                details.outbound_count += 1;
+                details.outbounds.push("PROXY [select]".into());
+            }
         }
         details
     }

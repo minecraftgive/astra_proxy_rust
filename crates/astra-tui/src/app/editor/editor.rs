@@ -134,6 +134,7 @@ use crate::app::schema::{Row, Spec, Type, OUTBOUND_KINDS};
 #[derive(Clone)]
 pub enum FlatRow {
     UpdateSubscriptions,
+    MigrateSubscriptions,
     SplitInlineNodes,
     Info {
         path: Path,
@@ -171,7 +172,9 @@ pub enum FlatRow {
 impl FlatRow {
     pub fn path(&self) -> Path {
         match self {
-            Self::UpdateSubscriptions => vec![Part::Key("subscriptions".into())],
+            Self::UpdateSubscriptions | Self::MigrateSubscriptions => {
+                vec![Part::Key("subscriptions".into())]
+            }
             Self::SplitInlineNodes => vec![Part::Key("outbounds".into())],
             Self::Info { path, .. }
             | Self::Field { path, .. }
@@ -350,8 +353,14 @@ impl Editor {
         self.subscription_nodes = nodes;
     }
     pub fn requests_subscription_update(&self, key: KeyEvent) -> bool {
-        self.scope == EditorScope::Config
-            && self.document().is_ok_and(|doc| self.is_core(&doc))
+        let allowed = match self.scope {
+            EditorScope::Config => self.document().is_ok_and(|doc| self.is_core(&doc)),
+            EditorScope::Nodes => self
+                .document()
+                .is_ok_and(|doc| doc.get("subscription").is_some()),
+            EditorScope::Routing => false,
+        };
+        allowed
             && self.browsing()
             && ((key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL))
                 || (key.code == KeyCode::Enter
@@ -364,6 +373,28 @@ impl Editor {
                                 .map(|row| matches!(row, FlatRow::UpdateSubscriptions))
                         })
                         .unwrap_or(false)))
+    }
+    pub fn has_legacy_subscriptions(&self) -> bool {
+        self.scope == EditorScope::Config
+            && self.document().is_ok_and(|doc| {
+                doc.get("subscriptions")
+                    .and_then(Item::as_table_like)
+                    .is_some_and(|t| !t.is_empty())
+            })
+    }
+    pub fn requests_migrate_subscriptions(&self, key: KeyEvent) -> bool {
+        self.scope == EditorScope::Config
+            && self.browsing()
+            && key.code == KeyCode::Enter
+            && self
+                .document()
+                .ok()
+                .and_then(|doc| {
+                    self.visible_rows(&doc)
+                        .get(self.form.selected)
+                        .map(|row| matches!(row, FlatRow::MigrateSubscriptions))
+                })
+                .unwrap_or(false)
     }
     pub fn has_inline_outbounds(&self) -> bool {
         self.scope == EditorScope::Config
@@ -414,11 +445,10 @@ impl Editor {
         }
         if key == "selected" {
             if let Some(root) = proxy_group_name(&self.form.path) {
-                if let Ok(groups) = expanded_proxy_groups_with_tags(
-                    doc,
-                    &self.subscription_nodes,
-                    &self.node_tags,
-                ) {
+                let extra = self.known_node_tags();
+                if let Ok(groups) =
+                    expanded_proxy_groups_with_tags(doc, &self.subscription_nodes, &extra)
+                {
                     if let Some(path) = astra_model::groups::member_path(&groups, root, tag) {
                         return path.join(" › ");
                     }
@@ -494,11 +524,20 @@ impl Editor {
     pub fn original_for_save(&self) -> Option<String> {
         (!self.new_file).then(|| self.original.clone())
     }
+    pub(crate) fn known_node_tags(&self) -> Vec<String> {
+        let mut tags = self.node_tags.clone();
+        for tag in &self.other_node_tags {
+            if !tags.contains(tag) {
+                tags.push(tag.clone());
+            }
+        }
+        tags
+    }
     fn merged_proxy_targets(&self, doc: &DocumentMut) -> Vec<String> {
         let mut values = proxy_targets(doc);
-        for tag in &self.node_tags {
-            if !astra_model::groups::reserved(tag) && !values.contains(tag) {
-                values.push(tag.clone());
+        for tag in self.known_node_tags() {
+            if !astra_model::groups::reserved(&tag) && !values.contains(&tag) {
+                values.push(tag);
             }
         }
         values.sort();
@@ -530,7 +569,8 @@ impl Editor {
             return Some(self.merged_proxy_targets(doc));
         }
         if key == "proxy"
-            && matches!(path, [Part::Key(root), Part::Key(_)] if root == "subscriptions")
+            && (matches!(path, [Part::Key(root), Part::Key(_)] if root == "subscriptions")
+                || path == [Part::Key("subscription".into())])
         {
             let mut values = vec!["PROXY".into(), "DIRECT".into()];
             for target in self.merged_proxy_targets(doc) {
@@ -553,8 +593,9 @@ impl Editor {
             return Some(values);
         }
         if key == "selected" && proxy_group_name(path).is_some() {
+            let extra = self.known_node_tags();
             if let Ok(groups) =
-                expanded_proxy_groups_with_tags(doc, &self.subscription_nodes, &self.node_tags)
+                expanded_proxy_groups_with_tags(doc, &self.subscription_nodes, &extra)
             {
                 if groups.contains_key(proxy_group_name(path).unwrap()) {
                     return Some(astra_model::groups::member_choices(
@@ -1217,6 +1258,20 @@ impl Editor {
         }
         if matches!(path, [Part::Key(key)] if key == "subscriptions") {
             output.push(FlatRow::UpdateSubscriptions);
+            if self.scope == EditorScope::Config
+                && doc
+                    .get("subscriptions")
+                    .and_then(Item::as_table_like)
+                    .is_some_and(|t| !t.is_empty())
+            {
+                output.push(FlatRow::MigrateSubscriptions);
+            }
+        }
+        if self.scope == EditorScope::Nodes
+            && matches!(path, [Part::Key(key)] if key == "subscription")
+            && doc.get("subscription").is_some()
+        {
+            output.push(FlatRow::UpdateSubscriptions);
         }
         for row in self.schema_rows(doc, path) {
             match row {
@@ -1337,10 +1392,29 @@ impl Editor {
                             path: child.clone(),
                             label: label.clone(),
                         });
+                        if self.scope == EditorScope::Nodes
+                            && child == vec![Part::Key("subscription".into())]
+                            && doc.get("subscription").is_none()
+                        {
+                            continue;
+                        }
                         if child.len() == 1
                             && matches!(key.as_str(), "proxy_groups" | "rule_sets")
                             && !self.form.expanded_collections.contains(&key)
                         {
+                            continue;
+                        }
+                        if self.scope == EditorScope::Nodes
+                            && child == vec![Part::Key("proxy_groups".into())]
+                            && doc
+                                .get("proxy_groups")
+                                .and_then(Item::as_table_like)
+                                .is_none_or(|t| t.is_empty())
+                        {
+                            output.push(FlatRow::Info {
+                                path: child.clone(),
+                                label: t("No proxy groups · n add").into(),
+                            });
                             continue;
                         }
                         if let Some(name) = rule_set_name(&child) {
@@ -2036,6 +2110,24 @@ impl Editor {
                 }
             }
             FlatRow::Section { path, .. }
+                if self.scope == EditorScope::Nodes
+                    && path == vec![Part::Key("subscription".into())] =>
+            {
+                if doc.get("subscription").is_none() {
+                    let mut sub = Table::new();
+                    sub["url"] = value("");
+                    sub["interval"] = value(3600);
+                    doc.insert("subscription", Item::Table(sub));
+                    self.update(doc);
+                    let doc = self.document()?;
+                    self.focus_field(&doc, &path, "url");
+                    self.enter(false)?;
+                } else {
+                    self.form.selected =
+                        (self.form.selected + 1).min(self.visible_rows(&doc).len().saturating_sub(1));
+                }
+            }
+            FlatRow::Section { path, .. }
                 if matches!(
                     last_key(&path),
                     Some("tls" | "system_proxy" | "tun" | "dns" | "tproxy" | "redirect")
@@ -2070,6 +2162,7 @@ impl Editor {
                     (self.form.selected + 1).min(self.visible_rows(&doc).len().saturating_sub(1));
             }
             FlatRow::UpdateSubscriptions
+            | FlatRow::MigrateSubscriptions
             | FlatRow::SplitInlineNodes
             | FlatRow::Info { .. }
             | FlatRow::Section { .. } => {}
@@ -2105,6 +2198,7 @@ impl Editor {
             FlatRow::RuleGroup { start, .. } => format!("group:{start}"),
             FlatRow::AddHeader { .. } => "add".into(),
             FlatRow::UpdateSubscriptions => "update".into(),
+            FlatRow::MigrateSubscriptions => "migrate_subscriptions".into(),
             FlatRow::SplitInlineNodes => "split_inline_nodes".into(),
             _ => String::new(),
         };
@@ -2127,6 +2221,7 @@ impl Editor {
             | FlatRow::Section { label, .. }
             | FlatRow::Info { label, .. } => label.clone(),
             FlatRow::SplitInlineNodes => t("Split inline outbounds to .nodes.toml").to_owned(),
+            FlatRow::MigrateSubscriptions => t("Migrate subscriptions to node files").to_owned(),
             FlatRow::AddHeader { .. } | FlatRow::UpdateSubscriptions => String::new(),
         }
         .to_lowercase()
@@ -2435,7 +2530,10 @@ impl Editor {
                     ["include_all", "include_all_groups"]
                         .iter()
                         .any(|key| group.get(key).and_then(Item::as_bool) == Some(true))
-                });
+                }) || (self.scope == EditorScope::Nodes
+                    && self
+                        .document()
+                        .is_ok_and(|d| d.get("subscription").is_some()));
             let mut commit = None;
             if let Mode::Members {
                 options,
@@ -2905,6 +3003,7 @@ impl Editor {
             FlatRow::Collection { path, .. } => path.len().saturating_sub(1),
             FlatRow::Node { .. }
             | FlatRow::UpdateSubscriptions
+            | FlatRow::MigrateSubscriptions
             | FlatRow::SplitInlineNodes => 1,
             FlatRow::RuleGroup { .. } => 1,
             FlatRow::Rule { .. } => 2,
@@ -2960,6 +3059,19 @@ impl Editor {
             }
             Some(FlatRow::Section { path, .. }) if last_key(path) == Some("tls") => {
                 t("Enter 启用/关闭 TLS；字段始终平铺；d 删除本分组参数").into()
+            }
+            Some(FlatRow::Section { path, .. })
+                if self.scope == EditorScope::Nodes
+                    && path == &vec![Part::Key("subscription".into())] =>
+            {
+                t("Enter / n configure subscription · d remove subscription").into()
+            }
+            Some(FlatRow::UpdateSubscriptions) => {
+                t("Enter / Ctrl-R update subscriptions").into()
+            }
+            Some(FlatRow::MigrateSubscriptions) => {
+                t("Enter migrate [subscriptions] into standalone .nodes.toml files via SaveBundle")
+                    .into()
             }
             Some(FlatRow::SplitInlineNodes) => {
                 t("Enter split inline outbounds to <name>.nodes.toml via SaveBundle").into()

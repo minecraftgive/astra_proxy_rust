@@ -443,6 +443,8 @@ pub struct NodeSourceInfo {
     pub exists: bool,
     pub writable: bool,
     pub outbound_count: usize,
+    #[serde(default)]
+    pub subscription_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

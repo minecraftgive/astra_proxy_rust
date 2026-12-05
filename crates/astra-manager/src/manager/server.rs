@@ -666,6 +666,24 @@ impl InstanceSupervisor {
                 .diagnostics
                 .try_acquire()
                 .context("Diagnostics are busy; retry shortly")?;
+            let reader = self.hub.reader();
+            let sub_name = name.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let instance = reader.instance(&sub_name)?;
+                if instance.kind == CoreKind::Core {
+                    crate::manager::nodes::migrate_legacy_subscriptions_if_needed(
+                        &instance.config,
+                        &reader.home,
+                        &reader.config_home,
+                        &reader.runtime_dir,
+                        Some(&sub_name),
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|res| res)?;
             let plan = self.hub.plan(name)?;
             let message = self
                 .hub

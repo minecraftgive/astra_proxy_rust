@@ -149,10 +149,83 @@ pub fn nodes_rows(
     t: fn(&str) -> &str,
 ) -> Vec<Row> {
     if path.is_empty() {
-        return vec![Row::Group {
-            key: "outbounds".into(),
-            label: t("出站节点").into(),
-        }];
+        return vec![
+            Row::Group {
+                key: "outbounds".into(),
+                label: t("出站节点").into(),
+            },
+            Row::Group {
+                key: "proxy_groups".into(),
+                label: t("Proxy groups").into(),
+            },
+            Row::Group {
+                key: "subscription".into(),
+                label: t("Subscription").into(),
+            },
+        ];
+    }
+    if path == [Part::Key("subscription".into())] {
+        let text = Spec::text;
+        let number = Spec::number;
+        let mut fields = vec![
+            text("url", t("Subscription URL"), "", true),
+            number("interval", t("Update interval (seconds)"), 3600, 60, 604800),
+            text("user_agent", "User-Agent", "mihomo/1.19.0", false),
+            text(
+                "proxy",
+                t("Update proxy (group / node / DIRECT)"),
+                "PROXY",
+                false,
+            ),
+            Spec {
+                kind: Type::Boolean,
+                ..text(
+                    "import_groups",
+                    t("Import subscription groups"),
+                    "false",
+                    false,
+                )
+            },
+        ];
+        for field in &mut fields {
+            field.help = match &field.kind {
+                Type::Boolean => t("Enter / Space toggle · d reset to default").into(),
+                _ if field.required => t("Enter edit · required").into(),
+                _ => t("Enter edit · d reset to default").into(),
+            };
+        }
+        let mut output: Vec<Row> = fields
+            .into_iter()
+            .filter(|field| platform.option(last_key(path), &field.key))
+            .map(Row::Field)
+            .collect();
+        if let Some(table) = table_at(doc.as_table(), path) {
+            for (key, item) in table.iter() {
+                if matches!(key, "managed_nodes" | "managed_groups")
+                    || !platform.option(last_key(path), key)
+                    || output.iter().any(|r| matches!(r, Row::Field(s) if s.key == key))
+                {
+                    continue;
+                }
+                if item.as_table_like().is_some() || item.as_array_of_tables().is_some() {
+                    output.push(Row::Group {
+                        key: key.into(),
+                        label: key.into(),
+                    });
+                } else {
+                    let mut spec = text(key, key, "", false);
+                    if item.as_integer().is_some() {
+                        spec.kind = Type::Number(i64::MIN, i64::MAX);
+                    } else if item.is_array() {
+                        spec.kind = Type::StringList;
+                    } else if item.is_bool() {
+                        spec.kind = Type::Boolean;
+                    }
+                    output.push(Row::Field(spec));
+                }
+            }
+        }
+        return output;
     }
     rows(doc, path, true, platform, t)
 }

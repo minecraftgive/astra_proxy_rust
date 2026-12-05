@@ -190,6 +190,9 @@ impl Ui {
             (NODES, KeyCode::Char('A')) => {
                 self.editor_action(crate::client::intents::EditorAction::AttachNodeFile)
             }
+            (NODES, KeyCode::Char('S')) => {
+                self.editor_action(crate::client::intents::EditorAction::AddSubscriptionNodeFile)
+            }
             (NODES, KeyCode::Char('X')) => {
                 self.editor_action(crate::client::intents::EditorAction::DetachNodeFile)
             }
@@ -653,12 +656,18 @@ impl Ui {
         }
         let text = if self.palette.is_some() {
             "↑↓ select · Enter run · Esc close · type to filter"
+        } else if self
+            .prompt
+            .as_ref()
+            .is_some_and(Prompt::allows_multiline_input)
+        {
+            "Enter confirm · Shift/Alt+Enter or Ctrl+J newline · Esc cancel · Ctrl-U clear"
         } else if self.prompt.is_some() {
             "Enter confirm · Esc cancel · Ctrl-U clear"
         } else if self.editor.is_some() {
             "Enter edit · Space toggle · c connect/stop · Ctrl-S save · Ctrl-Z/Y undo/redo · Esc leave"
         } else if self.editing_nodes() {
-            "n add node · Enter edit · d delete · [ ] source · A attach · X detach · Ctrl-I import · Ctrl-S save"
+            "n add node · Enter edit · d delete · [ ] source · A attach · S sub · X detach · Ctrl-I import · Ctrl-S save"
         } else if self.editing_routing() {
             "n add rule · Enter edit · d delete · K/J move · / search · t test route · c connect/stop · Ctrl-S save"
         } else if self.viewer.is_some() {
@@ -671,7 +680,7 @@ impl Ui {
                 PROXIES => "↑↓ group · Enter members · / find · t test · D node tests · U update subscriptions",
                 CONNECTIONS => "↑↓ select · / filter · x close · X close all · Esc clear filter",
                 DNS => "↑↓ select · Enter details · / filter · Space pause · Esc back",
-                NODES => "e edit nodes · [ ] source · A attach · X detach · / search",
+                NODES => "e edit nodes · [ ] source · A attach · S sub · X detach · / search",
                 RULES => "t test a route · / search rules",
                 LOGS => "Enter open · [ core log · F7 TUI log",
                 SETTINGS => "↑↓ select · ←→ change · PgUp/PgDn scroll · Home top · r refresh",

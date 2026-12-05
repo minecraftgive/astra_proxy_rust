@@ -18,7 +18,9 @@ pub enum Intent {
     EditNodes,
     EditRules,
     SplitInlineNodes,
+    MigrateSubscriptions,
     AttachNodeFile,
+    AddSubscriptionNodeFile,
     DetachNodeFile,
     PrevNodeSource,
     NextNodeSource,
@@ -355,6 +357,19 @@ impl Client {
                 None,
             );
         }
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.scope == crate::client::editor::EditorScope::Config && e.browsing() && e.has_legacy_subscriptions())
+        {
+            add(
+                "Profile",
+                "Migrate subscriptions to node files",
+                "",
+                Intent::MigrateSubscriptions,
+                None,
+            );
+        }
         if self.editing_nodes() && self.node_editor.as_ref().is_some_and(Editor::browsing) {
             add("Nodes", "Import nodes", "Ctrl-I", Intent::NodeImport, None);
             let unavailable = self
@@ -383,6 +398,13 @@ impl Client {
                 "Attach or create external node file",
                 "A",
                 Intent::AttachNodeFile,
+                None,
+            );
+            add(
+                "Nodes",
+                "Add subscription node file",
+                "S",
+                Intent::AddSubscriptionNodeFile,
                 None,
             );
             let no_detach = (!self
@@ -503,7 +525,11 @@ impl Client {
             Intent::EditNodes => self.edit_nodes(),
             Intent::EditRules => self.edit_rules(),
             Intent::SplitInlineNodes => self.editor_action(EditorAction::SplitInlineNodes),
+            Intent::MigrateSubscriptions => self.editor_action(EditorAction::MigrateSubscriptions),
             Intent::AttachNodeFile => self.editor_action(EditorAction::AttachNodeFile),
+            Intent::AddSubscriptionNodeFile => {
+                self.editor_action(EditorAction::AddSubscriptionNodeFile)
+            }
             Intent::DetachNodeFile => self.editor_action(EditorAction::DetachNodeFile),
             Intent::PrevNodeSource => self.editor_action(EditorAction::PrevNodeSource),
             Intent::NextNodeSource => self.editor_action(EditorAction::NextNodeSource),

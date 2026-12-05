@@ -38,6 +38,16 @@ impl Ui {
                 source.relative_or_name.clone()
             };
             let dot = if dirty { "● " } else { "" };
+            let sub_icon = if source.subscription_url.is_some() {
+                "↻ "
+            } else {
+                ""
+            };
+            let sub_badge = if source.subscription_url.is_some() {
+                format!(" [{}]", t("Sub"))
+            } else {
+                String::new()
+            };
             let miss = if !source.exists {
                 format!(" · {}", t("new"))
             } else {
@@ -48,7 +58,7 @@ impl Ui {
             } else {
                 String::new()
             };
-            let chip_text = format!(" {dot}{base} ({count}){miss}{ro} ");
+            let chip_text = format!(" {dot}{sub_icon}{base} ({count}){sub_badge}{miss}{ro} ");
             let width = crate::kit::text::width(&chip_text) as u16;
             let avail = source_area.right().saturating_sub(x);
             if avail < 4 {
@@ -66,7 +76,7 @@ impl Ui {
         let avail = source_area.right().saturating_sub(x);
         if avail > 6 {
             let hints = Line::from(crate::theme::key_hints_fit(
-                "[ ] source · A attach · X detach",
+                t("[ ] source · A attach · S sub · X detach"),
                 avail as usize,
                 "",
             ));

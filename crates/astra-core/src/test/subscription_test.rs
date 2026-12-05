@@ -414,3 +414,144 @@ async fn subscription_overlay_rejects_collision_with_companion_nodes_toml_withou
     let _ = std::fs::remove_file(path(&core_path).unwrap());
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn node_file_subscription_refresh_writes_atomically_deduplicates_and_preserves_group_state() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let core_path = dir.path().join("core.toml");
+    let companion_path = astra_model::config::nodes::nodes_path_for(&core_path);
+    let hk_path = dir.path().join("core.hk.nodes.toml");
+    let routing_path = astra_model::config::routing::routing_path_for(&core_path);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let yaml_body = "\
+proxies:
+  - { name: shared, type: http, server: 127.0.0.1, port: 4001 }
+  - { name: hk-fast, type: http, server: 127.0.0.1, port: 4002 }
+proxy-groups:
+  - { name: AUTO, type: url-test, proxies: [shared, hk-fast], url: 'https://www.gstatic.com/generate_204', interval: 300 }
+  - { name: PROXY, type: select, proxies: [AUTO, shared] }
+";
+    let server = tokio::spawn(async move {
+        for (status, body) in [
+            (200, yaml_body),
+            (200, yaml_body),
+            (503, ""),
+        ] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+
+    let core_text = "socks5_listen = '127.0.0.1:1080'\nnode_files = ['core.hk.nodes.toml']\n";
+    let companion_text = "[[outbounds]]\ntag = 'shared'\nkind = 'socks5'\nserver = '127.0.0.1:1081'\n";
+    let initial_hk = format!(
+        "\
+[subscription]
+url = 'http://{address}/sub'
+proxy = 'DIRECT'
+import_groups = true
+managed_nodes = ['stale-node', 'hk-fast']
+managed_groups = ['AUTO']
+
+[proxy_groups.AUTO]
+mode = 'auto'
+members = ['stale-node', 'hk-fast']
+selected = 'hk-fast'
+disconnect_on_manual = true
+disconnect_on_failure = true
+
+[proxy_groups.LocalHK]
+mode = 'select'
+members = ['manual-hk']
+
+[[outbounds]]
+tag = 'manual-hk'
+kind = 'socks5'
+server = '127.0.0.1:1082'
+
+[[outbounds]]
+tag = 'stale-node'
+kind = 'socks5'
+server = '127.0.0.1:1083'
+
+[[outbounds]]
+tag = 'hk-fast'
+kind = 'socks5'
+server = '127.0.0.1:1084'
+"
+    );
+    std::fs::write(&core_path, core_text).unwrap();
+    std::fs::write(&companion_path, companion_text).unwrap();
+    std::fs::write(&hk_path, &initial_hk).unwrap();
+    std::fs::write(&routing_path, "default_action = 'proxy:PROXY'\n").unwrap();
+
+    let summary = refresh_once(&core_path, App::load(&core_path).unwrap())
+        .await
+        .unwrap();
+    assert!(summary.contains("Updated 1"), "{summary}");
+    // core.toml and companion core.nodes.toml must remain untouched.
+    assert_eq!(std::fs::read_to_string(&core_path).unwrap(), core_text);
+    assert_eq!(std::fs::read_to_string(&companion_path).unwrap(), companion_text);
+
+    let updated_hk_text = std::fs::read_to_string(&hk_path).unwrap();
+    let parsed_hk = astra_model::config::nodes::validate_nodes_text(&updated_hk_text).unwrap();
+    let sub = parsed_hk.subscription.as_ref().unwrap();
+    assert_eq!(sub.managed_nodes, vec!["shared-2", "hk-fast"]);
+    assert_eq!(sub.managed_groups, vec!["AUTO", "PROXY"]);
+
+    let hk_tags: Vec<&str> = parsed_hk.outbounds.iter().map(|o| o.tag()).collect();
+    assert_eq!(hk_tags, vec!["manual-hk", "shared-2", "hk-fast"]);
+    assert_eq!(parsed_hk.proxy_groups["LocalHK"].members, vec!["manual-hk"]);
+    assert_eq!(
+        parsed_hk.proxy_groups["AUTO"].members,
+        vec!["shared-2", "hk-fast"]
+    );
+    assert_eq!(
+        parsed_hk.proxy_groups["AUTO"].selected.as_deref(),
+        Some("hk-fast")
+    );
+    assert!(parsed_hk.proxy_groups["AUTO"].disconnect_on_manual);
+    assert!(parsed_hk.proxy_groups["AUTO"].disconnect_on_failure);
+    assert_eq!(
+        parsed_hk.proxy_groups["PROXY"].members,
+        vec!["AUTO", "shared-2"]
+    );
+
+    let loaded = App::load(&core_path).unwrap();
+    assert!(loaded.outbounds.contains_key("shared"));
+    assert!(loaded.outbounds.contains_key("shared-2"));
+    assert!(loaded.outbounds.contains_key("hk-fast"));
+    assert!(loaded.outbounds.contains_key("manual-hk"));
+    assert_eq!(loaded.config.proxy_groups["AUTO"].members, vec!["shared-2", "hk-fast"]);
+
+    // Second refresh with identical content reports unchanged and keeps file intact.
+    let summary2 = refresh_once(&core_path, App::load(&core_path).unwrap())
+        .await
+        .unwrap();
+    assert!(summary2.contains("unchanged: 1"), "{summary2}");
+    assert_eq!(std::fs::read_to_string(&hk_path).unwrap(), updated_hk_text);
+
+    // Third refresh with HTTP 503 fails and preserves previous node file content.
+    assert!(refresh_once(&core_path, App::load(&core_path).unwrap())
+        .await
+        .is_err());
+    assert_eq!(std::fs::read_to_string(&hk_path).unwrap(), updated_hk_text);
+
+    server.await.unwrap();
+}

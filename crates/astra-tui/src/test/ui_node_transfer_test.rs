@@ -309,3 +309,71 @@ fn node_transfer_selection_is_bound_to_config_path_and_ignores_repeat_toggles() 
         assert!(help.contains("Export selected nodes (share links)"));
     });
 }
+
+#[test]
+fn multiline_prompt_modifiers_46_line_render_and_selection_paste_append_work_in_ui() {
+    let mut ui = ui();
+    ui.prompt(Prompt::ImportNode(crate::import::MergeMode::Append));
+    ui.paste("ss://YWVzLTEyOC1nY206cGFzcw@1.1.1.1:8388#first-link");
+    ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    ui.paste("ss://YWVzLTEyOC1nY206cGFzcw@1.1.1.1:8388#second-link");
+    ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+    ui.paste("ss://YWVzLTEyOC1nY206cGFzcw@1.1.1.1:8388#third-link");
+    ui.key(event::KeyEvent::new(
+        KeyCode::Char('j'),
+        KeyModifiers::CONTROL,
+    ));
+    ui.paste("ss://YWVzLTEyOC1nY206cGFzcw@1.1.1.1:8388#fourth-link");
+    assert_eq!(ui.input.lines().count(), 4);
+    assert!(matches!(ui.prompt, Some(Prompt::ImportNode(_))));
+
+    // Build 46 lines cleanly via repeated pastes and verify rendering displays line badge & cursor window.
+    ui.prompt(Prompt::ImportNode(crate::import::MergeMode::Append));
+    let many_links: String = (1..=46)
+        .map(|i| format!("ss://YWVzLTEyOC1nY206cGFzcw@1.1.1.1:8388#node-{i}"))
+        .collect::<Vec<_>>()
+        .join("\r");
+    ui.paste(&many_links);
+    assert_eq!(ui.input.split('\n').count(), 46);
+
+    crate::i18n::with_language(crate::i18n::Language::Simplified, || {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
+        terminal.draw(|frame| ui.render(frame)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.replace(' ', "").contains("已输入46行"), "{screen}");
+        assert!(screen.contains("node-46▏"), "{screen}");
+    });
+
+    // Submitting opens ImportNodeSelection, and pasting inside it appends + auto-selects + shows paste hint.
+    ui.key(key(KeyCode::Enter));
+    assert!(matches!(
+        &ui.prompt,
+        Some(Prompt::ImportNodeSelection { candidates, selected, .. })
+        if candidates.tags.len() == 46 && selected.len() == 46
+    ));
+    ui.paste("ss://YWVzLTEyOC1nY206cGFzcw@2.2.2.2:8388#appended-47");
+    assert!(matches!(
+        &ui.prompt,
+        Some(Prompt::ImportNodeSelection { candidates, selected, .. })
+        if candidates.tags.len() == 47 && selected.contains(&46)
+    ));
+
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| ui.render(frame)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("Paste append"), "{screen}");
+    });
+}

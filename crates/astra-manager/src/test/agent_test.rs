@@ -999,18 +999,21 @@ async fn node_sources_and_nodes_document_enforce_scope_writability_and_path_conf
     assert!(!sources[0].exists);
     assert!(sources[0].writable);
     assert_eq!(sources[0].outbound_count, 0);
+    assert_eq!(sources[0].subscription_url, None);
 
     assert_eq!(sources[1].kind, NodeSourceKind::External);
     assert_eq!(sources[1].relative_or_name, "nodes/shared.toml");
     assert!(sources[1].exists);
     assert!(sources[1].writable);
     assert_eq!(sources[1].outbound_count, 2);
+    assert_eq!(sources[1].subscription_url, None);
 
     assert_eq!(sources[2].kind, NodeSourceKind::External);
     assert_eq!(sources[2].relative_or_name, "nodes/ro.toml");
     assert!(sources[2].exists);
     assert!(!sources[2].writable);
     assert_eq!(sources[2].outbound_count, 1);
+    assert_eq!(sources[2].subscription_url, None);
 
     let companion_path = astra_model::config::nodes::nodes_path_for(&core_config);
     let doc_reply = agent

@@ -621,9 +621,15 @@ async fn run_inner(
         let refresh = refresh.clone();
         let state = state.clone();
         Task::spawn("subscription refresh", async move {
+            #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+            enum SubKey {
+                Node(PathBuf),
+                Legacy(String),
+            }
             let mut generation = 0;
             let mut requested = 0;
-            let mut due = std::collections::BTreeMap::new();
+            let mut due: std::collections::BTreeMap<SubKey, tokio::time::Instant> =
+                std::collections::BTreeMap::new();
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -645,21 +651,173 @@ async fn run_inner(
                     due.clear();
                     requested = request;
                 }
+                let now = tokio::time::Instant::now();
+                let next_node = app
+                    .node_subscriptions
+                    .iter()
+                    .find(|sub| {
+                        let key = SubKey::Node(sub.path.clone());
+                        due.get(&key).is_none_or(|time| now >= *time)
+                    })
+                    .cloned();
+                if let Some(node_sub) = next_node {
+                    due.insert(
+                        SubKey::Node(node_sub.path.clone()),
+                        now + Duration::from_secs(node_sub.settings.interval),
+                    );
+                    let started = std::time::Instant::now();
+                    let endpoint =
+                        astra_convert::subscription::diagnostics::endpoint(&node_sub.settings.url);
+                    let retry_secs = node_sub.settings.interval;
+                    let previous_nodes = node_sub.settings.managed_nodes.len();
+                    tracing::info!(
+                        subscription = %node_sub.name,
+                        %endpoint,
+                        proxy = %node_sub.settings.proxy,
+                        import_groups = node_sub.settings.import_groups,
+                        previous_nodes,
+                        retry_secs,
+                        "subscription update started"
+                    );
+                    let result = crate::subscription::prepare_node_file_update(
+                        &path,
+                        app,
+                        node_sub.path.clone(),
+                        node_sub.name.clone(),
+                        node_sub.settings,
+                    )
+                    .await;
+                    let mut state = state.lock().await;
+                    if state.generation != revision {
+                        tracing::info!(
+                            subscription = %node_sub.name,
+                            %endpoint,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "subscription result discarded because configuration changed"
+                        );
+                        continue;
+                    }
+                    match result {
+                        Ok(Some(prepared)) => {
+                            let target_path = prepared.target_path.clone();
+                            let expected_original = prepared.original_text.clone();
+                            let updated_text = prepared.updated_text.clone();
+                            let disk_check = tokio::task::spawn_blocking(move || {
+                                let disk_text = crate::read_bounded_file(
+                                    &target_path,
+                                    astra_model::config::NODES_DOCUMENT_LIMIT,
+                                    "node file",
+                                )?;
+                                if disk_text != expected_original {
+                                    return Ok(false);
+                                }
+                                crate::subscription::write_node_file_atomically(
+                                    &target_path,
+                                    &updated_text,
+                                )?;
+                                Ok::<bool, anyhow::Error>(true)
+                            })
+                            .await
+                            .map_err(anyhow::Error::from)
+                            .and_then(|res| res);
+                            match disk_check {
+                                Ok(false) => {
+                                    tracing::info!(
+                                        subscription = %node_sub.name,
+                                        %endpoint,
+                                        elapsed_ms = started.elapsed().as_millis() as u64,
+                                        "subscription result discarded because node file changed on disk"
+                                    );
+                                }
+                                Ok(true) => {
+                                    let managed_nodes = prepared.managed_nodes;
+                                    let managed_groups = prepared.managed_groups;
+                                    let rollback_path = prepared.target_path;
+                                    let rollback_text = prepared.original_text;
+                                    match state.apply_subscription(path, Some(prepared.app)).await {
+                                        Ok(true) => {
+                                            generation = state.generation;
+                                            tracing::info!(
+                                                subscription = %node_sub.name,
+                                                %endpoint,
+                                                previous_nodes,
+                                                nodes = managed_nodes,
+                                                groups = managed_groups,
+                                                elapsed_ms = started.elapsed().as_millis() as u64,
+                                                retry_secs,
+                                                "subscription updated"
+                                            );
+                                        }
+                                        Ok(false) => {}
+                                        Err(error) => {
+                                            let _ = tokio::task::spawn_blocking(move || {
+                                                crate::subscription::write_node_file_atomically(
+                                                    &rollback_path,
+                                                    &rollback_text,
+                                                )
+                                            })
+                                            .await;
+                                            tracing::warn!(
+                                                subscription = %node_sub.name,
+                                                %endpoint,
+                                                previous_nodes,
+                                                elapsed_ms = started.elapsed().as_millis() as u64,
+                                                retry_secs,
+                                                error = %astra_convert::subscription::diagnostics::error(&error),
+                                                "subscription apply failed; previous nodes retained"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        subscription = %node_sub.name,
+                                        %endpoint,
+                                        previous_nodes,
+                                        elapsed_ms = started.elapsed().as_millis() as u64,
+                                        retry_secs,
+                                        error = %astra_convert::subscription::diagnostics::error(&error),
+                                        "subscription node file write failed; previous nodes retained"
+                                    );
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            tracing::info!(
+                                subscription = %node_sub.name,
+                                %endpoint,
+                                elapsed_ms = started.elapsed().as_millis() as u64,
+                                retry_secs,
+                                "subscription unchanged"
+                            );
+                        }
+                        Err(error) => tracing::warn!(
+                            subscription = %node_sub.name,
+                            %endpoint,
+                            previous_nodes,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            retry_secs,
+                            error = %astra_convert::subscription::diagnostics::error(&error),
+                            "subscription download or validation failed; previous nodes retained"
+                        ),
+                    }
+                    continue;
+                }
                 let Some((source, settings)) = app
                     .config
                     .subscriptions
                     .iter()
                     .find(|(name, _)| {
-                        due.get(*name)
-                            .is_none_or(|time| tokio::time::Instant::now() >= *time)
+                        let key = SubKey::Legacy((*name).clone());
+                        due.get(&key).is_none_or(|time| now >= *time)
                     })
                     .map(|(name, settings)| (name.clone(), settings.clone()))
                 else {
                     continue;
                 };
                 due.insert(
-                    source.clone(),
-                    tokio::time::Instant::now() + Duration::from_secs(settings.interval),
+                    SubKey::Legacy(source.clone()),
+                    now + Duration::from_secs(settings.interval),
                 );
                 let started = std::time::Instant::now();
                 let endpoint = astra_convert::subscription::diagnostics::endpoint(&settings.url);
@@ -941,15 +1099,7 @@ async fn run_inner(
             let refresh = refresh.clone();
             let state = state.clone();
             async move {
-                if state
-                    .lock()
-                    .await
-                    .current
-                    .load()
-                    .config
-                    .subscriptions
-                    .is_empty()
-                {
+                if !state.lock().await.current.load().has_subscriptions() {
                     return Err("No subscriptions configured".into());
                 }
                 refresh.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

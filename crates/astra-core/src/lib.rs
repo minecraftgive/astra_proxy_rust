@@ -53,6 +53,7 @@ pub struct App {
     // admitted UDP association which may need to route additional targets.
     source_text: String,
     node_sources: Vec<config::NodeSource>,
+    node_subscriptions: Vec<subscription::NodeFileSubscription>,
     routing_text: String,
     base_system_proxy: Option<mode_config::SystemProxy>,
     base_tun: Option<mode_config::Tun>,
@@ -113,6 +114,7 @@ impl App {
         Self {
             source_text: String::new(),
             node_sources: Vec::new(),
+            node_subscriptions: Vec::new(),
             routing_text: String::new(),
             base_system_proxy: None,
             base_tun: None,
@@ -132,6 +134,10 @@ impl App {
                 text: source.text.clone(),
             })
             .collect()
+    }
+
+    pub(crate) fn has_subscriptions(&self) -> bool {
+        !self.config.subscriptions.is_empty() || !self.node_subscriptions.is_empty()
     }
 }
 
@@ -397,11 +403,16 @@ fn exclude_dns_domains(
     dns: &mut astra_dns::Resolver,
     proxy_domains: &std::collections::HashSet<String>,
     config: &ProxyConfig,
+    node_subscriptions: &[subscription::NodeFileSubscription],
 ) {
     for domain in proxy_domains {
         dns.exclude_domain(domain);
     }
-    for subscription in config.subscriptions.values() {
+    for subscription in config
+        .subscriptions
+        .values()
+        .chain(node_subscriptions.iter().map(|entry| &entry.settings))
+    {
         if let Ok(uri) = url::Url::parse(&subscription.url) {
             if let Some(host) = uri.host_str() {
                 dns.exclude_domain(host);
@@ -478,14 +489,59 @@ impl App {
             .unwrap_or_else(|| std::path::Path::new("."));
         let abs_core_dir = abs_dir(core_dir)?;
 
+        let core_defined_groups: std::collections::HashSet<String> =
+            config.proxy_groups.keys().cloned().collect();
+        let mut node_group_sources: HashMap<String, (astra_model::groups::Group, String)> =
+            HashMap::new();
+        let mut node_subscriptions: Vec<subscription::NodeFileSubscription> = Vec::new();
+        let mut pending_node_sub_groups: Vec<(String, Vec<String>)> = Vec::new();
         let mut merged_sourced: Vec<(OutboundConfig, String)> = Vec::new();
         for source in &node_sources {
             let parsed = astra_model::config::nodes::validate_nodes_text(&source.text)
                 .map_err(anyhow::Error::msg)?;
             let label = source.path.display().to_string();
+            let mut source_tags = Vec::with_capacity(parsed.outbounds.len());
             for mut outbound in parsed.outbounds {
+                source_tags.push(outbound.tag().to_owned());
                 outbound.resolve_relative_paths(&source.base_dir);
                 merged_sourced.push((outbound, label.clone()));
+            }
+            for (gname, group) in parsed.proxy_groups {
+                if gname == "PROXY" {
+                    match config.proxy_groups.get_mut("PROXY") {
+                        Some(existing) => {
+                            for member in group.members {
+                                if !existing.members.contains(&member) {
+                                    existing.members.push(member);
+                                }
+                            }
+                        }
+                        None => {
+                            config.proxy_groups.insert("PROXY".into(), group);
+                        }
+                    }
+                } else if core_defined_groups.contains(&gname) {
+                    continue;
+                } else if let Some((prev_group, prev_label)) = node_group_sources.get(&gname) {
+                    anyhow::ensure!(
+                        prev_group == &group,
+                        "conflicting proxy group `{gname}` defined in both `{prev_label}` and `{label}`"
+                    );
+                } else {
+                    node_group_sources.insert(gname.clone(), (group.clone(), label.clone()));
+                    config.proxy_groups.insert(gname, group);
+                }
+            }
+            if let Some(sub) = parsed.subscription {
+                let stem = subscription::node_source_stem(path, &source.path, source.kind);
+                node_subscriptions.push(subscription::NodeFileSubscription {
+                    path: source.path.clone(),
+                    name: stem.clone(),
+                    settings: sub,
+                });
+                if !source_tags.is_empty() {
+                    pending_node_sub_groups.push((stem, source_tags));
+                }
             }
         }
         let inline_label = path.display().to_string();
@@ -511,6 +567,42 @@ impl App {
         }
 
         subscription::apply_overlay(&mut config, &manual_tags, &mut merged_sourced, overlay)?;
+
+        for (stem, source_tags) in pending_node_sub_groups {
+            let tag_set: std::collections::HashSet<&str> =
+                source_tags.iter().map(String::as_str).collect();
+            let already_grouped = config.proxy_groups.iter().any(|(gname, group)| {
+                group
+                    .members
+                    .iter()
+                    .any(|m| tag_set.contains(m.as_str()))
+                    || (gname != "PROXY"
+                        && ((group.include_all
+                            && group.filter.is_none()
+                            && group.exclude_filter.is_none())
+                            || group.subscription.as_deref() == Some(stem.as_str())))
+            });
+            let referenced_as_group = !astra_model::groups::reserved(&stem)
+                && !manual_tags.contains(&stem)
+                && !config.proxy_groups.contains_key(&stem)
+                && config
+                    .proxy_groups
+                    .values()
+                    .any(|group| group.members.iter().any(|m| m == &stem));
+            if !already_grouped || referenced_as_group {
+                let group_name =
+                    subscription::unique_group_name(&stem, &manual_tags, &config.proxy_groups);
+                config.proxy_groups.insert(
+                    group_name,
+                    astra_model::groups::Group {
+                        mode: astra_model::groups::Mode::Select,
+                        members: source_tags,
+                        include_in_proxy: true,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
 
         config.outbounds = merged_sourced.iter().map(|(ob, _)| ob.clone()).collect();
         let tags: std::collections::HashSet<String> = config
@@ -619,7 +711,7 @@ impl App {
                 .collect(),
         );
         if let Some(dns) = &mut dns {
-            exclude_dns_domains(dns, &proxy_domains, &config);
+            exclude_dns_domains(dns, &proxy_domains, &config, &node_subscriptions);
         }
         let rules = Arc::new(routing::Rules::new(
             &config,
@@ -630,6 +722,7 @@ impl App {
             runtime_chains: Default::default(),
             source_text,
             node_sources,
+            node_subscriptions,
             routing_text,
             base_system_proxy,
             base_tun,
@@ -677,11 +770,12 @@ impl App {
             .map(astra_dns::Resolver::new)
             .transpose()?;
         if let Some(dns) = &mut dns {
-            exclude_dns_domains(dns, &self.proxy_domains, &config);
+            exclude_dns_domains(dns, &self.proxy_domains, &config, &self.node_subscriptions);
         }
         let mut candidate = Self {
             source_text: self.source_text.clone(),
             node_sources: self.node_sources.clone(),
+            node_subscriptions: self.node_subscriptions.clone(),
             routing_text: self.routing_text.clone(),
             base_system_proxy: self.base_system_proxy.clone(),
             base_tun: self.base_tun.clone(),
@@ -1662,5 +1756,231 @@ ca_file = 'ca.pem'
         )
         .unwrap();
         assert!(app.outbounds.contains_key("live-node"));
+    }
+
+    #[test]
+    fn nodes_config_proxy_groups_merge_overrides_conflicts_and_subscription_synthesis() {
+        let dir = tempfile::tempdir().unwrap();
+        let core_path = dir.path().join("core.toml");
+        let routing_path = astra_model::config::routing::routing_path_for(&core_path);
+        let a_path = dir.path().join("core.a.nodes.toml");
+        let b_path = dir.path().join("core.b.nodes.toml");
+        let hk_path = dir.path().join("core.hk.nodes.toml");
+        let empty_sub_path = dir.path().join("core.empty.nodes.toml");
+        let dup_sub_path = dir.path().join("core.dup.nodes.toml");
+
+        std::fs::write(&routing_path, "default_action = 'proxy:PROXY'\n").unwrap();
+        std::fs::write(
+            &a_path,
+            "\
+[[outbounds]]
+tag = 'a1'
+kind = 'socks5'
+server = '127.0.0.1:2001'
+
+[[outbounds]]
+tag = 'a2'
+kind = 'socks5'
+server = '127.0.0.1:2002'
+
+[proxy_groups.PROXY]
+mode = 'select'
+members = ['a1', 'a2']
+
+[proxy_groups.GroupA]
+mode = 'auto'
+members = ['a1', 'a2']
+
+[proxy_groups.Shared]
+mode = 'select'
+members = ['a1']
+",
+        )
+        .unwrap();
+        std::fs::write(
+            &b_path,
+            "\
+[[outbounds]]
+tag = 'b1'
+kind = 'socks5'
+server = '127.0.0.1:2003'
+
+[proxy_groups.PROXY]
+mode = 'select'
+members = ['a2', 'b1']
+
+[proxy_groups.GroupB]
+mode = 'select'
+members = ['b1']
+
+[proxy_groups.Shared]
+mode = 'select'
+members = ['a1']
+",
+        )
+        .unwrap();
+        std::fs::write(
+            &hk_path,
+            "\
+[subscription]
+url = 'https://sub.example.com/hk'
+proxy = 'DIRECT'
+
+[[outbounds]]
+tag = 'hk-1'
+kind = 'socks5'
+server = '127.0.0.1:2004'
+
+[[outbounds]]
+tag = 'hk-2'
+kind = 'socks5'
+server = '127.0.0.1:2005'
+",
+        )
+        .unwrap();
+        std::fs::write(
+            &empty_sub_path,
+            "[subscription]\nurl = 'https://sub.example.com/empty'\nproxy = 'DIRECT'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &dup_sub_path,
+            "\
+[subscription]
+url = 'https://sub.example.com/dup'
+proxy = 'DIRECT'
+
+[[outbounds]]
+tag = 'dup'
+kind = 'socks5'
+server = '127.0.0.1:2006'
+",
+        )
+        .unwrap();
+
+        // core.toml overrides GroupA (Select instead of Auto) and lists all node_files.
+        std::fs::write(
+            &core_path,
+            "\
+socks5_listen = '127.0.0.1:1080'
+node_files = ['core.a.nodes.toml', 'core.b.nodes.toml', 'core.hk.nodes.toml', 'core.empty.nodes.toml', 'core.dup.nodes.toml']
+
+[proxy_groups.GroupA]
+mode = 'select'
+members = ['a2']
+",
+        )
+        .unwrap();
+
+        let app = App::load(&core_path).unwrap();
+        assert_eq!(app.config.proxy_groups["PROXY"].members, vec!["a1", "a2", "b1"]);
+        assert_eq!(app.config.proxy_groups["GroupA"].mode, astra_model::groups::Mode::Select);
+        assert_eq!(app.config.proxy_groups["GroupA"].members, vec!["a2"]);
+        assert_eq!(app.config.proxy_groups["GroupB"].members, vec!["b1"]);
+        assert_eq!(app.config.proxy_groups["Shared"].members, vec!["a1"]);
+        // Auto-synthesized Select group for non-empty subscription file, avoided collision on 'dup', skipped empty!
+        assert_eq!(app.config.proxy_groups["hk"].members, vec!["hk-1", "hk-2"]);
+        assert!(!app.config.proxy_groups.contains_key("empty"));
+        assert_eq!(app.config.proxy_groups["dup-subscription-1"].members, vec!["dup"]);
+        assert!(app.has_subscriptions());
+
+        // If a node file already groups its subscription nodes, do NOT synthesize an extra group.
+        std::fs::write(
+            &hk_path,
+            "\
+[subscription]
+url = 'https://sub.example.com/hk'
+proxy = 'DIRECT'
+
+[proxy_groups.HK-Auto]
+mode = 'auto'
+members = ['hk-1', 'hk-2']
+
+[[outbounds]]
+tag = 'hk-1'
+kind = 'socks5'
+server = '127.0.0.1:2004'
+
+[[outbounds]]
+tag = 'hk-2'
+kind = 'socks5'
+server = '127.0.0.1:2005'
+",
+        )
+        .unwrap();
+        let app2 = App::load(&core_path).unwrap();
+        assert!(!app2.config.proxy_groups.contains_key("hk"));
+        assert_eq!(app2.config.proxy_groups["HK-Auto"].members, vec!["hk-1", "hk-2"]);
+
+        // If PROXY explicitly references the subscription stem while another node file
+        // includes its nodes in another group (e.g. AUTO), still synthesize the stem group!
+        let hk_plain = dir.path().join("core.hk2.nodes.toml");
+        let auto_comp = astra_model::config::nodes::nodes_path_for(&core_path);
+        std::fs::write(
+            &hk_plain,
+            "\
+[subscription]
+url = 'https://sub.example.com/hk2'
+proxy = 'DIRECT'
+
+[[outbounds]]
+tag = 'hk2-1'
+kind = 'socks5'
+server = '127.0.0.1:2007'
+",
+        )
+        .unwrap();
+        std::fs::write(
+            &auto_comp,
+            "\
+[proxy_groups.AUTO]
+mode = 'auto'
+members = ['hk2-1']
+",
+        )
+        .unwrap();
+        std::fs::write(
+            &core_path,
+            "\
+socks5_listen = '127.0.0.1:1080'
+node_files = ['core.hk2.nodes.toml']
+
+[proxy_groups.PROXY]
+mode = 'select'
+members = ['hk2', 'AUTO']
+",
+        )
+        .unwrap();
+        let app3 = App::load(&core_path).unwrap();
+        assert_eq!(app3.config.proxy_groups["hk2"].members, vec!["hk2-1"]);
+        assert_eq!(app3.config.proxy_groups["AUTO"].members, vec!["hk2-1"]);
+        assert_eq!(app3.config.proxy_groups["PROXY"].members, vec!["hk2", "AUTO"]);
+
+        // Conflicting non-PROXY groups across two .nodes.toml files must error.
+        let b_plain_core = dir.path().join("core.conflict.toml");
+        std::fs::write(
+            &b_plain_core,
+            "socks5_listen = '127.0.0.1:1080'\nnode_files = ['core.a.nodes.toml', 'core.b.nodes.toml']\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &b_path,
+            "\
+[[outbounds]]
+tag = 'b1'
+kind = 'socks5'
+server = '127.0.0.1:2003'
+
+[proxy_groups.Shared]
+mode = 'auto'
+members = ['b1']
+",
+        )
+        .unwrap();
+        let err = App::load(&b_plain_core).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("conflicting proxy group `Shared`"),
+            "{err:#}"
+        );
     }
 }

@@ -23,6 +23,7 @@ pub struct OperationInput {
     node_drafts: HashMap<String, drafts::Draft>,
     routing_drafts: HashMap<String, drafts::Draft>,
     metadata_name: Option<String>,
+    active_node_source: Option<PathBuf>,
     log_settings: HashMap<String, logs::Settings>,
     state_dir: PathBuf,
 }
@@ -89,6 +90,7 @@ impl OperationInput {
             node_drafts,
             routing_drafts,
             metadata_name: ui.active_editor().map(|e| e.name.clone()),
+            active_node_source: ui.active_node_source.clone(),
             log_settings: ui.log_settings.clone(),
             state_dir: ui.state_dir.clone(),
         }
@@ -385,6 +387,8 @@ pub enum JobResult {
     },
     Metadata {
         value: Metadata,
+        sources: Option<Vec<NodeSourceInfo>>,
+        prepared_nodes: Option<DocumentReady>,
         message: String,
     },
     Runtime {
@@ -464,7 +468,9 @@ pub fn perform(
             | Action::SaveNodes { .. }
             | Action::SaveBundle { .. }
             | Action::SplitInlineNodes { .. }
+            | Action::MigrateSubscriptions { .. }
             | Action::AttachNodeFile { .. }
+            | Action::AddSubscriptionNodeFile { .. }
             | Action::DetachNodeFile { .. }
             | Action::ImportBundle { .. }
     ) {
@@ -658,7 +664,7 @@ async fn profile_failure(
                     message.push_str("\nDraft retained. Overwrite disk or reload from disk.");
                 }
             }
-            Action::SplitInlineNodes { name, .. } => {
+            Action::SplitInlineNodes { name, .. } | Action::MigrateSubscriptions { name, .. } => {
                 if let Ok(text) = document(socket, name.clone()).await {
                     observed = Some(input.prepare(name.clone(), text));
                     message.push_str("\nDraft retained. Overwrite disk or reload from disk.");
@@ -959,71 +965,287 @@ async fn perform_nodes_action(
                 }
             }
         }
+        Action::MigrateSubscriptions {
+            name,
+            original,
+            text,
+        } => {
+            let target_path = input.target(&name).path;
+            let base_dir = target_path
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let core_stem = target_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(name.as_str())
+                .to_owned();
+            let result: Result<(String, String, Option<PathBuf>)> = async {
+                let doc: toml_edit::DocumentMut = text.parse()?;
+                let reserved = reserved_node_file_names(&core_stem, &base_dir, Some(&doc));
+                let overlay = load_subscription_overlay(&target_path);
+                let migration = astra_convert::subscription::migrate_subscriptions_to_node_files(
+                    &core_stem,
+                    &text,
+                    &reserved,
+                    overlay.as_ref(),
+                )?
+                .context(t("No subscriptions to migrate"))?;
+                let first_path = migration
+                    .node_files
+                    .first()
+                    .map(|f| base_dir.join(&f.file_name));
+                let mut files: Vec<BundleFileWrite> = migration
+                    .node_files
+                    .into_iter()
+                    .map(|nf| BundleFileWrite {
+                        scope: FileScope::Nodes,
+                        path: Some(base_dir.join(&nf.file_name)),
+                        original: None,
+                        text: nf.nodes_toml,
+                    })
+                    .collect();
+                files.push(BundleFileWrite {
+                    scope: FileScope::Config,
+                    path: None,
+                    original: Some(original.clone()),
+                    text: migration.core_toml.clone(),
+                });
+                let message = save_bundle(socket, name.clone(), files).await?;
+                Ok((message, migration.core_toml, first_path))
+            }
+            .await;
+            match result {
+                Ok((message, core_toml, switch_to)) => {
+                    bundle_saved_result(
+                        socket,
+                        &input,
+                        name,
+                        message,
+                        Some(core_toml),
+                        switch_to,
+                        None,
+                    )
+                    .await
+                }
+                Err(error) => {
+                    profile_failure(
+                        socket,
+                        &input,
+                        Action::MigrateSubscriptions {
+                            name,
+                            original,
+                            text,
+                        },
+                        origin,
+                        error,
+                    )
+                    .await
+                }
+            }
+        }
+        Action::AddSubscriptionNodeFile {
+            name,
+            sub_name,
+            url,
+        } => {
+            let target_path = input.target(&name).path;
+            let base_dir = target_path
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let core_stem = target_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(name.as_str())
+                .to_owned();
+            let result: Result<(String, String, PathBuf)> = async {
+                let config_original = document(socket, name.clone()).await?;
+                crate::app::Document::parse(astra_model::CoreKind::Core, &config_original)?;
+                let mut doc: toml_edit::DocumentMut = config_original.parse()?;
+                let reserved = reserved_node_file_names(&core_stem, &base_dir, Some(&doc));
+                let file_name = astra_convert::subscription::subscription_node_file_name(
+                    &core_stem,
+                    &sub_name,
+                    &reserved,
+                );
+                let sub_path = base_dir.join(&file_name);
+                let nodes_cfg = astra_model::config::nodes::NodesConfig {
+                    subscription: Some(astra_model::config::subscription::Subscription {
+                        url: url.clone(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let nodes_toml = toml::to_string_pretty(&nodes_cfg)?;
+                push_node_file_entry(&mut doc, &base_dir, &file_name, &sub_path)?;
+                let updated_config = doc.to_string();
+                let files = vec![
+                    BundleFileWrite {
+                        scope: FileScope::Nodes,
+                        path: Some(sub_path.clone()),
+                        original: None,
+                        text: nodes_toml,
+                    },
+                    BundleFileWrite {
+                        scope: FileScope::Config,
+                        path: None,
+                        original: Some(config_original),
+                        text: updated_config.clone(),
+                    },
+                ];
+                let message = save_bundle(socket, name.clone(), files).await?;
+                Ok((message, updated_config, sub_path))
+            }
+            .await;
+            match result {
+                Ok((message, updated_config, switch_to)) => {
+                    bundle_saved_result(
+                        socket,
+                        &input,
+                        name,
+                        message,
+                        Some(updated_config),
+                        Some(switch_to),
+                        None,
+                    )
+                    .await
+                }
+                Err(error) => {
+                    profile_failure(
+                        socket,
+                        &input,
+                        Action::AddSubscriptionNodeFile {
+                            name,
+                            sub_name,
+                            url,
+                        },
+                        origin,
+                        error,
+                    )
+                    .await
+                }
+            }
+        }
         Action::AttachNodeFile { name, entry } => {
             let target_path = input.target(&name).path;
             let base_dir = target_path
                 .parent()
                 .map(std::path::Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."));
-            let result: Result<(String, PathBuf)> = async {
+            let core_stem = target_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(name.as_str())
+                .to_owned();
+            let result: Result<(String, Option<String>, PathBuf)> = async {
                 let config_original = document(socket, name.clone()).await?;
-                let resolved = astra_model::config::resolve(&base_dir, &entry);
                 crate::app::Document::parse(astra_model::CoreKind::Core, &config_original)?;
                 let mut doc: toml_edit::DocumentMut = config_original.parse()?;
-                let list = match doc.as_table_mut().get_mut("node_files") {
-                    Some(toml_edit::Item::Value(toml_edit::Value::Array(arr))) => arr,
-                    Some(_) => anyhow::bail!("node_files is not an array"),
-                    None => {
-                        doc.as_table_mut().insert(
-                            "node_files",
-                            toml_edit::Item::Value(toml_edit::Value::Array(
-                                toml_edit::Array::new(),
-                            )),
-                        );
-                        doc.as_table_mut()
-                            .get_mut("node_files")
-                            .and_then(toml_edit::Item::as_array_mut)
-                            .unwrap()
+                let is_share = astra_convert::share::is_share(&entry);
+                let unquoted = crate::app::import::path(&entry, &base_dir).ok();
+                let existing_file = (!is_share)
+                    .then(|| unquoted.as_ref().filter(|p| p.is_file()).cloned())
+                    .flatten();
+                let needs_convert = if is_share {
+                    true
+                } else if let Some(src_path) = &existing_file {
+                    if !src_path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+                    {
+                        true
+                    } else {
+                        let content = tokio::fs::read_to_string(src_path).await.unwrap_or_default();
+                        astra_convert::share::is_share(&content)
+                            || crate::app::Document::validate_nodes_structure(&content).is_err()
                     }
+                } else {
+                    false
                 };
-                let already = list.iter().filter_map(|v| v.as_str()).any(|item| {
-                    item == entry || astra_model::config::resolve(&base_dir, item) == resolved
-                });
-                anyhow::ensure!(!already, "Node file is already attached");
-                list.push(entry.as_str());
-                let updated_config = doc.to_string();
-                let exists = match nodes_document(socket, name.clone(), Some(resolved.clone())).await
-                {
-                    Ok(d) => d.exists,
-                    Err(_) => tokio::fs::try_exists(&resolved).await.unwrap_or(false),
-                };
-                let mut files = Vec::new();
-                if !exists {
+                if needs_convert {
+                    let imported = crate::app::import::nodes_file_at(&entry, &base_dir)?;
+                    let raw_stem = if is_share {
+                        "links"
+                    } else {
+                        existing_file
+                            .as_ref()
+                            .and_then(|p| p.file_stem())
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("imported")
+                    };
+                    let sanitized_stem = sanitize_node_stem(raw_stem);
+                    let reserved = reserved_node_file_names(&core_stem, &base_dir, Some(&doc));
+                    let file_name = astra_convert::subscription::subscription_node_file_name(
+                        &core_stem,
+                        &sanitized_stem,
+                        &reserved,
+                    );
+                    let new_path = base_dir.join(&file_name);
+                    push_node_file_entry(&mut doc, &base_dir, &file_name, &new_path)?;
+                    let updated_config = doc.to_string();
+                    let files = vec![
+                        BundleFileWrite {
+                            scope: FileScope::Nodes,
+                            path: Some(new_path.clone()),
+                            original: None,
+                            text: imported.text,
+                        },
+                        BundleFileWrite {
+                            scope: FileScope::Config,
+                            path: None,
+                            original: Some(config_original),
+                            text: updated_config.clone(),
+                        },
+                    ];
+                    let mut message = save_bundle(socket, name.clone(), files).await?;
+                    if !imported.warnings.is_empty() {
+                        message = format!(
+                            "{message} ({})",
+                            imported.warnings.join("; ")
+                        );
+                    }
+                    Ok((message, Some(updated_config), new_path))
+                } else {
+                    let resolved = astra_model::config::resolve(&base_dir, &entry);
+                    push_node_file_entry(&mut doc, &base_dir, &entry, &resolved)?;
+                    let updated_config = doc.to_string();
+                    let exists =
+                        match nodes_document(socket, name.clone(), Some(resolved.clone())).await {
+                            Ok(d) => d.exists,
+                            Err(_) => tokio::fs::try_exists(&resolved).await.unwrap_or(false),
+                        };
+                    let mut files = Vec::new();
+                    if !exists {
+                        files.push(BundleFileWrite {
+                            scope: FileScope::Nodes,
+                            path: Some(resolved.clone()),
+                            original: None,
+                            text: crate::app::Document::nodes_template().to_owned(),
+                        });
+                    }
                     files.push(BundleFileWrite {
-                        scope: FileScope::Nodes,
-                        path: Some(resolved.clone()),
-                        original: None,
-                        text: crate::app::Document::nodes_template().to_owned(),
+                        scope: FileScope::Config,
+                        path: None,
+                        original: Some(config_original),
+                        text: updated_config.clone(),
                     });
+                    let message = save_bundle(socket, name.clone(), files).await?;
+                    Ok((message, Some(updated_config), resolved))
                 }
-                files.push(BundleFileWrite {
-                    scope: FileScope::Config,
-                    path: None,
-                    original: Some(config_original),
-                    text: updated_config,
-                });
-                let message = save_bundle(socket, name.clone(), files).await?;
-                Ok((message, resolved))
             }
             .await;
             match result {
-                Ok((message, switch_to)) => {
+                Ok((message, updated_config, switch_to)) => {
                     bundle_saved_result(
                         socket,
                         &input,
                         name,
                         message,
-                        None,
+                        updated_config,
                         Some(switch_to),
                         None,
                     )
@@ -1395,17 +1617,29 @@ async fn perform_profile(
                 action = Action::Read(name);
                 origin = None;
             }
-            Action::UpdateSubscriptions(_) => {
-                if let Some(name) = input.metadata_name.as_ref() {
+            Action::UpdateSubscriptions(name) => {
+                let sources = node_sources(socket, name.clone()).await.ok();
+                let prepared_nodes = if let Some(path) = input.active_node_source.clone() {
+                    nodes_document(socket, name.clone(), Some(path))
+                        .await
+                        .ok()
+                        .map(|doc| input.prepare_nodes(name.clone(), doc))
+                } else {
+                    None
+                };
+                if let Some(meta_name) = input.metadata_name.as_ref() {
                     return JobResult::Metadata {
-                        value: metadata(socket, input.target(name)).await,
+                        value: metadata(socket, input.target(meta_name)).await,
+                        sources,
+                        prepared_nodes,
                         message,
                     };
                 }
-                return JobResult::Done {
+                return JobResult::Metadata {
+                    value: metadata(socket, input.target(&name)).await,
+                    sources,
+                    prepared_nodes,
                     message,
-                    rows: None,
-                    quit: false,
                 };
             }
             Action::Shutdown => {
@@ -1791,6 +2025,9 @@ pub fn apply_operation<H: OperationHost>(
                 ui.active_node_source = Some(switch_to);
                 ui.node_editor = None;
             }
+            if matches!(action, Action::AddSubscriptionNodeFile { .. }) {
+                ui.pending_post_save_action = Some(Action::UpdateSubscriptions(name.clone()));
+            }
             if let Some(meta) = metadata {
                 meta.apply(ui);
             } else {
@@ -1811,7 +2048,47 @@ pub fn apply_operation<H: OperationHost>(
                 ui.apply_pending_search();
             }
         }
-        JobResult::Metadata { value, .. } => value.apply(ui),
+        JobResult::Metadata {
+            value,
+            sources,
+            prepared_nodes,
+            ..
+        } => {
+            if let Some(sources) = sources {
+                if ui
+                    .active_core()
+                    .is_some_and(|r| r.instance.name == value_target_name(&action))
+                {
+                    let name = value_target_name(&action);
+                    ui.node_sources_instance = Some(name.to_owned());
+                    ui.node_sources = sources;
+                    ui.node_drafts.retain(|_, d| {
+                        d.editor.name != name || d.editor.is_dirty() || d.conflict
+                    });
+                }
+            }
+            if let Some(prepared) = prepared_nodes {
+                merge_observation(ui, &prepared);
+                let name = prepared.editor.name.clone();
+                let source_path = prepared.editor.source_path.clone();
+                if ui.page == crate::client::navigation::NODES
+                    && ui.kind == Kind::Core
+                    && ui.active_core().is_some_and(|r| r.instance.name == name)
+                    && ui.active_node_source == source_path
+                    && ui
+                        .node_editor
+                        .as_ref()
+                        .is_none_or(|e| {
+                            e.name == name
+                                && !e.is_dirty()
+                                && e.source_path == source_path
+                        })
+                {
+                    ui.node_editor = Some(prepared.editor);
+                }
+            }
+            value.apply(ui);
+        }
         JobResult::Runtime { .. } => unreachable!(),
         JobResult::Logs(viewer) => {
             if crate::client::tui_log::source_name(&viewer.name).is_some() {
@@ -1866,7 +2143,9 @@ pub fn apply_operation<H: OperationHost>(
                     | Action::SaveRouting { .. }
                     | Action::SaveBundle { .. }
                     | Action::SplitInlineNodes { .. }
+                    | Action::MigrateSubscriptions { .. }
                     | Action::AttachNodeFile { .. }
+                    | Action::AddSubscriptionNodeFile { .. }
                     | Action::DetachNodeFile { .. }
                     | Action::ImportBundle { .. }
                     | Action::Start(_)
@@ -1915,7 +2194,13 @@ pub fn action_description(action: &Action) -> String {
         Action::SaveRouting { name, .. } => ("Save routing rules", name.as_str()),
         Action::SaveBundle { name, .. } => ("Save bundle", name.as_str()),
         Action::SplitInlineNodes { name, .. } => ("Split inline outbounds", name.as_str()),
+        Action::MigrateSubscriptions { name, .. } => {
+            ("Migrate subscriptions to node files", name.as_str())
+        }
         Action::AttachNodeFile { name, .. } => ("Attach external node file", name.as_str()),
+        Action::AddSubscriptionNodeFile { name, .. } => {
+            ("Add subscription node file", name.as_str())
+        }
         Action::DetachNodeFile { name, .. } => ("Detach external node file", name.as_str()),
         Action::ImportBundle { name, .. } => ("Import profile bundle", name.as_str()),
         Action::UpdateSubscriptions(name) => ("Update subscriptions", name.as_str()),
@@ -1926,6 +2211,115 @@ pub fn action_description(action: &Action) -> String {
         _ => ("Processing request", ""),
     };
     format!("{} {}", t(label), name).trim().to_owned()
+}
+
+fn value_target_name(action: &Action) -> &str {
+    match action {
+        Action::UpdateSubscriptions(name) => name.as_str(),
+        _ => "",
+    }
+}
+
+fn sanitize_node_stem(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with(['-', '_']) {
+        out.pop();
+    }
+    if out.len() > 48 {
+        out.truncate(48);
+        while out.ends_with(['-', '_']) {
+            out.pop();
+        }
+    }
+    if out.is_empty() {
+        "imported".to_owned()
+    } else {
+        out
+    }
+}
+
+fn reserved_node_file_names(
+    core_stem: &str,
+    base_dir: &std::path::Path,
+    core_doc: Option<&toml_edit::DocumentMut>,
+) -> std::collections::HashSet<String> {
+    let mut reserved = std::collections::HashSet::new();
+    reserved.insert(format!("{core_stem}.nodes.toml"));
+    if let Some(doc) = core_doc {
+        if let Some(arr) = doc.get("node_files").and_then(toml_edit::Item::as_array) {
+            for entry in arr.iter().filter_map(|v| v.as_str()) {
+                if let Some(name) = std::path::Path::new(entry)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                {
+                    reserved.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(base_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                reserved.insert(name.to_owned());
+            }
+        }
+    }
+    reserved
+}
+
+fn push_node_file_entry(
+    doc: &mut toml_edit::DocumentMut,
+    base_dir: &std::path::Path,
+    entry: &str,
+    resolved: &std::path::Path,
+) -> Result<()> {
+    let list = match doc.as_table_mut().get_mut("node_files") {
+        Some(toml_edit::Item::Value(toml_edit::Value::Array(arr))) => arr,
+        Some(_) => anyhow::bail!("node_files is not an array"),
+        None => {
+            doc.as_table_mut().insert(
+                "node_files",
+                toml_edit::Item::Value(toml_edit::Value::Array(toml_edit::Array::new())),
+            );
+            doc.as_table_mut()
+                .get_mut("node_files")
+                .and_then(toml_edit::Item::as_array_mut)
+                .unwrap()
+        }
+    };
+    let already = list.iter().filter_map(|v| v.as_str()).any(|item| {
+        item == entry || astra_model::config::resolve(base_dir, item) == resolved
+    });
+    anyhow::ensure!(!already, "Node file is already attached");
+    list.push(entry);
+    Ok(())
+}
+
+fn load_subscription_overlay(
+    target_path: &std::path::Path,
+) -> Option<astra_model::config::subscription::SubscriptionOverlayCache> {
+    let root = astra_platform::storage::runtime_root().ok()?;
+    let runtime = astra_platform::storage::runtime_path_in(&root, target_path, "subscriptions").ok()?;
+    let cache_path = if runtime.exists() {
+        runtime
+    } else {
+        target_path.with_extension("subscription-cache.json")
+    };
+    let bytes = std::fs::read(cache_path).ok()?;
+    let cache: astra_model::config::subscription::SubscriptionOverlayCache =
+        serde_json::from_slice(&bytes).ok()?;
+    (cache.version == astra_model::config::subscription::SubscriptionOverlayCache::VERSION)
+        .then_some(cache)
 }
 
 #[cfg(test)]

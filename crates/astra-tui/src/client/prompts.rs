@@ -76,6 +76,18 @@ impl Client {
                     .context(t("Open a configuration first"))?;
                 Some(Action::AttachNodeFile { name, entry: input })
             }
+            Prompt::AddSubscription => {
+                let (sub_name, url) = parse_add_subscription_input(&input)?;
+                let name = self
+                    .active_core()
+                    .map(|r| r.instance.name.clone())
+                    .context(t("Open a configuration first"))?;
+                Some(Action::AddSubscriptionNodeFile {
+                    name,
+                    sub_name,
+                    url,
+                })
+            }
             Prompt::DetachNodeFile { name, path, .. } if input == "yes" => {
                 Some(Action::DetachNodeFile { name, path })
             }
@@ -270,6 +282,58 @@ impl Client {
             _ => None,
         })
     }
+}
+
+fn sanitize_sub_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with(['-', '_']) {
+        out.pop();
+    }
+    if out.len() > 48 {
+        out.truncate(48);
+        while out.ends_with(['-', '_']) {
+            out.pop();
+        }
+    }
+    if out.is_empty() {
+        "subscription".to_owned()
+    } else {
+        out
+    }
+}
+
+fn parse_add_subscription_input(input: &str) -> Result<(String, String)> {
+    let parts: Vec<&str> = input.split_whitespace().collect();
+    let (raw_name, url_str) = match parts.as_slice() {
+        [url] => (None, *url),
+        [name, url] => (Some(*name), *url),
+        _ => anyhow::bail!("{}", t("Enter a subscription URL or \"name URL\"")),
+    };
+    let parsed = astra_model::config::validate_remote_url(url_str)
+        .map_err(|_| anyhow::anyhow!("{}", t("Invalid subscription URL (HTTP/HTTPS required)")))?;
+    let sub_name = match raw_name {
+        Some(name) => {
+            let clean = sanitize_sub_name(name);
+            anyhow::ensure!(
+                !name.trim().is_empty() && !clean.is_empty(),
+                "{}",
+                t("Enter a valid subscription name")
+            );
+            clean
+        }
+        None => sanitize_sub_name(parsed.host_str().unwrap_or("subscription")),
+    };
+    Ok((sub_name, url_str.to_owned()))
 }
 
 fn absolute(text: &str, directory: &std::path::Path) -> Result<PathBuf> {

@@ -247,6 +247,7 @@ fn v7_node_sources_documents_and_bundle_roundtrip() {
                 exists: true,
                 writable: true,
                 outbound_count: 3,
+                subscription_url: None,
             },
             NodeSourceInfo {
                 path: PathBuf::from("/tmp/nodes/ext.toml"),
@@ -255,6 +256,7 @@ fn v7_node_sources_documents_and_bundle_roundtrip() {
                 exists: true,
                 writable: false,
                 outbound_count: 5,
+                subscription_url: Some("https://example.com/sub".into()),
             },
         ]),
     );
@@ -262,8 +264,23 @@ fn v7_node_sources_documents_and_bundle_roundtrip() {
         serde_json::from_value(serde_json::to_value(&sources_reply).unwrap()).unwrap();
     assert!(matches!(
         decoded_sources_reply.result,
-        Ok(ResponseBody::NodeSources(items)) if items.len() == 2 && items[0].kind == NodeSourceKind::Companion
+        Ok(ResponseBody::NodeSources(items))
+            if items.len() == 2
+                && items[0].kind == NodeSourceKind::Companion
+                && items[0].subscription_url.is_none()
+                && items[1].subscription_url.as_deref() == Some("https://example.com/sub")
     ));
+
+    let legacy_source: NodeSourceInfo = serde_json::from_value(serde_json::json!({
+        "path": "/tmp/legacy.nodes.toml",
+        "relative_or_name": "legacy.nodes.toml",
+        "kind": "companion",
+        "exists": true,
+        "writable": true,
+        "outbound_count": 1
+    }))
+    .unwrap();
+    assert_eq!(legacy_source.subscription_url, None);
 
     let nodes_doc_reply = Response::success(
         "nd-1".into(),

@@ -629,11 +629,13 @@ pub enum ProfileAction {
 #[derive(Clone, Copy)]
 pub enum EditorAction {
     UpdateSubscriptions,
+    MigrateSubscriptions,
     Import,
     ImportItems { rules: bool },
     ExportItems { share: bool },
     SplitInlineNodes,
     AttachNodeFile,
+    AddSubscriptionNodeFile,
     DetachNodeFile,
     PrevNodeSource,
     NextNodeSource,
@@ -688,6 +690,14 @@ impl Client {
                 }
                 return Input::Idle;
             }
+            EditorAction::AddSubscriptionNodeFile => {
+                if self.active_core().is_none() {
+                    self.message = t("No profile yet · 8 then n to create one").into();
+                } else {
+                    self.prompt(Prompt::AddSubscription);
+                }
+                return Input::Idle;
+            }
             EditorAction::DetachNodeFile => {
                 let Some(core) = self.active_core() else {
                     self.message = t("No profile yet · 8 then n to create one").into();
@@ -717,10 +727,56 @@ impl Client {
         let scope = editor.scope;
         match action {
             EditorAction::UpdateSubscriptions => {
-                if scope == crate::client::editor::EditorScope::Config && editor.is_dirty() {
+                if matches!(
+                    scope,
+                    crate::client::editor::EditorScope::Config
+                        | crate::client::editor::EditorScope::Nodes
+                ) && editor.is_dirty()
+                {
                     self.message = t("Save subscription changes (Ctrl-S) before updating").into();
                 } else {
                     return Input::Run(Action::UpdateSubscriptions(editor.name.clone()), None);
+                }
+            }
+            EditorAction::MigrateSubscriptions if editor.browsing() => {
+                let name = editor.name.clone();
+                let original = editor.original.clone();
+                match editor.prepare_save() {
+                    Ok(text) => {
+                        let target_path = self
+                            .rows
+                            .iter()
+                            .find(|r| r.instance.name == name)
+                            .map(|r| r.instance.config.clone())
+                            .unwrap_or_default();
+                        let core_stem = target_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(name.as_str());
+                        let mut reserved = std::collections::HashSet::new();
+                        reserved.insert(format!("{core_stem}.nodes.toml"));
+                        match astra_convert::subscription::migrate_subscriptions_to_node_files(
+                            core_stem,
+                            &text,
+                            &reserved,
+                            None,
+                        ) {
+                            Ok(Some(_)) => {
+                                return Input::Run(
+                                    Action::MigrateSubscriptions {
+                                        name,
+                                        original,
+                                        text,
+                                    },
+                                    None,
+                                );
+                            }
+                            Ok(None) => self.message = t("No subscriptions to migrate").into(),
+                            Err(error) => self.notify_error(format!("{error:#}")),
+                        }
+                    }
+                    Err(error) => self.notify_error(format!("{error:#}")),
                 }
             }
             EditorAction::Import => {

@@ -2005,6 +2005,7 @@ fn nodes_page_disambiguates_i18n_switches_sources_tracks_dirty_dots_and_syncs_ta
             exists: false,
             writable: true,
             outbound_count: 0,
+            subscription_url: None,
         },
         NodeSourceInfo {
             path: external.clone(),
@@ -2013,6 +2014,7 @@ fn nodes_page_disambiguates_i18n_switches_sources_tracks_dirty_dots_and_syncs_ta
             exists: true,
             writable: true,
             outbound_count: 1,
+            subscription_url: None,
         },
     ];
     ui.active_node_source = Some(companion.clone());
@@ -2112,5 +2114,126 @@ fn nodes_page_disambiguates_i18n_switches_sources_tracks_dirty_dots_and_syncs_ta
     assert!(matches!(
         detach_input,
         Input::Run(Action::DetachNodeFile { ref name, ref path }, _) if name == "proxy" && *path == external
+    ));
+}
+
+#[test]
+fn nodes_subscription_chip_s_shortcut_ctrl_r_and_config_migrate_subscriptions_ui() {
+    use crate::client::protocol::{NodeSourceInfo, NodeSourceKind};
+
+    let mut ui = Ui::new(Kind::Core);
+    ui.rows.push(Row {
+        instance: Instance {
+            name: "proxy".into(),
+            kind: Kind::Core,
+            config: "proxy.toml".into(),
+        },
+        pid: None,
+        state: "Stopped".into(),
+        uptime: 0,
+        changed: false,
+    });
+    ui.active_profile = Some("proxy".into());
+    ui.page = shell::NODES;
+
+    let sub_path = PathBuf::from("/tmp/proxy.airport.nodes.toml");
+    ui.node_sources_instance = Some("proxy".into());
+    ui.node_sources = vec![NodeSourceInfo {
+        path: sub_path.clone(),
+        relative_or_name: "proxy.airport.nodes.toml".into(),
+        kind: NodeSourceKind::External,
+        exists: true,
+        writable: true,
+        outbound_count: 2,
+        subscription_url: Some("https://example.com/sub".into()),
+    }];
+    ui.active_node_source = Some(sub_path.clone());
+    ui.node_editor = Some(
+        Editor::new_nodes(
+            "proxy".into(),
+            "[subscription]\nurl = 'https://example.com/sub'\ninterval = 3600\n"
+                .into(),
+        )
+        .with_source_path(Some(sub_path)),
+    );
+
+    // Chip renders subscription badge in Simplified Chinese & English, plus `S` shortcut hint.
+    for (lang, badge) in [
+        (crate::i18n::Language::Simplified, "[订阅]"),
+        (crate::i18n::Language::English, "[Sub]"),
+    ] {
+        crate::i18n::with_language(lang, || {
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+            terminal.draw(|frame| ui.render(frame)).unwrap();
+            let screen: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(screen.contains("↻"), "{screen}");
+            assert!(screen.replace(' ', "").contains(badge), "{screen}");
+        });
+    }
+
+    // Ctrl-R inside Nodes editor triggers UpdateSubscriptions when [subscription] exists.
+    let update = ui.key(event::KeyEvent::new(
+        KeyCode::Char('r'),
+        KeyModifiers::CONTROL,
+    ));
+    assert!(matches!(
+        update,
+        Input::Run(Action::UpdateSubscriptions(ref name), _) if name == "proxy"
+    ));
+
+    // Pressing `S` opens Prompt::AddSubscription and submits Action::AddSubscriptionNodeFile.
+    ui.key(key('S'));
+    assert!(matches!(ui.prompt, Some(Prompt::AddSubscription)));
+    let add_sub = ui.submit_prompt("airport https://example.com/sub".into());
+    assert!(matches!(
+        add_sub,
+        Input::Run(
+            Action::AddSubscriptionNodeFile {
+                ref name,
+                ref sub_name,
+                ref url,
+            },
+            _,
+        ) if name == "proxy" && sub_name == "airport" && url == "https://example.com/sub"
+    ));
+
+    // Config editor with [subscriptions] renders MigrateSubscriptions and Enter emits MigrateSubscriptions.
+    ui.page = shell::PROFILES;
+    let legacy_cfg = "socks5_listen = '127.0.0.1:1080'\n\n[subscriptions.legacy]\nurl = 'https://example.com/sub'\n";
+    let mut cfg_editor = Editor::new("proxy".into(), legacy_cfg.into()).with_kind(Kind::Core);
+    let doc = cfg_editor.document().unwrap();
+    let migrate_idx = cfg_editor
+        .visible_rows(&doc)
+        .iter()
+        .position(|r| matches!(r, crate::app::editor::editor::FlatRow::MigrateSubscriptions))
+        .expect("MigrateSubscriptions row");
+    cfg_editor.form.selected = migrate_idx;
+    ui.editor = Some(cfg_editor);
+
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| ui.render(frame)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("Migrate subscriptions to node files"), "{screen}");
+    });
+
+    let migrate = ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        migrate,
+        Input::Run(Action::MigrateSubscriptions { ref name, .. }, _) if name == "proxy"
     ));
 }

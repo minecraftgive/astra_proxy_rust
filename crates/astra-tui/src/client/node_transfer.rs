@@ -73,6 +73,57 @@ impl Client {
         Ok(())
     }
 
+    pub fn append_node_import_paste(&mut self, text: &str) {
+        if !matches!(self.prompt, Some(Prompt::ImportNodeSelection { .. })) {
+            return;
+        }
+        let normalized = if text.contains('\r') {
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            text.to_owned()
+        };
+        if normalized.trim().is_empty() {
+            return;
+        }
+        let more = match crate::client::import::node_candidates_at(&normalized, &self.working_dir) {
+            Ok(more) => more,
+            Err(error) => {
+                let message = format!("{error:#}");
+                self.prompt_error = Some(message.clone());
+                self.notify_error(message);
+                return;
+            }
+        };
+        let Some(Prompt::ImportNodeSelection {
+            candidates,
+            selected,
+            cursor,
+            ..
+        }) = self.prompt.as_mut()
+        else {
+            return;
+        };
+        let old_len = candidates.tags.len();
+        match candidates.append(more) {
+            Ok(added) => {
+                selected.extend(old_len..candidates.tags.len());
+                *cursor = old_len.min(candidates.tags.len().saturating_sub(1));
+                self.prompt_error = None;
+                self.overlays.operation_failed = false;
+                self.message = crate::client::tr!(
+                    "Appended {} node(s) ({} selected)",
+                    added,
+                    selected.len()
+                );
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                self.prompt_error = Some(message.clone());
+                self.notify_error(message);
+            }
+        }
+    }
+
     pub fn copy_node_export_with(
         &mut self,
         text: &str,

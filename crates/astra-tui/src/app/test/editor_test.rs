@@ -2016,3 +2016,97 @@ fn config_scope_exposes_node_files_and_split_inline_nodes_action() {
     let clean_rows = clean.visible_rows(&clean_doc);
     assert!(!clean_rows.iter().any(|r| matches!(r, FlatRow::SplitInlineNodes)));
 }
+
+#[test]
+fn nodes_scope_edits_subscription_and_proxy_groups_and_config_surfaces_migrate_action() {
+    // 1. EditorScope::Nodes allows creating/editing [subscription] and [proxy_groups],
+    // exposes UpdateSubscriptions, and unites other_node_tags in group member picker.
+    let nodes_src = "\
+[[outbounds]]
+tag = 'local-node'
+kind = 'socks5'
+server = '127.0.0.1:1080'
+
+[proxy_groups.PROXY]
+members = ['local-node']
+";
+    let mut nodes = Editor::new_nodes("proxy".into(), nodes_src.into());
+    nodes.other_node_tags = vec!["other-file-node".into()];
+
+    let doc = nodes.document().unwrap();
+    let rows = nodes.visible_rows(&doc);
+    let sub_section_idx = rows
+        .iter()
+        .position(|r| matches!(r, FlatRow::Section { path, .. } if path == &vec![Part::Key("subscription".into())]))
+        .expect("subscription section header");
+    assert!(rows.iter().any(|r| {
+        matches!(r, FlatRow::Section { path, .. } if path == &vec![Part::Key("proxy_groups".into())])
+    }));
+
+    // Navigate to [subscription] section header and press `n` -> creates [subscription] and opens url field.
+    nodes.form.selected = sub_section_idx;
+    nodes.new_entry().unwrap();
+    assert!(nodes.text().contains("[subscription]"));
+    nodes.paste("https://example.com/node-sub");
+    nodes.commit_field().unwrap();
+    let doc = nodes.document().unwrap();
+    let rows = nodes.visible_rows(&doc);
+    assert!(rows.iter().any(|r| matches!(r, FlatRow::UpdateSubscriptions)));
+    let update_idx = rows
+        .iter()
+        .position(|r| matches!(r, FlatRow::UpdateSubscriptions))
+        .unwrap();
+    nodes.form.selected = update_idx;
+    assert!(nodes.requests_subscription_update(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+
+    // Member choices inside Nodes [proxy_groups.PROXY] unite local-node and other_node_tags.
+    let pg_idx = rows
+        .iter()
+        .position(|r| matches!(r, FlatRow::Section { path, .. } if path == &vec![Part::Key("proxy_groups".into())]))
+        .unwrap();
+    nodes.form.selected = pg_idx;
+    nodes.enter(true).unwrap();
+    let pg_doc = nodes.document().unwrap();
+    let pg_rows = nodes.visible_rows(&pg_doc);
+    let proxy_idx = pg_rows
+        .iter()
+        .position(|r| matches!(r, FlatRow::Section { path, .. } if path == &vec![Part::Key("proxy_groups".into()), Part::Key("PROXY".into())]))
+        .unwrap();
+    nodes.form.selected = proxy_idx;
+    nodes.enter(true).unwrap();
+    let proxy_doc = nodes.document().unwrap();
+    let proxy_rows = nodes.visible_rows(&proxy_doc);
+    let members_row = proxy_rows
+        .iter()
+        .position(|r| matches!(r, FlatRow::Field { path, spec } if path == &vec![Part::Key("proxy_groups".into()), Part::Key("PROXY".into())] && spec.key == "members"))
+        .unwrap();
+    nodes.form.selected = members_row;
+    nodes.enter(false).unwrap();
+    match &nodes.form.mode {
+        Mode::Members { options, .. } => {
+            assert!(options.contains(&"local-node".to_string()));
+            assert!(options.contains(&"other-file-node".to_string()));
+        }
+        _ => panic!("expected Mode::Members"),
+    }
+    press(&mut nodes, KeyCode::Esc);
+
+    // 2. EditorScope::Config surfaces FlatRow::MigrateSubscriptions when [subscriptions] exists.
+    let legacy_cfg = "\
+socks5_listen = '127.0.0.1:1080'
+
+[subscriptions.primary]
+url = 'https://example.com/sub'
+";
+    let mut cfg = Editor::new("proxy".into(), legacy_cfg.into()).with_kind(CoreKind::Core);
+    assert!(cfg.has_legacy_subscriptions());
+    let cfg_doc = cfg.document().unwrap();
+    let cfg_rows = cfg.visible_rows(&cfg_doc);
+    assert!(cfg_rows.iter().any(|r| matches!(r, FlatRow::MigrateSubscriptions)));
+    let mig_idx = cfg_rows
+        .iter()
+        .position(|r| matches!(r, FlatRow::MigrateSubscriptions))
+        .unwrap();
+    cfg.form.selected = mig_idx;
+    assert!(cfg.requests_migrate_subscriptions(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+}

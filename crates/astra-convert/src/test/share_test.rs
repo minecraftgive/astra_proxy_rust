@@ -39,7 +39,15 @@ fn line_lists_ipv6_reality_and_errors_are_explicit() {
         doc["outbounds"][1]["config"]["tls"]["fingerprint"].as_str(),
         Some("chrome")
     );
-    assert!(convert_links(&format!("{LINK}\n{LINK}"), &Options::default()).is_err());
+    let dup_converted = convert_links(&format!("{LINK}\n{LINK}"), &Options::default()).unwrap();
+    assert_eq!(dup_converted.nodes, 2);
+    assert!(dup_converted
+        .warnings
+        .iter()
+        .any(|w| w.contains("TW 节点-2")));
+    let dup_doc: toml::Value = toml::from_str(&dup_converted.core).unwrap();
+    assert_eq!(dup_doc["outbounds"][0]["tag"].as_str(), Some("TW 节点"));
+    assert_eq!(dup_doc["outbounds"][1]["tag"].as_str(), Some("TW 节点-2"));
     for invalid in [
         LINK.replace("mode=auto", "secret=secret-value"),
         LINK.replace("mode=auto", "mode=auto&mode=stream-one"),
@@ -116,12 +124,35 @@ fn default_share_options_are_compatible_but_unsupported_behavior_is_rejected() {
         REALITY.replace("security=reality", "security=tls"),
         REALITY.replace("spx=", "spx=&spx=%2F"),
     ] {
-        let error = convert_links(&format!("\"{LINK}\n{invalid}\""), &Options::default())
-            .err()
-            .unwrap();
-        let message = format!("{error:#}");
-        assert!(message.contains("share link line 2"));
-        assert!(!message.contains("00000000-0000") && !message.contains("private-spider-path"));
+        // Single invalid link still fails with line context and no secrets.
+        let single_err = convert_links(&invalid, &Options::default()).err().unwrap();
+        let single_msg = format!("{single_err:#}");
+        assert!(single_msg.contains("share link line 1"), "{single_msg}");
+        assert!(
+            !single_msg.contains("00000000-0000") && !single_msg.contains("private-spider-path"),
+            "{single_msg}"
+        );
+
+        // Multi-link batch skips invalid line 2 with warning and succeeds for valid line 1.
+        let batch = convert_links(&format!("\"{LINK}\n{invalid}\""), &Options::default()).unwrap();
+        assert_eq!(batch.nodes, 1);
+        assert!(
+            batch
+                .warnings
+                .iter()
+                .any(|w| w.contains("第 2 行分享链接已跳过：")),
+            "{:?}",
+            batch.warnings
+        );
+        let joined_warnings = batch.warnings.join("\n");
+        assert!(
+            !joined_warnings.contains("00000000-0000")
+                && !joined_warnings.contains("private-spider-path"),
+            "{joined_warnings}"
+        );
+
+        // If all links in a batch fail, return Err.
+        assert!(convert_links(&format!("{invalid}\n{invalid}"), &Options::default()).is_err());
     }
     let quoted_label = LINK.replace("#TW%20%E8%8A%82%E7%82%B9", "#%22%E8%8A%82%E7%82%B9%22");
     let converted = convert_links(&format!("\"{quoted_label}\""), &Options::default()).unwrap();
@@ -249,7 +280,7 @@ fn other_protocols_and_base64_subscription_lists() {
     );
 }
 #[test]
-fn unsupported_options_never_echo_secrets_or_create_a_partial_import() {
+fn unsupported_options_never_echo_secrets_even_when_skipped_in_batch() {
     for link in [
         "ss://YWVzLTEyOC1nY206c2VjcmV0@example.com:8388?plugin=secret-plugin#ss",
         "hy2://secret@example.com?insecure=1#hy",
@@ -259,6 +290,147 @@ fn unsupported_options_never_echo_secrets_or_create_a_partial_import() {
     ] {
         let error = convert_links(link, &Options::default()).err().unwrap();
         assert!(!format!("{error:#}").contains("secret"));
-        assert!(convert_links(&format!("{LINK}\n{link}"), &Options::default()).is_err());
+
+        let batch = convert_links(&format!("{LINK}\n{link}"), &Options::default()).unwrap();
+        assert_eq!(batch.nodes, 1);
+        let joined = batch.warnings.join("\n");
+        assert!(joined.contains("第 2 行分享链接已跳过："), "{joined}");
+        assert!(!joined.contains("secret"), "{joined}");
+
+        let all_bad = convert_links(&format!("{link}\n{link}"), &Options::default())
+            .err()
+            .unwrap();
+        assert!(!format!("{all_bad:#}").contains("secret"));
     }
+}
+
+#[test]
+fn bare_cr_comments_same_line_links_mixed_batch_and_tag_dedup() {
+    use astra_convert::share::{convert_links_nodes, is_share};
+    use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine};
+
+    let ss_a = format!(
+        "ss://{}@example.com:8388#My%20HK%20Node",
+        URL_SAFE_NO_PAD.encode("aes-256-gcm:secret-pass-a")
+    );
+    let ss_b = format!(
+        "ss://{}@example.net:8389#My%20JP%20Node",
+        URL_SAFE_NO_PAD.encode("aes-256-gcm:secret-pass-b")
+    );
+    let vmess_aid1 = format!(
+        "vmess://{}",
+        STANDARD.encode(
+            serde_json::json!({
+                "v": "2",
+                "ps": "Legacy Aid1",
+                "add": "vmess.example.com",
+                "port": "443",
+                "id": "00000000-0000-4000-8000-000000000002",
+                "aid": "1",
+                "scy": "auto",
+                "net": "tcp",
+                "type": "none"
+            })
+            .to_string()
+        )
+    );
+
+    // 1. Bare \r separators, comments, and blank lines.
+    let cr_input = format!("# header comment\r\r{ss_a}\r{vmess_aid1}\r{ss_b}\r");
+    assert!(is_share(&cr_input));
+    let cr_nodes = convert_links_nodes(&cr_input, &Options::default()).unwrap();
+    assert_eq!(cr_nodes.nodes, 2);
+    assert!(
+        cr_nodes
+            .warnings
+            .iter()
+            .any(|w| w.contains("第 4 行分享链接已跳过：") && w.contains("alterId")),
+        "{:?}",
+        cr_nodes.warnings
+    );
+    let warnings_joined = cr_nodes.warnings.join("\n");
+    assert!(!warnings_joined.contains("secret-pass"), "{warnings_joined}");
+    let parsed_nodes =
+        astra_model::config::nodes::validate_nodes_text(&cr_nodes.nodes_toml).unwrap();
+    assert_eq!(parsed_nodes.outbounds[0].tag(), "My HK Node");
+    assert_eq!(parsed_nodes.outbounds[1].tag(), "My JP Node");
+
+    // 2. Base64-encoded bare-\r list.
+    let cr_b64 = STANDARD.encode(&cr_input);
+    assert!(is_share(&cr_b64));
+    assert_eq!(
+        convert_links_nodes(&cr_b64, &Options::default())
+            .unwrap()
+            .nodes,
+        2
+    );
+
+    // 3. Same-line whitespace-separated links while preserving spaces inside #fragment.
+    let ss_space_frag = format!(
+        "ss://{}@example.org:8390#Tag With Spaces",
+        URL_SAFE_NO_PAD.encode("aes-256-gcm:secret-pass-c")
+    );
+    let same_line = format!("{ss_space_frag}   \"{ss_b}\"  {vmess_aid1}");
+    assert!(is_share(&same_line));
+    let same_res = convert_links_nodes(&same_line, &Options::default()).unwrap();
+    assert_eq!(same_res.nodes, 2);
+    let same_parsed =
+        astra_model::config::nodes::validate_nodes_text(&same_res.nodes_toml).unwrap();
+    assert_eq!(same_parsed.outbounds[0].tag(), "Tag With Spaces");
+    assert_eq!(same_parsed.outbounds[1].tag(), "My JP Node");
+
+    // 4. Duplicate, reserved, and >64-byte UTF-8 tag deduplication.
+    let long_utf8 = "测".repeat(25); // 75 bytes
+    let long_encoded =
+        percent_encoding::utf8_percent_encode(&long_utf8, percent_encoding::NON_ALPHANUMERIC);
+    let reserved_and_dup = [
+        format!("ss://{}@1.1.1.1:8388#PROXY", URL_SAFE_NO_PAD.encode("aes-256-gcm:p1")),
+        format!("ss://{}@1.1.1.2:8388#DIRECT", URL_SAFE_NO_PAD.encode("aes-256-gcm:p2")),
+        format!("ss://{}@1.1.1.3:8388#REJECT", URL_SAFE_NO_PAD.encode("aes-256-gcm:p3")),
+        format!("ss://{}@1.1.1.4:8388#{long_encoded}", URL_SAFE_NO_PAD.encode("aes-256-gcm:p4")),
+        format!("ss://{}@1.1.1.5:8388#{long_encoded}", URL_SAFE_NO_PAD.encode("aes-256-gcm:p5")),
+    ]
+    .join("\r\n");
+    let dedup_res = convert_links_nodes(&reserved_and_dup, &Options::default()).unwrap();
+    assert_eq!(dedup_res.nodes, 5);
+    let dedup_cfg =
+        astra_model::config::nodes::validate_nodes_text(&dedup_res.nodes_toml).unwrap();
+    let tags: Vec<&str> = dedup_cfg.outbounds.iter().map(|o| o.tag()).collect();
+    assert_eq!(tags[0], "PROXY-2");
+    assert_eq!(tags[1], "DIRECT-2");
+    assert_eq!(tags[2], "REJECT-2");
+    assert!(tags[3].len() <= 64);
+    assert!(tags[4].len() <= 64);
+    assert!(tags[4].ends_with("-2"));
+    assert_ne!(tags[3], tags[4]);
+
+    // 5. CLI accepts .txt and extensionless files containing mixed share links without checking extension.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("astra-share-txt-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let txt_path = dir.join("proxy_links.txt");
+    let out_dir = dir.join("out");
+    std::fs::write(&txt_path, &cr_input).unwrap();
+    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_astra-convert"))
+        .arg(&txt_path)
+        .args(["-o", out_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let written = std::fs::read_to_string(out_dir.join("core.nodes.toml")).unwrap();
+    assert_eq!(
+        astra_model::config::nodes::validate_nodes_text(&written)
+            .unwrap()
+            .outbounds
+            .len(),
+        2
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }

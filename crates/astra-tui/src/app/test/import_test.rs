@@ -418,7 +418,7 @@ fn invalid_wrong_core_large_and_unsupported_inputs_are_rejected() {
         ("bad.toml", "[routing\n", Kind::Core),
         ("empty.yaml", "", Kind::Core),
         ("bad.yml", "rules: ['UNSUPPORTED,test,DIRECT']", Kind::Core),
-        ("data.txt", "socks5_listen='127.0.0.1:1080'", Kind::Core),
+        ("invalid_content.txt", "this is not valid toml or yaml [", Kind::Core),
     ] {
         assert!(
             load(&fixture.write(name, text), kind, "").is_err(),
@@ -485,4 +485,122 @@ fn import_config_splits_mihomo_three_file_bundle_and_nodes_file_at_imports_nodes
     let imported_nodes = nodes_file_at(nodes_path.to_str().unwrap(), &fixture.0).unwrap();
     assert!(imported_nodes.text.contains("ext"));
     assert!(!imported_nodes.text.contains("socks5_listen"));
+}
+
+#[test]
+fn suffix_free_content_detection_supports_txt_extensionless_and_space_filenames() {
+    let fixture = Fixture::new();
+
+    // 1. Valid TOML stored in `.txt` and extensionless files is accepted purely by content.
+    for filename in ["data.txt", "raw_core"] {
+        let toml_path = fixture.write(filename, "socks5_listen='127.0.0.1:1080'\n");
+        let loaded = load(&toml_path, Kind::Core, "").unwrap();
+        assert!(loaded.text.contains("socks5_listen"), "{filename}");
+        let cfg = import_config(&toml_path, Kind::Core, "").unwrap();
+        assert!(cfg.core_toml.contains("socks5_listen"), "{filename}");
+    }
+
+    // 2. Clash YAML with space before extension (`clash-verge .yaml`), `.txt`, or extensionless
+    // preserves both [[outbounds]] and [proxy_groups] in nodes_file_at and node_candidates_at.
+    let clash_yaml = "\
+mixed-port: 7890
+proxies:
+  - { name: us-1, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: pw }
+  - { name: jp-1, type: socks5, server: 2.2.2.2, port: 1080 }
+proxy-groups:
+  - { name: AUTO-IPv4-First, type: url-test, proxies: [us-1, jp-1], url: 'http://www.gstatic.com/generate_204', interval: 300 }
+  - { name: PROXY, type: select, proxies: [AUTO-IPv4-First, us-1, jp-1, DIRECT] }
+rules:
+  - DOMAIN,example.com,PROXY
+  - MATCH,DIRECT
+";
+    for filename in ["clash-verge .yaml", "clash.txt", "clash_no_ext"] {
+        let yaml_path = fixture.write(filename, clash_yaml);
+        let nodes = nodes_file_at(yaml_path.to_str().unwrap(), &fixture.0).unwrap();
+        let nodes_val: toml::Value = toml::from_str(&nodes.text).unwrap();
+        assert_eq!(nodes_val["outbounds"].as_array().unwrap().len(), 2, "{filename}");
+        assert!(nodes_val["proxy_groups"].get("PROXY").is_some(), "{filename}");
+        assert!(
+            nodes_val["proxy_groups"].get("AUTO-IPv4-First").is_some(),
+            "{filename}"
+        );
+
+        let candidates = node_candidates_at(yaml_path.to_str().unwrap(), &fixture.0).unwrap();
+        assert_eq!(candidates.tags, ["us-1", "jp-1"], "{filename}");
+        let merged = merge_selected_nodes("", &candidates, &[0, 1], MergeMode::Replace).unwrap();
+        let merged_val: toml::Value = toml::from_str(&merged.text).unwrap();
+        assert_eq!(merged_val["outbounds"].as_array().unwrap().len(), 2, "{filename}");
+        assert!(merged_val["proxy_groups"].get("PROXY").is_some(), "{filename}");
+        assert!(
+            merged_val["proxy_groups"].get("AUTO-IPv4-First").is_some(),
+            "{filename}"
+        );
+
+        let routing = routing_file_at(yaml_path.to_str().unwrap(), &fixture.0, None).unwrap();
+        assert!(routing.text.contains("example.com"), "{filename}");
+    }
+}
+
+#[test]
+fn share_links_support_crlf_bare_cr_batch_warnings_append_and_config_import() {
+    let fixture = Fixture::new();
+    let link1 = "ss://YWVzLTEyOC1nY206cGFzcw@1.1.1.1:8388#hk-node";
+    let bad_vmess = "vmess://invalid_not_base64";
+    let link2 = "vless://00000000-0000-4000-8000-000000000001@2.2.2.2:443?security=tls&sni=sni.test#sg-node";
+
+    // Bare `\r` and `\r\n` separated share links in `.txt` & extensionless files.
+    let cr_batch = format!("{link1}\r{bad_vmess}\r\n{link2}");
+    let txt_path = fixture.write("proxy_links.txt", &cr_batch);
+    let current = "socks5_listen='127.0.0.1:1080'\n";
+    let imported = import_config(&txt_path, Kind::Core, current).unwrap();
+    assert_eq!(imported.core_toml, current);
+    let nodes_toml = imported.nodes_toml.expect("expected nodes_toml from share links");
+    let nodes_val: toml::Value = toml::from_str(&nodes_toml).unwrap();
+    assert_eq!(nodes_val["outbounds"].as_array().unwrap().len(), 2);
+    assert!(imported.routing_toml.is_none());
+    assert!(!imported.warnings.is_empty());
+
+    // Extensionless nodes_file_at + continuous NodeImport::append.
+    let no_ext_path = fixture.write("links_only", &cr_batch);
+    let nf = nodes_file_at(no_ext_path.to_str().unwrap(), &fixture.0).unwrap();
+    assert!(nf.text.contains("hk-node"));
+    assert!(nf.text.contains("sg-node"));
+    assert!(!nf.warnings.is_empty());
+
+    let mut base = node_candidates_at(link1, &fixture.0).unwrap();
+    let more = node_candidates_at(link2, &fixture.0).unwrap();
+    let added = base.append(more).unwrap();
+    assert_eq!(added, 1);
+    assert_eq!(base.tags, ["hk-node", "sg-node"]);
+}
+
+#[test]
+fn import_config_auto_migrates_single_subscription_from_legacy_core_toml() {
+    let fixture = Fixture::new();
+    let legacy = fixture.write(
+        "legacy.toml",
+        "\
+socks5_listen = '127.0.0.1:1080'
+
+[subscriptions.main]
+url = 'https://example.com/sub'
+managed_nodes = ['node-a']
+
+[[outbounds]]
+tag = 'node-a'
+kind = 'socks5'
+server = '127.0.0.1:2080'
+",
+    );
+    let imported = import_config(&legacy, Kind::Core, "").unwrap();
+    let core_val: toml::Value = toml::from_str(&imported.core_toml).unwrap();
+    assert!(core_val.get("subscriptions").is_none());
+    assert!(core_val.get("node_files").is_none());
+    let nodes_toml = imported.nodes_toml.expect("migrated companion nodes_toml");
+    let nodes_val: toml::Value = toml::from_str(&nodes_toml).unwrap();
+    assert_eq!(
+        nodes_val["subscription"]["url"].as_str(),
+        Some("https://example.com/sub")
+    );
+    assert_eq!(nodes_val["outbounds"][0]["tag"].as_str(), Some("node-a"));
 }

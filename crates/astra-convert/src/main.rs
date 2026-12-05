@@ -31,8 +31,8 @@ const HELP: &str = "astra-convert — 转换 Clash/Mihomo YAML 或订阅为 Astr
   -h, --help            显示帮助
 
 默认仅导入节点并写入 core.nodes.toml（纯 NodesConfig，不生成合成监听）；
-绑定订阅（URL / --subscribe）默认写入 core.toml；
---include-config 写入三件套：core.toml、core.nodes.toml 与 core.routing.toml。已有文件不会覆盖。
+绑定订阅（URL / --subscribe）默认写入带 [subscription] 的 core.nodes.toml（加 --include-config 时写入由 core.toml 引用的独立节点组文件）；
+--include-config 写入三件套：core.toml、节点组 .nodes.toml 与 core.routing.toml。已有文件不会覆盖。
 split-nodes 从现有 core.toml 提取内联 [[outbounds]] 到 .nodes.toml（默认仅打印到标准输出，加 --in-place 才修改原文件）。
 merge-legacy（别名 migrate-legacy）将旧版 proxy.toml 与 rule.toml 迁移为 <OUT>.toml 与 <OUT>.routing.toml。
 未支持字段/协议/规则会跳过，转换摘要写入标准错误。";
@@ -215,54 +215,46 @@ fn run() -> Result<()> {
 
     if nodes_only {
         let mut result = if is_share {
-            astra_convert::share::convert_links(&text, &options)
+            astra_convert::share::convert_links_nodes(&text, &options)
         } else {
-            subscription::convert_nodes(&text, &options, &user_agent, false)
+            subscription::convert_nodes_only(&text, &options, &user_agent)
         }
         .with_context(|| format!("输入 {source_label}"))?;
         if let Some(url) = subscribe {
             ensure!(result.nodes > 0, "订阅无可用节点");
-            let mut core: toml::Table = toml::from_str(&result.core)?;
-            let settings = subscription::Subscription {
+            let mut nodes_cfg: astra_model::config::nodes::NodesConfig =
+                toml::from_str(&result.nodes_toml)?;
+            let managed_nodes: Vec<String> = nodes_cfg
+                .outbounds
+                .iter()
+                .map(|o| o.tag().to_owned())
+                .collect();
+            nodes_cfg.subscription = Some(subscription::Subscription {
                 url,
                 interval,
                 user_agent,
                 import_groups: false,
                 proxy: "PROXY".into(),
-                managed_nodes: core["outbounds"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|v| v["tag"].as_str().map(str::to_owned))
-                    .collect(),
+                managed_nodes,
                 managed_groups: vec![],
-            };
-            core.insert(
-                "subscriptions".into(),
-                toml::Value::Table(
-                    [("primary".into(), toml::Value::try_from(settings)?)]
-                        .into_iter()
-                        .collect(),
-                ),
-            );
-            subscription::prepare_groups(&mut core)?;
-            result.core = toml::to_string_pretty(&core)?;
+            });
+            nodes_cfg.validate_local()?;
+            result.nodes_toml = toml::to_string_pretty(&nodes_cfg)?;
         }
         print_warnings(&source_label, &result.warnings, subscription_input);
         if !check {
             fs::create_dir_all(&output).context("无法创建输出目录")?;
-            let core_path = output.join("core.toml");
-            write_single(&core_path, &result.core)?;
+            let nodes_path = astra_model::config::nodes::nodes_path_for(&output.join("core.toml"));
+            write_single(&nodes_path, &result.nodes_toml)?;
             eprintln!(
                 "已写入 {}（仅导入节点；未导入源配置的组、规则、DNS 和监听设置）",
-                core_path.display()
+                nodes_path.display()
             );
         }
         eprintln!(
-            "转换{}：{} 个节点，{} 条规则，{} 条提示",
+            "转换{}：{} 个节点，0 条规则，{} 条提示",
             if check { "检查通过" } else { "完成" },
             result.nodes,
-            result.rule_count,
             result.warnings.len()
         );
         return Ok(());
@@ -271,35 +263,59 @@ fn run() -> Result<()> {
     let (mut bundle, node_count, rule_count) =
         subscription::convert_clash_parts(&text, &options, &user_agent)
             .with_context(|| format!("输入 {source_label}"))?;
+    let mut sub_node_file: Option<(PathBuf, String)> = None;
     if let Some(url) = subscribe {
         ensure!(node_count > 0, "订阅无可用节点");
-        let nodes_table: toml::Table = toml::from_str(&bundle.nodes_toml)?;
-        let outbounds_val = nodes_table
-            .get("outbounds")
-            .cloned()
-            .unwrap_or_else(|| toml::Value::Array(vec![]));
-        let mut core: toml::Table = toml::from_str(&bundle.core_toml)?;
+        let nodes_cfg: astra_model::config::nodes::NodesConfig =
+            toml::from_str(&bundle.nodes_toml)?;
+        let mut core_cfg: astra_model::config::proxy::ProxyConfig =
+            toml::from_str(&bundle.core_toml)?;
+        let managed_nodes: Vec<String> = nodes_cfg
+            .outbounds
+            .iter()
+            .map(|o| o.tag().to_owned())
+            .collect();
+        let mut sub_groups = std::collections::BTreeMap::new();
+        let mut managed_groups = Vec::new();
+        let core_group_names: Vec<String> = core_cfg.proxy_groups.keys().cloned().collect();
+        for gname in core_group_names {
+            if !astra_model::groups::reserved(&gname) {
+                if let Some(group) = core_cfg.proxy_groups.remove(&gname) {
+                    managed_groups.push(gname.clone());
+                    sub_groups.insert(gname, group);
+                }
+            }
+        }
         let settings = subscription::Subscription {
-            url,
+            url: url.clone(),
             interval,
             user_agent,
             import_groups: true,
             proxy: "PROXY".into(),
-            managed_nodes: outbounds_val
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v["tag"].as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            managed_groups: core
-                .get("proxy_groups")
-                .and_then(|v| v.as_table())
-                .map(|t| t.keys().cloned().collect())
-                .unwrap_or_default(),
+            managed_nodes: managed_nodes.clone(),
+            managed_groups: managed_groups.clone(),
         };
-        core.insert(
+        let mut overlay_map = std::collections::BTreeMap::new();
+        overlay_map.insert(
+            "primary".to_owned(),
+            astra_model::config::subscription::SubscriptionOverlay {
+                url,
+                outbounds: nodes_cfg.outbounds,
+                groups: sub_groups,
+                managed_nodes,
+                managed_groups,
+            },
+        );
+        let overlay =
+            astra_model::config::subscription::SubscriptionOverlayCache::new(overlay_map);
+        let mut core_table: toml::Table = toml::from_str(&bundle.core_toml)?;
+        if let Some(groups_table) = core_table
+            .get_mut("proxy_groups")
+            .and_then(|v| v.as_table_mut())
+        {
+            groups_table.retain(|k, _| astra_model::groups::reserved(k));
+        }
+        core_table.insert(
             "subscriptions".into(),
             toml::Value::Table(
                 [("primary".into(), toml::Value::try_from(settings)?)]
@@ -307,22 +323,39 @@ fn run() -> Result<()> {
                     .collect(),
             ),
         );
-        core.insert("outbounds".into(), outbounds_val);
-        subscription::prepare_groups(&mut core)?;
-        core.remove("outbounds");
-        bundle.core_toml = toml::to_string_pretty(&core)?;
+        let temp_core = toml::to_string_pretty(&core_table)?;
+        let migration = subscription::migrate_subscriptions_to_node_files(
+            "core",
+            &temp_core,
+            &std::collections::HashSet::new(),
+            Some(&overlay),
+        )?
+        .context("订阅迁移失败")?;
+        bundle.core_toml = migration.core_toml;
+        let sub_file = migration
+            .node_files
+            .into_iter()
+            .next()
+            .context("缺少订阅节点组文件")?;
+        sub_node_file = Some((output.join(&sub_file.file_name), sub_file.nodes_toml));
     }
     print_warnings(&source_label, &bundle.warnings, subscription_input);
     if !check {
         fs::create_dir_all(&output).context("无法创建输出目录")?;
         let core_path = output.join("core.toml");
-        let nodes_path = astra_model::config::nodes::nodes_path_for(&core_path);
+        let (nodes_path, nodes_text) = match &sub_node_file {
+            Some((path, text)) => (path.clone(), text.as_str()),
+            None => (
+                astra_model::config::nodes::nodes_path_for(&core_path),
+                bundle.nodes_toml.as_str(),
+            ),
+        };
         let routing_path = astra_model::config::routing::routing_path_for(&core_path);
         write_triple(
             &core_path,
             &bundle.core_toml,
             &nodes_path,
-            &bundle.nodes_toml,
+            nodes_text,
             &routing_path,
             &bundle.routing_toml,
         )?;

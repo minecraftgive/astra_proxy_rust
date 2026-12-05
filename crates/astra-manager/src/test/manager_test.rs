@@ -544,13 +544,15 @@ async fn live_stopped_subscription_update_keeps_manager_responsive() {
         "subscription update started",
         "subscription converted",
         "nodes=1",
-        "subscription refresh finished; node cache saved",
+        "subscription refresh finished",
     ] {
         assert!(refresh_log.contains(expected), "{refresh_log}");
     }
     let nodes = supervisor.subscription_nodes("proxy").await.unwrap();
     assert!(serde_json::to_string(&nodes).unwrap().contains("fetched"));
-    assert_eq!(fs::read_to_string(source).unwrap(), text);
+    assert_eq!(fs::read_to_string(home.join("backups/proxy.toml.bak")).unwrap(), text);
+    let migrated_node_file = temp.0.join("proxy.__legacy__.nodes.toml");
+    assert!(fs::read_to_string(&migrated_node_file).unwrap().contains("fetched"));
     supervisor.shutdown().await.unwrap();
     fake.await.unwrap();
     task.await.unwrap().unwrap();
@@ -1540,6 +1542,332 @@ async fn save_nodes_and_save_bundle_roll_back_on_reload_failure_including_new_fi
     assert_eq!(fs::read_to_string(&config).unwrap(), core_text);
     assert_eq!(fs::read_to_string(&routing_path).unwrap(), routing_text);
     assert!(!nodes_path.exists(), "new bundle nodes file must be deleted on rollback");
+
+    manager.running.remove("core");
+    control::request(&socket, Command::Stop).await.unwrap();
+    let _ = task.await.unwrap();
+}
+
+#[tokio::test]
+async fn node_sources_auto_migrates_legacy_subscriptions_preserving_overlay_and_backup() {
+    use astra_model::config::{
+        protocol::OutboundConfig,
+        subscription::{SubscriptionOverlay, SubscriptionOverlayCache},
+    };
+    let temp = Temp::new();
+    let dir = fs::canonicalize(&temp.0).unwrap();
+    let state_dir = dir.join("state");
+    let config_dir = dir.join("config");
+    let runtime_dir = dir.join("runtime");
+    fs::create_dir_all(&config_dir).unwrap();
+
+    let core_path = config_dir.join("core.toml");
+    let original_core = "\
+# keep user comment
+socks5_listen = '127.0.0.1:1080'
+
+[subscriptions.hk]
+url = 'https://example.com/hk'
+proxy = 'DIRECT'
+
+[subscriptions.us]
+url = 'https://example.com/us'
+proxy = 'DIRECT'
+
+[proxy_groups.hk]
+subscription = 'hk'
+mode = 'select'
+
+[proxy_groups.PROXY]
+mode = 'select'
+members = ['hk', 'us']
+";
+    fs::write(&core_path, original_core).unwrap();
+    fs::write(
+        astra_model::config::routing::routing_path_for(&core_path),
+        "default_action = 'proxy:PROXY'\n",
+    )
+    .unwrap();
+
+    let cache = SubscriptionOverlayCache::new(std::collections::BTreeMap::from([
+        (
+            "hk".into(),
+            SubscriptionOverlay {
+                url: "https://example.com/hk".into(),
+                outbounds: vec![OutboundConfig::Socks5 {
+                    tag: "hk-cached".into(),
+                    dialer_proxy: None,
+                    server: "127.0.0.1:2001".into(),
+                    username: None,
+                    password: None,
+                }],
+                managed_nodes: vec!["hk-cached".into()],
+                ..Default::default()
+            },
+        ),
+        (
+            "us".into(),
+            SubscriptionOverlay {
+                url: "https://example.com/us".into(),
+                outbounds: vec![OutboundConfig::Socks5 {
+                    tag: "us-cached".into(),
+                    dialer_proxy: None,
+                    server: "127.0.0.1:2002".into(),
+                    username: None,
+                    password: None,
+                }],
+                managed_nodes: vec!["us-cached".into()],
+                ..Default::default()
+            },
+        ),
+    ]));
+    let cache_path =
+        astra_platform::storage::runtime_path_in(&runtime_dir, &core_path, "subscriptions")
+            .unwrap();
+    astra_platform::storage::write_json(&cache_path, &cache).unwrap();
+
+    let mut manager = Manager::load_with_runtime(
+        state_dir.clone(),
+        config_dir.clone(),
+        PathBuf::from("unused"),
+        Some(runtime_dir.clone()),
+    )
+    .await
+    .unwrap();
+    manager
+        .insert_test_instance(SupervisedInstance {
+            name: "core".into(),
+            kind: CoreKind::Core,
+            config: core_path.clone(),
+        })
+        .await
+        .unwrap();
+
+    let sources = manager.node_sources("core").unwrap();
+    assert_eq!(sources.len(), 3);
+    assert_eq!(sources[0].relative_or_name, "core.nodes.toml");
+    assert_eq!(sources[0].subscription_url, None);
+
+    assert_eq!(sources[1].relative_or_name, "core.hk.nodes.toml");
+    assert_eq!(
+        sources[1].subscription_url.as_deref(),
+        Some("https://example.com/hk")
+    );
+    assert_eq!(sources[1].outbound_count, 1);
+
+    assert_eq!(sources[2].relative_or_name, "core.us.nodes.toml");
+    assert_eq!(
+        sources[2].subscription_url.as_deref(),
+        Some("https://example.com/us")
+    );
+    assert_eq!(sources[2].outbound_count, 1);
+
+    // Backup preserved exact pre-migration core.toml.
+    assert_eq!(
+        fs::read_to_string(state_dir.join("backups/core.toml.bak")).unwrap(),
+        original_core
+    );
+
+    // Updated core.toml removed [subscriptions], kept [proxy_groups.PROXY], and declared node_files.
+    let migrated_core = fs::read_to_string(&core_path).unwrap();
+    assert!(!migrated_core.contains("[subscriptions"));
+    assert!(migrated_core.contains("core.hk.nodes.toml"));
+    assert!(migrated_core.contains("core.us.nodes.toml"));
+    assert!(migrated_core.contains("[proxy_groups.PROXY]"));
+    assert!(!migrated_core.contains("[proxy_groups.hk]"));
+
+    let hk_nodes = astra_model::config::nodes::validate_nodes_text(
+        &fs::read_to_string(config_dir.join("core.hk.nodes.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(hk_nodes.outbounds[0].tag(), "hk-cached");
+    assert_eq!(hk_nodes.proxy_groups["hk"].members, vec!["hk-cached"]);
+
+    // Merged validation succeeds across migrated files and subscription_view reads them.
+    let core_effective = read_effective_config(&core_path, CoreKind::Core).unwrap();
+    nodes::validate_merged_bundle_in_memory(&core_path, &core_effective, None).unwrap();
+    let view = crate::subscription_view::read_in(&runtime_dir, &core_path).unwrap();
+    assert_eq!(view["hk"].tags, ["hk-cached"]);
+    assert_eq!(view["us"].tags, ["us-cached"]);
+
+    // Read-only core.toml skips auto-migration cleanly without failing node_sources.
+    let ro_core = config_dir.join("ro.toml");
+    let ro_text = "socks5_listen = '127.0.0.1:1081'\n[subscriptions.ro]\nurl = 'https://example.com/ro'\n";
+    fs::write(&ro_core, ro_text).unwrap();
+    let mut perms = fs::metadata(&ro_core).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&ro_core, perms).unwrap();
+    manager
+        .insert_test_instance(SupervisedInstance {
+            name: "ro".into(),
+            kind: CoreKind::Core,
+            config: ro_core.clone(),
+        })
+        .await
+        .unwrap();
+    let ro_sources = manager.node_sources("ro").unwrap();
+    assert_eq!(ro_sources.len(), 1);
+    assert_eq!(fs::read_to_string(&ro_core).unwrap(), ro_text);
+    let mut perms = fs::metadata(&ro_core).unwrap().permissions();
+    perms.set_readonly(false);
+    let _ = fs::set_permissions(&ro_core, perms);
+}
+
+#[tokio::test]
+async fn validation_respects_nodes_config_proxy_groups_and_subscription() {
+    let temp = Temp::new();
+    let dir = fs::canonicalize(&temp.0).unwrap();
+    let core_path = dir.join("core.toml");
+    let hk_path = dir.join("core.hk.nodes.toml");
+    let comp_path = astra_model::config::nodes::nodes_path_for(&core_path);
+
+    let core_text = "\
+socks5_listen = '127.0.0.1:1080'
+node_files = ['core.hk.nodes.toml']
+
+[proxy_groups.PROXY]
+mode = 'select'
+members = ['hk', 'AUTO']
+";
+    let hk_text = "\
+[subscription]
+url = 'https://example.com/hk'
+proxy = 'DIRECT'
+
+[[outbounds]]
+tag = 'hk-1'
+kind = 'socks5'
+server = '127.0.0.1:2001'
+";
+    let comp_text = "\
+[proxy_groups.AUTO]
+mode = 'auto'
+members = ['hk-1', 'local-1']
+
+[[outbounds]]
+tag = 'local-1'
+kind = 'socks5'
+server = '127.0.0.1:2002'
+";
+    fs::write(&core_path, core_text).unwrap();
+    fs::write(&hk_path, hk_text).unwrap();
+    fs::write(&comp_path, comp_text).unwrap();
+
+    nodes::validate_merged_bundle_in_memory(&core_path, core_text, None).unwrap();
+
+    let mut manager = Manager::load(dir.join("state"), PathBuf::from("unused"))
+        .await
+        .unwrap();
+    let instance = SupervisedInstance {
+        name: "core".into(),
+        kind: CoreKind::Core,
+        config: core_path.clone(),
+    };
+    manager.insert_test_instance(instance.clone()).await.unwrap();
+    let tags = manager.node_tags("core").unwrap();
+    assert!(tags.contains(&"hk".into()), "{tags:?}");
+    assert!(tags.contains(&"AUTO".into()), "{tags:?}");
+    assert!(tags.contains(&"hk-1".into()), "{tags:?}");
+    assert!(tags.contains(&"local-1".into()), "{tags:?}");
+    let details = manager.details(&instance);
+    assert!(details.outbounds.iter().any(|item| item == "AUTO [url-test]"), "{:?}", details.outbounds);
+    assert!(details.outbounds.iter().any(|item| item == "hk [select]"), "{:?}", details.outbounds);
+
+    // Conflicting non-PROXY group in companion vs external node file must fail validation.
+    let conflicting_hk = "\
+[proxy_groups.AUTO]
+mode = 'select'
+members = ['hk-1']
+
+[[outbounds]]
+tag = 'hk-1'
+kind = 'socks5'
+server = '127.0.0.1:2001'
+";
+    let snapshots = nodes::overlay_bundle_node_snapshots(
+        &core_path,
+        core_text,
+        &[(hk_path.clone(), conflicting_hk.into())],
+    )
+    .unwrap();
+    let err = nodes::validate_merged_bundle_in_memory(&core_path, core_text, Some(&snapshots))
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("conflicting proxy group `AUTO`"),
+        "{err:#}"
+    );
+}
+
+#[tokio::test]
+async fn execute_update_subscriptions_supports_node_file_subscriptions_only() {
+    let temp = Temp::new();
+    let dir = fs::canonicalize(&temp.0).unwrap();
+    let core_path = dir.join("core.toml");
+    let sub_path = dir.join("core.hk.nodes.toml");
+    let routing_path = astra_model::config::routing::routing_path_for(&core_path);
+
+    let core_text = "socks5_listen = '127.0.0.1:1080'\nnode_files = ['core.hk.nodes.toml']\n";
+    let sub_text = "[subscription]\nurl = 'https://example.com/hk'\nproxy = 'DIRECT'\n";
+    let routing_text = "default_action = 'direct'\n";
+    fs::write(&core_path, core_text).unwrap();
+    fs::write(&sub_path, sub_text).unwrap();
+    fs::write(&routing_path, routing_text).unwrap();
+
+    let mut manager = Manager::load_with_runtime(
+        dir.join("state"),
+        dir.clone(),
+        dir.join("bin"),
+        Some(dir.join("runtime")),
+    )
+    .await
+    .unwrap();
+    manager
+        .insert_test_instance(SupervisedInstance {
+            name: "core".into(),
+            kind: CoreKind::Core,
+            config: core_path.clone(),
+        })
+        .await
+        .unwrap();
+
+    let socket = manager.socket("core");
+    let control = control::Control::bind(Some(socket.clone())).unwrap();
+    let update_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_hits = update_hits.clone();
+    let task = tokio::spawn(async move {
+        control
+            .run_with_runtime(
+                |_| async { Ok(()) },
+                || async { Err("no snapshot".into()) },
+                |_| async { Err("no explain".into()) },
+                move || {
+                    observed_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { Ok(()) }
+                },
+                |_| async { Err("no runtime".into()) },
+            )
+            .await
+    });
+    let identity = control::identity(&socket).await.unwrap();
+    manager
+        .start_with_options(
+            "core",
+            Some(ManagedChild::Reattached(recovery::Reattached {
+                identity,
+                endpoint: socket.clone(),
+            })),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let reply = manager
+        .execute_update_subscriptions("core".into())
+        .await
+        .unwrap();
+    assert_eq!(reply, "Subscription update scheduled");
+    assert_eq!(update_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     manager.running.remove("core");
     control::request(&socket, Command::Stop).await.unwrap();

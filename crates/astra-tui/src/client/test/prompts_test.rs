@@ -216,3 +216,61 @@ fn overwrite_conflict_body_mentions_only_bound_o_key() {
         assert!(!body.contains("y/o overwrite"), "{body}");
     });
 }
+
+#[test]
+fn paste_prompt_normalizes_cr_and_auto_splits_consecutive_share_links() {
+    let link1 = "ss://YWVzLTEyOC1nY206cGFzcw@1.1.1.1:8388#one";
+    let link2 = "vless://00000000-0000-4000-8000-000000000001@2.2.2.2:443#two";
+    let mut client = Client::new(Kind::Core);
+
+    // Consecutive pastes in ImportNode auto-prepend `\n` and normalize `\r\n` / bare `\r`.
+    client.prompt(Prompt::ImportNode(crate::client::import::MergeMode::Append));
+    client.paste_prompt(&format!("{link1}\r"));
+    client.paste_prompt(&format!("{link2}\r\nss://YWVzLTEyOC1nY206cGFzcw@3.3.3.3:8388#three"));
+    assert!(!client.input.contains('\r'));
+    assert_eq!(
+        client.input,
+        format!("{link1}\n{link2}\nss://YWVzLTEyOC1nY206cGFzcw@3.3.3.3:8388#three")
+    );
+
+    // Consecutive pastes without trailing newline never glue links onto one line.
+    client.prompt(Prompt::Import);
+    client.paste_prompt(link1);
+    client.paste_prompt(link2);
+    assert_eq!(client.input, format!("{link1}\n{link2}"));
+
+    // AttachNodeFile allows multiline when share links are pasted consecutively.
+    client.prompt(Prompt::AttachNodeFile);
+    client.paste_prompt(link1);
+    client.paste_prompt(link2);
+    assert_eq!(client.input, format!("{link1}\n{link2}"));
+}
+
+#[test]
+fn add_subscription_prompt_parses_url_or_name_and_url() {
+    let mut client = Client::new(Kind::Core);
+    client.rows.push(crate::client::protocol::Row {
+        instance: crate::client::protocol::Instance {
+            name: "proxy".into(),
+            kind: Kind::Core,
+            config: "proxy.toml".into(),
+        },
+        pid: None,
+        state: "Stopped".into(),
+        uptime: 0,
+        changed: false,
+    });
+    client.prompt(Prompt::AddSubscription);
+    assert!(client.submit_prompt("ftp://bad.example/sub".into()).is_err());
+
+    client.prompt(Prompt::AddSubscription);
+    let Input::Run(Action::AddSubscriptionNodeFile { name, sub_name, url }, _) = client
+        .submit_prompt("my-sub https://example.com/sub".into())
+        .unwrap()
+    else {
+        panic!("expected AddSubscriptionNodeFile action");
+    };
+    assert_eq!(name, "proxy");
+    assert_eq!(sub_name, "my-sub");
+    assert_eq!(url, "https://example.com/sub");
+}

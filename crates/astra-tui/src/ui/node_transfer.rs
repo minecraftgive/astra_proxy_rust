@@ -53,7 +53,9 @@ impl Ui {
         };
         let footer = t(match kind {
             PickerKind::Export => "Tab / arrows choose · Enter export · Esc cancel",
-            PickerKind::Import => "Space select · a all/clear · Enter import · Esc cancel",
+            PickerKind::Import => {
+                "Space select · a all/clear · Paste append · Enter import · Esc cancel"
+            }
         });
         let mut measure = format!("{title}\n{footer}\n{}", items.join("\n"));
         if !warnings.is_empty() {

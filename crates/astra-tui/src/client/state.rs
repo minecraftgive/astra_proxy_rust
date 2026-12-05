@@ -32,6 +32,7 @@ pub enum Prompt {
     ImportNode(crate::client::import::MergeMode),
     ImportRule(crate::client::import::MergeMode),
     AttachNodeFile,
+    AddSubscription,
     DetachNodeFile {
         name: String,
         path: PathBuf,
@@ -89,6 +90,9 @@ impl Prompt {
             Self::ExportNodeDestination { .. } | Self::ImportNodeSelection { .. }
         )
     }
+    pub fn allows_multiline_input(&self) -> bool {
+        matches!(self, Self::ImportNode(_) | Self::Import)
+    }
     pub fn confirmation(&self) -> bool {
         matches!(
             self,
@@ -121,6 +125,7 @@ impl Prompt {
             Self::ImportNodeSelection { .. } => t("Select nodes to import"),
             Self::ImportRule(_) => t("Import rules TOML"),
             Self::AttachNodeFile => t("Attach or create external node file path"),
+            Self::AddSubscription => t("Add subscription node file (URL or name URL)"),
             Self::DetachNodeFile { .. } => t("Detach external node file from profile?"),
             Self::ExportConfig { .. } => t("Export configuration to path"),
             Self::ExportNode { .. } => {
@@ -1551,8 +1556,13 @@ impl Client {
         self.prompt = Some(prompt);
     }
     pub fn paste_prompt(&mut self, text: &str) {
-        if self.prompt.as_ref().is_some_and(Prompt::picker) {
-            return;
+        match &self.prompt {
+            Some(Prompt::ExportNodeDestination { .. }) => return,
+            Some(Prompt::ImportNodeSelection { .. }) => {
+                self.append_node_import_paste(text);
+                return;
+            }
+            _ => {}
         }
         if self.overlays.prefilled_input {
             self.input.clear();
@@ -1560,14 +1570,44 @@ impl Client {
             self.overlays.prefilled_input = false;
         }
         self.prompt_error = None;
-        let multiline = matches!(self.prompt, Some(Prompt::ImportNode(_)))
-            || matches!(self.prompt, Some(Prompt::Import)) && astra_convert::share::is_share(text);
-        let inserted: String = text
+        let normalized = if text.contains('\r') {
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            text.to_owned()
+        };
+        let is_share_input = astra_convert::share::is_share(&normalized)
+            || (!self.input.is_empty() && astra_convert::share::is_share(&self.input));
+        let multiline = match self.prompt {
+            Some(Prompt::ImportNode(_)) => true,
+            Some(Prompt::Import) => {
+                is_share_input
+                    || self.input.contains('\n')
+                    || normalized.trim().contains('\n')
+            }
+            Some(Prompt::AttachNodeFile) => is_share_input,
+            _ => false,
+        };
+        let inserted: String = normalized
             .chars()
             .filter(|character| {
-                !character.is_control() || (multiline && matches!(*character, '\n' | '\r' | '\t'))
+                !character.is_control() || (multiline && matches!(*character, '\n' | '\t'))
             })
             .collect();
+        let byte = self.prompt_byte();
+        let prefix = if multiline
+            && !inserted.is_empty()
+            && !self.input.is_empty()
+            && !self.input[..byte].ends_with('\n')
+            && !inserted.starts_with('\n')
+        {
+            "\n"
+        } else {
+            ""
+        };
+        if !prefix.is_empty() {
+            self.input.insert_str(byte, prefix);
+            self.input_cursor += 1;
+        }
         let byte = self.prompt_byte();
         self.input.insert_str(byte, &inserted);
         self.input_cursor += inserted.chars().count();

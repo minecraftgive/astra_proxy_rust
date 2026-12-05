@@ -120,3 +120,44 @@ fn click_selection_and_inline_submission_preserve_invalid_prompt() {
         })
     ));
 }
+
+#[test]
+fn selection_picker_continuous_paste_appends_and_auto_selects_new_nodes() {
+    let mut client = client();
+    let link1 = "ss://YWVzLTEyOC1nY206cGFzcw@1.1.1.1:8388#first-link";
+    let link2 = "vless://00000000-0000-4000-8000-000000000001@2.2.2.2:443#second-link";
+    let clash = "proxies:\n  - { name: clash-hk, type: socks5, server: 3.3.3.3, port: 1080 }\n";
+
+    client
+        .prepare_node_import(link1, crate::client::import::MergeMode::Append)
+        .unwrap();
+    client.node_transfer(TransferAction::ToggleAll); // unselect index 0 explicitly
+    assert!(matches!(
+        &client.prompt,
+        Some(Prompt::ImportNodeSelection { candidates, selected, .. })
+        if candidates.tags == ["first-link"] && selected.is_empty()
+    ));
+
+    // Pasting additional share links & Clash YAML inside ImportNodeSelection appends & selects new indices.
+    client.paste_prompt(&format!("{link2}\r"));
+    client.paste_prompt(clash);
+    match &client.prompt {
+        Some(Prompt::ImportNodeSelection {
+            candidates,
+            selected,
+            ..
+        }) => {
+            assert_eq!(candidates.tags, ["first-link", "second-link", "clash-hk"]);
+            assert!(selected.contains(&1));
+            assert!(selected.contains(&2));
+            assert!(!selected.contains(&0));
+        }
+        _ => panic!("expected ImportNodeSelection"),
+    }
+
+    client.submit_transfer().unwrap();
+    let saved = client.node_editor.as_ref().unwrap().text();
+    assert!(!saved.contains("first-link"));
+    assert!(saved.contains("second-link"));
+    assert!(saved.contains("clash-hk"));
+}

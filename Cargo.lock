@@ -353,6 +353,7 @@ name = "astra-manager"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "astra-convert",
  "astra-ipc",
  "astra-model",
  "astra-nettool",

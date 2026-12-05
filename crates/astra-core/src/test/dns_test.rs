@@ -606,3 +606,60 @@ fn enabling_tun_without_a_table_installs_the_private_pool_route_once() {
         1
     );
 }
+
+#[tokio::test]
+async fn node_file_subscription_hostname_is_excluded_from_fake_ip() {
+    let dir = tempfile::tempdir().unwrap();
+    let core_path = dir.path().join("core.toml");
+    let sub_path = dir.path().join("core.sub.nodes.toml");
+    let routing_path = astra_model::config::routing::routing_path_for(&core_path);
+    let (direct_dns, queries) = udp_mock().await;
+
+    std::fs::write(
+        &sub_path,
+        "[subscription]\nurl = 'https://node-sub-feed.example/sub'\nproxy = 'DIRECT'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &core_path,
+        format!(
+            "socks5_listen = '127.0.0.1:1080'\nnode_files = ['core.sub.nodes.toml']\n[dns]\nenable = true\nlisten = []\nfake_ip = true\nfake_ip_range = '198.18.0.0/15'\nplaintext_bypass = true\ndirect_nameserver = ['udp://{direct_dns}']\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(&routing_path, "default_action = 'direct'\n").unwrap();
+
+    let app = App::load(&core_path).unwrap();
+    let query = wire::query("node-sub-feed.example", RecordType::A)
+        .unwrap()
+        .to_vec()
+        .unwrap();
+    let answer = app.dns_answer(&query).await.unwrap();
+    let msg = hickory_proto::op::Message::from_vec(&answer).unwrap();
+    let ip = msg
+        .answers
+        .iter()
+        .find_map(|r| match r.data {
+            hickory_proto::rr::RData::A(a) => Some(std::net::IpAddr::V4(a.0)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(ip, "127.0.0.1".parse::<IpAddr>().unwrap());
+    assert_eq!(queries.load(Ordering::SeqCst), 1);
+
+    // clone_for_mode_switch must preserve node_file subscription DNS exclusions.
+    let switched = app
+        .clone_for_mode_switch(&astra_model::runtime::Overrides::default())
+        .unwrap();
+    let answer2 = switched.dns_answer(&query).await.unwrap();
+    let msg2 = hickory_proto::op::Message::from_vec(&answer2).unwrap();
+    let ip2 = msg2
+        .answers
+        .iter()
+        .find_map(|r| match r.data {
+            hickory_proto::rr::RData::A(a) => Some(std::net::IpAddr::V4(a.0)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(ip2, "127.0.0.1".parse::<IpAddr>().unwrap());
+}

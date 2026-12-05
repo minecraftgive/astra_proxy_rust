@@ -330,6 +330,16 @@ fn render_rows(
                         tr!("{}↻ {} · Ctrl-R", indent, t("Update subscriptions")),
                         Style::default().fg(Color::Cyan),
                     )],
+                    FlatRow::MigrateSubscriptions => vec![Span::styled(
+                        tr!(
+                            "{}→ {} · Enter",
+                            indent,
+                            t("Migrate subscriptions to node files")
+                        ),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    )],
                     FlatRow::SplitInlineNodes => vec![Span::styled(
                         tr!(
                             "{}→ {} · Enter",
@@ -423,7 +433,7 @@ fn render_footer(editor: &Editor, frame: &mut Frame<'_>, area: Rect, rows: &[Fla
                     "n add rule · Enter edit · d delete · K/J move · / search · t test route · Ctrl-S save"
                 }
                 EditorScope::Nodes => {
-                    "n add node · Enter edit · d delete · [ ] source · A attach · X detach · Ctrl-I import · Ctrl-S save"
+                    "n add node · Enter edit · d delete · [ ] source · A attach · S sub · X detach · Ctrl-I import · Ctrl-S save"
                 }
                 EditorScope::Config => {
                     "/ search · Ctrl-Z undo · Ctrl-Y redo · Ctrl-S save · ? all keys · Esc back"

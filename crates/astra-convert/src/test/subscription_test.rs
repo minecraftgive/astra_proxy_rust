@@ -531,3 +531,150 @@ fn subscription_update_proxy_defaults_and_round_trips() {
     invalid.proxy = " ".into();
     assert!(invalid.validate().is_err());
 }
+
+#[test]
+fn subscription_node_file_name_sanitizes_and_avoids_collisions() {
+    use std::collections::HashSet;
+    let mut reserved = HashSet::from([
+        "core.hk.nodes.toml".to_owned(),
+        "core.HK-2.nodes.toml".to_owned(),
+    ]);
+    assert_eq!(
+        subscription_node_file_name("core", "us", &reserved),
+        "core.us.nodes.toml"
+    );
+    assert_eq!(
+        subscription_node_file_name("core", "hk", &reserved),
+        "core.hk-3.nodes.toml"
+    );
+    assert_eq!(
+        subscription_node_file_name("core", "my sub/1:test?", &reserved),
+        "core.my-sub-1-test.nodes.toml"
+    );
+    assert_eq!(
+        subscription_node_file_name("core", "", &reserved),
+        "core.subscription.nodes.toml"
+    );
+    reserved.insert("core.nodes.toml".into());
+    assert_ne!(
+        subscription_node_file_name("core", "", &reserved),
+        "core.nodes.toml"
+    );
+}
+
+#[test]
+fn migrate_subscriptions_to_node_files_handles_none_overlay_groups_and_legacy() {
+    use astra_model::config::{
+        nodes::validate_nodes_text,
+        protocol::OutboundConfig,
+        proxy::ProxyConfig,
+        subscription::{SubscriptionOverlay, SubscriptionOverlayCache},
+    };
+    use astra_model::groups::{Group, Mode};
+    use std::collections::{BTreeMap, HashSet};
+
+    // 1. No subscriptions -> Ok(None)
+    let plain = "socks5_listen = '127.0.0.1:1080'\n";
+    assert!(migrate_subscriptions_to_node_files("core", plain, &HashSet::new(), None)
+        .unwrap()
+        .is_none());
+    let empty_subs = "socks5_listen = '127.0.0.1:1080'\n[subscriptions]\n";
+    assert!(migrate_subscriptions_to_node_files("core", empty_subs, &HashSet::new(), None)
+        .unwrap()
+        .is_none());
+
+    // 2. Multiple subscriptions, overlay nodes/groups, subscription proxy_groups, and existing PROXY ref.
+    let core_toml = r#"# top comment
+socks5_listen = "127.0.0.1:1080"
+node_files = ["manual.nodes.toml"]
+
+[subscriptions.hk]
+url = "https://example.com/hk"
+
+[subscriptions.jp]
+url = "https://example.com/jp"
+import_groups = true
+
+[proxy_groups.PROXY]
+mode = "select"
+members = ["hk", "jp"]
+
+[proxy_groups.hk]
+subscription = "hk"
+mode = "select"
+include_in_proxy = true
+
+[proxy_groups.jp]
+subscription = "jp"
+mode = "auto"
+"#;
+    let hk_node = OutboundConfig::Socks5 {
+        tag: "hk-1".into(),
+        dialer_proxy: None,
+        server: "127.0.0.1:2001".into(),
+        username: None,
+        password: None,
+    };
+    let overlay = SubscriptionOverlayCache::new(BTreeMap::from([(
+        "hk".into(),
+        SubscriptionOverlay {
+            url: "https://example.com/hk".into(),
+            outbounds: vec![hk_node],
+            groups: BTreeMap::new(),
+            managed_nodes: vec!["hk-1".into()],
+            managed_groups: vec![],
+        },
+    )]));
+    let reserved = HashSet::from(["core.hk.nodes.toml".into()]);
+    let migrated =
+        migrate_subscriptions_to_node_files("core", core_toml, &reserved, Some(&overlay))
+            .unwrap()
+            .expect("should migrate");
+
+    assert!(migrated.core_toml.contains("# top comment"));
+    let parsed_core: ProxyConfig = toml::from_str(&migrated.core_toml).unwrap();
+    assert!(parsed_core.subscriptions.is_empty());
+    assert_eq!(
+        parsed_core.node_files,
+        ["manual.nodes.toml", "core.hk-2.nodes.toml", "core.jp.nodes.toml"]
+    );
+    assert_eq!(parsed_core.proxy_groups["PROXY"].members, ["hk", "jp"]);
+    assert!(!parsed_core.proxy_groups.contains_key("hk"));
+    assert!(!parsed_core.proxy_groups.contains_key("jp"));
+
+    assert_eq!(migrated.node_files.len(), 2);
+    let hk_file = &migrated.node_files[0];
+    assert_eq!(hk_file.name, "hk");
+    assert_eq!(hk_file.file_name, "core.hk-2.nodes.toml");
+    let hk_cfg = validate_nodes_text(&hk_file.nodes_toml).unwrap();
+    assert_eq!(hk_cfg.outbounds.len(), 1);
+    assert_eq!(hk_cfg.outbounds[0].tag(), "hk-1");
+    assert_eq!(hk_cfg.proxy_groups["hk"].members, ["hk-1"]);
+    assert!(hk_cfg.proxy_groups["hk"].subscription.is_none());
+
+    let jp_file = &migrated.node_files[1];
+    assert_eq!(jp_file.name, "jp");
+    assert_eq!(jp_file.file_name, "core.jp.nodes.toml");
+    let jp_cfg = validate_nodes_text(&jp_file.nodes_toml).unwrap();
+    assert!(jp_cfg.outbounds.is_empty());
+    assert_eq!(jp_cfg.proxy_groups["jp"].mode, Mode::Auto);
+    assert!(jp_cfg.proxy_groups["jp"].include_all);
+    assert!(jp_cfg.proxy_groups["jp"].subscription.is_none());
+
+    // 3. Legacy [subscription] table migrates to <stem>.__legacy__.nodes.toml cleanly.
+    let legacy_toml = "socks5_listen = '127.0.0.1:1080'\n[subscription]\nurl = 'https://example.com/legacy'\n";
+    let legacy_res =
+        migrate_subscriptions_to_node_files("mycore", legacy_toml, &HashSet::new(), None)
+            .unwrap()
+            .unwrap();
+    let legacy_core: ProxyConfig = toml::from_str(&legacy_res.core_toml).unwrap();
+    assert!(legacy_core.subscriptions.is_empty());
+    assert_eq!(legacy_core.node_files, ["mycore.__legacy__.nodes.toml"]);
+    assert_eq!(legacy_res.node_files[0].name, "__legacy__");
+    let legacy_nodes = validate_nodes_text(&legacy_res.node_files[0].nodes_toml).unwrap();
+    assert_eq!(
+        legacy_nodes.subscription.as_ref().unwrap().url,
+        "https://example.com/legacy"
+    );
+    let _ = Group::default();
+}
