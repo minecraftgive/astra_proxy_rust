@@ -1,5 +1,5 @@
 //! Workspace 6: UI Preferences & Runtime Technical Internals.
-use crate::client::preferences::{LanguageChoice, Preferences};
+use crate::client::preferences::Preferences;
 use crate::kit::TextInput;
 use crate::v2::{
     action::{KeyOutcome, UiCommand},
@@ -17,6 +17,7 @@ use ratatui::{
     Frame,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
+use unicode_segmentation::UnicodeSegmentation;
 
 const SHORTCUTS_ZH: &[(&str, &str)] = &[
     ("Tab", "切换栏"),
@@ -87,6 +88,7 @@ pub struct State {
     pub terminal_input: TextInput,
     pub internals_scroll: usize,
     pub internals_viewport_height: AtomicUsize,
+    pub internals_viewport_width: AtomicUsize,
 }
 
 impl State {
@@ -198,9 +200,7 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> KeyOutcome {
             KeyOutcome::Handled
         }
         KeyCode::Char('e') => {
-            app.settings.focus = FocusPane::Preferences;
-            app.settings.selected_pref = PrefField::Terminal;
-            app.settings.editing_terminal = true;
+            enter_terminal_edit(app);
             KeyOutcome::Handled
         }
         KeyCode::Char('r') | KeyCode::F(5) => {
@@ -364,9 +364,7 @@ fn apply_hit_action(app: &mut AppState, action: &HitAction) {
             app.settings.terminal_input = TextInput::new(id.clone());
         }
         HitAction::EditTerminal => {
-            app.settings.focus = FocusPane::Preferences;
-            app.settings.selected_pref = PrefField::Terminal;
-            app.settings.editing_terminal = true;
+            enter_terminal_edit(app);
         }
         HitAction::SavePreferences => {
             app.settings.focus = FocusPane::Preferences;
@@ -402,7 +400,7 @@ fn activate_pref_field(app: &mut AppState, dir: isize, trigger_primary: bool) {
         PrefField::Theme => app.toggle_theme(),
         PrefField::Terminal => {
             if trigger_primary {
-                app.settings.editing_terminal = true;
+                enter_terminal_edit(app);
             } else {
                 cycle_terminal(app, dir);
             }
@@ -419,6 +417,15 @@ fn activate_pref_field(app: &mut AppState, dir: isize, trigger_primary: bool) {
             }
         }
     }
+}
+
+fn enter_terminal_edit(app: &mut AppState) {
+    app.settings.focus = FocusPane::Preferences;
+    app.settings.selected_pref = PrefField::Terminal;
+    if app.settings.terminal_input.text.is_empty() {
+        app.settings.terminal_input = TextInput::new(current_terminal_value(app));
+    }
+    app.settings.editing_terminal = true;
 }
 
 fn save_preferences(app: &mut AppState) {
@@ -483,10 +490,19 @@ fn preferences_dirty(app: &AppState) -> bool {
     } else {
         app.preferences.terminal.trim()
     };
-    let cur_term = current_terminal_value(app);
-    let lang_changed = app.preferences.language != LanguageChoice::System
-        && app.preferences.language != app.lang.to_choice();
-    cur_term != saved_term || lang_changed
+    let cur_term = if app.settings.editing_terminal {
+        let raw = app.settings.terminal_input.text.trim();
+        if raw.is_empty() { "auto".to_owned() } else { raw.to_owned() }
+    } else {
+        current_terminal_value(app)
+    };
+    let baseline_lang = app
+        .preferences
+        .language
+        .language()
+        .map(Lang::from_app)
+        .unwrap_or_else(|| Lang::from_app(app.context.language));
+    cur_term != saved_term || app.lang != baseline_lang
 }
 
 struct SettingsLayout {
@@ -505,9 +521,14 @@ fn split_layout(area: Rect) -> SettingsLayout {
             internals: cols[1],
         }
     } else {
+        let prefs_constraint = if area.height >= 20 {
+            Constraint::Length(12)
+        } else {
+            Constraint::Percentage(52)
+        };
         let rows = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+            .constraints([prefs_constraint, Constraint::Min(6)])
             .split(area);
         SettingsLayout {
             prefs: rows[0],
@@ -531,8 +552,16 @@ fn page_step(app: &AppState) -> usize {
         .max(4)
 }
 
+fn internals_viewport_width(app: &AppState) -> usize {
+    let w = app
+        .settings
+        .internals_viewport_width
+        .load(Ordering::Relaxed);
+    if w == 0 { 76 } else { w.max(24) }
+}
+
 fn max_internals_scroll(app: &AppState) -> usize {
-    let total = build_internals_lines(app).len();
+    let total = build_internals_lines(app, internals_viewport_width(app)).len();
     let vp = app
         .settings
         .internals_viewport_height
@@ -584,6 +613,7 @@ fn render_preferences_pane(
     }
 
     let max_cols = inner.width as usize;
+    let add_gaps = inner.height >= 14;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut row_y = inner.y;
 
@@ -647,8 +677,10 @@ fn render_preferences_pane(
         row_y = row_y.saturating_add(1);
     }
 
-    lines.push(Line::raw(""));
-    row_y = row_y.saturating_add(1);
+    if add_gaps {
+        lines.push(Line::raw(""));
+        row_y = row_y.saturating_add(1);
+    }
 
     // Row 1: Theme
     {
@@ -688,8 +720,10 @@ fn render_preferences_pane(
         row_y = row_y.saturating_add(1);
     }
 
-    lines.push(Line::raw(""));
-    row_y = row_y.saturating_add(1);
+    if add_gaps {
+        lines.push(Line::raw(""));
+        row_y = row_y.saturating_add(1);
+    }
 
     // Row 2: Preferred Terminal (input + cycle + detected pills)
     {
@@ -725,9 +759,13 @@ fn render_preferences_pane(
             hitboxes,
         );
         let cur = current_terminal_value(app);
-        let cursor = if editing { "_" } else { "" };
         let box_width = max_cols.saturating_sub(26).clamp(10, 26);
-        let input_txt = format!(" {}{} ", truncate_display(&cur, box_width), cursor);
+        let input_txt = if editing {
+            let shown = truncate_tail_display(&app.settings.terminal_input.text, box_width);
+            format!(" {shown}_ ")
+        } else {
+            format!(" {} ", truncate_display(&cur, box_width))
+        };
         let input_style = if editing {
             t.selection_style()
         } else if active_row {
@@ -796,8 +834,10 @@ fn render_preferences_pane(
         row_y = row_y.saturating_add(1);
     }
 
-    lines.push(Line::raw(""));
-    row_y = row_y.saturating_add(1);
+    if add_gaps {
+        lines.push(Line::raw(""));
+        row_y = row_y.saturating_add(1);
+    }
 
     // Row 3: Save & Refresh Actions
     {
@@ -850,7 +890,9 @@ fn render_preferences_pane(
         lines.push(Line::from(spans));
     }
 
-    lines.push(Line::raw(""));
+    if add_gaps {
+        lines.push(Line::raw(""));
+    }
 
     // Preference file & Silent / Auto-start note
     lines.push(Line::styled(
@@ -877,21 +919,13 @@ fn render_preferences_pane(
             if silent_on { t.info_style() } else { t.text_style() },
         ),
     ]));
-    lines.push(Line::styled(
-        format!(
-            "  {}",
-            truncate_display(
-                tr3(
-                    l,
-                    "说明: 启用静默启动 (--silent) 时不主动弹出前端窗口，偏好保存在 ui-preferences.json。",
-                    "說明: 啟用靜默啟動 (--silent) 時不主動彈出前端視窗，偏好儲存在 ui-preferences.json。",
-                    "Note: --silent starts without opening a window; saved to ui-preferences.json.",
-                ),
-                max_cols.saturating_sub(2),
-            )
-        ),
-        t.muted_style(),
-    ));
+    let silent_note = tr3(
+        l,
+        "--silent 启用时后台静默启动不弹窗，偏好存于 ui-preferences.json。",
+        "--silent 啟用時背景靜默啟動不彈窗，偏好存於 ui-preferences.json。",
+        "--silent starts headlessly; UI prefs saved to ui-preferences.json.",
+    );
+    push_wrapped_text(&mut lines, "  ", "  ", silent_note, t.muted_style(), max_cols);
     let pref_path = app
         .preferences_path
         .as_ref()
@@ -939,8 +973,11 @@ fn render_internals_pane(app: &AppState, frame: Option<&mut Frame<'_>>, area: Re
     app.settings
         .internals_viewport_height
         .store(inner.height as usize, Ordering::Relaxed);
+    app.settings
+        .internals_viewport_width
+        .store(inner.width as usize, Ordering::Relaxed);
 
-    let all_lines = build_internals_lines(app);
+    let all_lines = build_internals_lines(app, inner.width as usize);
     let vp = inner.height as usize;
     let max_scroll = all_lines.len().saturating_sub(vp);
     let scroll = app.settings.internals_scroll.min(max_scroll);
@@ -951,11 +988,11 @@ fn render_internals_pane(app: &AppState, frame: Option<&mut Frame<'_>>, area: Re
     }
 }
 
-fn build_internals_lines(app: &AppState) -> Vec<Line<'static>> {
+fn build_internals_lines(app: &AppState, max_cols: usize) -> Vec<Line<'static>> {
     let t = &app.theme;
     let l = app.lang;
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let max_cols = 96usize;
+    let max_cols = max_cols.max(24);
 
     // Section 1: Active Instance, PID, boot_id & Generations
     lines.push(Line::styled(
@@ -982,12 +1019,13 @@ fn build_internals_lines(app: &AppState) -> Vec<Line<'static>> {
     } else {
         "-".to_owned()
     };
-    lines.push(kv_line(
+    push_kv_wrapped(
+        &mut lines,
         t,
         tr(l, "当前实例", "Instance"),
         &format!("{inst_name} ({kind_str})  {status_txt}"),
         max_cols,
-    ));
+    );
 
     let pid_str = app
         .active_instance_ref()
@@ -995,8 +1033,8 @@ fn build_internals_lines(app: &AppState) -> Vec<Line<'static>> {
         .map(|p| p.to_string())
         .unwrap_or_else(|| "-".to_owned());
     let boot_str = app.active_boot_id().unwrap_or("-");
-    lines.push(kv_line(t, "PID", &pid_str, max_cols));
-    lines.push(kv_line(t, "boot_id", boot_str, max_cols));
+    push_kv_wrapped(&mut lines, t, "PID", &pid_str, max_cols);
+    push_kv_wrapped(&mut lines, t, "boot_id", boot_str, max_cols);
 
     if let Some(tel) = app.telemetry() {
         let active_gen = match tel.active_generation {
@@ -1004,13 +1042,15 @@ fn build_internals_lines(app: &AppState) -> Vec<Line<'static>> {
             None => "-".to_owned(),
         };
         let cov = coverage_label(tel.coverage);
-        lines.push(kv_line(
+        push_kv_wrapped(
+            &mut lines,
             t,
             tr(l, "热重载代", "Generation"),
             &active_gen,
             max_cols,
-        ));
-        lines.push(kv_line(
+        );
+        push_kv_wrapped(
+            &mut lines,
             t,
             tr(l, "遥测采样", "Telemetry"),
             &format!(
@@ -1018,7 +1058,7 @@ fn build_internals_lines(app: &AppState) -> Vec<Line<'static>> {
                 tel.sample_sequence, tel.sample_age_ms, cov, tel.ingress_paused
             ),
             max_cols,
-        ));
+        );
 
         if !tel.generations.is_empty() {
             let gen_list: Vec<String> = tel
@@ -1043,20 +1083,22 @@ fn build_internals_lines(app: &AppState) -> Vec<Line<'static>> {
                     format!("{mark}{lbl}({hp}{age})")
                 })
                 .collect();
-            lines.push(kv_line(
+            push_kv_wrapped(
+                &mut lines,
                 t,
                 tr(l, "代列表", "Generations"),
                 &gen_list.join("  "),
                 max_cols,
-            ));
+            );
         }
     } else {
-        lines.push(kv_line(
+        push_kv_wrapped(
+            &mut lines,
             t,
             tr(l, "热重载代", "Generation"),
             tr(l, "暂无遥测数据", "No runtime telemetry"),
             max_cols,
-        ));
+        );
     }
 
     let core_rev = app
@@ -1069,18 +1111,14 @@ fn build_internals_lines(app: &AppState) -> Vec<Line<'static>> {
         .as_ref()
         .map(|d| format!("{} ({})", d.revision, d.path.display()))
         .unwrap_or_else(|| "-".to_owned());
-    lines.push(kv_line(
-        t,
-        tr(l, "Core 文档", "Core doc"),
-        &core_rev,
-        max_cols,
-    ));
-    lines.push(kv_line(
+    push_kv_wrapped(&mut lines, t, tr(l, "Core 文档", "Core doc"), &core_rev, max_cols);
+    push_kv_wrapped(
+        &mut lines,
         t,
         tr(l, "Routing 文档", "Routing doc"),
         &routing_rev,
         max_cols,
-    ));
+    );
 
     lines.push(Line::raw(""));
 
@@ -1089,7 +1127,8 @@ fn build_internals_lines(app: &AppState) -> Vec<Line<'static>> {
         format!("  ── {} ──", tr(l, "协议与构建", "Protocol & Build")),
         t.accent_style(),
     ));
-    lines.push(kv_line(
+    push_kv_wrapped(
+        &mut lines,
         t,
         tr(l, "IPC 版本", "IPC API"),
         &format!(
@@ -1098,7 +1137,7 @@ fn build_internals_lines(app: &AppState) -> Vec<Line<'static>> {
             astra_ipc::management::v2::VERSION
         ),
         max_cols,
-    ));
+    );
 
     match &app.system_info {
         None => {
@@ -1109,13 +1148,15 @@ fn build_internals_lines(app: &AppState) -> Vec<Line<'static>> {
         }
         Some(sys) => {
             if let Some(info) = &sys.local_info {
-                lines.push(kv_line(
+                push_kv_wrapped(
+                    &mut lines,
                     t,
                     tr(l, "UI 构建", "UI build"),
                     &format_program_summary(info),
                     max_cols,
-                ));
-                lines.push(kv_line(
+                );
+                push_kv_wrapped(
+                    &mut lines,
                     t,
                     tr(l, "UI 进程", "UI process"),
                     &format!(
@@ -1126,16 +1167,18 @@ fn build_internals_lines(app: &AppState) -> Vec<Line<'static>> {
                         info.system.ipc_transport
                     ),
                     max_cols,
-                ));
+                );
             }
             if let Some(mgr) = &sys.manager_info {
-                lines.push(kv_line(
+                push_kv_wrapped(
+                    &mut lines,
                     t,
                     tr(l, "Manager", "Manager"),
                     &format_program_summary(mgr),
                     max_cols,
-                ));
-                lines.push(kv_line(
+                );
+                push_kv_wrapped(
+                    &mut lines,
                     t,
                     tr(l, "Manager PID", "Manager PID"),
                     &format!(
@@ -1147,13 +1190,10 @@ fn build_internals_lines(app: &AppState) -> Vec<Line<'static>> {
                             .unwrap_or_else(|| "-".to_owned())
                     ),
                     max_cols,
-                ));
+                );
             }
             if let Some(err) = &sys.error {
-                lines.push(Line::styled(
-                    format!("  ! {}", truncate_display(err, max_cols)),
-                    t.warning_style(),
-                ));
+                push_wrapped_text(&mut lines, "  ! ", "    ", err, t.warning_style(), max_cols);
             }
         }
     }
@@ -1165,47 +1205,41 @@ fn build_internals_lines(app: &AppState) -> Vec<Line<'static>> {
         format!("  ── {} ──", tr(l, "路径信息", "Paths")),
         t.accent_style(),
     ));
-    lines.push(kv_line(
-        t,
-        "Endpoint",
-        &app.endpoint.display().to_string(),
-        max_cols,
-    ));
-    lines.push(kv_line(
-        t,
-        "Home",
-        &app.context.home.display().to_string(),
-        max_cols,
-    ));
-    lines.push(kv_line(
+    push_kv_wrapped(&mut lines, t, "Endpoint", &app.endpoint.display().to_string(), max_cols);
+    push_kv_wrapped(&mut lines, t, "Home", &app.context.home.display().to_string(), max_cols);
+    push_kv_wrapped(
+        &mut lines,
         t,
         "Config dir",
         &app.context.config.display().to_string(),
         max_cols,
-    ));
-    lines.push(kv_line(
+    );
+    push_kv_wrapped(
+        &mut lines,
         t,
         "Bin dir",
         &app.context.bin.display().to_string(),
         max_cols,
-    ));
+    );
     if let Some(paths) = app
         .system_info
         .as_ref()
         .and_then(|s| s.storage_paths.as_ref())
     {
-        lines.push(kv_line(
+        push_kv_wrapped(
+            &mut lines,
             t,
             tr(l, "Manager 配置", "Mgr config"),
             &paths.config.display().to_string(),
             max_cols,
-        ));
-        lines.push(kv_line(
+        );
+        push_kv_wrapped(
+            &mut lines,
             t,
             tr(l, "Manager 状态", "Mgr state"),
             &paths.state.display().to_string(),
             max_cols,
-        ));
+        );
     }
 
     lines.push(Line::raw(""));
@@ -1218,27 +1252,24 @@ fn build_internals_lines(app: &AppState) -> Vec<Line<'static>> {
     for note in [
         tr3(
             l,
-            "• 代理模式 (m): Rule 按规则分流；Global 强制走代理；Direct 全部直连。",
-            "• 代理模式 (m): Rule 依規則分流；Global 強制走代理；Direct 全部直連。",
-            "• Mode (m): Rule evaluates rules; Global forces proxy; Direct bypasses.",
+            "代理模式 (m): Rule 按规则分流；Global 强制走代理；Direct 全部直连。",
+            "代理模式 (m): Rule 依規則分流；Global 強制走代理；Direct 全部直連。",
+            "Mode (m): Rule evaluates rules; Global forces proxy; Direct bypasses.",
         ),
         tr3(
             l,
-            "• 接管开关 (s/t/l): Sys 写入系统代理；TUN 接管系统网卡流量；LAN 允许局域网设备。",
-            "• 接管開關 (s/t/l): Sys 寫入系統代理；TUN 接管系統網卡流量；LAN 允許區域網路裝置。",
-            "• Takeover (s/t/l): Sys sets OS proxy; TUN captures NIC traffic; LAN shares ports.",
+            "接管开关 (s/t/l): Sys 写入系统代理；TUN 接管系统网卡流量；LAN 允许局域网设备。",
+            "接管開關 (s/t/l): Sys 寫入系統代理；TUN 接管系統網卡流量；LAN 允許區域網路裝置。",
+            "Takeover (s/t/l): Sys sets OS proxy; TUN captures NIC traffic; LAN shares ports.",
         ),
         tr3(
             l,
-            "• 热重载 (Reload): 启动新一代 Worker 接管新连接，旧连接留在旧代平滑排空后再退出。",
-            "• 熱重載 (Reload): 啟動新一代 Worker 接管新連線，舊連線留在舊代平滑排空後再退出。",
-            "• Reload: spawns a new worker generation for new flows while prior generations drain.",
+            "热重载 (Reload): 启动新一代 Worker 接管新连接，旧连接留在旧代平滑排空后再退出。",
+            "熱重載 (Reload): 啟動新一代 Worker 接管新連線，舊連線留在舊代平滑排空後再退出。",
+            "Reload: spawns a new worker generation for new flows while prior generations drain.",
         ),
     ] {
-        lines.push(Line::styled(
-            format!("  {}", truncate_display(note, max_cols)),
-            t.muted_style(),
-        ));
+        push_wrapped_text(&mut lines, "  • ", "    ", note, t.muted_style(), max_cols);
     }
 
     lines
@@ -1276,6 +1307,130 @@ fn format_program_summary(info: &astra_ipc::management::v2::ProgramInfo) -> Stri
     )
 }
 
+fn truncate_tail_display(s: &str, max_cols: usize) -> String {
+    if display_width(s) <= max_cols {
+        return s.to_owned();
+    }
+    if max_cols <= 1 {
+        return "…".into();
+    }
+    let budget = max_cols.saturating_sub(1);
+    let mut rev_chunks: Vec<&str> = Vec::new();
+    let mut used = 0;
+    for g in s.graphemes(true).rev() {
+        let w = display_width(g);
+        if used + w > budget {
+            break;
+        }
+        rev_chunks.push(g);
+        used += w;
+    }
+    rev_chunks.reverse();
+    let mut out = String::from("…");
+    for chunk in rev_chunks {
+        out.push_str(chunk);
+    }
+    out
+}
+
+fn wrap_to_cols(text: &str, first_cols: usize, rest_cols: usize) -> Vec<String> {
+    let first_cols = first_cols.max(8);
+    let rest_cols = rest_cols.max(8);
+    let mut out = Vec::new();
+    let mut remaining = text;
+    let mut limit = first_cols;
+
+    while !remaining.is_empty() {
+        if display_width(remaining) <= limit {
+            out.push(remaining.to_owned());
+            break;
+        }
+        let mut used = 0usize;
+        let mut end_byte = 0usize;
+        let mut break_byte: Option<usize> = None;
+        for (idx, g) in remaining.grapheme_indices(true) {
+            let w = display_width(g);
+            if used + w > limit {
+                break;
+            }
+            used += w;
+            end_byte = idx + g.len();
+            if matches!(g, " " | "/" | "\\" | "；" | "，" | "·") {
+                break_byte = Some(end_byte);
+            }
+        }
+        if end_byte == 0 {
+            if let Some((_, g)) = remaining.grapheme_indices(true).next() {
+                end_byte = g.len();
+            } else {
+                break;
+            }
+        }
+        let split_at = break_byte.filter(|&b| b > 0).unwrap_or(end_byte);
+        let chunk = remaining[..split_at].trim_end_matches(' ');
+        out.push(chunk.to_owned());
+        remaining = remaining[split_at..].trim_start_matches(' ');
+        limit = rest_cols;
+    }
+
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+fn push_wrapped_text(
+    lines: &mut Vec<Line<'static>>,
+    first_prefix: &str,
+    cont_prefix: &str,
+    text: &str,
+    style: Style,
+    max_cols: usize,
+) {
+    let first_w = display_width(first_prefix);
+    let cont_w = display_width(cont_prefix);
+    let wrapped = wrap_to_cols(
+        text,
+        max_cols.saturating_sub(first_w),
+        max_cols.saturating_sub(cont_w),
+    );
+    for (idx, chunk) in wrapped.into_iter().enumerate() {
+        let pfx = if idx == 0 { first_prefix } else { cont_prefix };
+        lines.push(Line::styled(format!("{pfx}{chunk}"), style));
+    }
+}
+
+fn push_kv_wrapped(
+    lines: &mut Vec<Line<'static>>,
+    t: &Theme,
+    key: &str,
+    value: &str,
+    max_cols: usize,
+) {
+    let prefix = format!("  {key}: ");
+    let prefix_w = display_width(&prefix);
+    let cont_prefix = "    ";
+    let cont_w = display_width(cont_prefix);
+    let wrapped = wrap_to_cols(
+        value,
+        max_cols.saturating_sub(prefix_w),
+        max_cols.saturating_sub(cont_w),
+    );
+    for (idx, chunk) in wrapped.into_iter().enumerate() {
+        if idx == 0 {
+            lines.push(Line::from(vec![
+                Span::styled(prefix.clone(), t.muted_style()),
+                Span::styled(chunk, t.text_style()),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled(cont_prefix, t.muted_style()),
+                Span::styled(chunk, t.text_style()),
+            ]));
+        }
+    }
+}
+
 fn kv_line(t: &Theme, key: &str, value: &str, max_cols: usize) -> Line<'static> {
     let prefix = format!("  {key}: ");
     let rem = max_cols.saturating_sub(display_width(&prefix));
@@ -1306,6 +1461,7 @@ fn platform_startup_flags(_prefs: &Preferences) -> (bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::preferences::LanguageChoice;
     use crate::client::protocol::{Instance, Row};
     use crate::v2::action::SystemInfoSnapshot;
     use astra_ipc::management::v2::{ProgramInfo, StoragePaths};
@@ -1436,6 +1592,71 @@ mod tests {
         assert!(text.contains("boot-xyz-99"));
         assert!(text.contains("windows-terminal"));
         assert!(text.contains("control v6"));
+
+        // Verify 80x24 fits Startup & File + --silent note + Prefs file + error, and 140x40 wraps cleanly without truncation.
+        app.preferences_error = Some("prefs read warning".into());
+        app.lang = Lang::En;
+        for (w, h) in [(80, 24), (140, 40)] {
+            let mut size_term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            size_term
+                .draw(|f| crate::v2::shell::render(&app, f))
+                .unwrap();
+            let s = buffer_text(&size_term);
+            assert!(s.contains("Startup & File"), "missing Startup & File at {w}x{h}");
+            assert!(s.contains("Auto-start"), "missing Auto-start at {w}x{h}");
+            assert!(s.contains("Silent"), "missing Silent at {w}x{h}");
+            assert!(s.contains("ui-preferences.json"), "missing or truncated note at {w}x{h}");
+            assert!(s.contains("Prefs file"), "missing Prefs file at {w}x{h}");
+            assert!(s.contains("prefs read warning"), "missing error at {w}x{h}");
+            assert!(!s.contains("ui-prefer…"), "note should wrap instead of cutting mid-word at {w}x{h}");
+            assert!(!s.contains("ui-prefer..."), "note should wrap instead of cutting mid-word at {w}x{h}");
+        }
+
+        // Scroll down to Reference Notes at both 80x24 and 140x40 and verify zero right-edge clipping of notes.
+        app.settings.focus = FocusPane::Internals;
+        app.settings.internals_scroll = usize::MAX;
+        for (w, h) in [(80, 24), (140, 40)] {
+            let mut size_term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            size_term
+                .draw(|f| crate::v2::shell::render(&app, f))
+                .unwrap();
+            let s = buffer_text(&size_term);
+            assert!(s.contains("spawns a new worker generation"), "Reload note missing at {w}x{h}:\n{s}");
+            assert!(s.contains("generations drain."), "Reload note clipped at {w}x{h}:\n{s}");
+            assert!(s.contains("Takeover (s/t/l):"), "Takeover note missing at {w}x{h}:\n{s}");
+            assert!(s.contains("shares"), "Takeover note clipped at {w}x{h}:\n{s}");
+            assert!(s.contains("ports."), "Takeover note clipped at {w}x{h}:\n{s}");
+        }
+    }
+
+    #[test]
+    fn settings_terminal_clear_and_system_lang_dirty_work() {
+        let (mut app, _rx) = make_app();
+        app.preferences.language = crate::client::preferences::LanguageChoice::System;
+        app.preferences.terminal = "wezterm".into();
+        app.settings.sync_from_preferences(&app.preferences);
+        assert!(!preferences_dirty(&app));
+
+        // Toggling language marks dirty even when saved language is System.
+        app.toggle_lang();
+        assert!(preferences_dirty(&app));
+        app.set_lang(Lang::ZhCn);
+        assert!(!preferences_dirty(&app));
+
+        // Entering edit mode and clearing terminal via Ctrl+U renders empty "_" rather than old "wezterm_".
+        handle_key(&mut app, KeyEvent::from(KeyCode::Char('e')));
+        assert!(app.settings.editing_terminal);
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        assert!(app.settings.terminal_input.text.is_empty());
+
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| render(&app, f, f.area())).unwrap();
+        let txt = buffer_text(&term);
+        assert!(txt.contains(" _ "), "expected empty editing box, got:\n{txt}");
+        assert!(!txt.contains("wezterm_"), "should not show stale fallback while editing:\n{txt}");
     }
 
     #[test]

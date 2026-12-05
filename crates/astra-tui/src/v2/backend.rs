@@ -2101,14 +2101,11 @@ fn handle_command(
         }
         UiCommand::LoadSystemInfo => {
             let endpoint = endpoint.to_owned();
-            let home = context.home.clone();
+            let ctx = context.clone();
             let event_tx = event_tx.clone();
             state.sys_info_task.replace(tokio::spawn(async move {
                 let local_res = tokio::task::spawn_blocking(move || {
-                    let pref_path = crate::client::protocol::session_home(&home)
-                        .unwrap_or(home)
-                        .join(crate::client::preferences::FILE);
-                    let (preferences, pref_error) = crate::client::preferences::load(&pref_path);
+                    let (pref_path, preferences, pref_error) = load_ui_preferences_sync(&ctx);
                     let terminals = crate::client::terminals::discover();
                     let local_info = astra_platform::program_info::ProgramInfo::collect(
                         astra_platform::build_info!(),
@@ -2188,11 +2185,15 @@ fn handle_command(
             }));
         }
         UiCommand::SaveUiPreferences { language, terminal } => {
-            let home = context.home.clone();
+            let ctx = context.clone();
             let event_tx = event_tx.clone();
             state.bg_tasks.push(tokio::spawn(async move {
                 let res = tokio::task::spawn_blocking(move || {
-                    save_ui_preferences_sync(&home, language, terminal)
+                    let (path, mut prefs) =
+                        save_ui_preferences_sync(&ctx.home, language, terminal)?;
+                    let mut ignored_err = None;
+                    populate_startup_enabled(&ctx, &mut prefs, &mut ignored_err);
+                    Ok::<_, anyhow::Error>((path, prefs))
                 })
                 .await;
                 match res {
@@ -2231,6 +2232,42 @@ fn handle_command(
             }));
         }
     }
+}
+
+fn load_ui_preferences_sync(
+    context: &crate::windows::Context,
+) -> (PathBuf, crate::client::preferences::Preferences, Option<String>) {
+    let pref_path = crate::client::protocol::session_home(&context.home)
+        .unwrap_or_else(|_| context.home.clone())
+        .join(crate::client::preferences::FILE);
+    let (mut preferences, mut pref_error) = crate::client::preferences::load(&pref_path);
+    populate_startup_enabled(context, &mut preferences, &mut pref_error);
+    (pref_path, preferences, pref_error)
+}
+
+fn populate_startup_enabled(
+    context: &crate::windows::Context,
+    preferences: &mut crate::client::preferences::Preferences,
+    pref_error: &mut Option<String>,
+) {
+    #[cfg(windows)]
+    match crate::client::startup::enabled(context) {
+        Ok(enabled) => preferences.startup_enabled = enabled,
+        Err(err) if pref_error.is_none() => {
+            *pref_error = Some(format!("Cannot read startup registration: {err:#}"));
+        }
+        Err(_) => {}
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    match crate::client::startup_unix::enabled(context) {
+        Ok(enabled) => preferences.startup_enabled = enabled,
+        Err(err) if pref_error.is_none() => {
+            *pref_error = Some(format!("Cannot read startup registration: {err:#}"));
+        }
+        Err(_) => {}
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    let _ = (context, preferences, pref_error);
 }
 
 pub(crate) fn save_ui_preferences_sync(
