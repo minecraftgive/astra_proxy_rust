@@ -1,15 +1,43 @@
-//! Explicit physical-interface binding prevents direct TUN routes recapturing themselves.
-use anyhow::{Context, Result};
+//! Global physical-interface discovery and explicit-binding helpers across all proxy modes.
+use anyhow::Result;
+use astra_model::{
+    config::proxy::{EgressConfig, GatewayMode, InterfaceMode},
+    runtime::EgressStatus,
+};
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(super) struct PhysicalEgress {
     pub interface: String,
     pub gateway: Option<std::net::Ipv4Addr>,
     pub gateway6: Option<std::net::Ipv6Addr>,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DirectRouteTable {
+    routes: Vec<(ipnet::IpNet, String)>,
+}
+
+impl DirectRouteTable {
+    pub(crate) fn from_routes(mut routes: Vec<(ipnet::IpNet, String)>) -> Self {
+        for (net, _) in &mut routes {
+            *net = net.trunc();
+        }
+        routes.sort_by(|a, b| b.0.prefix_len().cmp(&a.0.prefix_len()));
+        Self { routes }
+    }
+
+    pub(crate) fn lookup(&self, ip: std::net::IpAddr) -> Option<&str> {
+        self.routes
+            .iter()
+            .find(|(net, _)| net.contains(&ip))
+            .map(|(_, iface)| iface.as_str())
+    }
+}
+
 pub(crate) fn settled_update(
-    previous: &crate::mode_config::Tun,
-    observed: crate::mode_config::Tun,
-    pending: &mut Option<crate::mode_config::Tun>,
+    previous: &EgressConfig,
+    observed: EgressConfig,
+    pending: &mut Option<EgressConfig>,
 ) -> bool {
     if &observed == previous {
         *pending = None;
@@ -21,49 +49,146 @@ pub(crate) fn settled_update(
     }
     true
 }
-/// Resolve a generation before installing routes. Automatic selection remains
-/// automatic across reloads; discovery results never turn into a user override.
-pub fn prepare_interface(tun: &mut crate::mode_config::Tun) -> Result<()> {
-    let selected = tun.interface.as_deref();
-    if selected.is_none() || tun.auto_gateway {
-        #[cfg(windows)]
-        let detected = super::windows_network::physical_egress(selected, tun.name.as_deref())?;
-        #[cfg(not(windows))]
-        let detected = super::unix_network::physical_egress(selected, tun.name.as_deref())?;
-        anyhow::ensure!(
-            tun.name.as_deref() != Some(&detected.interface),
-            "TUN cannot be its own egress"
-        );
-        tun.resolved_interface = Some(detected.interface);
-        if tun.auto_gateway {
-            tun.gateway = detected.gateway.map(std::net::IpAddr::V4);
-            tun.gateway6 = detected.gateway6;
-        }
-    } else {
-        let interface = selected.context("manual egress requires tun.interface")?;
-        #[cfg(windows)]
-        {
-            tun.resolved_interface = Some(super::windows_network::interface_alias(interface)?);
-        }
-        #[cfg(not(windows))]
-        {
+
+/// Resolve runtime interface & gateways without ever rewriting the user's configured mode.
+pub(crate) fn prepare_egress(
+    egress: &mut EgressConfig,
+    tun: Option<&crate::mode_config::Tun>,
+) -> Result<DirectRouteTable> {
+    let tun_enabled = tun.is_some();
+    let exclude = tun.and_then(|t| t.name.as_deref());
+    egress.resolved_interface = None;
+    egress.resolved_friendly_name = None;
+    egress.resolved_gateway = None;
+    egress.resolved_gateway6 = None;
+
+    match &egress.interface {
+        InterfaceMode::Named(raw) => {
+            let resolved = astra_platform::egress_os::resolve_interface_name(raw)?;
             anyhow::ensure!(
-                tun.name.as_deref() != Some(interface),
+                exclude != Some(resolved.as_str()),
                 "TUN cannot be its own egress"
             );
+            #[cfg(windows)]
+            let detected = super::windows_network::physical_egress(Some(&resolved), exclude)?;
+            #[cfg(not(windows))]
+            let detected = super::unix_network::physical_egress(Some(&resolved), exclude)?;
+            egress.resolved_interface = Some(detected.interface.clone());
+            egress.resolved_friendly_name =
+                astra_platform::egress_os::friendly_interface_name(&detected.interface);
+            if matches!(egress.gateway, GatewayMode::Auto) {
+                egress.resolved_gateway = detected.gateway;
+            }
+            if matches!(egress.gateway6, GatewayMode::Auto) {
+                egress.resolved_gateway6 = detected.gateway6;
+            }
+        }
+        InterfaceMode::Auto => {
+            #[cfg(windows)]
+            let detected = super::windows_network::physical_egress(None, exclude);
+            #[cfg(not(windows))]
+            let detected = super::unix_network::physical_egress(None, exclude);
+            match detected {
+                Ok(detected) => {
+                    anyhow::ensure!(
+                        exclude != Some(detected.interface.as_str()),
+                        "TUN cannot be its own egress"
+                    );
+                    egress.resolved_interface = Some(detected.interface.clone());
+                    egress.resolved_friendly_name =
+                        astra_platform::egress_os::friendly_interface_name(&detected.interface);
+                    if matches!(egress.gateway, GatewayMode::Auto) {
+                        egress.resolved_gateway = detected.gateway;
+                    }
+                    if matches!(egress.gateway6, GatewayMode::Auto) {
+                        egress.resolved_gateway6 = detected.gateway6;
+                    }
+                }
+                Err(error) => {
+                    if tun_enabled {
+                        return Err(error);
+                    }
+                    tracing::debug!(%error, "no active physical default route while TUN is off; using OS routing");
+                }
+            }
+        }
+        InterfaceMode::System => {
+            if tun_enabled || egress.needs_discovery(false) {
+                #[cfg(windows)]
+                let detected = super::windows_network::physical_egress(None, exclude);
+                #[cfg(not(windows))]
+                let detected = super::unix_network::physical_egress(None, exclude);
+                match detected {
+                    Ok(detected) => {
+                        if tun_enabled {
+                            anyhow::ensure!(
+                                exclude != Some(detected.interface.as_str()),
+                                "TUN cannot be its own egress"
+                            );
+                            egress.resolved_interface = Some(detected.interface.clone());
+                            egress.resolved_friendly_name =
+                                astra_platform::egress_os::friendly_interface_name(
+                                    &detected.interface,
+                                );
+                        }
+                        if matches!(egress.gateway, GatewayMode::Auto) {
+                            egress.resolved_gateway = detected.gateway;
+                        }
+                        if matches!(egress.gateway6, GatewayMode::Auto) {
+                            egress.resolved_gateway6 = detected.gateway6;
+                        }
+                    }
+                    Err(error) => {
+                        if tun_enabled {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
         }
     }
-    Ok(())
+
+    #[cfg(windows)]
+    let table = super::windows_network::direct_routes(exclude);
+    #[cfg(not(windows))]
+    let table = super::unix_network::direct_routes(exclude);
+    Ok(table)
 }
 
-pub(crate) fn cache_interface(path: &std::path::Path, tun: &crate::mode_config::Tun) -> Result<()> {
+pub(crate) fn to_status(egress: &EgressConfig, tun_enabled: bool) -> EgressStatus {
+    EgressStatus {
+        mode: egress.interface.mode_str().to_owned(),
+        configured_interface: egress.interface.as_named().map(str::to_owned),
+        interface: egress
+            .effective_interface(tun_enabled)
+            .map(str::to_owned),
+        friendly_name: egress.resolved_friendly_name.clone(),
+        gateway: egress.effective_gateway4().map(|ip| ip.to_string()),
+        gateway6: egress.effective_gateway6().map(|ip| ip.to_string()),
+    }
+}
+
+pub(crate) fn cache_egress(
+    path: &std::path::Path,
+    egress: &EgressConfig,
+    tun_enabled: bool,
+) -> Result<()> {
     use std::io::Write;
     let cache = astra_platform::storage::runtime_path(path, "egress")?;
     astra_platform::storage::prepare_parent(&cache)?;
     let temporary = cache.with_file_name(format!(".astra-egress-{}.tmp", uuid::Uuid::new_v4()));
-    let text = serde_json::to_vec_pretty(
-        &serde_json::json!({"version":1,"interface":tun.egress_interface(),"gateway":tun.gateway,"gateway6":tun.gateway6,"auto_interface":tun.detects_interface(),"auto_gateway":tun.auto_gateway}),
-    )?;
+    let status = to_status(egress, tun_enabled);
+    let text = serde_json::to_vec_pretty(&serde_json::json!({
+        "version": 2,
+        "mode": status.mode,
+        "configured_interface": status.configured_interface,
+        "interface": status.interface,
+        "friendly_name": status.friendly_name,
+        "gateway": status.gateway,
+        "gateway6": status.gateway6,
+        "auto_interface": egress.detects_interface(tun_enabled),
+        "auto_gateway": matches!(egress.gateway, GatewayMode::Auto),
+    }))?;
     let result = (|| -> Result<()> {
         let mut options = std::fs::OpenOptions::new();
         options.create_new(true).write(true);
@@ -85,6 +210,7 @@ pub(crate) fn cache_interface(path: &std::path::Path, tun: &crate::mode_config::
     }
     result
 }
+
 pub use astra_platform::egress_os::{bind_interface, scoped_destination};
 
 pub async fn connect(
@@ -106,7 +232,6 @@ async fn connect_inner(
     interface: Option<&str>,
     strict: bool,
 ) -> Result<tokio::net::TcpStream> {
-    // Literals short-circuit; hostnames use the installed resolver hook.
     let addresses = meow_common::resolve_host_all(&target.host, target.port).await?;
     let mut last: Option<anyhow::Error> = None;
     for address in addresses {

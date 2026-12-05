@@ -237,7 +237,8 @@ fn dns_address_is_the_spare_host_of_the_tun_subnet() {
 #[test]
 fn server_routes_skip_gateways_local_and_tun_ranges() {
     let mut config = tun();
-    config.gateway = Some("192.168.1.1".parse().unwrap());
+    let mut egress = EgressConfig::default();
+    egress.resolved_gateway = Some("192.168.1.1".parse().unwrap());
     config.bypass = vec!["10.0.0.0/8".into()];
     let servers: Vec<IpAddr> = [
         "192.168.1.1",  // gateway: routing it into TUN would break egress
@@ -258,11 +259,11 @@ fn server_routes_skip_gateways_local_and_tun_ranges() {
     .map(|ip| ip.parse().unwrap())
     .collect();
     assert_eq!(
-        server_routes(&servers, &config, &["172.27.0.0/24".parse().unwrap()]),
+        server_routes(&servers, &config, &egress, &["172.27.0.0/24".parse().unwrap()]),
         ["192.168.1.53/32", "8.8.8.8/32"]
     );
     config.ipv6_address = Some("fdfe:dcba:9876::1".parse().unwrap());
-    config.gateway6 = Some("2001:db8::1".parse().unwrap());
+    egress.resolved_gateway6 = Some("2001:db8::1".parse().unwrap());
     let v6: Vec<IpAddr> = [
         "2001:db8::53",
         "2001:db8::1",
@@ -274,7 +275,7 @@ fn server_routes_skip_gateways_local_and_tun_ranges() {
     .map(|ip| ip.parse().unwrap())
     .collect();
     assert_eq!(
-        server_routes(&v6, &config, &["fdab::/48".parse().unwrap()]),
+        server_routes(&v6, &config, &egress, &["fdab::/48".parse().unwrap()]),
         ["2001:db8::53/128"]
     );
 }

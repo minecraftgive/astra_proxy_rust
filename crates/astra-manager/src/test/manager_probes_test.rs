@@ -22,6 +22,8 @@ fn plan(dir: &std::path::Path, text: &str) -> DiagnosticPlan {
         diagnostic_executable: dir.join("unused-manager"),
         config_path: dir.join("proxy.toml"),
         text: format!("# {text}\n"),
+        routing_text: None,
+        node_files: None,
         running: true,
         control: None,
     }

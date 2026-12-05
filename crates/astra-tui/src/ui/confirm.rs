@@ -96,6 +96,22 @@ impl Ui {
             }));
         }
         if let Some(draft) = self
+            .node_drafts
+            .values_mut()
+            .find(|d| d.editor.is_dirty())
+        {
+            let text = draft.editor.prepare_save()?;
+            let name = draft.editor.name.clone();
+            let path = draft.editor.source_path.clone();
+            let original = draft.editor.original_for_save();
+            return Ok(Some(Action::SaveNodes {
+                name,
+                path,
+                original,
+                text,
+            }));
+        }
+        if let Some(draft) = self
             .routing_drafts
             .values_mut()
             .find(|d| d.editor.is_dirty())

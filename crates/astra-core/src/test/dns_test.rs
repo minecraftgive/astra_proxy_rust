@@ -315,7 +315,7 @@ async fn proxy_dns_uses_the_selected_tunnel_and_direct_dials_use_their_own_answe
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let app = App::from_texts(
         &std::env::temp_dir().join("astra-dns-lookup-test.toml"),
-        format!("[[outbounds]]\nkind='http'\ntag='node'\nserver='{}'\n[dns]\nlisten=[]\nrespect_rules=true\nplaintext_bypass=true\nipv6=false\nproxy_nameserver=['tcp://192.0.2.53:53']\ndirect_nameserver=['udp://{direct}']", proxy.local_addr().unwrap()),
+        format!("socks5_listen='127.0.0.1:1080'\n[[outbounds]]\nkind='http'\ntag='node'\nserver='{}'\n[dns]\nlisten=[]\nrespect_rules=true\nplaintext_bypass=true\nipv6=false\nproxy_nameserver=['tcp://192.0.2.53:53']\ndirect_nameserver=['udp://{direct}']", proxy.local_addr().unwrap()),
         Some("default_action='proxy:node'\n".into()),
     ).unwrap();
     let server = tokio::spawn(async move {

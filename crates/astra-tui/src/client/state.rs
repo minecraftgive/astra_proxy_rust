@@ -1,7 +1,18 @@
 use crate::client::commands::{Id, Scope, SPECS};
-use crate::client::{drafts, editor::Editor, i18n::t, logs, protocol::*, tr};
+use crate::client::{
+    drafts,
+    editor::{Editor, EditorScope},
+    i18n::t,
+    logs,
+    protocol::*,
+    tr,
+};
 use anyhow::{Context, Result};
-use std::{collections::HashMap, path::PathBuf, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    time::Instant,
+};
 
 #[derive(Clone)]
 pub enum Prompt {
@@ -13,12 +24,19 @@ pub enum Prompt {
     Shutdown,
     Discard,
     OverwriteConflict {
-        routing: bool,
+        scope: EditorScope,
+        path: Option<PathBuf>,
     },
     QuitUnsaved,
     Import,
     ImportNode(crate::client::import::MergeMode),
     ImportRule(crate::client::import::MergeMode),
+    AttachNodeFile,
+    DetachNodeFile {
+        name: String,
+        path: PathBuf,
+        label: String,
+    },
     ExportConfig {
         text: String,
     },
@@ -47,6 +65,8 @@ pub enum Prompt {
     },
     ImportConfirm {
         text: String,
+        nodes_toml: Option<String>,
+        routing_toml: Option<String>,
         notices: String,
     },
     Explain(String),
@@ -78,6 +98,7 @@ impl Prompt {
                 | Self::Discard
                 | Self::OverwriteConflict { .. }
                 | Self::QuitUnsaved
+                | Self::DetachNodeFile { .. }
                 | Self::ImportConfirm { .. }
                 | Self::CloseAll { .. }
                 | Self::ElevateTun { .. }
@@ -95,10 +116,12 @@ impl Prompt {
             Self::Discard => t("Discard changes?"),
             Self::OverwriteConflict { .. } => t("Overwrite disk with current draft?"),
             Self::QuitUnsaved => t("Save changes before quitting?"),
-            Self::Import => t("Import config or proxy share links"),
+            Self::Import => t("Import config, nodes or proxy share links"),
             Self::ImportNode(_) => t("Import node files, TOML or share links"),
             Self::ImportNodeSelection { .. } => t("Select nodes to import"),
             Self::ImportRule(_) => t("Import rules TOML"),
+            Self::AttachNodeFile => t("Attach or create external node file path"),
+            Self::DetachNodeFile { .. } => t("Detach external node file from profile?"),
             Self::ExportConfig { .. } => t("Export configuration to path"),
             Self::ExportNode { .. } => {
                 t("Export nodes to file or folder (missing folders are created)")
@@ -238,6 +261,7 @@ pub struct Client {
     pub selected_profile: usize,
     pub active_profile: Option<String>,
     pub editor: Option<Editor>,
+    pub node_editor: Option<Editor>,
     pub rule_editor: Option<Editor>,
     pub editor_error: Option<String>,
     pub pending_connect: Option<String>,
@@ -247,7 +271,13 @@ pub struct Client {
     pub input_cursor: usize,
     pub prompt_error: Option<String>,
     pub drafts: HashMap<String, drafts::Draft>,
+    pub node_drafts: HashMap<String, drafts::Draft>,
     pub routing_drafts: HashMap<String, drafts::Draft>,
+    pub node_sources: Vec<NodeSourceInfo>,
+    pub node_sources_instance: Option<String>,
+    pub active_node_source: Option<PathBuf>,
+    pub cached_node_tags: HashMap<String, Vec<String>>,
+    pub cached_subscription_nodes: HashMap<String, BTreeMap<String, SubscriptionNodes>>,
     pub searches: HashMap<usize, String>,
     pub log_settings: HashMap<String, logs::Settings>,
     pub active_log: Option<String>,
@@ -279,6 +309,7 @@ impl Client {
             selected_profile: 0,
             active_profile: None,
             editor: None,
+            node_editor: None,
             rule_editor: None,
             editor_error: None,
             pending_connect: None,
@@ -288,7 +319,13 @@ impl Client {
             input_cursor: 0,
             prompt_error: None,
             drafts: HashMap::new(),
+            node_drafts: HashMap::new(),
             routing_drafts: HashMap::new(),
+            node_sources: Vec::new(),
+            node_sources_instance: None,
+            active_node_source: None,
+            cached_node_tags: HashMap::new(),
+            cached_subscription_nodes: HashMap::new(),
             searches: HashMap::new(),
             log_settings: HashMap::new(),
             active_log: None,
@@ -349,11 +386,24 @@ impl Client {
                     .and_then(|d| d.control_socket.clone());
             }
         }
-        let active_name = self.active_core().map(|r| r.instance.name.as_str());
+        let active_name = self.active_core().map(|r| r.instance.name.clone());
+        if self
+            .node_editor
+            .as_ref()
+            .is_some_and(|editor| Some(editor.name.as_str()) != active_name.as_deref())
+        {
+            self.remember_node_draft();
+            self.node_editor = None;
+        }
+        if self.node_sources_instance != active_name {
+            self.node_sources.clear();
+            self.node_sources_instance = None;
+            self.active_node_source = None;
+        }
         if self
             .rule_editor
             .as_ref()
-            .is_some_and(|editor| Some(editor.name.as_str()) != active_name)
+            .is_some_and(|editor| Some(editor.name.as_str()) != active_name.as_deref())
         {
             self.remember_routing_draft();
             self.rule_editor = None;
@@ -377,14 +427,22 @@ impl Client {
         if let Some(editor) = self.editor.as_mut() {
             editor.banner_error = None;
         }
+        if let Some(editor) = self.node_editor.as_mut() {
+            editor.banner_error = None;
+        }
         if let Some(editor) = self.rule_editor.as_mut() {
             editor.banner_error = None;
         }
     }
     pub fn has_unsaved_drafts(&self) -> bool {
         self.editor.as_ref().is_some_and(Editor::is_dirty)
+            || self.node_editor.as_ref().is_some_and(Editor::is_dirty)
             || self.rule_editor.as_ref().is_some_and(Editor::is_dirty)
             || self.drafts.values().any(|draft| draft.editor.is_dirty())
+            || self
+                .node_drafts
+                .values()
+                .any(|draft| draft.editor.is_dirty())
             || self
                 .routing_drafts
                 .values()
@@ -440,26 +498,45 @@ impl Client {
 }
 impl Client {
     pub fn active_editor(&self) -> Option<&Editor> {
-        self.editor.as_ref().or_else(|| {
-            (self.page == crate::client::navigation::RULES && self.kind == Kind::Core)
-                .then_some(self.rule_editor.as_ref())
-                .flatten()
-        })
+        self.editor
+            .as_ref()
+            .or_else(|| {
+                (self.page == crate::client::navigation::NODES && self.kind == Kind::Core)
+                    .then_some(self.node_editor.as_ref())
+                    .flatten()
+            })
+            .or_else(|| {
+                (self.page == crate::client::navigation::RULES && self.kind == Kind::Core)
+                    .then_some(self.rule_editor.as_ref())
+                    .flatten()
+            })
     }
     pub fn active_editor_mut(&mut self) -> Option<&mut Editor> {
         if self.editor.is_some() {
             self.editor.as_mut()
+        } else if self.page == crate::client::navigation::NODES && self.kind == Kind::Core {
+            self.node_editor.as_mut()
         } else if self.page == crate::client::navigation::RULES && self.kind == Kind::Core {
             self.rule_editor.as_mut()
         } else {
             None
         }
     }
+    pub fn editing_nodes(&self) -> bool {
+        self.editor.is_none()
+            && self.page == crate::client::navigation::NODES
+            && self.kind == Kind::Core
+            && self.node_editor.is_some()
+    }
     pub fn editing_routing(&self) -> bool {
         self.editor.is_none()
             && self.page == crate::client::navigation::RULES
             && self.kind == Kind::Core
             && self.rule_editor.is_some()
+    }
+    pub fn active_scope_and_path(&self) -> Option<(EditorScope, Option<PathBuf>)> {
+        self.active_editor()
+            .map(|editor| (editor.scope, editor.source_path.clone()))
     }
     pub fn draft_key(&self, name: &str) -> (String, PathBuf) {
         let path = self
@@ -471,6 +548,22 @@ impl Client {
         let key = format!("{}\n{}", name, path.to_string_lossy());
         (key, path)
     }
+    pub fn node_draft_key(&self, name: &str, path: &std::path::Path) -> (String, PathBuf) {
+        let key = format!("nodes:{name}\n{}", path.to_string_lossy());
+        (key, path.to_path_buf())
+    }
+    pub fn default_nodes_path(&self, name: &str) -> PathBuf {
+        self.active_node_source
+            .clone()
+            .or_else(|| self.node_sources.first().map(|source| source.path.clone()))
+            .or_else(|| {
+                self.rows
+                    .iter()
+                    .find(|r| r.instance.name == name)
+                    .map(|r| astra_model::config::nodes::nodes_path_for(&r.instance.config))
+            })
+            .unwrap_or_default()
+    }
     pub fn routing_draft_key(&self, name: &str) -> (String, PathBuf) {
         let path = self
             .rows
@@ -480,6 +573,34 @@ impl Client {
             .unwrap_or_default();
         let key = format!("routing:{name}\n{}", path.to_string_lossy());
         (key, path)
+    }
+    pub fn remember_node_draft(&mut self) {
+        let Some(editor) = self.node_editor.clone() else {
+            return;
+        };
+        let path = editor
+            .source_path
+            .clone()
+            .unwrap_or_else(|| self.default_nodes_path(&editor.name));
+        let (key, path) = self.node_draft_key(&editor.name, &path);
+        let conflict = self
+            .node_drafts
+            .get(&key)
+            .is_some_and(|draft| draft.conflict);
+        let observed_disk = self
+            .node_drafts
+            .get(&key)
+            .and_then(|draft| draft.observed_disk.clone());
+        self.node_drafts.insert(
+            key,
+            drafts::Draft {
+                path,
+                kind: Kind::Core,
+                editor,
+                conflict,
+                observed_disk,
+            },
+        );
     }
     pub fn remember_routing_draft(&mut self) {
         let Some(editor) = self.rule_editor.clone() else {
@@ -529,7 +650,260 @@ impl Client {
                 },
             );
         }
+        self.remember_node_draft();
         self.remember_routing_draft();
+    }
+    pub fn ensure_node_editor(&mut self) -> Input {
+        if self.page != crate::client::navigation::NODES || self.kind != Kind::Core {
+            return Input::Idle;
+        }
+        let Some(core) = self.active_core().cloned() else {
+            self.remember_node_draft();
+            self.node_editor = None;
+            self.node_sources.clear();
+            self.node_sources_instance = None;
+            self.active_node_source = None;
+            return Input::Idle;
+        };
+        let instance_changed =
+            self.node_sources_instance.as_deref() != Some(core.instance.name.as_str());
+        if instance_changed {
+            self.remember_node_draft();
+            self.node_editor = None;
+            self.node_sources.clear();
+            self.active_node_source = None;
+            self.node_sources_instance = Some(core.instance.name.clone());
+            return Input::Run(
+                Action::ReadNodes {
+                    name: core.instance.name,
+                    path: None,
+                },
+                None,
+            );
+        }
+        if self.node_editor.as_ref().is_some_and(|editor| {
+            editor.name == core.instance.name
+                && (self.active_node_source.is_none()
+                    || editor.source_path == self.active_node_source)
+        }) {
+            return Input::Idle;
+        }
+        self.remember_node_draft();
+        self.node_editor = None;
+        Input::Run(
+            Action::ReadNodes {
+                name: core.instance.name,
+                path: self.active_node_source.clone(),
+            },
+            None,
+        )
+    }
+    pub fn switch_node_source(&mut self, path: PathBuf) -> Input {
+        let Some(core) = self.active_core().cloned() else {
+            return Input::Idle;
+        };
+        if self
+            .node_editor
+            .as_ref()
+            .is_some_and(|e| e.name == core.instance.name && e.source_path.as_ref() == Some(&path))
+        {
+            return Input::Idle;
+        }
+        self.remember_node_draft();
+        self.active_node_source = Some(path.clone());
+        let (key, _) = self.node_draft_key(&core.instance.name, &path);
+        if let Some(draft) = self.node_drafts.get(&key).cloned() {
+            if draft.editor.is_dirty() || draft.conflict {
+                self.node_editor = Some(draft.editor);
+                self.sync_editor_tags();
+                self.apply_pending_search();
+                return Input::Idle;
+            }
+        }
+        self.node_editor = None;
+        Input::Run(
+            Action::ReadNodes {
+                name: core.instance.name,
+                path: Some(path),
+            },
+            None,
+        )
+    }
+    pub fn cycle_node_source(&mut self, delta: isize) -> Input {
+        if self.node_sources.len() <= 1 {
+            return Input::Idle;
+        }
+        let current = self
+            .active_node_source
+            .as_ref()
+            .and_then(|active| self.node_sources.iter().position(|s| &s.path == active))
+            .unwrap_or(0) as isize;
+        let len = self.node_sources.len() as isize;
+        let next = (current + delta).rem_euclid(len) as usize;
+        let path = self.node_sources[next].path.clone();
+        self.switch_node_source(path)
+    }
+    pub fn active_node_source_info(&self) -> Option<&crate::client::protocol::NodeSourceInfo> {
+        let active = self.active_node_source.as_ref()?;
+        self.node_sources.iter().find(|source| &source.path == active)
+    }
+    pub fn node_source_status(
+        &self,
+        source: &crate::client::protocol::NodeSourceInfo,
+    ) -> (bool, usize) {
+        let Some(core) = self.active_core() else {
+            return (false, source.outbound_count);
+        };
+        if let Some(editor) = self
+            .node_editor
+            .as_ref()
+            .filter(|e| e.name == core.instance.name && e.source_path.as_ref() == Some(&source.path))
+        {
+            let (key, _) = self.node_draft_key(&editor.name, &source.path);
+            let conflict = self.node_drafts.get(&key).is_some_and(|d| d.conflict);
+            let count = editor
+                .document()
+                .ok()
+                .map(|doc| crate::app::edit::doc_outbound_tags(&doc).len())
+                .unwrap_or(source.outbound_count);
+            return (editor.is_dirty() || conflict, count);
+        }
+        let (key, _) = self.node_draft_key(&core.instance.name, &source.path);
+        if let Some(draft) = self.node_drafts.get(&key) {
+            let count = draft
+                .editor
+                .document()
+                .ok()
+                .map(|doc| crate::app::edit::doc_outbound_tags(&doc).len())
+                .unwrap_or(source.outbound_count);
+            return (draft.editor.is_dirty() || draft.conflict, count);
+        }
+        (false, source.outbound_count)
+    }
+    pub fn has_dirty_nodes(&self) -> bool {
+        self.node_editor.as_ref().is_some_and(Editor::is_dirty)
+            || self
+                .node_drafts
+                .values()
+                .any(|draft| draft.editor.is_dirty() || draft.conflict)
+    }
+    pub fn sync_editor_tags(&mut self) {
+        let Some(core_name) = self.active_core().map(|row| row.instance.name.clone()) else {
+            return;
+        };
+        let mut live_tags: Vec<(&str, Option<PathBuf>, Vec<String>, Vec<String>)> = Vec::new();
+        let collect_tags = |kind: &str, editor: &Editor| -> (Vec<String>, Vec<String>) {
+            let orig_tags = match kind {
+                "config" => editor
+                    .original
+                    .parse::<toml_edit::DocumentMut>()
+                    .ok()
+                    .map(|doc| crate::app::edit::doc_outbound_tags(&doc))
+                    .unwrap_or_default(),
+                _ => crate::app::Document::parse_nodes(&editor.original)
+                    .ok()
+                    .map(|nodes| {
+                        nodes
+                            .outbounds
+                            .into_iter()
+                            .map(|n| n.tag().to_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            };
+            let current_tags = editor
+                .document()
+                .ok()
+                .map(|doc| crate::app::edit::doc_outbound_tags(&doc))
+                .unwrap_or_default();
+            (orig_tags, current_tags)
+        };
+        if let Some(editor) = self.editor.as_ref().filter(|e| e.name == core_name) {
+            let (orig, cur) = collect_tags("config", editor);
+            live_tags.push(("config", editor.source_path.clone(), orig, cur));
+        }
+        if let Some(editor) = self.node_editor.as_ref().filter(|e| e.name == core_name) {
+            let (orig, cur) = collect_tags("nodes", editor);
+            live_tags.push(("nodes", editor.source_path.clone(), orig, cur));
+        }
+        for draft in self.node_drafts.values() {
+            if draft.editor.name != core_name {
+                continue;
+            }
+            let same_as_active = self.node_editor.as_ref().is_some_and(|active| {
+                active.name == draft.editor.name && active.source_path == draft.editor.source_path
+            });
+            if !same_as_active {
+                let (orig, cur) = collect_tags("nodes_draft", &draft.editor);
+                live_tags.push(("nodes_draft", draft.editor.source_path.clone(), orig, cur));
+            }
+        }
+        let mut base = self
+            .cached_node_tags
+            .get(&core_name)
+            .cloned()
+            .unwrap_or_default();
+        for (_, _, orig_tags, _) in &live_tags {
+            for tag in orig_tags {
+                if let Some(pos) = base.iter().position(|t| t == tag) {
+                    base.remove(pos);
+                }
+            }
+        }
+        let build_other_for = |skip_kind: &str, skip_path: Option<&PathBuf>| -> Vec<String> {
+            let mut tags = base.clone();
+            for (kind, path, _, cur_tags) in &live_tags {
+                if *kind == skip_kind && path.as_ref() == skip_path {
+                    continue;
+                }
+                for tag in cur_tags {
+                    if !tags.contains(tag) {
+                        tags.push(tag.clone());
+                    }
+                }
+            }
+            tags
+        };
+        let sub_nodes = self
+            .cached_subscription_nodes
+            .get(&core_name)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(editor) = self.editor.as_mut().filter(|e| e.name == core_name) {
+            let other = build_other_for("config", editor.source_path.as_ref());
+            let mut all = other.clone();
+            if let Ok(doc) = editor.document() {
+                for tag in crate::app::edit::doc_outbound_tags(&doc) {
+                    if !all.contains(&tag) {
+                        all.push(tag);
+                    }
+                }
+            }
+            editor.set_other_node_tags(other);
+            editor.set_node_tags(all);
+            editor.set_subscription_nodes(sub_nodes.clone());
+        }
+        if let Some(editor) = self.node_editor.as_mut().filter(|e| e.name == core_name) {
+            let path = editor.source_path.clone();
+            let other = build_other_for("nodes", path.as_ref());
+            let mut all = other.clone();
+            if let Ok(doc) = editor.document() {
+                for tag in crate::app::edit::doc_outbound_tags(&doc) {
+                    if !all.contains(&tag) {
+                        all.push(tag);
+                    }
+                }
+            }
+            editor.set_other_node_tags(other);
+            editor.set_node_tags(all);
+            editor.set_subscription_nodes(sub_nodes.clone());
+        }
+        if let Some(editor) = self.rule_editor.as_mut().filter(|e| e.name == core_name) {
+            let other = build_other_for("routing", None);
+            editor.set_other_node_tags(other.clone());
+            editor.set_node_tags(other);
+            editor.set_subscription_nodes(sub_nodes);
+        }
     }
     pub fn ensure_rule_editor(&mut self) -> Input {
         if self.page != crate::client::navigation::RULES || self.kind != Kind::Core {
@@ -571,7 +945,23 @@ impl Client {
             let (key, _) = self.draft_key(&editor.name);
             self.drafts.remove(&key);
             self.overlays.ready_editors.remove(&editor.name);
+            self.sync_editor_tags();
             return None;
+        }
+        if self.editing_nodes() {
+            if let Some(editor) = self.node_editor.take() {
+                let path = editor
+                    .source_path
+                    .clone()
+                    .unwrap_or_else(|| self.default_nodes_path(&editor.name));
+                let (key, _) = self.node_draft_key(&editor.name, &path);
+                self.node_drafts.remove(&key);
+                self.sync_editor_tags();
+                return Some(Action::ReadNodes {
+                    name: editor.name,
+                    path: Some(path),
+                });
+            }
         }
         if self.editing_routing() {
             if let Some(editor) = self.rule_editor.take() {
@@ -878,13 +1268,24 @@ impl Client {
                 Some("Confirm or cancel the field before importing changes")
             }
             Id::OverwriteConflict
-                if !self.active_editor().is_some_and(|editor| {
-                    if self.editor.is_some() {
+                if !self.active_editor().is_some_and(|editor| match editor.scope {
+                    EditorScope::Config => {
                         let (key, _) = self.draft_key(&editor.name);
                         self.drafts
                             .get(&key)
                             .is_some_and(|draft| draft.conflict && draft.observed_disk.is_some())
-                    } else {
+                    }
+                    EditorScope::Nodes => {
+                        let path = editor
+                            .source_path
+                            .clone()
+                            .unwrap_or_else(|| self.default_nodes_path(&editor.name));
+                        let (key, _) = self.node_draft_key(&editor.name, &path);
+                        self.node_drafts
+                            .get(&key)
+                            .is_some_and(|draft| draft.conflict && draft.observed_disk.is_some())
+                    }
+                    EditorScope::Routing => {
                         let (key, _) = self.routing_draft_key(&editor.name);
                         self.routing_drafts
                             .get(&key)
@@ -995,61 +1396,114 @@ impl Client {
         );
         Ok(())
     }
-    pub fn prepare_overwrite_save(&mut self, routing: bool) -> Result<Action> {
-        let editor = if routing {
-            self.rule_editor
-                .as_ref()
-                .context(t("Open a configuration first"))?
-        } else {
-            self.editor
-                .as_ref()
-                .context(t("Open a configuration first"))?
-        };
-        let name = editor.name.clone();
-        if routing {
-            let (key, _) = self.routing_draft_key(&name);
-            if let Some(observed_disk) = self
-                .routing_drafts
-                .get_mut(&key)
-                .and_then(|draft| draft.observed_disk.take())
-            {
-                if let Some(draft) = self.routing_drafts.get_mut(&key) {
-                    draft.conflict = false;
-                    draft.editor.set_original(observed_disk.clone());
+    pub fn prepare_overwrite_save(
+        &mut self,
+        scope: EditorScope,
+        path: Option<PathBuf>,
+    ) -> Result<Action> {
+        match scope {
+            EditorScope::Routing => {
+                let name = self
+                    .rule_editor
+                    .as_ref()
+                    .context(t("Open a configuration first"))?
+                    .name
+                    .clone();
+                let (key, _) = self.routing_draft_key(&name);
+                if let Some(observed_disk) = self
+                    .routing_drafts
+                    .get_mut(&key)
+                    .and_then(|draft| draft.observed_disk.take())
+                {
+                    if let Some(draft) = self.routing_drafts.get_mut(&key) {
+                        draft.conflict = false;
+                        draft.editor.set_original(observed_disk.clone());
+                    }
+                    if let Some(editor) = self.rule_editor.as_mut() {
+                        editor.set_original(observed_disk);
+                    }
                 }
-                if let Some(editor) = self.rule_editor.as_mut() {
-                    editor.set_original(observed_disk);
-                }
+                let editor = self
+                    .rule_editor
+                    .as_mut()
+                    .context(t("Open a configuration first"))?;
+                let text = editor.prepare_save()?;
+                Ok(Action::SaveRouting {
+                    name: editor.name.clone(),
+                    original: editor.original.clone(),
+                    text,
+                })
             }
-            let editor = self.rule_editor.as_mut().context(t("Open a configuration first"))?;
-            let text = editor.prepare_save()?;
-            Ok(Action::SaveRouting {
-                name: editor.name.clone(),
-                original: editor.original.clone(),
-                text,
-            })
-        } else {
-            let (key, _) = self.draft_key(&name);
-            if let Some(observed_disk) = self
-                .drafts
-                .get_mut(&key)
-                .and_then(|draft| draft.observed_disk.take())
-            {
-                if let Some(draft) = self.drafts.get_mut(&key) {
-                    draft.conflict = false;
-                    draft.editor.set_original(observed_disk.clone());
+            EditorScope::Nodes => {
+                let name = self
+                    .node_editor
+                    .as_ref()
+                    .context(t("Open a configuration first"))?
+                    .name
+                    .clone();
+                let source_path = path
+                    .or_else(|| self.node_editor.as_ref().and_then(|e| e.source_path.clone()))
+                    .unwrap_or_else(|| self.default_nodes_path(&name));
+                let (key, _) = self.node_draft_key(&name, &source_path);
+                if let Some(observed_disk) = self
+                    .node_drafts
+                    .get_mut(&key)
+                    .and_then(|draft| draft.observed_disk.take())
+                {
+                    if let Some(draft) = self.node_drafts.get_mut(&key) {
+                        draft.conflict = false;
+                        draft.editor.set_original(observed_disk.clone());
+                    }
+                    if let Some(editor) = self.node_editor.as_mut() {
+                        if editor.source_path.as_ref() == Some(&source_path) {
+                            editor.set_original(observed_disk);
+                        }
+                    }
                 }
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.set_original(observed_disk);
-                }
+                let editor = self
+                    .node_editor
+                    .as_mut()
+                    .context(t("Open a configuration first"))?;
+                let text = editor.prepare_save()?;
+                Ok(Action::SaveNodes {
+                    name: editor.name.clone(),
+                    path: Some(editor.source_path.clone().unwrap_or(source_path)),
+                    original: editor.original_for_save(),
+                    text,
+                })
             }
-            let editor = self.editor.as_mut().context(t("Open a configuration first"))?;
-            let text = editor.prepare_save()?;
-            Ok(Action::Save {
-                name: editor.name.clone(),
-                original: editor.original.clone(),
-                text,
-            })
+            EditorScope::Config => {
+                let name = self
+                    .editor
+                    .as_ref()
+                    .context(t("Open a configuration first"))?
+                    .name
+                    .clone();
+                let (key, _) = self.draft_key(&name);
+                if let Some(observed_disk) = self
+                    .drafts
+                    .get_mut(&key)
+                    .and_then(|draft| draft.observed_disk.take())
+                {
+                    if let Some(draft) = self.drafts.get_mut(&key) {
+                        draft.conflict = false;
+                        draft.editor.set_original(observed_disk.clone());
+                    }
+                    if let Some(editor) = self.editor.as_mut() {
+                        editor.set_original(observed_disk);
+                    }
+                }
+                let editor = self
+                    .editor
+                    .as_mut()
+                    .context(t("Open a configuration first"))?;
+                let text = editor.prepare_save()?;
+                Ok(Action::Save {
+                    name: editor.name.clone(),
+                    original: editor.original.clone(),
+                    text,
+                })
+            }
         }
     }
     pub fn prompt(&mut self, prompt: Prompt) {
@@ -1144,24 +1598,35 @@ impl Client {
         match id {
             Id::Save => {
                 self.clear_editor_error();
-                let routing = self.editor.is_none() && self.editing_routing();
                 let editor = self
                     .active_editor_mut()
                     .expect("availability checks active editor");
+                let scope = editor.scope;
+                let source_path = editor.source_path.clone();
+                let original_for_save = editor.original_for_save();
+                let original = editor.original.clone();
+                let name = editor.name.clone();
                 match editor.prepare_save() {
                     Ok(text) => Input::Run(
-                        if routing {
-                            Action::SaveRouting {
-                                name: editor.name.clone(),
-                                original: editor.original.clone(),
+                        match scope {
+                            EditorScope::Routing => Action::SaveRouting {
+                                name,
+                                original,
                                 text,
-                            }
-                        } else {
-                            Action::Save {
-                                name: editor.name.clone(),
-                                original: editor.original.clone(),
+                            },
+                            EditorScope::Nodes => Action::SaveNodes {
+                                name: name.clone(),
+                                path: Some(
+                                    source_path.unwrap_or_else(|| self.default_nodes_path(&name)),
+                                ),
+                                original: original_for_save,
                                 text,
-                            }
+                            },
+                            EditorScope::Config => Action::Save {
+                                name,
+                                original,
+                                text,
+                            },
                         },
                         None,
                     ),
@@ -1212,8 +1677,10 @@ impl Client {
                 Input::Idle
             }
             Id::OverwriteConflict => {
-                let routing = self.editor.is_none() && self.editing_routing();
-                match self.prepare_overwrite_save(routing) {
+                let Some((scope, path)) = self.active_scope_and_path() else {
+                    return Input::Idle;
+                };
+                match self.prepare_overwrite_save(scope, path) {
                     Ok(action) => Input::Run(action, None),
                     Err(error) => {
                         self.notify_error(format!("{error:#}"));

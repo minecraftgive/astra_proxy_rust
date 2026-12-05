@@ -72,21 +72,27 @@ pub fn validate(config: &crate::config::ProxyConfig) -> Result<()> {
                 "Windows IPv6 TUN routes require tun.ipv6_address"
             );
             ensure!(tun.routes.iter().all(|v| v.parse::<ipnet::IpNet>().is_ok_and(|net| net.prefix_len() != 0)), "Use split default routes (0.0.0.0/1, 128.0.0.0/1 or ::/1, 8000::/1) on Windows to retain the physical default route");
-            let pending_gateway = tun.auto_gateway && tun.egress_interface().is_none();
+            use astra_model::config::proxy::GatewayMode;
+            let pending4 = matches!(config.egress.gateway, GatewayMode::Auto)
+                && config.egress.effective_interface(true).is_none();
+            let pending6 = matches!(config.egress.gateway6, GatewayMode::Auto)
+                && config.egress.effective_interface(true).is_none();
             for cidr in &tun.bypass {
-                ensure!(
-                    !cidr.contains(':')
-                        || !tun.gateway.is_some_and(|v| v.is_ipv4())
-                        || tun.gateway6.is_some()
-                        || pending_gateway,
-                    "IPv6 TUN bypass with an IPv4 gateway requires tun.gateway6"
-                );
-                ensure!(
-                    cidr.contains(':')
-                        || !tun.gateway.is_some_and(|v| v.is_ipv6())
-                        || pending_gateway,
-                    "IPv4 TUN bypass requires an IPv4 tun.gateway"
-                );
+                if cidr.contains(':') {
+                    ensure!(
+                        config.egress.effective_gateway6().is_some()
+                            || pending6
+                            || matches!(config.egress.gateway6, GatewayMode::None),
+                        "IPv6 TUN bypass requires an IPv6 egress.gateway6"
+                    );
+                } else {
+                    ensure!(
+                        config.egress.effective_gateway4().is_some()
+                            || pending4
+                            || matches!(config.egress.gateway, GatewayMode::None),
+                        "IPv4 TUN bypass requires an IPv4 egress.gateway"
+                    );
+                }
             }
         }
     }

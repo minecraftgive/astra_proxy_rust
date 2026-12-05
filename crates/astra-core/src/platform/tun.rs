@@ -1,6 +1,6 @@
 use crate::{mode_config::Tun, runtime::Current};
 use anyhow::{ensure, Context, Result};
-use astra_model::Inbound;
+use astra_model::{config::proxy::EgressConfig, Inbound};
 use futures_util::{SinkExt, StreamExt};
 #[cfg(not(windows))]
 use std::process::Command;
@@ -12,6 +12,7 @@ pub struct Prepared {
     adapter: Option<Arc<super::windows_network::AdapterGuard>>,
     device: Arc<tun_rs::AsyncDevice>,
     config: Tun,
+    egress: EgressConfig,
     routes: Routes,
 }
 pub struct Guard {
@@ -44,11 +45,53 @@ impl Drop for Guard {
 pub(crate) struct Routes {
     owned: Vec<Arc<OwnedRoute>>,
 }
+#[cfg(not(windows))]
+impl Drop for Routes {
+    fn drop(&mut self) {
+        let owned = std::mem::take(&mut self.owned);
+        if owned.len() <= 1 {
+            drop(owned);
+            return;
+        }
+        let mut unique = Vec::new();
+        let mut shared = Vec::new();
+        for arc in owned {
+            match Arc::try_unwrap(arc) {
+                Ok(route) => unique.push(route),
+                Err(arc) => shared.push(arc),
+            }
+        }
+        drop(shared);
+        if unique.len() <= 1 {
+            drop(unique);
+            return;
+        }
+        std::thread::scope(|s| {
+            for route in unique {
+                s.spawn(move || drop(route));
+            }
+        });
+    }
+}
 #[derive(Clone, PartialEq, Eq)]
 struct RouteSpec {
     cidr: String,
     interface: Option<String>,
     gateway: Option<std::net::IpAddr>,
+}
+impl RouteSpec {
+    fn parse(
+        cidr: &str,
+        interface: Option<&str>,
+        gateway: Option<std::net::IpAddr>,
+    ) -> Result<Self> {
+        let network: ipnet::IpNet = cidr.parse()?;
+        Ok(Self {
+            cidr: network.trunc().to_string(),
+            interface: interface.map(str::to_owned),
+            gateway,
+        })
+    }
 }
 pub(crate) struct OwnedRoute {
     spec: RouteSpec,
@@ -226,6 +269,58 @@ pub(super) fn recover_route(record: &RouteRecord, committed: bool) -> Result<()>
         false,
     ))
 }
+fn create_owned_route(spec: RouteSpec) -> Result<OwnedRoute> {
+    #[cfg(windows)]
+    {
+        let interface = spec
+            .interface
+            .as_deref()
+            .context("Windows route requires an interface")?;
+        Ok(OwnedRoute {
+            _route: super::windows_network::Route::create(&spec.cidr, interface, spec.gateway)?,
+            spec,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let mut record = RouteRecord {
+            cidr: spec.cidr.clone(),
+            interface: spec.interface.clone(),
+            gateway: spec.gateway,
+            fingerprint: None,
+        };
+        ensure!(
+            route_fingerprint(&record)?.is_none(),
+            "route already exists; refusing to replace it"
+        );
+        let lease = super::network_recovery::Lease::prepare(
+            super::network_recovery::Resource::UnixRoute(record.clone()),
+        )?;
+        command(&route(
+            &spec.cidr,
+            spec.interface.as_deref(),
+            spec.gateway,
+            true,
+        ))?;
+        record.fingerprint = route_fingerprint(&record)?;
+        ensure!(
+            record.fingerprint.is_some(),
+            "created route could not be verified; recovery record retained"
+        );
+        let owned = OwnedRoute {
+            record,
+            lease,
+            spec,
+        };
+        owned
+            .lease
+            .commit_resource(super::network_recovery::Resource::UnixRoute(
+                owned.record.clone(),
+            ))?;
+        Ok(owned)
+    }
+}
+
 impl Routes {
     /// Own a route into `interface` (the TUN) outside the TUN generation, e.g.
     /// system DNS takeover routes; refuses to replace an existing route.
@@ -239,65 +334,111 @@ impl Routes {
         gateway: Option<std::net::IpAddr>,
         previous: Option<&Guard>,
     ) -> Result<()> {
-        let network: ipnet::IpNet = cidr.parse()?;
-        let spec = RouteSpec {
-            cidr: network.trunc().to_string(),
-            interface: interface.map(str::to_owned),
-            gateway,
-        };
+        let spec = RouteSpec::parse(cidr, interface, gateway)?;
         if let Some(existing) =
             previous.and_then(|guard| guard.routes.owned.iter().find(|owned| owned.spec == spec))
         {
             self.owned.push(existing.clone());
             return Ok(());
         }
-        #[cfg(windows)]
-        let owned = OwnedRoute {
-            _route: super::windows_network::Route::create(
-                &spec.cidr,
-                interface.context("Windows route requires an interface")?,
-                gateway,
-            )?,
-            spec,
-        };
+        self.owned.push(Arc::new(create_owned_route(spec)?));
+        Ok(())
+    }
+    fn add_all(&mut self, specs: Vec<RouteSpec>, previous_owned: &[Arc<OwnedRoute>]) -> Result<()> {
+        let mut slots: Vec<Option<Arc<OwnedRoute>>> = vec![None; specs.len()];
+        let mut parallel = Vec::new();
+        let mut trailing = Vec::new();
+        let mut seen_cidrs = std::collections::HashSet::new();
+        for (index, spec) in specs.into_iter().enumerate() {
+            if let Some(existing) = previous_owned.iter().find(|owned| owned.spec == spec) {
+                slots[index] = Some(existing.clone());
+            } else if seen_cidrs.insert(spec.cidr.clone()) {
+                parallel.push((index, spec));
+            } else {
+                trailing.push((index, spec));
+            }
+        }
         #[cfg(not(windows))]
-        let owned = {
-            let mut record = RouteRecord {
-                cidr: spec.cidr.clone(),
-                interface: spec.interface.clone(),
-                gateway,
-                fingerprint: None,
-            };
-            ensure!(
-                route_fingerprint(&record)?.is_none(),
-                "route already exists; refusing to replace it"
-            );
-            let lease = super::network_recovery::Lease::prepare(
-                super::network_recovery::Resource::UnixRoute(record.clone()),
-            )?;
-            command(&route(&spec.cidr, interface, gateway, true))?;
-            record.fingerprint = route_fingerprint(&record)?;
-            ensure!(
-                record.fingerprint.is_some(),
-                "created route could not be verified; recovery record retained"
-            );
-            let owned = OwnedRoute {
-                record,
-                lease,
-                spec,
-            };
-            owned
-                .lease
-                .commit_resource(super::network_recovery::Resource::UnixRoute(
-                    owned.record.clone(),
-                ))?;
-            owned
+        let mut first_error = if parallel.len() <= 1 {
+            let mut error = None;
+            for (index, spec) in parallel {
+                match create_owned_route(spec) {
+                    Ok(owned) => slots[index] = Some(Arc::new(owned)),
+                    Err(err) => {
+                        error = Some(err);
+                        break;
+                    }
+                }
+            }
+            error
+        } else {
+            let results: Vec<(usize, Result<OwnedRoute>)> = std::thread::scope(|s| {
+                let handles: Vec<_> = parallel
+                    .into_iter()
+                    .map(|(index, spec)| (index, s.spawn(move || create_owned_route(spec))))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|(index, handle)| {
+                        let result = handle
+                            .join()
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("route setup worker panicked")));
+                        (index, result)
+                    })
+                    .collect()
+            });
+            let mut error = None;
+            for (index, result) in results {
+                match result {
+                    Ok(owned) => slots[index] = Some(Arc::new(owned)),
+                    Err(err) => {
+                        if error.is_none() {
+                            error = Some(err);
+                        }
+                    }
+                }
+            }
+            error
         };
-        self.owned.push(Arc::new(owned));
+        #[cfg(windows)]
+        let mut first_error = {
+            let mut error = None;
+            for (index, spec) in parallel {
+                match create_owned_route(spec) {
+                    Ok(owned) => slots[index] = Some(Arc::new(owned)),
+                    Err(err) => {
+                        error = Some(err);
+                        break;
+                    }
+                }
+            }
+            error
+        };
+        if first_error.is_none() {
+            for (index, spec) in trailing {
+                match create_owned_route(spec) {
+                    Ok(owned) => slots[index] = Some(Arc::new(owned)),
+                    Err(err) => {
+                        first_error = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+        for owned in slots.into_iter().flatten() {
+            self.owned.push(owned);
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
         Ok(())
     }
 }
-pub async fn prepare(config: Tun, previous: Option<&Guard>) -> Result<Prepared> {
+pub async fn prepare(
+    config: Tun,
+    egress: EgressConfig,
+    previous: Option<&Guard>,
+) -> Result<Prepared> {
     #[cfg(windows)]
     ensure!(astra_platform::elevation::is_elevated()?,
         "Enabling Windows TUN requires administrator permission; enable it from the updated TUI to request an elevated restart, or run the core as administrator (the profile is unchanged)");
@@ -381,24 +522,32 @@ pub async fn prepare(config: Tun, previous: Option<&Guard>) -> Result<Prepared> 
     let (device, adapter) = device;
     let name = device.name()?;
     #[cfg(windows)]
-    if let Some(interface) = config.egress_interface() {
+    if let Some(interface) = egress.effective_interface(true) {
         ensure!(
             super::windows_network::interface_index(interface)? != device.if_index()?,
-            "tun.interface must be the original physical egress, not the TUN adapter"
+            "egress.interface must be the original physical egress, not the TUN adapter"
         );
     }
-    let mut routes = Routes::default();
+    let mut specs = Vec::with_capacity(config.bypass.len() + config.routes.len());
     for cidr in &config.bypass {
-        routes.add(
+        specs.push(RouteSpec::parse(
             cidr,
-            config.egress_interface(),
-            config.gateway_for(cidr),
-            previous,
-        )?;
+            egress.effective_interface(true),
+            egress.gateway_for(cidr),
+        )?);
     }
     for cidr in &config.routes {
-        routes.add(cidr, Some(&name), None, previous)?;
+        specs.push(RouteSpec::parse(cidr, Some(&name), None)?);
     }
+    let previous_owned: Vec<Arc<OwnedRoute>> = previous
+        .map(|guard| guard.routes.owned.clone())
+        .unwrap_or_default();
+    let routes = tokio::task::spawn_blocking(move || {
+        let mut routes = Routes::default();
+        routes.add_all(specs, &previous_owned)?;
+        Ok::<_, anyhow::Error>(routes)
+    })
+    .await??;
     ensure!(
         device.mtu()? == config.mtu,
         "changing TUN MTU requires a new interface name (other settings and nodes can hot reload)"
@@ -407,6 +556,7 @@ pub async fn prepare(config: Tun, previous: Option<&Guard>) -> Result<Prepared> 
     Ok(Prepared {
         device,
         config,
+        egress,
         routes,
         #[cfg(windows)]
         adapter,
@@ -423,8 +573,11 @@ impl Prepared {
                         owned.spec
                             == RouteSpec {
                                 cidr: net.trunc().to_string(),
-                                interface: self.config.egress_interface().map(str::to_owned),
-                                gateway: self.config.gateway_for(cidr),
+                                interface: self
+                                    .egress
+                                    .effective_interface(true)
+                                    .map(str::to_owned),
+                                gateway: self.egress.gateway_for(cidr),
                             }
                     })
                 })
@@ -513,15 +666,15 @@ async fn run(device: Arc<tun_rs::AsyncDevice>, mtu: u16, current: Current) -> Re
         loop {
             let count = reader_device.recv(&mut packet).await?;
             // Consult the active generation: same-device reload keeps this reader.
-            let has_egress_interface = reader_current
-                .load()
+            let app = reader_current.load();
+            let has_egress_interface = app
                 .config
                 .tun
-                .as_ref()
-                .is_some_and(|tun| tun.egress_interface().is_some());
+                .is_some()
+                && app.config.egress.effective_interface(true).is_some();
             if !super::tun_ingress::accepts(&packet[..count], has_egress_interface) {
                 if !warned_scope {
-                    tracing::warn!("TUN dropped invalid or unscoped IPv6 link-local traffic; configure tun.interface with the physical egress to forward link-local traffic safely");
+                    tracing::warn!("TUN dropped invalid or unscoped IPv6 link-local traffic; configure egress.interface with the physical egress to forward link-local traffic safely");
                     warned_scope = true;
                 }
                 continue;

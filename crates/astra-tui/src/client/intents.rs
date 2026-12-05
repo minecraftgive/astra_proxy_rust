@@ -173,7 +173,7 @@ impl Client {
     }
     pub fn toggle_active(&mut self) -> Input {
         let Some(row) = self.active_core() else {
-            self.message = t("No profile yet · 7 then n to create one").into();
+            self.message = t("No profile yet · 8 then n to create one").into();
             return Input::Idle;
         };
         let name = row.instance.name.clone();
@@ -191,7 +191,7 @@ impl Client {
             return self.operation(operation);
         }
         let Some(row) = self.active_core().cloned() else {
-            self.message = t("No profile yet · 7 then n to create one").into();
+            self.message = t("No profile yet · 8 then n to create one").into();
             return Input::Idle;
         };
         self.kind = Kind::Core;
@@ -199,7 +199,7 @@ impl Client {
     }
     pub fn core_operation(&mut self, operation: Operation) -> Input {
         let Some(row) = self.active_core().cloned() else {
-            self.message = t("No profile yet · 7 then n to create one").into();
+            self.message = t("No profile yet · 8 then n to create one").into();
             return Input::Idle;
         };
         let previous_kind = self.kind;
@@ -212,7 +212,7 @@ impl Client {
     }
     pub fn explain_active_route(&mut self) -> Input {
         let Some(row) = self.active_core() else {
-            self.message = t("No profile yet · 7 then n to create one").into();
+            self.message = t("No profile yet · 8 then n to create one").into();
             return Input::Idle;
         };
         if row.pid.is_none() {
@@ -229,9 +229,36 @@ impl Client {
         }
         self.core_operation(Operation::Explain)
     }
+    pub fn edit_nodes(&mut self) -> Input {
+        if self.active_core().is_none() {
+            self.message = t("No profile yet · 8 then n to create one").into();
+            return Input::Idle;
+        }
+        self.suspend_editor();
+        self.kind = Kind::Core;
+        self.navigate(NODES)
+    }
+    pub fn node_search(&mut self) -> Input {
+        if self.active_core().is_none() {
+            self.message = t("No profile yet · 8 then n to create one").into();
+            return Input::Idle;
+        }
+        self.suspend_editor();
+        self.kind = Kind::Core;
+        if self.page == NODES && self.editor.is_none() {
+            if let Some(editor) = self.node_editor.as_mut() {
+                editor.begin_search();
+                return Input::Idle;
+            }
+        }
+        self.overlays.search_on_open = true;
+        let input = self.navigate(NODES);
+        self.apply_pending_search();
+        input
+    }
     pub fn edit_rules(&mut self) -> Input {
         if self.active_core().is_none() {
-            self.message = t("No profile yet · 7 then n to create one").into();
+            self.message = t("No profile yet · 8 then n to create one").into();
             return Input::Idle;
         }
         self.suspend_editor();
@@ -240,7 +267,7 @@ impl Client {
     }
     pub fn rule_search(&mut self) -> Input {
         if self.active_core().is_none() {
-            self.message = t("No profile yet · 7 then n to create one").into();
+            self.message = t("No profile yet · 8 then n to create one").into();
             return Input::Idle;
         }
         self.suspend_editor();
@@ -349,7 +376,11 @@ impl Client {
         if self.page == crate::client::navigation::LOGS {
             self.close_viewer();
         }
-        self.ensure_rule_editor()
+        if self.page == NODES {
+            self.ensure_node_editor()
+        } else {
+            self.ensure_rule_editor()
+        }
     }
 }
 
@@ -454,6 +485,8 @@ impl Client {
                 } else if matches!(page, OVERVIEW | CONNECTIONS) {
                     self.page = CONNECTIONS;
                     self.live_state.connection_filtering = true;
+                } else if page == NODES {
+                    return self.node_search();
                 } else if page == RULES {
                     return self.rule_search();
                 } else {
@@ -515,6 +548,8 @@ impl Client {
             self.dns_state.query_open = false;
             self.dns_state.status_open = false;
             self.dns_state.detail = false;
+        } else if self.page == NODES {
+            return self.node_search();
         } else if self.page == RULES {
             return self.rule_search();
         } else {
@@ -597,6 +632,11 @@ pub enum EditorAction {
     Import,
     ImportItems { rules: bool },
     ExportItems { share: bool },
+    SplitInlineNodes,
+    AttachNodeFile,
+    DetachNodeFile,
+    PrevNodeSource,
+    NextNodeSource,
     Save,
     Search,
     Suspend,
@@ -637,13 +677,47 @@ impl Client {
     }
     pub fn editor_action(&mut self, action: EditorAction) -> Input {
         let kind = self.kind;
-        let routing = self.editor.is_none() && self.editing_routing();
+        match action {
+            EditorAction::PrevNodeSource => return self.cycle_node_source(-1),
+            EditorAction::NextNodeSource => return self.cycle_node_source(1),
+            EditorAction::AttachNodeFile => {
+                if self.active_core().is_none() {
+                    self.message = t("No profile yet · 8 then n to create one").into();
+                } else {
+                    self.prompt(Prompt::AttachNodeFile);
+                }
+                return Input::Idle;
+            }
+            EditorAction::DetachNodeFile => {
+                let Some(core) = self.active_core() else {
+                    self.message = t("No profile yet · 8 then n to create one").into();
+                    return Input::Idle;
+                };
+                let name = core.instance.name.clone();
+                if let Some(source) = self.active_node_source_info() {
+                    if source.kind == NodeSourceKind::External {
+                        self.prompt(Prompt::DetachNodeFile {
+                            name,
+                            path: source.path.clone(),
+                            label: source.relative_or_name.clone(),
+                        });
+                    } else {
+                        self.message = t("Companion node file cannot be detached").into();
+                    }
+                } else {
+                    self.message = t("Select an external node file first").into();
+                }
+                return Input::Idle;
+            }
+            _ => {}
+        }
         let Some(editor) = self.active_editor_mut() else {
             return Input::Idle;
         };
+        let scope = editor.scope;
         match action {
             EditorAction::UpdateSubscriptions => {
-                if !routing && editor.is_dirty() {
+                if scope == crate::client::editor::EditorScope::Config && editor.is_dirty() {
                     self.message = t("Save subscription changes (Ctrl-S) before updating").into();
                 } else {
                     return Input::Run(Action::UpdateSubscriptions(editor.name.clone()), None);
@@ -656,20 +730,31 @@ impl Client {
                     self.message = "Confirm or cancel the field before importing".into();
                 }
             }
-            EditorAction::ImportItems { rules } if editor.browsing() => {
-                if routing {
+            EditorAction::ImportItems { rules } if editor.browsing() => match scope {
+                crate::client::editor::EditorScope::Routing => {
                     self.prompt(Prompt::ImportRule(crate::client::import::MergeMode::Append));
-                } else if rules {
-                    self.message = t("Routing rules moved to the Rules page (5)").into();
-                } else {
-                    self.prompt(Prompt::ImportNode(crate::client::import::MergeMode::Append));
                 }
-            }
-            EditorAction::ExportItems { share } if editor.browsing() => {
-                if routing {
+                crate::client::editor::EditorScope::Nodes => {
+                    if rules {
+                        self.message = t("Routing rules moved to the Rules page (6)").into();
+                    } else {
+                        self.prompt(Prompt::ImportNode(crate::client::import::MergeMode::Append));
+                    }
+                }
+                crate::client::editor::EditorScope::Config => {
+                    self.message = t(if rules {
+                        "Routing rules moved to the Rules page (6)"
+                    } else {
+                        "Manage nodes on the Nodes page (5)"
+                    })
+                    .into();
+                }
+            },
+            EditorAction::ExportItems { share } if editor.browsing() => match scope {
+                crate::client::editor::EditorScope::Routing => {
                     if share {
                         self.message =
-                            t("Share links export nodes from profile configuration").into();
+                            t("Share links export nodes from the Nodes page (5)").into();
                     } else if editor.selected_rule_index().is_ok() {
                         match editor.export_selected_rule() {
                             Ok(text) => self.prompt(Prompt::ExportRule { text }),
@@ -678,13 +763,40 @@ impl Client {
                     } else {
                         self.message = t("Select a rule to export").into();
                     }
-                } else if kind == Kind::Core {
+                }
+                crate::client::editor::EditorScope::Nodes if kind == Kind::Core => {
                     return self.start_node_export(share);
+                }
+                crate::client::editor::EditorScope::Config => {
+                    self.message = t("Manage nodes on the Nodes page (5)").into();
+                }
+                _ => {}
+            },
+            EditorAction::SplitInlineNodes if editor.browsing() => {
+                let name = editor.name.clone();
+                let original = editor.original.clone();
+                match editor.prepare_save() {
+                    Ok(text) => match Editor::split_inline_nodes_texts(&text, None) {
+                        Ok(_) => {
+                            return Input::Run(
+                                Action::SplitInlineNodes {
+                                    name,
+                                    original,
+                                    text,
+                                },
+                                None,
+                            );
+                        }
+                        Err(error) => self.notify_error(format!("{error:#}")),
+                    },
+                    Err(error) => self.notify_error(format!("{error:#}")),
                 }
             }
             EditorAction::Save => return self.run_command(crate::client::commands::Id::Save),
             EditorAction::Search => editor.begin_search(),
-            EditorAction::Suspend if !routing => self.suspend_editor(),
+            EditorAction::Suspend if scope == crate::client::editor::EditorScope::Config => {
+                self.suspend_editor()
+            }
             _ => {}
         }
         Input::Idle

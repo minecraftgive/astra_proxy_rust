@@ -107,10 +107,10 @@ async fn stopped_refresh_updates_cache_and_preserves_saved_config_and_last_good_
         for (request_path, status, body) in [
             ("/sub", 200, valid),
             ("/sub", 200, valid),
-            ("/new", 503, ""),
-            ("/new", 200, "invalid yaml: ["),
-            ("/new", 200, "proxies: []"),
-            ("/new", 200, "proxies: [{name: imported, type: invalid}, {name: new, type: http, server: 127.0.0.1, port: 4567}]"),
+            ("/sub", 503, ""),
+            ("/sub", 200, "invalid yaml: ["),
+            ("/sub", 200, "proxies: []"),
+            ("/sub", 200, "proxies: [{name: imported, type: invalid}, {name: new, type: http, server: 127.0.0.1, port: 4567}]"),
             ("/new", 200, "proxies: [{name: new, type: http, server: 127.0.0.1, port: 4567}]"),
         ] {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -162,28 +162,20 @@ async fn stopped_refresh_updates_cache_and_preserves_saved_config_and_last_good_
     .await
     .unwrap()
     .contains("unchanged: 1"));
-    assert_eq!(
-        std::fs::metadata(&cache_path).unwrap().modified().unwrap(),
-        timestamp
-    );
-    let changed = text.replace("/sub'", "/new'");
-    std::fs::write(&path, &changed).unwrap();
     let mut rebased_bytes = None;
     for _ in 0..4 {
         assert!(refresh_once(
             &path,
-            App::from_texts(&path, changed.clone(), routing.clone()).unwrap()
+            App::from_texts(&path, text.clone(), routing.clone()).unwrap()
         )
         .await
         .is_err());
         let cached = cached_app(
             &path,
-            App::from_texts(&path, changed.clone(), routing.clone()).unwrap(),
+            App::from_texts(&path, text.clone(), routing.clone()).unwrap(),
         );
         assert_eq!(cached.config.proxy_groups["remote"].members, ["imported"]);
-        assert!(cached.config.subscriptions["remote"].url.ends_with("/new"));
         let bytes = std::fs::read(&cache_path).unwrap();
-        assert_eq!(read(&path).unwrap().base, changed);
         assert_eq!(
             rebased_bytes
                 .get_or_insert_with(|| bytes.clone())
@@ -191,6 +183,13 @@ async fn stopped_refresh_updates_cache_and_preserves_saved_config_and_last_good_
             bytes.as_slice()
         );
     }
+    let changed = text.replace("/sub'", "/new'");
+    std::fs::write(&path, &changed).unwrap();
+    let mismatch = cached_app(
+        &path,
+        App::from_texts(&path, changed.clone(), routing.clone()).unwrap(),
+    );
+    assert!(mismatch.config.proxy_groups["remote"].members.is_empty());
     assert!(refresh_once(
         &path,
         App::from_texts(&path, changed.clone(), routing.clone()).unwrap()
@@ -273,24 +272,23 @@ fn cache_survives_config_changes_and_is_ignored_after_corruption() {
     let config = directory.join("proxy.toml");
     let base =
         "socks5_listen='127.0.0.1:1080'\n[subscriptions.feed]\nurl='http://127.0.0.1:1/config'\n";
-    let settings = Subscription {
+    std::fs::write(&config, base).unwrap();
+    let cached_outbound: OutboundConfig =
+        toml::from_str("kind='socks5'\ntag='cached-node'\nserver='127.0.0.1:1234'\n").unwrap();
+    let overlay = SubscriptionOverlay {
         url: "http://127.0.0.1:1/config".into(),
+        outbounds: vec![cached_outbound],
+        groups: BTreeMap::new(),
         managed_nodes: vec!["cached-node".into()],
-        ..Default::default()
+        managed_groups: vec![],
     };
-    let effective = format!(
-        "{base}\n[[outbounds]]\nkind='socks5'\ntag='cached-node'\nserver='127.0.0.1:1234'\n"
+    let state = OverlayState::new(
+        SubscriptionOverlayCache::new([("feed".into(), overlay.clone())].into_iter().collect()),
+        false,
     );
-    let cache = Cache {
-        base: base.into(),
-        effective: effective.clone(),
-        subscriptions: [("feed".into(), settings)].into_iter().collect(),
-        legacy_ownership: None,
-        saved: false.into(),
-    };
-    save(&config, &cache).unwrap();
-    save(&config, &cache).unwrap();
-    assert_eq!(read(&config).unwrap().effective, effective);
+    save(&config, &state).unwrap();
+    save(&config, &state).unwrap();
+    assert_eq!(read(&config).unwrap().cache.subscriptions["feed"], overlay);
     let routing = Some("default_action='direct'\n".to_owned());
     let original = App::from_texts(&config, base.into(), routing.clone()).unwrap();
     let app = cached_app(&config, original);
@@ -307,12 +305,15 @@ fn cache_survives_config_changes_and_is_ignored_after_corruption() {
     assert_eq!(app.config.proxy_groups["feed"].members, ["cached-node"]);
     assert!(app.outbounds.contains_key("local"));
     let legacy_base = base.replace("[subscriptions.feed]", "[subscription]");
-    let legacy_cache = serde_json::json!({
-        "base": legacy_base,
-        "effective": effective.replace("[subscriptions.feed]", "[subscription]"),
-        "ownership": cache.subscriptions["feed"],
-    });
-    std::fs::write(path(&config).unwrap(), legacy_cache.to_string()).unwrap();
+    let legacy_state = OverlayState::new(
+        SubscriptionOverlayCache::new(
+            [(astra_convert::subscription::LEGACY_SOURCE.into(), overlay)]
+                .into_iter()
+                .collect(),
+        ),
+        false,
+    );
+    save(&config, &legacy_state).unwrap();
     let app = cached_app(
         &config,
         App::from_texts(&config, legacy_base.clone(), routing.clone()).unwrap(),
@@ -329,5 +330,87 @@ fn cache_survives_config_changes_and_is_ignored_after_corruption() {
     );
     assert!(app.outbounds.is_empty());
     std::fs::remove_file(path(&config).unwrap()).unwrap();
+    std::fs::remove_file(&config).unwrap();
     std::fs::remove_dir(directory).unwrap();
+}
+
+#[tokio::test]
+async fn subscription_overlay_rejects_collision_with_companion_nodes_toml_without_touching_disk() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let core_path = dir.path().join("core.toml");
+    let nodes_path = astra_model::config::nodes::nodes_path_for(&core_path);
+    let routing_path = astra_model::config::routing::routing_path_for(&core_path);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await.unwrap());
+        }
+        let body = "proxies: [{name: shared-node, type: http, server: 127.0.0.1, port: 4567}]";
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+
+    let core_text = format!(
+        "socks5_listen='127.0.0.1:1080'\n[subscriptions.remote]\nurl='http://{address}/sub'\nproxy='DIRECT'\n"
+    );
+    let nodes_text = "[[outbounds]]\ntag='shared-node'\nkind='socks5'\nserver='127.0.0.1:1081'\n";
+    let routing_text = "default_action='direct'\n";
+    std::fs::write(&core_path, &core_text).unwrap();
+    std::fs::write(&nodes_path, nodes_text).unwrap();
+    std::fs::write(&routing_path, routing_text).unwrap();
+
+    let app = App::load(&core_path).unwrap();
+    assert!(app.outbounds.contains_key("shared-node"));
+    let err = refresh_once(&core_path, app).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("conflicts with a manual node"),
+        "{err:#}"
+    );
+    assert_eq!(std::fs::read_to_string(&core_path).unwrap(), core_text);
+    assert_eq!(std::fs::read_to_string(&nodes_path).unwrap(), nodes_text);
+    assert_eq!(std::fs::read_to_string(&routing_path).unwrap(), routing_text);
+
+    // Also verify cached overlay colliding with newly added companion node is rejected by cached_app
+    let colliding_outbound: OutboundConfig =
+        toml::from_str("kind='socks5'\ntag='shared-node'\nserver='127.0.0.1:9999'\n").unwrap();
+    let state = OverlayState::new(
+        SubscriptionOverlayCache::new(
+            [(
+                "remote".into(),
+                SubscriptionOverlay {
+                    url: format!("http://{address}/sub"),
+                    outbounds: vec![colliding_outbound],
+                    groups: BTreeMap::new(),
+                    managed_nodes: vec!["shared-node".into()],
+                    managed_groups: vec![],
+                },
+            )]
+            .into_iter()
+            .collect(),
+        ),
+        false,
+    );
+    save(&core_path, &state).unwrap();
+    let app = cached_app(&core_path, App::load(&core_path).unwrap());
+    // Manual companion node wins; colliding overlay is rejected
+    match &app.outbounds["shared-node"] {
+        OutboundConfig::Socks5 { server, .. } => assert_eq!(server, "127.0.0.1:1081"),
+        other => panic!("unexpected outbound: {other:?}"),
+    }
+    assert!(app.config.proxy_groups["remote"].members.is_empty());
+    let _ = std::fs::remove_file(path(&core_path).unwrap());
+    server.await.unwrap();
 }

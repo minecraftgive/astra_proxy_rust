@@ -2,6 +2,7 @@
 mod elevation;
 mod nettool_environment;
 mod network;
+mod nodes;
 
 async fn read_bounded(reader: impl tokio::io::AsyncRead + Unpin, limit: usize) -> Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
@@ -226,6 +227,16 @@ pub(crate) enum SupervisorCommand {
         original: String,
         text: String,
     },
+    SaveNodes {
+        name: String,
+        path: Option<PathBuf>,
+        original: Option<String>,
+        text: String,
+    },
+    SaveBundle {
+        name: String,
+        files: Vec<astra_ipc::management::v2::BundleFileWrite>,
+    },
     Reap,
     Shutdown,
 }
@@ -254,6 +265,8 @@ impl SupervisorCommand {
             Self::CancelElevation { name, .. } => format!("Cancel elevation for {name}"),
             Self::Save { name, .. } => format!("Save configuration for {name}"),
             Self::SaveRouting { name, .. } => format!("Save routing configuration for {name}"),
+            Self::SaveNodes { name, .. } => format!("Save nodes configuration for {name}"),
+            Self::SaveBundle { name, .. } => format!("Save configuration bundle for {name}"),
             Self::Reap => "Reap exited cores".into(),
             Self::Shutdown => "Shutdown manager".into(),
         }
@@ -310,6 +323,7 @@ pub(super) struct Running {
     child: ManagedChild,
     config: String,
     routing_config: Option<String>,
+    node_files: Vec<astra_model::control::ConfigFileSnapshot>,
     config_path: PathBuf,
     boot_id: Option<String>,
 }
@@ -495,8 +509,28 @@ struct DiagnosticPlan {
     diagnostic_executable: PathBuf,
     config_path: PathBuf,
     text: String,
+    routing_text: Option<String>,
+    node_files: Option<Vec<astra_model::control::ConfigFileSnapshot>>,
     running: bool,
     control: Option<(PathBuf, Option<u32>)>,
+}
+#[derive(Serialize)]
+struct DiagnoseRequestPayload {
+    config: String,
+    targets: Option<Vec<String>>,
+    list_targets: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_files: Option<Vec<astra_model::control::ConfigFileSnapshot>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routing_text: Option<String>,
+}
+#[derive(Serialize)]
+struct StdinConfigPayload {
+    config: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_files: Option<Vec<astra_model::control::ConfigFileSnapshot>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routing_text: Option<String>,
 }
 pub(super) fn default_diagnostic_executable(bin: &std::path::Path) -> Result<PathBuf> {
     #[cfg(test)]
@@ -526,8 +560,16 @@ impl DiagnosticPlan {
                 snapshot.text.len() <= CONFIG_LIMIT,
                 "Configuration exceeds 480 KiB"
             );
+            for file in &snapshot.node_files {
+                anyhow::ensure!(
+                    file.text.len() <= astra_model::config::NODES_DOCUMENT_LIMIT,
+                    "Node configuration exceeds 2 MiB"
+                );
+            }
             self.config_path = snapshot.path;
             self.text = snapshot.text;
+            self.routing_text = snapshot.routing_text;
+            self.node_files = Some(snapshot.node_files);
         }
         Ok(())
     }
@@ -538,10 +580,12 @@ impl DiagnosticPlan {
     ) -> Result<()> {
         use astra_model::diagnostics::Event;
         self.refresh().await?;
-        let payload = serde_json::to_vec(&astra_model::diagnostics::Request {
+        let payload = serde_json::to_vec(&DiagnoseRequestPayload {
             config: self.text,
             targets: Some(targets),
             list_targets: false,
+            node_files: self.node_files,
+            routing_text: self.routing_text,
         })?;
         let running = self.running;
         pipe_events(
@@ -597,15 +641,31 @@ impl DiagnosticPlan {
                     snapshot.text.len() <= CONFIG_LIMIT,
                     "Configuration exceeds 480 KiB"
                 );
+                for file in &snapshot.node_files {
+                    anyhow::ensure!(
+                        file.text.len() <= astra_model::config::NODES_DOCUMENT_LIMIT,
+                        "Node configuration exceeds 2 MiB"
+                    );
+                }
                 self.config_path = snapshot.path;
                 self.text = snapshot.text;
+                self.routing_text = snapshot.routing_text;
+                self.node_files = Some(snapshot.node_files);
             }
             let selected = targets.is_some() || list;
             let payload = if selected {
-                serde_json::to_vec(&astra_model::diagnostics::Request {
+                serde_json::to_vec(&DiagnoseRequestPayload {
                     config: self.text,
                     targets,
                     list_targets: list,
+                    node_files: self.node_files,
+                    routing_text: self.routing_text,
+                })?
+            } else if self.node_files.is_some() || self.routing_text.is_some() {
+                serde_json::to_vec(&StdinConfigPayload {
+                    config: self.text,
+                    node_files: self.node_files,
+                    routing_text: self.routing_text,
                 })?
             } else {
                 self.text.into_bytes()
@@ -769,8 +829,19 @@ fn ensure_config(kind: CoreKind, path: &Path) -> Result<bool> {
         return Err(error).context("Write default configuration");
     }
     if kind == CoreKind::Core {
+        let nodes_existed = astra_model::config::nodes::nodes_path_for(path).exists();
+        let nodes_path = match nodes::ensure_nodes_config(path) {
+            Ok(nodes_path) => nodes_path,
+            Err(error) => {
+                let _ = fs::remove_file(path);
+                return Err(error);
+            }
+        };
         if let Err(error) = ensure_routing_config(path) {
             let _ = fs::remove_file(path);
+            if !nodes_existed {
+                let _ = fs::remove_file(nodes_path);
+            }
             return Err(error);
         }
     }
@@ -792,9 +863,11 @@ pub(crate) fn ensure_routing_config(core_path: &Path) -> Result<PathBuf> {
         .parent()
         .context("Routing configuration needs a parent directory")?;
     let template = match read_config(core_path) {
-        Ok(core_text) => astra_model::config::routing_template_for(
-            &astra_platform::config_migration::core_for_host(&core_text)?.0,
-        ),
+        Ok(core_text) => {
+            let effective = astra_platform::config_migration::core_for_host(&core_text)?.0;
+            let has_external_nodes = nodes::core_has_external_nodes(core_path, &effective);
+            astra_model::config::routing_template_for_bundle(&effective, has_external_nodes)
+        }
         Err(_) => astra_model::config::routing_template(),
     };
     let parent_existed = parent.exists();
@@ -851,15 +924,20 @@ pub(crate) fn read_routing_text_if_needed(
 
 pub(crate) fn combined_digest_for_core(core_path: &Path, core_text: &str) -> Result<u64> {
     let routing = read_routing_text_if_needed(core_path, core_text)?;
-    Ok(control::combined_config_digest(
+    let node_files = nodes::collect_node_snapshots_strict(core_path, core_text)?;
+    Ok(control::bundle_config_digest(
         core_text,
+        &node_files,
         routing.as_deref(),
     ))
 }
 
 pub(crate) fn best_effort_digest_for_core(core_path: &Path, core_text: &str) -> u64 {
-    combined_digest_for_core(core_path, core_text)
-        .unwrap_or_else(|_| control::config_digest(core_text))
+    let routing = read_routing_text_if_needed(core_path, core_text)
+        .ok()
+        .flatten();
+    let node_files = nodes::collect_node_snapshots_best_effort(core_path, core_text);
+    control::bundle_config_digest(core_text, &node_files, routing.as_deref())
 }
 
 pub(super) fn instance_changed(
@@ -873,23 +951,32 @@ pub(super) fn instance_changed(
     let Ok(core_text) = read_config(&instance.config) else {
         return true;
     };
-    let routing_text = match instance.kind {
-        CoreKind::Core => match read_routing_text_if_needed(&instance.config, &core_text) {
-            Ok(routing) => routing,
-            Err(_) => return true,
-        },
-        CoreKind::Server => None,
+    let (routing_text, node_files) = match instance.kind {
+        CoreKind::Core => {
+            let Ok(routing) = read_routing_text_if_needed(&instance.config, &core_text) else {
+                return true;
+            };
+            let Ok(nodes) = nodes::collect_node_snapshots_strict(&instance.config, &core_text) else {
+                return true;
+            };
+            (routing, nodes)
+        }
+        CoreKind::Server => (None, Vec::new()),
     };
     if let Some(applied) = applied {
         let canonical =
             fs::canonicalize(&instance.config).unwrap_or_else(|_| instance.config.clone());
         let digest = match instance.kind {
-            CoreKind::Core => control::combined_config_digest(&core_text, routing_text.as_deref()),
+            CoreKind::Core => {
+                control::bundle_config_digest(&core_text, &node_files, routing_text.as_deref())
+            }
             CoreKind::Server => control::config_digest(&core_text),
         };
         applied.path != canonical || applied.digest != digest
     } else {
-        core_text != running.config || routing_text != running.routing_config
+        core_text != running.config
+            || routing_text != running.routing_config
+            || node_files != running.node_files
     }
 }
 
@@ -899,22 +986,92 @@ impl Manager {
             publisher.publish(self);
         }
     }
+    #[cfg(test)]
     fn node_tags(&self, name: &str) -> Result<Vec<String>> {
+        self.node_tags_with_snapshot(name, None)
+    }
+    pub(super) fn node_sources(
+        &self,
+        name: &str,
+    ) -> Result<Vec<astra_ipc::management::v2::NodeSourceInfo>> {
+        let instance = self.instance(name)?;
+        anyhow::ensure!(
+            instance.kind == CoreKind::Core,
+            crate::error::message(
+                astra_ipc::management::v2::ErrorCode::Unsupported,
+                "Server instances do not have node configuration"
+            )
+        );
+        nodes::node_sources_for(&instance.config, &self.config_home)
+    }
+    pub(super) fn nodes_document(
+        &self,
+        name: &str,
+        path: Option<PathBuf>,
+    ) -> Result<astra_ipc::management::v2::NodesDocument> {
+        let instance = self.instance(name)?;
+        anyhow::ensure!(
+            instance.kind == CoreKind::Core,
+            crate::error::message(
+                astra_ipc::management::v2::ErrorCode::Unsupported,
+                "Server instances do not have node configuration"
+            )
+        );
+        let core_effective = read_effective_config(&instance.config, CoreKind::Core)?;
+        let allowed = nodes::node_files_entries(&core_effective);
+        let (target_path, _kind, writable) = nodes::resolve_instance_node_path(
+            &instance.config,
+            &self.config_home,
+            path.as_deref(),
+            &allowed,
+        )?;
+        let (exists, text) = match nodes::read_nodes_if_exists(&target_path)? {
+            Some(text) => (true, text),
+            None => (false, String::new()),
+        };
+        let revision = crate::registry::revision(&text);
+        Ok(astra_ipc::management::v2::NodesDocument {
+            instance: self.state.identity(name)?,
+            path: target_path,
+            exists,
+            writable,
+            text,
+            revision,
+        })
+    }
+    fn node_tags_with_snapshot(
+        &self,
+        name: &str,
+        snapshot: Option<&astra_model::control::ConfigSnapshot>,
+    ) -> Result<Vec<String>> {
         let instance = self.instance(name)?;
         anyhow::ensure!(instance.kind == CoreKind::Core, "Select a core instance");
         let mut tags = std::collections::BTreeSet::new();
-        if let Ok(config) = read_effective_config(&instance.config, instance.kind)
-            .and_then(|text| Ok(toml::from_str::<toml::Value>(&text)?))
-        {
-            if let Some(nodes) = config.get("outbounds").and_then(toml::Value::as_array) {
-                tags.extend(
-                    nodes
-                        .iter()
-                        .filter_map(|node| node.get("tag").and_then(toml::Value::as_str))
-                        .filter(|tag| !tag.is_empty())
-                        .map(str::to_owned),
-                );
+        let (core_path, effective_text, snapshots) = match snapshot {
+            Some(snap) => {
+                let Ok((migrated, _)) = astra_platform::config_migration::core_for_host(&snap.text)
+                else {
+                    return Ok(Vec::new());
+                };
+                (
+                    snap.path.as_path(),
+                    migrated.into_owned(),
+                    Some(snap.node_files.as_slice()),
+                )
             }
+            None => {
+                let Ok(text) = read_effective_config(&instance.config, instance.kind) else {
+                    return Ok(Vec::new());
+                };
+                (instance.config.as_path(), text, None)
+            }
+        };
+        if let Ok(config) = toml::from_str::<toml::Value>(&effective_text) {
+            tags.extend(nodes::collect_outbound_tags_best_effort(
+                core_path,
+                &effective_text,
+                snapshots,
+            ));
             if let Some(groups) = config.get("proxy_groups").and_then(toml::Value::as_table) {
                 tags.extend(
                     groups
@@ -946,6 +1103,8 @@ impl Manager {
                 Some(r) => r.config.clone(),
                 None => read_config(&instance.config)?,
             },
+            routing_text: running.and_then(|r| r.routing_config.clone()),
+            node_files: running.map(|r| r.node_files.clone()),
             running: running.is_some(),
             control: running.map(|r| (self.socket(name), r.child.id())),
         })
@@ -1147,6 +1306,110 @@ impl Manager {
         anyhow::ensure!(
             output.status.success(),
             "Routing configuration invalid:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(validation_warnings(&output))
+    }
+    async fn validate_nodes_text_cli(
+        &self,
+        core_path: &Path,
+        node_file: Option<&Path>,
+        text: &str,
+    ) -> Result<String> {
+        astra_ipc::progress::report(
+            "Validate nodes configuration",
+            node_file.unwrap_or(core_path).display().to_string(),
+        );
+        use tokio::io::AsyncWriteExt;
+        let output = timeout(Duration::from_secs(20), async {
+            let mut command = core_process(self.bin.join(CoreKind::Core.binary()), &self.runtime_dir);
+            command.arg("--check-nodes-stdin").arg(core_path);
+            if let Some(node_file) = node_file {
+                command.arg("--node-file").arg(node_file);
+            }
+            let mut child = command
+                .env_remove("ASTRA_CONTROL_SOCKET")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            let mut stdin = child.stdin.take().context("Missing validation input")?;
+            stdin.write_all(text.as_bytes()).await?;
+            drop(stdin);
+            child
+                .wait_with_output()
+                .await
+                .context("Nodes configuration check failed")
+        })
+        .await
+        .context("Nodes configuration check timed out")??;
+        anyhow::ensure!(
+            output.status.success(),
+            "Nodes configuration invalid:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(validation_warnings(&output))
+    }
+    async fn validate_bundle_cli(
+        &self,
+        core_path: &Path,
+        core: Option<&str>,
+        routing: Option<&str>,
+        nodes: &[(PathBuf, Option<&str>)],
+    ) -> Result<String> {
+        #[derive(Serialize)]
+        struct Node<'a> {
+            path: &'a Path,
+            text: Option<&'a str>,
+        }
+        #[derive(Serialize)]
+        struct Bundle<'a> {
+            core: Option<&'a str>,
+            routing: Option<&'a str>,
+            nodes: Vec<Node<'a>>,
+        }
+        astra_ipc::progress::report(
+            "Validate configuration bundle",
+            core_path.display().to_string(),
+        );
+        let payload = serde_json::to_vec(&Bundle {
+            core,
+            routing,
+            nodes: nodes
+                .iter()
+                .map(|(path, text)| Node {
+                    path: path.as_path(),
+                    text: *text,
+                })
+                .collect(),
+        })?;
+        use tokio::io::AsyncWriteExt;
+        let output = timeout(Duration::from_secs(20), async {
+            let mut child = core_process(self.bin.join(CoreKind::Core.binary()), &self.runtime_dir)
+                .arg("--check-bundle-stdin")
+                .arg(core_path)
+                .env_remove("ASTRA_CONTROL_SOCKET")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            let mut stdin = child.stdin.take().context("Missing validation input")?;
+            stdin.write_all(&payload).await?;
+            drop(stdin);
+            child
+                .wait_with_output()
+                .await
+                .context("Bundle configuration check failed")
+        })
+        .await
+        .context("Bundle configuration check timed out")??;
+        anyhow::ensure!(
+            output.status.success(),
+            "Configuration bundle invalid:\n{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -1355,12 +1618,18 @@ impl Manager {
         } else {
             None
         };
+        let node_files = if instance.kind == CoreKind::Core {
+            nodes::collect_node_snapshots_best_effort(&instance.config, &config)
+        } else {
+            Vec::new()
+        };
         self.running.insert(
             name.to_owned(),
             Running {
                 child,
                 config,
                 routing_config,
+                node_files,
                 config_path: instance.config.clone(),
                 boot_id: None,
             },
@@ -1394,7 +1663,7 @@ impl Manager {
                 self.notify();
                 return Ok(());
             }
-            sleep(Duration::from_millis(50)).await;
+            sleep(Duration::from_millis(15)).await;
         }
         self.stop(name).await?;
         bail!("Core did not become ready:\n{}", self.tail(name, 2048))
@@ -1416,6 +1685,11 @@ impl Manager {
         } else {
             None
         };
+        let node_files = if i.kind == CoreKind::Core {
+            nodes::collect_node_snapshots_best_effort(path, &core_text)
+        } else {
+            Vec::new()
+        };
         let run = self
             .running
             .get_mut(name)
@@ -1423,6 +1697,7 @@ impl Manager {
         anyhow::ensure!(run.child.id() == Some(status.pid), "Core PID mismatch");
         run.config = core_text;
         run.routing_config = routing_config;
+        run.node_files = node_files;
         run.config_path = path.to_owned();
         self.commit_process(name).await?;
         Ok(())
@@ -1476,6 +1751,7 @@ impl Manager {
         &mut self,
         name: &str,
         allow_uac: bool,
+        system_proxy: Option<bool>,
     ) -> Result<astra_model::runtime::Snapshot> {
         let previous_pid = self
             .running
@@ -1499,6 +1775,9 @@ impl Manager {
         let previous =
             astra_platform::runtime::load_overrides_in(&self.runtime_dir, &instance.config)?;
         let mut next = previous.clone();
+        if let Some(enabled) = system_proxy {
+            next.system_proxy = Some(enabled);
+        }
         next.tun = Some(true);
         let path = astra_platform::storage::runtime_path_in(
             &self.runtime_dir,
@@ -1794,7 +2073,7 @@ impl Manager {
         )?;
         atomic_write(&instance.config, text.as_bytes())?;
         let mut outcome = self
-            .reload_or_rollback(&name, &instance.config, &instance.config, &original)
+            .reload_or_rollback(&name, &instance.config, &instance.config, Some(&original))
             .await?;
         outcome.message.push_str(&warnings);
         Ok(outcome)
@@ -1849,24 +2128,462 @@ impl Manager {
         )?;
         atomic_write(&routing_path, text.as_bytes())?;
         let mut outcome = self
-            .reload_or_rollback(&name, &instance.config, &routing_path, &original)
+            .reload_or_rollback(&name, &instance.config, &routing_path, Some(&original))
             .await?;
         outcome.message.push_str(&warnings);
         Ok(outcome)
+    }
+    async fn save_nodes(
+        &mut self,
+        name: String,
+        path: Option<PathBuf>,
+        original: Option<String>,
+        text: String,
+    ) -> Result<astra_ipc::management::v2::SaveOutcome> {
+        use astra_ipc::management::v2::{ErrorCode, FileScope, NodeSourceKind};
+        anyhow::ensure!(
+            text.len() <= astra_model::config::NODES_DOCUMENT_LIMIT,
+            crate::error::message(
+                ErrorCode::InvalidRequest,
+                "Nodes configuration exceeds 2 MiB"
+            )
+        );
+        let instance = self.instance(&name)?;
+        anyhow::ensure!(
+            instance.kind == CoreKind::Core,
+            crate::error::message(
+                ErrorCode::Unsupported,
+                "Server instances do not have node configuration"
+            )
+        );
+        let core_effective = read_effective_config(&instance.config, CoreKind::Core)?;
+        let allowed = nodes::node_files_entries(&core_effective);
+        let (target_path, kind, writable) = nodes::resolve_instance_node_path(
+            &instance.config,
+            &self.config_home,
+            path.as_deref(),
+            &allowed,
+        )?;
+        anyhow::ensure!(
+            writable,
+            crate::error::message(
+                ErrorCode::InvalidRequest,
+                format!("Node file {} is not writable", target_path.display())
+            )
+        );
+        Self::verify_original_state(&target_path, original.as_deref(), nodes::read_nodes_text, "on disk")?;
+        astra_model::config::nodes::validate_nodes_text(&text)
+            .map_err(|err| crate::error::message(ErrorCode::InvalidRequest, err))?;
+        let cli_node_file = matches!(kind, NodeSourceKind::External).then_some(target_path.as_path());
+        let warnings = self
+            .validate_nodes_text_cli(&instance.config, cli_node_file, &text)
+            .await?;
+        Self::verify_original_state(&target_path, original.as_deref(), nodes::read_nodes_text, "during validation")?;
+        astra_ipc::progress::report(
+            "Save nodes configuration",
+            "Validation passed; writing private backup and atomic replacement",
+        );
+        let companion = nodes::canonicalize_or_normalize(&astra_model::config::nodes::nodes_path_for(
+            &fs::canonicalize(&instance.config)?,
+        ))?;
+        if let Some(prev) = &original {
+            let backups = self.home.join("backups");
+            private_dir(&backups)?;
+            let backup_path =
+                nodes::backup_path_for(&backups, &name, FileScope::Nodes, &target_path, &companion);
+            atomic_write(&backup_path, prev.as_bytes())?;
+        }
+        if let Some(parent) = target_path.parent() {
+            private_dir(parent)?;
+        }
+        atomic_write(&target_path, text.as_bytes())?;
+        let mut outcome = self
+            .reload_or_rollback(&name, &instance.config, &target_path, original.as_deref())
+            .await?;
+        outcome.message.push_str(&warnings);
+        Ok(outcome)
+    }
+    async fn save_bundle(
+        &mut self,
+        name: String,
+        files: Vec<astra_ipc::management::v2::BundleFileWrite>,
+    ) -> Result<astra_ipc::management::v2::SaveOutcome> {
+        use astra_ipc::management::v2::{ErrorCode, FileScope, SaveState};
+        anyhow::ensure!(
+            !files.is_empty(),
+            crate::error::message(
+                ErrorCode::InvalidRequest,
+                "Bundle save requires at least one file"
+            )
+        );
+        let instance = self.instance(&name)?;
+        anyhow::ensure!(
+            instance.kind == CoreKind::Core,
+            crate::error::message(
+                ErrorCode::Unsupported,
+                "Server instances do not support bundle saves"
+            )
+        );
+        let (canonical_core, core_dir, canonical_config_home) =
+            nodes::canonical_config_dirs(&instance.config, &self.config_home)?;
+        let disk_core_effective = read_effective_config(&canonical_core, CoreKind::Core)?;
+        let candidate_core_raw = files
+            .iter()
+            .filter(|f| f.scope == FileScope::Config)
+            .map(|f| f.text.as_str())
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            candidate_core_raw.len() <= 1,
+            crate::error::message(
+                ErrorCode::InvalidRequest,
+                "Duplicate Config target in bundle"
+            )
+        );
+        let candidate_core_migrated = if let Some(raw) = candidate_core_raw.first() {
+            anyhow::ensure!(
+                raw.len() <= CONFIG_LIMIT,
+                crate::error::message(ErrorCode::InvalidRequest, "Configuration exceeds 480 KiB")
+            );
+            let migrated = astra_platform::config_migration::core(raw)?.into_owned();
+            anyhow::ensure!(
+                migrated.len() <= CONFIG_LIMIT,
+                crate::error::message(ErrorCode::InvalidRequest, "Configuration exceeds 480 KiB")
+            );
+            Some(migrated)
+        } else {
+            None
+        };
+        let candidate_core_effective = if let Some(migrated) = &candidate_core_migrated {
+            let (validation_text, warning) =
+                astra_platform::config_migration::core_for_host(migrated)?;
+            if let Err(error) =
+                astra_model::config::validate_core_text(CoreKind::Core, &validation_text)
+            {
+                return Err(match warning {
+                    Some(warning) => error.context(format!("WARN {warning}")),
+                    None => error,
+                });
+            }
+            Some(validation_text.into_owned())
+        } else {
+            None
+        };
+        let allowed_node_entries = nodes::collect_declared_node_files_union(
+            &disk_core_effective,
+            candidate_core_effective.as_deref(),
+        );
+        let canonical_routing = nodes::resolve_safe_node_target(
+            &astra_model::config::routing::routing_path_for(&canonical_core),
+            &core_dir,
+            &canonical_config_home,
+        )?;
+        let companion = nodes::canonicalize_or_normalize(
+            &astra_model::config::nodes::nodes_path_for(&canonical_core),
+        )?;
+
+        struct PreparedWrite {
+            scope: FileScope,
+            path: PathBuf,
+            original: Option<String>,
+            write_text: String,
+        }
+        let mut prepared = Vec::with_capacity(files.len());
+        let mut seen_paths = std::collections::HashSet::new();
+        for entry in files {
+            let (target_path, write_text) = match entry.scope {
+                FileScope::Config => {
+                    if let Some(p) = &entry.path {
+                        let resolved = nodes::resolve_safe_node_target(
+                            p,
+                            &core_dir,
+                            &canonical_config_home,
+                        )?;
+                        anyhow::ensure!(
+                            resolved == canonical_core,
+                            crate::error::message(
+                                ErrorCode::InvalidRequest,
+                                format!("Config path {} does not match instance config", p.display())
+                            )
+                        );
+                    }
+                    let migrated = candidate_core_migrated
+                        .clone()
+                        .expect("candidate core present");
+                    (canonical_core.clone(), migrated)
+                }
+                FileScope::Routing => {
+                    anyhow::ensure!(
+                        entry.text.len() <= CONFIG_LIMIT,
+                        crate::error::message(
+                            ErrorCode::InvalidRequest,
+                            "Configuration exceeds 480 KiB"
+                        )
+                    );
+                    if let Some(p) = &entry.path {
+                        let resolved = nodes::resolve_safe_node_target(
+                            p,
+                            &core_dir,
+                            &canonical_config_home,
+                        )?;
+                        anyhow::ensure!(
+                            resolved == canonical_routing,
+                            crate::error::message(
+                                ErrorCode::InvalidRequest,
+                                format!(
+                                    "Routing path {} does not match instance routing config",
+                                    p.display()
+                                )
+                            )
+                        );
+                    }
+                    astra_model::config::validate_routing_text(&entry.text)
+                        .map_err(|err| crate::error::message(ErrorCode::InvalidRequest, err.to_string()))?;
+                    (canonical_routing.clone(), entry.text)
+                }
+                FileScope::Nodes => {
+                    anyhow::ensure!(
+                        entry.text.len() <= astra_model::config::NODES_DOCUMENT_LIMIT,
+                        crate::error::message(
+                            ErrorCode::InvalidRequest,
+                            "Nodes configuration exceeds 2 MiB"
+                        )
+                    );
+                    let (target, _kind, writable) = nodes::resolve_instance_node_path(
+                        &canonical_core,
+                        &self.config_home,
+                        entry.path.as_deref(),
+                        &allowed_node_entries,
+                    )?;
+                    anyhow::ensure!(
+                        writable,
+                        crate::error::message(
+                            ErrorCode::InvalidRequest,
+                            format!("Node file {} is not writable", target.display())
+                        )
+                    );
+                    astra_model::config::nodes::validate_nodes_text(&entry.text)
+                        .map_err(|err| crate::error::message(ErrorCode::InvalidRequest, err))?;
+                    (target, entry.text)
+                }
+            };
+            anyhow::ensure!(
+                seen_paths.insert(target_path.clone()),
+                crate::error::message(
+                    ErrorCode::InvalidRequest,
+                    format!("Duplicate target file in bundle: {}", target_path.display())
+                )
+            );
+            prepared.push(PreparedWrite {
+                scope: entry.scope,
+                path: target_path,
+                original: entry.original,
+                write_text,
+            });
+        }
+
+        let verify_all = |label: &str| -> Result<()> {
+            for item in &prepared {
+                match item.scope {
+                    FileScope::Nodes => Self::verify_original_state(
+                        &item.path,
+                        item.original.as_deref(),
+                        nodes::read_nodes_text,
+                        label,
+                    )?,
+                    FileScope::Config | FileScope::Routing => Self::verify_original_state(
+                        &item.path,
+                        item.original.as_deref(),
+                        read_config,
+                        label,
+                    )?,
+                }
+            }
+            Ok(())
+        };
+
+        verify_all("on disk")?;
+
+        let core_arg = prepared
+            .iter()
+            .find(|item| item.scope == FileScope::Config)
+            .map(|item| item.write_text.as_str());
+        let routing_arg = prepared
+            .iter()
+            .find(|item| item.scope == FileScope::Routing)
+            .map(|item| item.write_text.as_str());
+        let nodes_arg: Vec<(PathBuf, Option<&str>)> = prepared
+            .iter()
+            .filter(|item| item.scope == FileScope::Nodes)
+            .map(|item| (item.path.clone(), Some(item.write_text.as_str())))
+            .collect();
+        let warnings = self
+            .validate_bundle_cli(&canonical_core, core_arg, routing_arg, &nodes_arg)
+            .await?;
+
+        verify_all("during validation")?;
+
+        astra_ipc::progress::report(
+            "Save configuration bundle",
+            "Validation passed; writing private backups and atomic replacements",
+        );
+        let backups = self.home.join("backups");
+        private_dir(&backups)?;
+        for item in &prepared {
+            if let Some(prev) = &item.original {
+                let backup_path =
+                    nodes::backup_path_for(&backups, &name, item.scope, &item.path, &companion);
+                atomic_write(&backup_path, prev.as_bytes())?;
+            }
+        }
+
+        let rollback_targets: Vec<(PathBuf, Option<String>)> = prepared
+            .iter()
+            .map(|item| (item.path.clone(), item.original.clone()))
+            .collect();
+        let mut written_indices = Vec::with_capacity(prepared.len());
+        for (idx, item) in prepared.iter().enumerate() {
+            if let Some(parent) = item.path.parent() {
+                if let Err(error) = private_dir(parent) {
+                    let _ = Self::restore_written_slice(&rollback_targets, &written_indices);
+                    return Err(error.into());
+                }
+            }
+            if let Err(error) = atomic_write(&item.path, item.write_text.as_bytes()) {
+                let _ = Self::restore_written_slice(&rollback_targets, &written_indices);
+                return Err(error.into());
+            }
+            written_indices.push(idx);
+        }
+
+        let running = self.running.contains_key(&name);
+        if running {
+            if let Err(error) = self.reload(&name, &canonical_core).await {
+                if let Err(restore) = Self::restore_written_slice(&rollback_targets, &written_indices) {
+                    return Err(crate::save::failed(
+                        SaveState::RecoveryFailed,
+                        None,
+                        None,
+                        format!(
+                            "Reload failed: {error:#}; source restoration failed: {restore:#}. Backup retained"
+                        ),
+                    ));
+                }
+                if let Err(restore) = self.reload(&name, &canonical_core).await {
+                    return Err(crate::save::failed(
+                        SaveState::OutcomeUnknown,
+                        Some(false),
+                        None,
+                        format!(
+                            "Reload failed: {error:#}; original files restored, but runtime restoration could not be confirmed: {restore:#}. Backup retained"
+                        ),
+                    ));
+                }
+                let mut failure = crate::save::outcome(
+                    SaveState::Restored,
+                    Some(false),
+                    Some(false),
+                    format!("Reload failed: {error:#}; original files and runtime restored"),
+                );
+                failure.recovery = Some("Previous sources and runtime confirmed".into());
+                return Err(crate::save::SaveFailure {
+                    outcome: failure,
+                    source: None,
+                }
+                .into());
+            }
+        }
+        self.notify();
+        let mut message = if !running {
+            "Validated and saved; instance stopped; configuration applies on next start. Previous files: state directory backups/".to_owned()
+        } else {
+            "Validated and saved; new connections use the reloaded configuration. Previous files: state directory backups/".to_owned()
+        };
+        message.push_str(&warnings);
+        Ok(crate::save::outcome(
+            if running {
+                SaveState::Applied
+            } else {
+                SaveState::NextStart
+            },
+            Some(true),
+            Some(running),
+            message,
+        ))
+    }
+    fn restore_written_slice(targets: &[(PathBuf, Option<String>)], indices: &[usize]) -> Result<()> {
+        for &idx in indices.iter().rev() {
+            let (path, original) = &targets[idx];
+            match original {
+                Some(prev) => atomic_write(path, prev.as_bytes())?,
+                None => match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                },
+            }
+        }
+        Ok(())
+    }
+    fn verify_original_state(
+        path: &Path,
+        original: Option<&str>,
+        reader: fn(&Path) -> Result<String>,
+        phase: &str,
+    ) -> Result<()> {
+        use astra_ipc::management::v2::ErrorCode;
+        match original {
+            None => match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Ok(_) => Err(crate::error::message(
+                    ErrorCode::Conflict,
+                    format!(
+                        "Conflict: file {} already exists {phase}; reopen before editing",
+                        path.display()
+                    ),
+                )),
+                Err(error) => Err(error.into()),
+            },
+            Some(expected) => match reader(path) {
+                Ok(current) if current == expected => Ok(()),
+                Ok(_) => Err(crate::error::message(
+                    ErrorCode::Conflict,
+                    format!("Conflict: file changed {phase}; reopen before editing"),
+                )),
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    Err(crate::error::message(
+                        ErrorCode::Conflict,
+                        format!("Conflict: file removed {phase}; reopen before editing"),
+                    ))
+                }
+                Err(error) => Err(error),
+            },
+        }
     }
     async fn reload_or_rollback(
         &mut self,
         name: &str,
         core_path: &Path,
         write_path: &Path,
-        original: &str,
+        original: Option<&str>,
     ) -> Result<astra_ipc::management::v2::SaveOutcome> {
         use crate::save::{failed, outcome};
         use astra_ipc::management::v2::SaveState;
         let running = self.running.contains_key(name);
         if running {
             if let Err(error) = self.reload(name, core_path).await {
-                if let Err(restore) = atomic_write(write_path, original.as_bytes()) {
+                let restore_result = match original {
+                    Some(prev) => atomic_write(write_path, prev.as_bytes()),
+                    None => match fs::remove_file(write_path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(e.into()),
+                    },
+                };
+                if let Err(restore) = restore_result {
                     return Err(failed(SaveState::RecoveryFailed,None,None,format!("Reload failed: {error:#}; source restoration failed: {restore:#}. Backup retained")));
                 }
                 if let Err(restore) = self.reload(name, core_path).await {
@@ -1971,6 +2688,17 @@ impl Manager {
             } => Ok(SupervisorResult::Save(
                 self.save_routing(name, original, text).await?,
             )),
+            SupervisorCommand::SaveNodes {
+                name,
+                path,
+                original,
+                text,
+            } => Ok(SupervisorResult::Save(
+                self.save_nodes(name, path, original, text).await?,
+            )),
+            SupervisorCommand::SaveBundle { name, files } => Ok(SupervisorResult::Save(
+                self.save_bundle(name, files).await?,
+            )),
             SupervisorCommand::CloneConfig { name, destination } => Ok(SupervisorResult::Done(
                 self.execute_clone_config(name, destination).await?,
             )),
@@ -2013,14 +2741,35 @@ impl Manager {
             expected_pid.is_none() || expected_pid == expected,
             "Core PID changed; refresh before changing runtime state"
         );
+        #[cfg(windows)]
+        let (enables_tun, system_proxy) = match &command {
+            astra_model::runtime::Command::Tun(true) => (true, None),
+            astra_model::runtime::Command::SetModes {
+                system_proxy,
+                tun: Some(true),
+            } => (true, *system_proxy),
+            _ => (false, None),
+        };
+        #[cfg(windows)]
+        if enables_tun
+            && allow_uac
+            && matches!(running.child, ManagedChild::Normal(_))
+            && !astra_platform::elevation::is_elevated()?
+        {
+            return self
+                .elevate_runtime_tun(&name, allow_uac, system_proxy)
+                .await;
+        }
         let response = control::runtime(&self.socket(&name), command.clone()).await;
         #[cfg(windows)]
-        if matches!(command, astra_model::runtime::Command::Tun(true))
+        if enables_tun
             && response
                 .as_ref()
                 .is_err_and(|error| error.to_string().contains("administrator permission"))
         {
-            return self.elevate_runtime_tun(&name, allow_uac).await;
+            return self
+                .elevate_runtime_tun(&name, allow_uac, system_proxy)
+                .await;
         }
         let snapshot = response?;
         anyhow::ensure!(
@@ -2267,29 +3016,49 @@ impl Manager {
             parent == source_parent,
             "Clone into the same directory to preserve relative asset paths"
         );
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&destination)?;
-        file.write_all(read_config(&i.config)?.as_bytes())?;
-        file.sync_all()?;
-        if i.kind == CoreKind::Core {
+        let core_bytes = read_config(&i.config)?;
+        let (routing_bytes, nodes_bytes) = if i.kind == CoreKind::Core {
             let src_routing = astra_model::config::routing::routing_path_for(&i.config);
-            match fs::symlink_metadata(&src_routing) {
-                Ok(_) => {
-                    let dst_routing = astra_model::config::routing::routing_path_for(&destination);
-                    let mut routing_file = OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .mode(0o600)
-                        .open(&dst_routing)?;
-                    routing_file.write_all(read_config(&src_routing)?.as_bytes())?;
-                    routing_file.sync_all()?;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            let routing = match fs::symlink_metadata(&src_routing) {
+                Ok(_) => Some(read_config(&src_routing)?),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error.into()),
+            };
+            let src_nodes = astra_model::config::nodes::nodes_path_for(&i.config);
+            let nodes = nodes::read_nodes_if_exists(&src_nodes)?;
+            (routing, nodes)
+        } else {
+            (None, None)
+        };
+        let mut created: Vec<PathBuf> = Vec::new();
+        let write_clone = |dst: &Path, data: &[u8], created: &mut Vec<PathBuf>| -> Result<()> {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(dst)?;
+            created.push(dst.to_path_buf());
+            file.write_all(data)?;
+            file.sync_all()?;
+            Ok(())
+        };
+        let result = (|| -> Result<()> {
+            write_clone(&destination, core_bytes.as_bytes(), &mut created)?;
+            if let Some(routing) = routing_bytes {
+                let dst_routing = astra_model::config::routing::routing_path_for(&destination);
+                write_clone(&dst_routing, routing.as_bytes(), &mut created)?;
             }
+            if let Some(nodes) = nodes_bytes {
+                let dst_nodes = astra_model::config::nodes::nodes_path_for(&destination);
+                write_clone(&dst_nodes, nodes.as_bytes(), &mut created)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            for path in created {
+                let _ = fs::remove_file(path);
+            }
+            return Err(error);
         }
         Ok("Configuration copied; use c to select it".into())
     }
@@ -2364,9 +3133,31 @@ impl Manager {
                 .and_then(|run| run.boot_id.clone()),
             ..InstanceDetails::default()
         };
-        let Ok(config_text) = read_effective_config(&instance.config, instance.kind) else {
-            details.config_unavailable = true;
-            return details;
+        let running = self.running.get(&instance.name);
+        let (config_text, node_snapshots) = match running {
+            Some(run) if run.config_path == instance.config => {
+                let migrated = if instance.kind == CoreKind::Core {
+                    astra_platform::config_migration::core_for_host(&run.config)
+                        .map(|(cow, _)| cow.into_owned())
+                        .ok()
+                } else {
+                    Some(run.config.clone())
+                };
+                match migrated {
+                    Some(text) => (text, Some(run.node_files.as_slice())),
+                    None => {
+                        details.config_unavailable = true;
+                        return details;
+                    }
+                }
+            }
+            _ => {
+                let Ok(text) = read_effective_config(&instance.config, instance.kind) else {
+                    details.config_unavailable = true;
+                    return details;
+                };
+                (text, None)
+            }
         };
         let Ok(config) = toml::from_str::<toml::Value>(&config_text) else {
             details.config_unavailable = true;
@@ -2405,7 +3196,19 @@ impl Manager {
                 details.modes.push(mode.into());
             }
         }
-        if let Some(outbounds) = config.get("outbounds").and_then(toml::Value::as_array) {
+        if instance.kind == CoreKind::Core {
+            let outbound_tags = nodes::collect_outbound_tags_best_effort(
+                &instance.config,
+                &config_text,
+                node_snapshots,
+            );
+            details.outbound_count = outbound_tags.len();
+            details.outbounds = outbound_tags
+                .into_iter()
+                .take(4)
+                .map(|tag| preview(&tag, 96))
+                .collect();
+        } else if let Some(outbounds) = config.get("outbounds").and_then(toml::Value::as_array) {
             details.outbound_count = outbounds.len();
             details.outbounds = outbounds
                 .iter()

@@ -51,6 +51,10 @@ pub enum Command {
         group: String,
         members: Option<Vec<String>>,
     },
+    SetModes {
+        system_proxy: Option<bool>,
+        tun: Option<bool>,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -144,8 +148,22 @@ pub struct RuntimeTelemetry {
     pub dns: Option<Box<DnsQueryLog>>,
     /// Effective resolver configuration of the active worker, not a saved draft.
     pub dns_resolver: Option<Box<DnsResolverStatus>>,
+    /// Active physical/system egress interface and gateways resolved by the core.
+    pub egress: Option<Box<EgressStatus>>,
     /// Actual captured paths and side-effect-free group previews. JSON-only.
     pub chains: Option<Box<ChainTelemetry>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EgressStatus {
+    /// "auto", "system", or "manual"
+    pub mode: String,
+    pub configured_interface: Option<String>,
+    pub interface: Option<String>,
+    pub friendly_name: Option<String>,
+    pub gateway: Option<String>,
+    pub gateway6: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

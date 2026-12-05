@@ -162,10 +162,16 @@ fn cli_link_and_stdin_only_write_proxy_config() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert!(output.join("core.toml").is_file());
+        assert!(output.join("core.nodes.toml").is_file());
+        assert!(!output.join("core.toml").exists());
+        assert!(!output.join("core.routing.toml").exists());
         assert!(!output.join("rule.toml").exists());
+        let nodes_text = std::fs::read_to_string(output.join("core.nodes.toml")).unwrap();
+        let nodes_cfg = astra_model::config::nodes::validate_nodes_text(&nodes_text).unwrap();
+        assert_eq!(nodes_cfg.outbounds.len(), 1);
+        assert!(!nodes_text.contains("socks5_listen"));
         assert!(!String::from_utf8_lossy(&result.stderr).contains("00000000-0000"));
-        std::fs::remove_file(output.join("core.toml")).unwrap();
+        std::fs::remove_file(output.join("core.nodes.toml")).unwrap();
         std::fs::remove_dir(output).unwrap();
     }
     std::fs::remove_dir(directory).unwrap();

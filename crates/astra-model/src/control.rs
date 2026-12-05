@@ -78,12 +78,22 @@ pub struct RouteExplanation {
     pub condition: Option<(String, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigFileSnapshot {
+    pub path: PathBuf,
+    pub text: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ConfigSnapshot {
     pub api_version: u16,
     pub pid: u32,
     pub path: PathBuf,
     pub text: String,
+    #[serde(default)]
+    pub routing_text: Option<String>,
+    #[serde(default)]
+    pub node_files: Vec<ConfigFileSnapshot>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

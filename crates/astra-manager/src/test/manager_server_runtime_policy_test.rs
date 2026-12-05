@@ -242,6 +242,7 @@ async fn on_demand_list_probes_status_without_background_polling() {
             }),
             config: String::new(),
             routing_config: None,
+            node_files: Vec::new(),
             config_path: home.path().join("core.toml"),
             boot_id: Some(expected_boot_id.clone()),
         },

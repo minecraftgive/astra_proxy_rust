@@ -1,5 +1,8 @@
 //! Bounded Clash subscription and proxy-provider loading, shared with Proxy Core.
-use crate::{convert_with_subscription, get, required, s, seq, yes, Converted, Options};
+use crate::{
+    bundle_from_parts, convert_parts, convert_with_subscription, extract_nodes_from_yaml, get,
+    required, s, seq, yes, Converted, ConvertedBundle, ConvertedNodes, ConvertedParts, Options,
+};
 use anyhow::{ensure, Context, Result};
 use serde_yaml::Value as Y;
 use std::{
@@ -128,20 +131,44 @@ fn matches(spec: &Y, node: &Y) -> Result<bool> {
 pub fn convert_clash(input: &str, options: &Options, user_agent: &str) -> Result<Converted> {
     convert_clash_with(input, options, user_agent, &download, None)
 }
-fn convert_clash_with(
+
+/// Convert a full Clash/Mihomo YAML (including providers) into a split 3-document Astra bundle.
+pub fn convert_clash_bundle(
+    input: &str,
+    options: &Options,
+    user_agent: &str,
+) -> Result<ConvertedBundle> {
+    let parts = convert_clash_parts_with(input, options, user_agent, &download, None)?;
+    Ok(bundle_from_parts(parts)?.0)
+}
+
+/// Internal entry returning mutable parts plus counts so the CLI can bind `--subscribe` before splitting.
+pub fn convert_clash_parts(
+    input: &str,
+    options: &Options,
+    user_agent: &str,
+) -> Result<(ConvertedBundle, usize, usize)> {
+    let parts = convert_clash_parts_with(input, options, user_agent, &download, None)?;
+    bundle_from_parts(parts)
+}
+
+fn expand_providers(
     input: &str,
     options: &Options,
     user_agent: &str,
     download: &dyn Fn(&str, &str) -> Result<String>,
-    previous: Option<&Subscription>,
-) -> Result<Converted> {
+    include_groups: bool,
+) -> Result<(String, bool)> {
     let mut root: Y = serde_yaml::from_str(input).context("invalid Clash YAML")?;
     root.apply_merge()?;
     ensure!(root.is_mapping(), "Clash configuration must be a mapping");
     if get(&root, "proxy-providers").is_null() {
-        return convert_with_subscription(input, options, previous);
+        return Ok((input.to_owned(), false));
     }
     for key in ["proxies", "proxy-groups"] {
+        if !include_groups && key == "proxy-groups" {
+            continue;
+        }
         ensure!(
             get(&root, key).is_null() || get(&root, key).is_sequence(),
             "{key} must be an array"
@@ -214,67 +241,133 @@ fn convert_clash_with(
         );
         nodes.extend(entries);
     }
-    let mut groups = seq(&root, "proxy-groups").to_vec();
-    for group in &mut groups {
-        let mut members = seq(group, "proxies").to_vec();
-        let all_providers = yes(group, "include-all-providers") || yes(group, "include-all");
-        let providers = if all_providers {
-            names.keys().cloned().collect::<Vec<_>>()
-        } else {
-            seq(group, "use")
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .context("provider reference must be a string")
-                })
-                .collect::<Result<Vec<_>>>()?
-        };
-        let mut added = vec![];
-        if yes(group, "include-all-proxies") || yes(group, "include-all") {
-            added.extend(
-                seq(&root, "proxies")
+    let updated_groups = if include_groups {
+        let mut groups = seq(&root, "proxy-groups").to_vec();
+        for group in &mut groups {
+            let mut members = seq(group, "proxies").to_vec();
+            let all_providers = yes(group, "include-all-providers") || yes(group, "include-all");
+            let providers = if all_providers {
+                names.keys().cloned().collect::<Vec<_>>()
+            } else {
+                seq(group, "use")
                     .iter()
-                    .map(|v| required(v, "name"))
-                    .collect::<Result<Vec<_>>>()?,
-            );
-        }
-        for provider in providers {
-            for member in names
-                .get(&provider)
-                .context("proxy group references unknown provider")?
-            {
-                added.push(member.clone());
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .context("provider reference must be a string")
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
+            let mut added = vec![];
+            if yes(group, "include-all-proxies") || yes(group, "include-all") {
+                added.extend(
+                    seq(&root, "proxies")
+                        .iter()
+                        .map(|v| required(v, "name"))
+                        .collect::<Result<Vec<_>>>()?,
+                );
             }
-        }
-        added.sort();
-        added.dedup();
-        for member in added {
-            let node = nodes
-                .iter()
-                .find(|v| get(v, "name").as_str() == Some(&member))
-                .context("missing provider node")?;
-            if matches(group, node)? && !members.iter().any(|v| v.as_str() == Some(&member)) {
-                members.push(Y::String(member));
+            for provider in providers {
+                for member in names
+                    .get(&provider)
+                    .context("proxy group references unknown provider")?
+                {
+                    added.push(member.clone());
+                }
             }
+            added.sort();
+            added.dedup();
+            for member in added {
+                let node = nodes
+                    .iter()
+                    .find(|v| get(v, "name").as_str() == Some(&member))
+                    .context("missing provider node")?;
+                if matches(group, node)? && !members.iter().any(|v| v.as_str() == Some(&member)) {
+                    members.push(Y::String(member));
+                }
+            }
+            let group_map = group
+                .as_mapping_mut()
+                .context("proxy group must be a mapping")?;
+            // Provider-only candidates were filtered above; do not turn them into all nodes.
+            group_map.insert(Y::String("include-all".into()), Y::Bool(false));
+            group_map.insert(Y::String("include-all-proxies".into()), Y::Bool(false));
+            group_map.insert(Y::String("proxies".into()), Y::Sequence(members));
         }
-        let mapping = group
-            .as_mapping_mut()
-            .context("proxy group must be a mapping")?;
-        // Provider-only candidates were filtered above; do not turn them into all nodes.
-        mapping.insert(Y::String("include-all".into()), Y::Bool(false));
-        mapping.insert(Y::String("include-all-proxies".into()), Y::Bool(false));
-        group
-            .as_mapping_mut()
-            .context("proxy group must be a mapping")?
-            .insert(Y::String("proxies".into()), Y::Sequence(members));
-    }
+        Some(groups)
+    } else {
+        None
+    };
     let mapping = root.as_mapping_mut().unwrap();
+    if let Some(groups) = updated_groups {
+        mapping.insert(Y::String("proxy-groups".into()), Y::Sequence(groups));
+    }
     mapping.remove(Y::String("proxy-providers".into()));
     mapping.insert(Y::String("proxies".into()), Y::Sequence(nodes));
-    mapping.insert(Y::String("proxy-groups".into()), Y::Sequence(groups));
-    let mut result = convert_with_subscription(&serde_yaml::to_string(&root)?, options, previous)?;
-    result.warnings.insert(0, "已展开 proxy-providers".into());
+    Ok((serde_yaml::to_string(&root)?, true))
+}
+
+fn convert_clash_with(
+    input: &str,
+    options: &Options,
+    user_agent: &str,
+    download: &dyn Fn(&str, &str) -> Result<String>,
+    previous: Option<&Subscription>,
+) -> Result<Converted> {
+    let (expanded_yaml, expanded) = expand_providers(input, options, user_agent, download, true)?;
+    let mut result = convert_with_subscription(&expanded_yaml, options, previous)?;
+    if expanded {
+        result.warnings.insert(0, "已展开 proxy-providers".into());
+    }
+    Ok(result)
+}
+
+fn convert_clash_parts_with(
+    input: &str,
+    options: &Options,
+    user_agent: &str,
+    download: &dyn Fn(&str, &str) -> Result<String>,
+    previous: Option<&Subscription>,
+) -> Result<ConvertedParts> {
+    let (expanded_yaml, expanded) = expand_providers(input, options, user_agent, download, true)?;
+    let mut parts = convert_parts(&expanded_yaml, options, previous)?;
+    if expanded {
+        parts.warnings.insert(0, "已展开 proxy-providers".into());
+    }
+    Ok(parts)
+}
+
+/// Convert share links or Clash/Mihomo YAML (including providers) into clean `NodesConfig` TOML.
+pub fn convert_nodes_only(
+    input: &str,
+    options: &Options,
+    user_agent: &str,
+) -> Result<ConvertedNodes> {
+    if crate::share::is_share(input) {
+        return crate::share::convert_links_nodes(input, options);
+    }
+    let mut root: Y = serde_yaml::from_str(input).context("invalid Clash YAML")?;
+    root.apply_merge()?;
+    let root = root
+        .as_mapping()
+        .context("Clash configuration must be a mapping")?;
+    let mut nodes = serde_yaml::Mapping::new();
+    for key in ["proxies", "proxy-providers"] {
+        if let Some(value) = root.get(Y::String(key.into())) {
+            nodes.insert(Y::String(key.into()), value.clone());
+        }
+    }
+    let (expanded_yaml, expanded) = expand_providers(
+        &serde_yaml::to_string(&nodes)?,
+        options,
+        user_agent,
+        &download,
+        false,
+    )?;
+    let mut result = extract_nodes_from_yaml(&expanded_yaml, false)?;
+    if expanded {
+        result.warnings.insert(0, "已展开 proxy-providers".into());
+    }
     Ok(result)
 }
 /// Subscription imports deliberately ignore DNS, inbound and routing configuration.

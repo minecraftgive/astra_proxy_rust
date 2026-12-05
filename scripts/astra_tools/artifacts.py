@@ -23,7 +23,7 @@ class Role:
 ROLES = {
     'client': Role(('astra-core', 'astra-tui', 'astra-convert'),
                    'client.example.toml', ('astra-service',),
-                   ('client.example.routing.toml',)),
+                   ('client.example.routing.toml', 'client.example.nodes.toml')),
     'server': Role(('astra-server-core', 'astra-server-tui', 'astra-convert'),
                    'server.example.toml'),
 }

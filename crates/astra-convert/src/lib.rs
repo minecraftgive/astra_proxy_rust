@@ -25,12 +25,38 @@ pub struct Options {
     pub remote: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Converted {
     pub core: String,
     pub routing: String,
     pub warnings: Vec<String>,
     pub nodes: usize,
     pub rule_count: usize,
+}
+
+/// Structured 3-document bundle produced by full Mihomo conversion (`--include-config`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConvertedBundle {
+    pub core_toml: String,
+    pub nodes_toml: String,
+    pub routing_toml: String,
+    pub warnings: Vec<String>,
+}
+
+/// Clean `NodesConfig` TOML produced by nodes-only conversion without synthetic listeners.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConvertedNodes {
+    pub nodes_toml: String,
+    pub warnings: Vec<String>,
+    pub nodes: usize,
+}
+
+/// Result of splitting inline `[[outbounds]]` out of an existing `core.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitNodesResult {
+    pub core_toml: String,
+    pub nodes_toml: String,
+    pub extracted: usize,
 }
 
 #[derive(Serialize)]
@@ -462,6 +488,116 @@ fn native_groups(
     (valid, errors)
 }
 
+pub(crate) struct ConvertedParts {
+    pub(crate) core: Table,
+    pub(crate) outbounds: Vec<T>,
+    pub(crate) routing: Routing,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) node_count: usize,
+    pub(crate) rule_count: usize,
+}
+
+pub(crate) fn serialize_nodes_table(outbounds: Vec<T>) -> Result<String> {
+    if outbounds.is_empty() {
+        return Ok(String::new());
+    }
+    let mut table = Table::new();
+    table.insert("outbounds".into(), T::Array(outbounds));
+    let nodes_toml = toml::to_string_pretty(&table)?;
+    astra_model::config::nodes::validate_nodes_text(&nodes_toml).map_err(anyhow::Error::msg)?;
+    Ok(nodes_toml)
+}
+
+pub(crate) fn bundle_from_parts(parts: ConvertedParts) -> Result<(ConvertedBundle, usize, usize)> {
+    let core_toml = toml::to_string_pretty(&parts.core)?;
+    let nodes_toml = serialize_nodes_table(parts.outbounds)?;
+    let routing_toml = toml::to_string_pretty(&parts.routing)?;
+    let nodes_cfg = astra_model::config::nodes::validate_nodes_text(&nodes_toml)
+        .map_err(anyhow::Error::msg)?;
+    let parsed: astra_model::config::proxy::ProxyConfig = toml::from_str(&core_toml)?;
+    let parsed_routing: astra_model::config::routing::RoutingConfig =
+        toml::from_str(&routing_toml)?;
+    let sourced: Vec<astra_model::config::SourcedOutbound<'_>> = nodes_cfg
+        .outbounds
+        .iter()
+        .map(|outbound| astra_model::config::SourcedOutbound {
+            outbound,
+            source_label: "core.nodes.toml",
+        })
+        .collect();
+    parsed.validate_resolved_with_routing(&sourced, Some(&parsed_routing))?;
+    Ok((
+        ConvertedBundle {
+            core_toml,
+            nodes_toml,
+            routing_toml,
+            warnings: parts.warnings,
+        },
+        parts.node_count,
+        parts.rule_count,
+    ))
+}
+
+/// Convert a full Clash/Mihomo YAML profile into the split 3-document Astra bundle.
+pub fn convert_bundle(input: &str, options: &Options) -> Result<ConvertedBundle> {
+    let user_agent = subscription::Subscription::default().user_agent;
+    subscription::convert_clash_bundle(input, options, &user_agent)
+}
+
+/// Convert share links or Clash/Mihomo YAML into clean `NodesConfig` TOML (`[[outbounds]]` only).
+pub fn convert_nodes_only(input: &str, options: &Options) -> Result<ConvertedNodes> {
+    let user_agent = subscription::Subscription::default().user_agent;
+    subscription::convert_nodes_only(input, options, &user_agent)
+}
+
+pub(crate) fn extract_nodes_from_yaml(input: &str, fail_on_invalid_node: bool) -> Result<ConvertedNodes> {
+    let mut root: Y = serde_yaml::from_str(input).context("无法解析 mihomo YAML")?;
+    root.apply_merge().context("无效 YAML 合并键")?;
+    ensure!(root.is_mapping(), "配置根节点必须是映射");
+    ensure!(
+        get(&root, "proxies").is_null() || get(&root, "proxies").is_sequence(),
+        "proxies 必须是数组"
+    );
+    let mut warnings = vec!["仅转换有对应能力的字段；其他字段忽略，未执行节点连通性检查".into()];
+    let mut names = HashSet::new();
+    let mut outbounds = Vec::new();
+    for (i, v) in seq(&root, "proxies").iter().enumerate() {
+        let configured_name = s(v, "name").filter(|name| !name.is_empty());
+        let name = configured_name
+            .unwrap_or_else(|| format!("proxies[{i}]"));
+        ensure!(names.insert(name.clone()), "重复名称 {name}");
+        ensure!(
+            !matches!(name.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP" | "PROXY"),
+            "名称与内置策略冲突 {name}"
+        );
+        match s(v, "type").as_deref() {
+            Some("direct" | "reject") => continue,
+            _ => {}
+        }
+        let mut node_warnings = Vec::new();
+        match node(v, &mut node_warnings) {
+            Ok(outbound) => {
+                warnings.extend(node_warnings);
+                outbounds.push(T::Table(outbound));
+            }
+            Err(err) => {
+                warnings.extend(node_warnings);
+                if fail_on_invalid_node {
+                    return Err(err).with_context(|| format!("节点 {name}"));
+                }
+                warnings.push(format!("跳过节点 {name}: {err}"));
+            }
+        }
+    }
+    let node_count = outbounds.len();
+    let nodes_toml = serialize_nodes_table(outbounds)?;
+    Ok(ConvertedNodes {
+        nodes_toml,
+        warnings,
+        nodes: node_count,
+    })
+}
+
 pub fn convert(input: &str, options: &Options) -> Result<Converted> {
     convert_with_subscription(input, options, None)
 }
@@ -471,6 +607,30 @@ fn convert_with_subscription(
     options: &Options,
     previous: Option<&subscription::Subscription>,
 ) -> Result<Converted> {
+    let mut parts = convert_parts(input, options, previous)?;
+    parts
+        .core
+        .insert("outbounds".into(), T::Array(parts.outbounds));
+    let core_toml = toml::to_string_pretty(&parts.core)?;
+    let routing_toml = toml::to_string_pretty(&parts.routing)?;
+    let parsed: astra_model::config::proxy::ProxyConfig = toml::from_str(&core_toml)?;
+    let parsed_routing: astra_model::config::routing::RoutingConfig =
+        toml::from_str(&routing_toml)?;
+    parsed.validate_with_routing(Some(&parsed_routing))?;
+    Ok(Converted {
+        core: core_toml,
+        routing: routing_toml,
+        nodes: parts.node_count,
+        rule_count: parts.rule_count,
+        warnings: parts.warnings,
+    })
+}
+
+pub(crate) fn convert_parts(
+    input: &str,
+    options: &Options,
+    previous: Option<&subscription::Subscription>,
+) -> Result<ConvertedParts> {
     let mut root: Y = serde_yaml::from_str(input).context("无法解析 mihomo YAML")?;
     root.apply_merge().context("无效 YAML 合并键")?;
     ensure!(root.is_mapping(), "配置根节点必须是映射");
@@ -949,7 +1109,6 @@ fn convert_with_subscription(
         routing.default_action = "proxy:PROXY".into();
     }
     let rule_count = routing.rules.len();
-    core.insert("outbounds".into(), T::Array(outbounds));
     if !proxy_groups.is_empty() {
         let defaults = Table::try_from(astra_model::groups::Group::default())?;
         let mut tables = Table::new();
@@ -963,55 +1122,251 @@ fn convert_with_subscription(
         }
         core.insert("proxy_groups".into(), T::Table(tables));
     }
-    let core_toml = toml::to_string_pretty(&core)?;
-    let routing_toml = toml::to_string_pretty(&routing)?;
-    let parsed: astra_model::config::proxy::ProxyConfig = toml::from_str(&core_toml)?;
-    let parsed_routing: astra_model::config::routing::RoutingConfig =
-        toml::from_str(&routing_toml)?;
-    parsed.validate_with_routing(Some(&parsed_routing))?;
-    Ok(Converted {
-        core: core_toml,
-        routing: routing_toml,
-        nodes: node_count,
-        rule_count,
+    Ok(ConvertedParts {
+        core,
+        outbounds,
+        routing,
         warnings,
+        node_count,
+        rule_count,
+    })
+}
+
+/// Extract inline `[[outbounds]]` from an existing `core.toml` into `NodesConfig` TOML
+/// while preserving comments and formatting in `core.toml`.
+pub fn split_nodes_from_core(core_toml: &str) -> Result<SplitNodesResult> {
+    use toml_edit::{ArrayOfTables, DocumentMut, Item, Value};
+
+    ensure!(
+        core_toml.len() <= astra_model::config::NODES_DOCUMENT_LIMIT,
+        "core configuration exceeds {} MiB",
+        astra_model::config::NODES_DOCUMENT_LIMIT / (1024 * 1024)
+    );
+    let mut doc: DocumentMut = core_toml.parse().context("解析 core TOML 失败")?;
+    let Some(removed) = doc.remove("outbounds") else {
+        let parsed: astra_model::config::proxy::ProxyConfig =
+            toml::from_str(core_toml).context("core 配置格式无效")?;
+        parsed
+            .validate_local()
+            .context("core 配置校验失败")?;
+        return Ok(SplitNodesResult {
+            core_toml: core_toml.to_owned(),
+            nodes_toml: String::new(),
+            extracted: 0,
+        });
+    };
+
+    let (extracted, nodes_toml) = match removed {
+        Item::ArrayOfTables(mut aot) => {
+            let count = aot.len();
+            if count == 0 {
+                (0, String::new())
+            } else {
+                if let Some(first) = aot.get_mut(0) {
+                    if let Some(prefix) = first
+                        .decor()
+                        .prefix()
+                        .and_then(|raw| raw.as_str())
+                        .map(|s| s.trim_start_matches(['\r', '\n']).to_owned())
+                    {
+                        first.decor_mut().set_prefix(prefix);
+                    }
+                }
+                let mut nodes_doc = DocumentMut::new();
+                nodes_doc.insert("outbounds", Item::ArrayOfTables(aot));
+                (count, nodes_doc.to_string())
+            }
+        }
+        Item::Value(Value::Array(arr)) => {
+            let count = arr.len();
+            if count == 0 {
+                (0, String::new())
+            } else {
+                let mut aot = ArrayOfTables::new();
+                for value in arr {
+                    let Value::InlineTable(inline) = value else {
+                        bail!("outbounds 数组元素必须是表");
+                    };
+                    aot.push(inline.into_table());
+                }
+                let mut nodes_doc = DocumentMut::new();
+                nodes_doc.insert("outbounds", Item::ArrayOfTables(aot));
+                (count, nodes_doc.to_string())
+            }
+        }
+        _ => bail!("core 配置中的 outbounds 必须是出站表数组"),
+    };
+
+    let nodes_cfg = astra_model::config::nodes::validate_nodes_text(&nodes_toml)
+        .map_err(anyhow::Error::msg)
+        .context("拆分后的 nodes 配置校验失败")?;
+    let core_out = doc.to_string();
+    ensure!(
+        core_out.len() <= astra_model::config::DOCUMENT_LIMIT,
+        "拆分后的 core 配置超过 1 MiB"
+    );
+    let parsed_core: astra_model::config::proxy::ProxyConfig =
+        toml::from_str(&core_out).context("拆分后的 core 配置格式无效")?;
+    parsed_core
+        .validate_local()
+        .context("拆分后的 core 配置校验失败")?;
+    if parsed_core.node_files.is_empty() && parsed_core.subscriptions.is_empty() {
+        let sourced: Vec<astra_model::config::SourcedOutbound<'_>> = nodes_cfg
+            .outbounds
+            .iter()
+            .map(|outbound| astra_model::config::SourcedOutbound {
+                outbound,
+                source_label: "core.nodes.toml",
+            })
+            .collect();
+        parsed_core
+            .validate_resolved(&sourced)
+            .context("拆分后的配置一致性校验失败")?;
+    }
+
+    Ok(SplitNodesResult {
+        core_toml: core_out,
+        nodes_toml,
+        extracted,
     })
 }
 
 /// Migrate legacy profile fields in place; return whether the source needs rewriting.
 pub fn normalize_core_fields(doc: &mut toml_edit::DocumentMut) -> Result<bool> {
+    use std::net::{IpAddr, Ipv6Addr};
     use toml_edit::Item;
-    let subscription = doc.contains_key("subscription");
+    let mut changed = doc.contains_key("subscription");
     subscription::migrate_legacy_source(doc)?;
-    let Some(tun) = doc.get_mut("tun").and_then(Item::as_table_like_mut) else {
-        return Ok(subscription);
+
+    let Some(tun_item) = doc.get_mut("tun") else {
+        return Ok(changed);
     };
-    let Some(legacy) = tun.get("auto_interface") else {
-        return Ok(subscription);
+    let Some(tun) = tun_item.as_table_like_mut() else {
+        return Ok(changed);
     };
-    let automatic = legacy
-        .as_bool()
-        .context("tun.auto_interface must be a boolean")?;
-    if let Some(interface) = tun.get("interface") {
-        let name = interface
-            .as_str()
-            .context("tun.interface must be a string")?;
-        // Old automatic profiles could store the last observed adapter.
-        if automatic || name.trim().is_empty() {
-            tun.remove("interface");
+    let legacy_keys = [
+        "auto_interface",
+        "interface",
+        "auto_gateway",
+        "gateway",
+        "gateway6",
+    ];
+    if !legacy_keys.iter().any(|k| tun.contains_key(k)) {
+        return Ok(changed);
+    }
+
+    let automatic_iface = match tun.get("auto_interface") {
+        Some(item) => Some(
+            item.as_bool()
+                .context("tun.auto_interface must be a boolean")?,
+        ),
+        None => None,
+    };
+    let legacy_iface = match tun.get("interface") {
+        Some(item) => Some(
+            item.as_str()
+                .context("tun.interface must be a string")?
+                .trim()
+                .to_owned(),
+        ),
+        None => None,
+    };
+    let automatic_gw = match tun.get("auto_gateway") {
+        Some(item) => Some(
+            item.as_bool()
+                .context("tun.auto_gateway must be a boolean")?,
+        ),
+        None => None,
+    };
+    let legacy_gw = match tun.get("gateway") {
+        Some(item) => {
+            let raw = item.as_str().context("tun.gateway must be a string")?.trim();
+            if raw.is_empty() {
+                None
+            } else {
+                Some(raw.parse::<IpAddr>().context("tun.gateway must be an IP address")?)
+            }
+        }
+        None => None,
+    };
+    let legacy_gw6 = match tun.get("gateway6") {
+        Some(item) => {
+            let raw = item
+                .as_str()
+                .context("tun.gateway6 must be a string")?
+                .trim();
+            if raw.is_empty() {
+                None
+            } else {
+                Some(
+                    raw.parse::<Ipv6Addr>()
+                        .context("tun.gateway6 must be an IPv6 address")?,
+                )
+            }
+        }
+        None => None,
+    };
+
+    if let Some(table) = tun_item.as_table_mut() {
+        for key in legacy_keys {
+            take_key_preserving_comments(table, key);
+        }
+        if table.is_empty() {
+            // An empty dotted table has no keys to print. Keep the configured TUN section.
+            table.set_dotted(false);
+            table.set_implicit(false);
+        }
+    } else if let Some(table) = tun_item.as_table_like_mut() {
+        for key in legacy_keys {
+            table.remove(key);
         }
     }
-    tun.remove("auto_interface");
-    if let Some(table) = doc
-        .get_mut("tun")
-        .and_then(Item::as_table_mut)
-        .filter(|t| t.is_empty())
-    {
-        // An empty dotted table has no keys to print. Keep the configured TUN section.
-        table.set_dotted(false);
-        table.set_implicit(false);
+
+    let migrated_iface = if automatic_iface == Some(true) {
+        None
+    } else {
+        legacy_iface.filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("auto"))
+    };
+    let mut migrated_gw4: Option<String> = None;
+    let mut migrated_gw6: Option<String> = None;
+    if automatic_gw != Some(true) {
+        match legacy_gw {
+            Some(IpAddr::V4(v4)) => migrated_gw4 = Some(v4.to_string()),
+            Some(IpAddr::V6(v6)) => migrated_gw6 = Some(v6.to_string()),
+            None => {}
+        }
+        if let Some(v6) = legacy_gw6 {
+            migrated_gw6 = Some(v6.to_string());
+        }
+        if automatic_gw == Some(false) && migrated_gw4.is_none() && migrated_gw6.is_none() {
+            migrated_gw4 = Some("none".to_owned());
+        }
     }
-    Ok(true)
+
+    if migrated_iface.is_some() || migrated_gw4.is_some() || migrated_gw6.is_some() {
+        let egress = doc
+            .entry("egress")
+            .or_insert_with(|| Item::Table(toml_edit::Table::new()));
+        if let Some(table) = egress.as_table_like_mut() {
+            if let Some(iface) = migrated_iface {
+                if !table.contains_key("interface") {
+                    table.insert("interface", toml_edit::value(iface));
+                }
+            }
+            if let Some(gw4) = migrated_gw4 {
+                if !table.contains_key("gateway") {
+                    table.insert("gateway", toml_edit::value(gw4));
+                }
+            }
+            if let Some(gw6) = migrated_gw6 {
+                if !table.contains_key("gateway6") {
+                    table.insert("gateway6", toml_edit::value(gw6));
+                }
+            }
+        }
+    }
+    changed = true;
+    Ok(changed)
 }
 
 /// Migrate legacy `proxy.toml` + `rule.toml` into `(core_toml, routing_toml)` while preserving comments.

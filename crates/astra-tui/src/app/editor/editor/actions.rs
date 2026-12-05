@@ -108,9 +108,18 @@ impl Editor {
                 _ => item_index(&path).map(|(_, index)| index),
             };
             self.insert_entry(table, before)?;
-        } else if self.is_core(&doc) {
+        } else if self.scope == super::EditorScope::Nodes {
             self.form.path = vec![Part::Key("outbounds".into())];
             self.form.mode = Mode::NewOutbound(0);
+        } else if self.is_core(&doc) {
+            if path.first() == Some(&Part::Key("outbounds".into()))
+                || self.form.path == vec![Part::Key("outbounds".into())]
+            {
+                self.form.path = vec![Part::Key("outbounds".into())];
+                self.form.mode = Mode::NewOutbound(0);
+            } else {
+                self.notice = Some(t("Manage nodes on the Nodes page").into());
+            }
         }
 
         Ok(())
@@ -363,7 +372,9 @@ impl Editor {
             let previous = self.form.rename_proxy_group.clone();
             let creating = previous.is_none();
             anyhow::ensure!(
-                previous.as_deref() == Some(&key) || !proxy_targets(&doc).contains(&key),
+                previous.as_deref() == Some(&key)
+                    || (!proxy_targets(&doc).contains(&key)
+                        && !self.other_node_tags.contains(&key)),
                 t("Proxy target name already exists")
             );
             let groups = table_at_mut(doc.as_table_mut(), &self.form.path)?;
@@ -474,7 +485,8 @@ impl Editor {
             ),
         );
         let name = proxy_group_name(&self.form.path).unwrap();
-        let groups = expanded_proxy_groups(&doc, &self.subscription_nodes)?;
+        let groups =
+            expanded_proxy_groups_with_tags(&doc, &self.subscription_nodes, &self.node_tags)?;
         if let Some(effective) = groups.get(name) {
             if effective
                 .selected

@@ -391,6 +391,8 @@ impl AgentService {
             Query::NetworkCore { instance }
             | Query::Document { instance }
             | Query::RoutingDocument { instance }
+            | Query::NodeSources { instance }
+            | Query::NodesDocument { instance, .. }
             | Query::NodeTags { instance }
             | Query::SubscriptionNodes { instance }
             | Query::DiagnosticTargets { instance }
@@ -435,6 +437,28 @@ impl AgentService {
             Query::Document { instance } => ResponseBody::Document(self.document(&instance).await?),
             Query::RoutingDocument { instance } => {
                 ResponseBody::Document(self.routing_document(&instance).await?)
+            }
+            Query::NodeSources { instance } => {
+                anyhow::ensure!(
+                    self.server_path(&instance)?.is_none(),
+                    crate::error::message(
+                        ErrorCode::Unsupported,
+                        "Server instances do not have node configuration"
+                    )
+                );
+                ResponseBody::NodeSources(self.supervisor()?.node_sources(&instance).await?)
+            }
+            Query::NodesDocument { instance, path } => {
+                anyhow::ensure!(
+                    self.server_path(&instance)?.is_none(),
+                    crate::error::message(
+                        ErrorCode::Unsupported,
+                        "Server instances do not have node configuration"
+                    )
+                );
+                ResponseBody::NodesDocument(
+                    self.supervisor()?.nodes_document(&instance, path).await?,
+                )
             }
             Query::NodeTags { instance } => {
                 ResponseBody::NodeTags(self.supervisor()?.node_tags(&instance).await?)
@@ -520,6 +544,7 @@ impl AgentService {
                 }
                 if r.instance.kind == astra_model::CoreKind::Core {
                     capabilities.push("subscriptions".into());
+                    capabilities.push("nodes".into());
                 }
                 if r.instance.kind == astra_model::CoreKind::Core && r.details.explanation_supported
                 {
@@ -793,7 +818,9 @@ impl AgentService {
             | Command::CloneConfig { instance, .. }
             | Command::SetConfig { instance, .. }
             | Command::SaveConfig { instance, .. }
-            | Command::SaveRouting { instance, .. } => {
+            | Command::SaveRouting { instance, .. }
+            | Command::SaveNodes { instance, .. }
+            | Command::SaveBundle { instance, .. } => {
                 *instance = self.registry.resolve(instance)?;
             }
             _ => {}
@@ -811,6 +838,8 @@ impl AgentService {
             | Command::SetConfig { instance, .. }
             | Command::SaveConfig { instance, .. }
             | Command::SaveRouting { instance, .. }
+            | Command::SaveNodes { instance, .. }
+            | Command::SaveBundle { instance, .. }
             | Command::SetLogLevel { instance, .. } => Some(instance.clone()),
             _ => None,
         };
@@ -821,8 +850,13 @@ impl AgentService {
                     .await;
             }
         }
-        let is_save_config = matches!(command, Command::SaveConfig { .. });
-        let is_save_routing = matches!(command, Command::SaveRouting { .. });
+        let is_save = matches!(
+            command,
+            Command::SaveConfig { .. }
+                | Command::SaveRouting { .. }
+                | Command::SaveNodes { .. }
+                | Command::SaveBundle { .. }
+        );
         let action = match command {
             Command::NetworkDiagnostics { .. } | Command::NetworkDiagnosticsBatch { .. } => {
                 anyhow::bail!("Network diagnostics must use the background scheduler")
@@ -954,6 +988,21 @@ impl AgentService {
                 original,
                 text,
             },
+            Command::SaveNodes {
+                instance,
+                path,
+                original,
+                text,
+            } => SupervisorCommand::SaveNodes {
+                name: instance,
+                path,
+                original,
+                text,
+            },
+            Command::SaveBundle { instance, files } => SupervisorCommand::SaveBundle {
+                name: instance,
+                files,
+            },
             Command::Shutdown => {
                 let mut failures = Vec::new();
                 if let Err(error) = self.shutdown_servers().await {
@@ -997,7 +1046,7 @@ impl AgentService {
             Ok(SupervisorResult::Runtime(_) | SupervisorResult::ElevationOffer(_)) => {
                 anyhow::bail!("Unexpected supervisor command response")
             }
-            Err(error) if is_save_config || is_save_routing => {
+            Err(error) if is_save => {
                 return Err(crate::save::for_operation(error, operation_id));
             }
             Err(error) => return Err(error),

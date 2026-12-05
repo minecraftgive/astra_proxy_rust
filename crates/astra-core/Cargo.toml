@@ -65,7 +65,7 @@ libc.workspace = true
 system-configuration = "0.8"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Networking_WinInet"] }
+windows-sys = { workspace = true, features = ["Win32_Networking_WinInet", "Win32_System_LibraryLoader", "Win32_System_Registry"] }
 
 [[test]]
 name = "outbound_binding"

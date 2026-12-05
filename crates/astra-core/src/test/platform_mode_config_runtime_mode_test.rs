@@ -16,7 +16,7 @@ fn fixed_tables_never_enable_runtime_modes_and_defaults_need_no_tables() {
     assert_eq!(system_proxy_address(&config).unwrap().port(), 8080);
     let tun = config.tun.as_ref().unwrap();
     assert_eq!(tun.routes, ["0.0.0.0/1", "128.0.0.0/1"]);
-    assert!(tun.detects_interface());
+    assert!(config.egress.detects_interface(true));
     runtime_modes(&mut config, &state);
     assert!(config.system_proxy.is_none());
     assert!(config.tun.is_none());

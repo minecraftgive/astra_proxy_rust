@@ -169,6 +169,10 @@ fn validate_check(check: &Check) -> Result<()> {
     Ok(())
 }
 fn command(args: &[String]) -> Result<String> {
+    #[cfg(target_os = "macos")]
+    if let Some(result) = macos_native::try_read(args) {
+        return result;
+    }
     let (program, args) = args.split_first().context("empty OS command")?;
     let output = astra_platform::command::output(Command::new(program).args(args))
         .with_context(|| format!("Run {program}"))?;
@@ -222,14 +226,12 @@ fn plan(
                 let enabled = before.lines().any(|line| {
                     line.trim() == "Enabled: Yes" || line.trim() == "Auto Proxy Discovery: On"
                 });
+                if !enabled {
+                    continue;
+                }
                 changes.push(Change {
                     apply: args(&["/usr/sbin/networksetup", write, &service, "off"]),
-                    restore: args(&[
-                        "/usr/sbin/networksetup",
-                        write,
-                        &service,
-                        if enabled { "on" } else { "off" },
-                    ]),
+                    restore: args(&["/usr/sbin/networksetup", write, &service, "on"]),
                 });
             }
             for (read, set, state, address) in [
@@ -435,15 +437,16 @@ impl Guard {
             lease,
             lock: Some(lock),
         };
-        for change in &guard.changes {
-            command(&change.apply)?;
-        }
+        apply_changes(&guard.changes)?;
         if let Some(lease) = &guard.lease {
             lease.commit()?;
         }
         Ok(guard)
     }
     pub fn restore(&mut self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        restore_properties_with_batch(&self.changes, &self.checks, command, macos_native::apply_batch)?;
+        #[cfg(not(target_os = "macos"))]
         restore_properties(&self.changes, &self.checks, command)?;
         if let Some(path) = &self.journal {
             match std::fs::remove_file(path) {
@@ -558,15 +561,76 @@ pub(super) fn recover_owned(path: &Path) -> Result<()> {
     recover_snapshot(path, &snapshot)
 }
 
+fn proxy_set_state_op(cmd: &[String]) -> Option<(&str, &'static str)> {
+    if cmd.first().map(String::as_str) != Some("/usr/sbin/networksetup") || cmd.len() < 3 {
+        return None;
+    }
+    let state_op = match cmd[1].as_str() {
+        "-setwebproxy" => "-setwebproxystate",
+        "-setsecurewebproxy" => "-setsecurewebproxystate",
+        "-setsocksfirewallproxy" => "-setsocksfirewallproxystate",
+        _ => return None,
+    };
+    Some((cmd[2].as_str(), state_op))
+}
+
+fn is_redundant_proxy_state_on(
+    cmd: &[String],
+    enabled_by_set: &std::collections::HashSet<(&str, &'static str)>,
+) -> bool {
+    cmd.len() == 4
+        && cmd[0] == "/usr/sbin/networksetup"
+        && cmd[3] == "on"
+        && matches!(
+            cmd[1].as_str(),
+            "-setwebproxystate" | "-setsecurewebproxystate" | "-setsocksfirewallproxystate"
+        )
+        && enabled_by_set.contains(&(cmd[2].as_str(), cmd[1].as_str()))
+}
+
+fn apply_changes(changes: &[Change]) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let cmds: Vec<&[String]> = changes.iter().map(|c| c.apply.as_slice()).collect();
+        if macos_native::apply_batch(&cmds)? {
+            return Ok(());
+        }
+    }
+    let mut enabled_by_set = std::collections::HashSet::new();
+    for change in changes {
+        if is_redundant_proxy_state_on(&change.apply, &enabled_by_set) {
+            continue;
+        }
+        command(&change.apply)?;
+        if let Some((svc, state_op)) = proxy_set_state_op(&change.apply) {
+            enabled_by_set.insert((svc, state_op));
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn restore_properties(
     changes: &[Change],
     checks: &[Check],
+    execute: impl FnMut(&[String]) -> Result<String>,
+) -> Result<()> {
+    restore_properties_with_batch(changes, checks, execute, |_| Ok(false))
+}
+
+fn restore_properties_with_batch(
+    changes: &[Change],
+    checks: &[Check],
     mut execute: impl FnMut(&[String]) -> Result<String>,
+    mut batch_write: impl FnMut(&[&[String]]) -> Result<bool>,
 ) -> Result<()> {
     if checks.is_empty() {
         // Only explicit recovery accepts pre-ownership-check snapshots.
-        for change in changes.iter().rev() {
-            execute(&change.restore)?;
+        let cmds: Vec<&[String]> = changes.iter().rev().map(|c| c.restore.as_slice()).collect();
+        if !batch_write(&cmds)? {
+            for cmd in cmds {
+                execute(cmd)?;
+            }
         }
         return Ok(());
     }
@@ -583,28 +647,60 @@ fn restore_properties(
         groups[index].push(&change.restore);
     }
     let mut failures = Vec::new();
+    let mut pending = Vec::new();
     for (check, commands) in checks.iter().zip(groups).rev() {
-        let result: Result<()> = (|| {
+        let precheck: Result<bool> = (|| {
             check.verify_target()?;
             let current = execute(&check.query)?;
             if current == check.before {
-                return Ok(());
+                return Ok(false);
             }
             ensure!(
                 compatible(&current, &check.before, &check.expected),
                 "proxy setting changed externally"
             );
-            for command in commands {
-                execute(command)?;
-            }
-            ensure!(
-                execute(&check.query)? == check.before,
-                "proxy restoration readback differs"
-            );
-            Ok(())
+            Ok(true)
         })();
-        if let Err(error) = result {
-            failures.push(format!("{}: {error:#}", check.query.join(" ")));
+        match precheck {
+            Ok(true) => pending.push((check, commands)),
+            Ok(false) => {}
+            Err(error) => failures.push(format!("{}: {error:#}", check.query.join(" "))),
+        }
+    }
+    if !pending.is_empty() {
+        let batch_cmds: Vec<&[String]> = pending
+            .iter()
+            .flat_map(|(_, commands)| commands.iter().map(|cmd| cmd.as_slice()))
+            .collect();
+        if batch_write(&batch_cmds)? {
+            for (check, _) in pending {
+                let verify: Result<()> = (|| {
+                    ensure!(
+                        execute(&check.query)? == check.before,
+                        "proxy restoration readback differs"
+                    );
+                    Ok(())
+                })();
+                if let Err(error) = verify {
+                    failures.push(format!("{}: {error:#}", check.query.join(" ")));
+                }
+            }
+        } else {
+            for (check, commands) in pending {
+                let result: Result<()> = (|| {
+                    for command in commands {
+                        execute(command)?;
+                    }
+                    ensure!(
+                        execute(&check.query)? == check.before,
+                        "proxy restoration readback differs"
+                    );
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    failures.push(format!("{}: {error:#}", check.query.join(" ")));
+                }
+            }
         }
     }
     ensure!(
@@ -678,6 +774,537 @@ pub(super) fn recover_snapshot(path: &Path, snapshot: &Snapshot) -> Result<()> {
         );
     }
     restore_snapshot(path, snapshot)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_native {
+    use anyhow::{bail, ensure, Context, Result};
+    use std::collections::HashMap;
+    use system_configuration::{
+        core_foundation::{
+            array::CFArray,
+            base::{kCFAllocatorDefault, CFRelease, CFType, TCFType, ToVoid},
+            boolean::CFBoolean,
+            dictionary::{CFDictionary, CFDictionaryCreateMutableCopy, CFMutableDictionary},
+            number::CFNumber,
+            string::CFString,
+        },
+        network_configuration::{SCNetworkService, SCNetworkSet},
+        preferences::SCPreferences,
+        sys::{
+            network_configuration::{
+                SCNetworkProtocolGetConfiguration, SCNetworkProtocolRef,
+                SCNetworkProtocolSetConfiguration, SCNetworkServiceAddProtocolType,
+                SCNetworkServiceCopyProtocol, SCNetworkServiceGetEnabled, SCNetworkServiceGetName,
+                SCNetworkSetCopyCurrent, SCNetworkSetCopyServices, SCNetworkSetGetServiceOrder,
+            },
+            preferences::{
+                SCPreferencesApplyChanges, SCPreferencesCommitChanges, SCPreferencesGetValue,
+                SCPreferencesLock, SCPreferencesUnlock,
+            },
+            schema_definitions::{kSCEntNetProxies, kSCPrefNetworkServices},
+        },
+    };
+
+    #[derive(Clone, Copy)]
+    enum ProxyKind {
+        Http,
+        Https,
+        Socks,
+    }
+
+    impl ProxyKind {
+        fn keys(self) -> (&'static str, &'static str, &'static str, &'static str) {
+            match self {
+                Self::Http => ("HTTPEnable", "HTTPProxy", "HTTPPort", "HTTPUser"),
+                Self::Https => ("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "HTTPSUser"),
+                Self::Socks => ("SOCKSEnable", "SOCKSProxy", "SOCKSPort", "SOCKSUser"),
+            }
+        }
+    }
+
+    struct NetworkProtocol(SCNetworkProtocolRef);
+
+    impl Drop for NetworkProtocol {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0.cast()) };
+            }
+        }
+    }
+
+    struct PrefsLock(SCPreferences);
+
+    impl Drop for PrefsLock {
+        fn drop(&mut self) {
+            unsafe {
+                SCPreferencesUnlock(self.0.as_concrete_TypeRef());
+            }
+        }
+    }
+
+    fn current_set_services(prefs: &SCPreferences) -> Result<Vec<(SCNetworkService, String, bool)>> {
+        let raw_set = unsafe { SCNetworkSetCopyCurrent(prefs.as_concrete_TypeRef()) };
+        ensure!(!raw_set.is_null(), "no current macOS network location");
+        let set = unsafe { SCNetworkSet::wrap_under_create_rule(raw_set) };
+        let raw_services = unsafe { SCNetworkSetCopyServices(set.as_concrete_TypeRef()) };
+        ensure!(
+            !raw_services.is_null(),
+            "current network location has no services"
+        );
+        let services = unsafe { CFArray::<SCNetworkService>::wrap_under_create_rule(raw_services) };
+
+        let mut order = HashMap::new();
+        let raw_order = unsafe { SCNetworkSetGetServiceOrder(set.as_concrete_TypeRef()) };
+        if !raw_order.is_null() {
+            let ids = unsafe { CFArray::<CFString>::wrap_under_get_rule(raw_order) };
+            for (index, id) in ids.iter().enumerate() {
+                order.insert(id.to_string(), index);
+            }
+        }
+
+        let network_services = unsafe {
+            let ptr = SCPreferencesGetValue(prefs.as_concrete_TypeRef(), kSCPrefNetworkServices);
+            if ptr.is_null() {
+                None
+            } else {
+                CFType::wrap_under_get_rule(ptr).downcast_into::<CFDictionary>()
+            }
+        };
+
+        let mut entries = Vec::new();
+        for service in &services {
+            let Some(id) = service.id().map(|id| id.to_string()) else {
+                continue;
+            };
+            if is_hidden_service(network_services.as_ref(), &id) {
+                continue;
+            }
+            let name_ptr = unsafe { SCNetworkServiceGetName(service.as_concrete_TypeRef()) };
+            if name_ptr.is_null() {
+                continue;
+            }
+            let name = unsafe { CFString::wrap_under_get_rule(name_ptr) }.to_string();
+            let enabled = unsafe { SCNetworkServiceGetEnabled(service.as_concrete_TypeRef()) } != 0;
+            let rank = order.get(&id).copied().unwrap_or(usize::MAX);
+            entries.push((rank, service.clone(), name, enabled));
+        }
+        entries.sort_by_key(|(rank, _, _, _)| *rank);
+        Ok(entries
+            .into_iter()
+            .map(|(_, service, name, enabled)| (service, name, enabled))
+            .collect())
+    }
+
+    fn is_hidden_service(network_services: Option<&CFDictionary>, id: &str) -> bool {
+        let Some(all) = network_services else {
+            return false;
+        };
+        let Some(svc_dict) = dict_find(all, id).and_then(|v| v.downcast_into::<CFDictionary>())
+        else {
+            return false;
+        };
+        let Some(iface_dict) =
+            dict_find(&svc_dict, "Interface").and_then(|v| v.downcast_into::<CFDictionary>())
+        else {
+            return false;
+        };
+        dict_find(&iface_dict, "HiddenConfiguration")
+            .and_then(|v| v.downcast_into::<CFBoolean>())
+            .is_some_and(bool::from)
+    }
+
+    fn find_service(prefs: &SCPreferences, name: &str) -> Result<SCNetworkService> {
+        let mut matched = None;
+        for (service, candidate, _) in current_set_services(prefs)? {
+            if candidate == name {
+                ensure!(matched.is_none(), "ambiguous macOS network service name");
+                matched = Some(service);
+            }
+        }
+        matched.with_context(|| format!("network service {name} is missing or renamed"))
+    }
+
+    fn proxies_dict(service: &SCNetworkService) -> Option<CFDictionary> {
+        let raw_proto = unsafe {
+            SCNetworkServiceCopyProtocol(service.as_concrete_TypeRef(), kSCEntNetProxies)
+        };
+        if raw_proto.is_null() {
+            return None;
+        }
+        let proto = NetworkProtocol(raw_proto);
+        let raw_cfg = unsafe { SCNetworkProtocolGetConfiguration(proto.0) };
+        if raw_cfg.is_null() {
+            return None;
+        }
+        Some(unsafe { CFDictionary::wrap_under_get_rule(raw_cfg) })
+    }
+
+    fn dict_find(dict: &CFDictionary, key: &str) -> Option<CFType> {
+        let key = CFString::new(key);
+        let value = dict.find(key.as_concrete_TypeRef().to_void())?;
+        Some(unsafe { CFType::wrap_under_get_rule(*value) })
+    }
+
+    fn dict_string(dict: Option<&CFDictionary>, key: &str) -> Option<String> {
+        dict_find(dict?, key)?
+            .downcast_into::<CFString>()
+            .map(|s| s.to_string())
+    }
+
+    fn dict_i64(dict: Option<&CFDictionary>, key: &str) -> Option<i64> {
+        dict_find(dict?, key)?
+            .downcast_into::<CFNumber>()?
+            .to_i64()
+    }
+
+    fn dict_bool_int(dict: Option<&CFDictionary>, key: &str) -> bool {
+        dict_i64(dict, key).is_some_and(|v| v != 0)
+    }
+
+    fn list_all_network_services() -> Result<String> {
+        let prefs = SCPreferences::default(&CFString::new("Astra system proxy"));
+        let mut lines =
+            vec!["An asterisk (*) denotes that a network service is disabled.".to_owned()];
+        for (_, name, enabled) in current_set_services(&prefs)? {
+            if enabled {
+                lines.push(name);
+            } else {
+                lines.push(format!("*{name}"));
+            }
+        }
+        Ok(lines.join("\n"))
+    }
+
+    fn get_proxy(service_name: &str, kind: ProxyKind) -> Result<String> {
+        let prefs = SCPreferences::default(&CFString::new("Astra system proxy"));
+        let service = find_service(&prefs, service_name)?;
+        let dict = proxies_dict(&service);
+        let dict_ref = dict.as_ref();
+        let (enable_key, host_key, port_key, user_key) = kind.keys();
+        let enabled = if dict_bool_int(dict_ref, enable_key) {
+            "Yes"
+        } else {
+            "No"
+        };
+        let server = dict_string(dict_ref, host_key).unwrap_or_default();
+        let port = dict_i64(dict_ref, port_key).unwrap_or(0);
+        let auth = if dict_string(dict_ref, user_key).is_some_and(|u| !u.is_empty()) {
+            1
+        } else {
+            0
+        };
+        Ok(format!(
+            "Enabled: {enabled}\nServer: {server}\nPort: {port}\nAuthenticated Proxy Enabled: {auth}"
+        ))
+    }
+
+    fn get_auto_proxy_url(service_name: &str) -> Result<String> {
+        let prefs = SCPreferences::default(&CFString::new("Astra system proxy"));
+        let service = find_service(&prefs, service_name)?;
+        let dict = proxies_dict(&service);
+        let dict_ref = dict.as_ref();
+        let url = dict_string(dict_ref, "ProxyAutoConfigURLString")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "(null)".to_owned());
+        let enabled = if dict_bool_int(dict_ref, "ProxyAutoConfigEnable") {
+            "Yes"
+        } else {
+            "No"
+        };
+        Ok(format!("URL: {url}\nEnabled: {enabled}"))
+    }
+
+    fn get_proxy_auto_discovery(service_name: &str) -> Result<String> {
+        let prefs = SCPreferences::default(&CFString::new("Astra system proxy"));
+        let service = find_service(&prefs, service_name)?;
+        let dict = proxies_dict(&service);
+        let enabled = if dict_bool_int(dict.as_ref(), "ProxyAutoDiscoveryEnable") {
+            "On"
+        } else {
+            "Off"
+        };
+        Ok(format!("Auto Proxy Discovery: {enabled}"))
+    }
+
+    pub(super) fn try_read(args: &[String]) -> Option<Result<String>> {
+        if args.first().map(String::as_str) != Some("/usr/sbin/networksetup") {
+            return None;
+        }
+        match (args.get(1).map(String::as_str), args.len()) {
+            (Some("-listallnetworkservices"), 2) => Some(list_all_network_services()),
+            (Some("-getwebproxy"), 3) => Some(get_proxy(&args[2], ProxyKind::Http)),
+            (Some("-getsecurewebproxy"), 3) => Some(get_proxy(&args[2], ProxyKind::Https)),
+            (Some("-getsocksfirewallproxy"), 3) => Some(get_proxy(&args[2], ProxyKind::Socks)),
+            (Some("-getautoproxyurl"), 3) => Some(get_auto_proxy_url(&args[2])),
+            (Some("-getproxyautodiscovery"), 3) => Some(get_proxy_auto_discovery(&args[2])),
+            _ => None,
+        }
+    }
+
+    fn is_supported_write(cmd: &[String]) -> bool {
+        if cmd.first().map(String::as_str) != Some("/usr/sbin/networksetup") {
+            return false;
+        }
+        match (cmd.get(1).map(String::as_str), cmd.len()) {
+            (
+                Some("-setwebproxy" | "-setsecurewebproxy" | "-setsocksfirewallproxy"),
+                5,
+            ) => cmd[4].parse::<i32>().is_ok(),
+            (
+                Some(
+                    "-setwebproxystate"
+                        | "-setsecurewebproxystate"
+                        | "-setsocksfirewallproxystate"
+                        | "-setautoproxystate"
+                        | "-setproxyautodiscovery",
+                ),
+                4,
+            ) => matches!(cmd[3].as_str(), "on" | "off"),
+            _ => false,
+        }
+    }
+
+    fn ensure_proxies_protocol(service: &SCNetworkService) -> Result<NetworkProtocol> {
+        let mut raw_proto = unsafe {
+            SCNetworkServiceCopyProtocol(service.as_concrete_TypeRef(), kSCEntNetProxies)
+        };
+        if raw_proto.is_null() {
+            let added = unsafe {
+                SCNetworkServiceAddProtocolType(service.as_concrete_TypeRef(), kSCEntNetProxies)
+            };
+            ensure!(added != 0, "failed to add Proxies protocol to macOS service");
+            raw_proto = unsafe {
+                SCNetworkServiceCopyProtocol(service.as_concrete_TypeRef(), kSCEntNetProxies)
+            };
+        }
+        ensure!(
+            !raw_proto.is_null(),
+            "macOS service is missing Proxies protocol"
+        );
+        Ok(NetworkProtocol(raw_proto))
+    }
+
+    fn mutable_proxies_dict(proto: &NetworkProtocol) -> Result<CFMutableDictionary<CFString, CFType>> {
+        let raw_cfg = unsafe { SCNetworkProtocolGetConfiguration(proto.0) };
+        if raw_cfg.is_null() {
+            return Ok(CFMutableDictionary::new());
+        }
+        let mutable_ref =
+            unsafe { CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, raw_cfg) };
+        ensure!(
+            !mutable_ref.is_null(),
+            "failed to copy macOS Proxies dictionary"
+        );
+        Ok(unsafe { CFMutableDictionary::wrap_under_create_rule(mutable_ref) })
+    }
+
+    fn set_proxy_endpoint(
+        dict: &mut CFMutableDictionary<CFString, CFType>,
+        kind: ProxyKind,
+        host: &str,
+        port: &str,
+    ) -> Result<()> {
+        let (enable_key, host_key, port_key, _) = kind.keys();
+        let port_num: i32 = port.parse().context("invalid proxy port")?;
+        dict.set(
+            CFString::new(enable_key),
+            CFNumber::from(1i32).as_CFType(),
+        );
+        if host.is_empty() {
+            dict.remove(CFString::new(host_key));
+        } else {
+            dict.set(CFString::new(host_key), CFString::new(host).as_CFType());
+        }
+        if host.is_empty() && port_num == 0 {
+            dict.remove(CFString::new(port_key));
+        } else {
+            dict.set(
+                CFString::new(port_key),
+                CFNumber::from(port_num).as_CFType(),
+            );
+        }
+        Ok(())
+    }
+
+    fn set_proxy_enable(
+        dict: &mut CFMutableDictionary<CFString, CFType>,
+        key: &str,
+        enabled: bool,
+    ) {
+        dict.set(
+            CFString::new(key),
+            CFNumber::from(if enabled { 1i32 } else { 0i32 }).as_CFType(),
+        );
+    }
+
+    /// Applies all macOS proxy writes in a single `SCPreferences` commit/apply
+    /// transaction when running as root. Returns `Ok(false)` when non-root,
+    /// unsupported, or `SCPreferencesLock` cannot be acquired so the caller
+    /// transparently falls back to `/usr/sbin/networksetup`.
+    pub(super) fn apply_batch(commands: &[&[String]]) -> Result<bool> {
+        if commands.is_empty() {
+            return Ok(true);
+        }
+        if unsafe { libc::geteuid() != 0 } {
+            return Ok(false);
+        }
+        if !commands.iter().all(|cmd| is_supported_write(cmd)) {
+            return Ok(false);
+        }
+        let prefs = SCPreferences::default(&CFString::new("Astra system proxy"));
+        if unsafe { SCPreferencesLock(prefs.as_concrete_TypeRef(), 1) } == 0 {
+            return Ok(false);
+        }
+        let guard = PrefsLock(prefs);
+
+        let mut per_service: HashMap<
+            String,
+            (NetworkProtocol, CFMutableDictionary<CFString, CFType>),
+        > = HashMap::new();
+        for cmd in commands {
+            let service_name = &cmd[2];
+            if !per_service.contains_key(service_name) {
+                let service = find_service(&guard.0, service_name)?;
+                let proto = ensure_proxies_protocol(&service)?;
+                let dict = mutable_proxies_dict(&proto)?;
+                per_service.insert(service_name.clone(), (proto, dict));
+            }
+            let (_, dict) = per_service.get_mut(service_name).expect("inserted above");
+            match cmd[1].as_str() {
+                "-setwebproxy" => set_proxy_endpoint(dict, ProxyKind::Http, &cmd[3], &cmd[4])?,
+                "-setsecurewebproxy" => {
+                    set_proxy_endpoint(dict, ProxyKind::Https, &cmd[3], &cmd[4])?
+                }
+                "-setsocksfirewallproxy" => {
+                    set_proxy_endpoint(dict, ProxyKind::Socks, &cmd[3], &cmd[4])?
+                }
+                "-setwebproxystate" => set_proxy_enable(dict, "HTTPEnable", cmd[3] == "on"),
+                "-setsecurewebproxystate" => {
+                    set_proxy_enable(dict, "HTTPSEnable", cmd[3] == "on")
+                }
+                "-setsocksfirewallproxystate" => {
+                    set_proxy_enable(dict, "SOCKSEnable", cmd[3] == "on")
+                }
+                "-setautoproxystate" => {
+                    set_proxy_enable(dict, "ProxyAutoConfigEnable", cmd[3] == "on")
+                }
+                "-setproxyautodiscovery" => {
+                    set_proxy_enable(dict, "ProxyAutoDiscoveryEnable", cmd[3] == "on")
+                }
+                _ => bail!("unsupported macOS proxy write command"),
+            }
+        }
+        for (proto, dict) in per_service.values() {
+            let ok = unsafe {
+                SCNetworkProtocolSetConfiguration(proto.0, dict.as_concrete_TypeRef())
+            };
+            ensure!(ok != 0, "failed to store macOS proxy configuration");
+        }
+        ensure!(
+            unsafe { SCPreferencesCommitChanges(guard.0.as_concrete_TypeRef()) } != 0,
+            "failed to commit macOS system proxy changes"
+        );
+        ensure!(
+            unsafe { SCPreferencesApplyChanges(guard.0.as_concrete_TypeRef()) } != 0,
+            "failed to apply macOS system proxy changes"
+        );
+        drop(guard);
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use super::super::{
+            args, is_redundant_proxy_state_on, plan, proxy_set_state_op, ProxyConfig,
+        };
+        use std::collections::HashSet;
+        use std::process::Command;
+
+        #[test]
+        fn scpreferences_matches_networksetup_output_on_macos() {
+            let started = std::time::Instant::now();
+            let native_list =
+                try_read(&args(&["/usr/sbin/networksetup", "-listallnetworkservices"]))
+                    .unwrap()
+                    .unwrap();
+            let cli_list = String::from_utf8(
+                Command::new("/usr/sbin/networksetup")
+                    .arg("-listallnetworkservices")
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap();
+            assert_eq!(native_list, cli_list.trim());
+
+            for service in native_list
+                .lines()
+                .skip(1)
+                .filter(|line| !line.starts_with('*'))
+            {
+                for op in [
+                    "-getwebproxy",
+                    "-getsecurewebproxy",
+                    "-getsocksfirewallproxy",
+                    "-getautoproxyurl",
+                    "-getproxyautodiscovery",
+                ] {
+                    let native = try_read(&args(&["/usr/sbin/networksetup", op, service]))
+                        .unwrap()
+                        .unwrap();
+                    let cli = String::from_utf8(
+                        Command::new("/usr/sbin/networksetup")
+                            .args([op, service])
+                            .output()
+                            .unwrap()
+                            .stdout,
+                    )
+                    .unwrap();
+                    assert_eq!(native, cli.trim(), "mismatch for {op} on {service}");
+                }
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "native SCPreferences reads took {:?}",
+                started.elapsed()
+            );
+        }
+
+        #[test]
+        fn plan_skips_already_disabled_autoproxy_and_detects_redundant_state_on() {
+            let config: ProxyConfig = toml::from_str(
+                "mixed_listen='127.0.0.1:7891'\n[system_proxy]\nservices=['Wi-Fi']\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:7890'\n",
+            )
+            .unwrap();
+            let changes = plan(&config, |cmd| {
+                Ok(match cmd[1].as_str() {
+                    "-getautoproxyurl" => "URL: (null)\nEnabled: No".into(),
+                    "-getproxyautodiscovery" => "Auto Proxy Discovery: Off".into(),
+                    _ => "Enabled: No\nServer: 127.0.0.1\nPort: 7890\nAuthenticated Proxy Enabled: 0".into(),
+                })
+            })
+            .unwrap();
+            assert_eq!(changes.len(), 6);
+            assert!(changes
+                .iter()
+                .all(|c| !c.apply[1].contains("auto")));
+
+            let mut enabled_by_set = HashSet::new();
+            let mut executed = Vec::new();
+            for change in &changes {
+                if is_redundant_proxy_state_on(&change.apply, &enabled_by_set) {
+                    continue;
+                }
+                executed.push(change.apply.clone());
+                if let Some((svc, op)) = proxy_set_state_op(&change.apply) {
+                    enabled_by_set.insert((svc, op));
+                }
+            }
+            assert_eq!(executed.len(), 3);
+        }
+    }
 }
 
 #[cfg(test)]

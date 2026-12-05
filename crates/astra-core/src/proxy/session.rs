@@ -165,10 +165,67 @@ impl App {
         .await
         .context("proxy group selection timed out; health checks are still running")?
     }
-    pub(crate) fn native_for(&self, interface: Option<&str>) -> &native::Registry {
-        interface
-            .and_then(|name| self.native_interfaces.get(name))
-            .unwrap_or(&self.native)
+    pub(crate) fn native_for(&self, interface: Option<&str>) -> Arc<native::Registry> {
+        let Some(name) = interface else {
+            return self.native.clone();
+        };
+        if let Some(existing) = self.native_interfaces.get(name) {
+            return existing;
+        }
+        match self.native_interfaces.try_get_with(name.to_owned(), || {
+            native::compile(&self.config.outbounds, &self.chain_base).map(Arc::new)
+        }) {
+            Ok(compiled) => compiled,
+            Err(_) => self.native.clone(),
+        }
+    }
+
+    pub(crate) fn resolve_outbound_interface(&self, group_iface: Option<&str>) -> (Option<String>, bool) {
+        let tun_enabled = self.config.tun.is_some();
+        if let Some(raw) = group_iface {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("auto") {
+                return (self.config.egress.resolved_interface.clone(), false);
+            }
+            if trimmed.eq_ignore_ascii_case("system") {
+                return if tun_enabled {
+                    (self.config.egress.resolved_interface.clone(), false)
+                } else {
+                    (None, false)
+                };
+            }
+            let resolved = astra_platform::egress_os::resolve_interface_name(trimmed)
+                .unwrap_or_else(|_| trimmed.to_owned());
+            return (Some(resolved), true);
+        }
+        let explicit = matches!(
+            self.config.egress.interface,
+            astra_model::config::proxy::InterfaceMode::Named(_)
+        );
+        let iface = self
+            .config
+            .egress
+            .effective_interface(tun_enabled)
+            .map(str::to_owned);
+        (iface, explicit)
+    }
+
+    pub(crate) fn direct_interface_for(
+        &self,
+        ip: std::net::IpAddr,
+        fallback: Option<&str>,
+        explicit_pin: bool,
+    ) -> Option<String> {
+        if ip.is_loopback() {
+            return None;
+        }
+        if explicit_pin {
+            return fallback.map(str::to_owned);
+        }
+        if let Some(subnet_iface) = self.direct_routes.load().lookup(ip) {
+            return Some(subnet_iface.to_owned());
+        }
+        fallback.map(str::to_owned)
     }
     pub(crate) fn describe_chain(
         &self,
@@ -273,12 +330,8 @@ impl App {
         lease: &proxy::group_sessions::Lease,
         connect_timeout: Option<Duration>,
     ) -> Result<outbound::Stream> {
-        let interface = lease.1.as_deref().or_else(|| {
-            self.config
-                .tun
-                .as_ref()
-                .and_then(|tun| tun.egress_interface())
-        });
+        let (interface, explicit_pin) = self.resolve_outbound_interface(lease.1.as_deref());
+        let interface = interface.as_deref();
         meow_common::outbound_iface::with_outbound_interface(interface, async {
             if matches!(action, RouteAction::Proxy(_)) {
                 let adapter = self.chain_adapter(&lease.3, interface, lease.epochs())?;
@@ -287,7 +340,7 @@ impl App {
                     .context("chain connection timeout")?
                     .with_context(|| format!("proxy chain {}", lease.3.join(" -> ")));
             }
-            self.connect_resolved_inner(target, action, interface, connect_timeout)
+            self.connect_resolved_inner(target, action, interface, explicit_pin, connect_timeout)
                 .await
         })
         .await?
@@ -309,6 +362,7 @@ impl App {
         target: &Target,
         action: &RouteAction,
         interface: Option<&str>,
+        explicit_pin: bool,
         connect_timeout: Option<Duration>,
     ) -> Result<outbound::Stream> {
         if *action == RouteAction::Direct
@@ -317,11 +371,13 @@ impl App {
             return optional_timeout(connect_timeout, async {
                 let mut last = None;
                 for address in self.lookup_real(&target.host, target.port).await? {
+                    let direct_iface =
+                        self.direct_interface_for(address.ip(), interface, explicit_pin);
                     let literal = Target {
                         host: address.ip().to_string(),
                         port: address.port(),
                     };
-                    match egress::connect(&literal, interface).await {
+                    match egress::connect(&literal, direct_iface.as_deref()).await {
                         Ok(stream) => return Ok(stream),
                         Err(error) => last = Some(error),
                     }

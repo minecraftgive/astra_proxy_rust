@@ -462,3 +462,27 @@ fn merge_rules_at_and_rules_into_routing_import_fragments_and_yaml() {
     assert_eq!(doc["rules"].as_array().unwrap().len(), 1);
     assert_eq!(doc["rules"][0]["value"].as_str(), Some("only.example"));
 }
+
+#[test]
+fn import_config_splits_mihomo_three_file_bundle_and_nodes_file_at_imports_nodes() {
+    let fixture = Fixture::new();
+    let yml = fixture.write(
+        "clash.yaml",
+        "mixed-port: 7890\nproxies:\n  - { name: hk-1, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: pw }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: [hk-1] }\nrules:\n  - DOMAIN,example.com,Proxy\n  - MATCH,DIRECT\n",
+    );
+    let bundle = import_config(&yml, Kind::Core, "").unwrap();
+    assert!(bundle.core_toml.contains("proxy_groups"));
+    assert!(!bundle.core_toml.contains("[[outbounds]]"));
+    let nodes = bundle.nodes_toml.expect("expected nodes.toml");
+    assert!(nodes.contains("hk-1"));
+    let routing = bundle.routing_toml.expect("expected routing.toml");
+    assert!(routing.contains("example.com"));
+
+    let nodes_path = fixture.write(
+        "extra.nodes.toml",
+        "[[outbounds]]\ntag='ext'\nkind='socks5'\nserver='127.0.0.1:1080'\n",
+    );
+    let imported_nodes = nodes_file_at(nodes_path.to_str().unwrap(), &fixture.0).unwrap();
+    assert!(imported_nodes.text.contains("ext"));
+    assert!(!imported_nodes.text.contains("socks5_listen"));
+}

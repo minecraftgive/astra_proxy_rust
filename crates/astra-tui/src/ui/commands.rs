@@ -174,7 +174,7 @@ impl Ui {
         }
         if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
             match key.code {
-                KeyCode::Char(c @ '1'..='8') => {
+                KeyCode::Char(c @ '1'..='9') => {
                     self.suspend_editor();
                     self.focus = Default::default();
                     return Some(self.navigate(shell::page_at((c as u8 - b'1') as usize)));
@@ -183,12 +183,18 @@ impl Ui {
                 KeyCode::Char('?') => return Some(self.run_command(Id::Help)),
                 KeyCode::Char(':') => return Some(self.run_command(Id::Palette)),
                 KeyCode::Char('R')
-                    if !matches!(self.page, shell::PROFILES | shell::RULES | shell::SETTINGS) =>
+                    if !matches!(
+                        self.page,
+                        shell::PROFILES | shell::NODES | shell::RULES | shell::SETTINGS
+                    ) =>
                 {
                     return Some(self.active_operation(Operation::Restart));
                 }
                 KeyCode::Char('r')
-                    if !matches!(self.page, shell::PROFILES | shell::RULES | shell::SETTINGS) =>
+                    if !matches!(
+                        self.page,
+                        shell::PROFILES | shell::NODES | shell::RULES | shell::SETTINGS
+                    ) =>
                 {
                     return Some(self.active_operation(Operation::Reload));
                 }

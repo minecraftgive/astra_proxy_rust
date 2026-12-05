@@ -154,6 +154,7 @@ impl State {
         let previous = (*app.overrides.load_full()).clone();
         let mut next = previous.clone();
         let mut reapply = false;
+        let mut mode_switch = false;
         let persist_overrides = !matches!(command, Command::SetChain { .. });
         let mut chains = None;
         let mut disconnect = None;
@@ -223,10 +224,22 @@ impl State {
             Command::SystemProxy(enabled) => {
                 next.system_proxy = Some(enabled);
                 reapply = true;
+                mode_switch = true;
             }
             Command::Tun(enabled) => {
                 next.tun = Some(enabled);
                 reapply = true;
+                mode_switch = true;
+            }
+            Command::SetModes { system_proxy, tun } => {
+                if let Some(v) = system_proxy {
+                    next.system_proxy = Some(v);
+                }
+                if let Some(v) = tun {
+                    next.tun = Some(v);
+                }
+                reapply = true;
+                mode_switch = true;
             }
             Command::Reset => {
                 next = Overrides::default();
@@ -234,14 +247,23 @@ impl State {
                 reapply = true;
             }
         }
-        let candidate = if reapply {
+        let candidate = if mode_switch {
+            Some(app.clone_for_mode_switch(&next)?)
+        } else if reapply {
             let path = self.path.clone();
             let text = self.text.clone();
+            let node_files = self.node_files.clone();
             let routing_text = (!self.routing_text.is_empty()).then(|| self.routing_text.clone());
             let previous = app.subscription_cache.clone();
             let mut candidate = tokio::task::spawn_blocking(move || {
-                App::from_texts(&path, text, routing_text)
-                    .map(|app| crate::subscription::restore_app(&path, app, previous))
+                App::from_bundle(
+                    &path,
+                    text,
+                    crate::NodeOverrides::Snapshots(node_files),
+                    crate::RoutingOverride::Text(routing_text),
+                    None,
+                )
+                .map(|app| crate::subscription::restore_app(&path, app, previous))
             })
             .await??;
             candidate.apply_runtime_modes(&next)?;

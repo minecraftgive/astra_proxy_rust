@@ -1550,3 +1550,50 @@ fn connections_track_c_right_align_colors_overlap_guard_detail_zh_and_monochrome
         assert!(!row_mod("quiet.test").contains(Modifier::REVERSED));
     });
 }
+
+#[test]
+fn controls_displays_live_telemetry_egress_summary() {
+    let mut ui = sample();
+    let baseline_height = ui.runtime_controls_height(140);
+    ui.runtime.telemetry = Some(RuntimeTelemetry {
+        egress: Some(Box::new(astra_model::runtime::EgressStatus {
+            mode: "auto".into(),
+            configured_interface: Some("auto".into()),
+            interface: Some("en0".into()),
+            friendly_name: Some("Wi-Fi".into()),
+            gateway: Some("172.20.10.1".into()),
+            gateway6: None,
+        })),
+        ..Default::default()
+    });
+    assert_eq!(ui.runtime_controls_height(140), baseline_height + 1);
+    for (lang, expected) in [
+        (
+            crate::i18n::Language::English,
+            "Egress adapter: Auto-detect · Wi-Fi (en0) · Gateway 172.20.10.1",
+        ),
+        (
+            crate::i18n::Language::Simplified,
+            "出口网卡: 自动识别 · Wi-Fi (en0) · 网关 172.20.10.1",
+        ),
+    ] {
+        crate::i18n::with_language(lang, || {
+            let mut terminal = Terminal::new(TestBackend::new(140, 24)).unwrap();
+            terminal
+                .draw(|f| ui.render_overview(f, f.area()))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let text: String = (0..24)
+                .map(|y| {
+                    (0..140)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            let needle: String = expected.chars().filter(|c| !c.is_whitespace()).collect();
+            assert!(compact.contains(&needle), "{text}");
+        });
+    }
+}

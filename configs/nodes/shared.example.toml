@@ -1,0 +1,24 @@
+# Reusable shared node library example (`NodesConfig`: contains `[[outbounds]]` only).
+# Reference this file from any core configuration via `node_files`, e.g.:
+#   node_files = ["configs/nodes/shared.example.toml"]   # from repo root (example_core.toml)
+#   node_files = ["nodes/shared.example.toml"]           # from configs/ (client.example.toml)
+#
+# Tags in shared libraries share the same namespace as companion `.nodes.toml` and inline `[[outbounds]]`;
+# duplicate tags across any loaded node source are rejected at validation/startup.
+
+[[outbounds]]
+kind = "socks5"
+tag = "shared-socks5"
+server = "127.0.0.1:1081"
+
+[[outbounds]]
+kind = "native"
+tag = "shared-vless-tls"
+[outbounds.config]
+protocol = "vless"
+server = "shared.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000002"
+[outbounds.config.tls]
+server_name = "shared.example.com"
+fingerprint = "chrome"

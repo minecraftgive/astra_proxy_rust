@@ -203,7 +203,11 @@ impl DiagnosticPlan {
                 Some(after.process.pid) == pid,
                 "Core process changed during context sampling"
             );
-            let digest = crate::manager::best_effort_digest_for_core(&self.config_path, &self.text);
+            let digest = astra_ipc::control::bundle_config_digest(
+                &self.text,
+                self.node_files.as_deref().unwrap_or(&[]),
+                self.routing_text.as_deref(),
+            );
             let matched = before.boot_id == after.boot_id
                 && before.process == after.process
                 && before.applied == after.applied

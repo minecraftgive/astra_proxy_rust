@@ -227,6 +227,8 @@ impl Hub {
             } else {
                 read_config(&route.instance.config)?
             },
+            routing_text: None,
+            node_files: None,
             running: route.pid.is_some(),
             control: route.pid.map(|pid| (route.socket, Some(pid))),
         })
@@ -445,10 +447,19 @@ impl InstanceSupervisor {
     }
 
     pub(crate) async fn node_tags(&self, name: &str) -> Result<Vec<String>> {
+        let live_snapshot = match self.hub.route(name) {
+            Ok(route) if route.pid.is_some() => {
+                match timeout(Duration::from_secs(2), control::config_snapshot(&route.socket)).await {
+                    Ok(Ok(snapshot)) if Some(snapshot.pid) == route.pid => Some(snapshot),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let reader = self.hub.reader();
         let name = name.to_owned();
         tokio::task::spawn_blocking(move || {
-            let tags = reader.node_tags(&name)?;
+            let tags = reader.node_tags_with_snapshot(&name, live_snapshot.as_ref())?;
             let json_len = serde_json::to_string(&tags)?.len();
             anyhow::ensure!(
                 json_len < 900 * 1024,
@@ -458,6 +469,29 @@ impl InstanceSupervisor {
         })
         .await
         .unwrap_or_else(|e| Err(e.into()))
+    }
+
+    pub(crate) async fn node_sources(
+        &self,
+        name: &str,
+    ) -> Result<Vec<astra_ipc::management::v2::NodeSourceInfo>> {
+        let reader = self.hub.reader();
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || reader.node_sources(&name))
+            .await
+            .unwrap_or_else(|e| Err(e.into()))
+    }
+
+    pub(crate) async fn nodes_document(
+        &self,
+        name: &str,
+        path: Option<PathBuf>,
+    ) -> Result<astra_ipc::management::v2::NodesDocument> {
+        let reader = self.hub.reader();
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || reader.nodes_document(&name, path))
+            .await
+            .unwrap_or_else(|e| Err(e.into()))
     }
 
     pub(crate) async fn subscription_nodes(
@@ -590,7 +624,14 @@ impl InstanceSupervisor {
                     ));
                 }
                 #[cfg(windows)]
-                let defer_to_actor = matches!(command, astra_model::runtime::Command::Tun(true));
+                let defer_to_actor = matches!(
+                    command,
+                    astra_model::runtime::Command::Tun(true)
+                        | astra_model::runtime::Command::SetModes {
+                            tun: Some(true),
+                            ..
+                        }
+                );
                 #[cfg(not(windows))]
                 let defer_to_actor = false;
                 if !defer_to_actor {

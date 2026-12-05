@@ -59,11 +59,24 @@ impl Takeover {
         candidate: &ProxyConfig,
         old: &ProxyConfig,
     ) -> Result<Prepared> {
-        let replace_tun =
-            candidate.tun != old.tun || (candidate.tun.is_some() && self.tunnel.is_none());
+        let bypass_changed = candidate.tun.as_ref().is_some_and(|tun| {
+            !tun.bypass.is_empty()
+                && (candidate.egress.effective_interface(true) != old.egress.effective_interface(true)
+                    || (tun.bypass.iter().any(|c| !c.contains(':'))
+                        && candidate.egress.effective_gateway4() != old.egress.effective_gateway4())
+                    || (tun.bypass.iter().any(|c| c.contains(':'))
+                        && candidate.egress.effective_gateway6()
+                            != old.egress.effective_gateway6()))
+        });
+        let replace_tun = candidate.tun != old.tun
+            || bypass_changed
+            || (candidate.tun.is_some() && self.tunnel.is_none());
         let tunnel = if replace_tun {
             match &candidate.tun {
-                Some(config) => Some(tun::prepare(config.clone(), self.tunnel.as_ref()).await?),
+                Some(config) => Some(
+                    tun::prepare(config.clone(), candidate.egress.clone(), self.tunnel.as_ref())
+                        .await?,
+                ),
                 None => None,
             }
         } else {
@@ -95,16 +108,28 @@ impl Takeover {
         } = prepared;
         if replace_tun {
             // Restore the OS resolver while the old TUN can still answer.
-            self.system_dns = None;
+            if let Some(old_dns) = self.system_dns.take() {
+                let _ = tokio::task::spawn_blocking(move || drop(old_dns)).await;
+            }
             let previous = self.tunnel.take();
-            self.tunnel = tunnel.map(|prepared| prepared.start(current.clone(), previous));
+            self.tunnel = match tunnel {
+                Some(prepared) => Some(prepared.start(current.clone(), previous)),
+                None => {
+                    if let Some(previous) = previous {
+                        let _ = tokio::task::spawn_blocking(move || drop(previous)).await;
+                    }
+                    None
+                }
+            };
         }
         let wanted = crate::platform::system_dns::Key::wanted(
             &current.load().config,
             self.tunnel.as_ref().and_then(|tunnel| tunnel.name().ok()),
         );
         if self.system_dns.as_ref().map(|takeover| &takeover.key) != wanted.as_ref() {
-            self.system_dns = None;
+            if let Some(old_dns) = self.system_dns.take() {
+                let _ = tokio::task::spawn_blocking(move || drop(old_dns)).await;
+            }
             if let Some(key) = wanted {
                 self.system_dns = Some(crate::platform::system_dns::Takeover::start(key).await);
             }

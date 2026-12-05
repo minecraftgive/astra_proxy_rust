@@ -8,6 +8,8 @@ use std::{io, path::PathBuf, time::Instant};
 use tokio::time::{timeout, Duration};
 
 use astra_model::control::*;
+pub use astra_model::control::{ConfigFileSnapshot, ConfigSnapshot};
+pub use crate::API_VERSION;
 // Publish immutable complete snapshots. A panicking publisher cannot poison
 // status/identity requests or expose a path paired with a different digest.
 static APPLIED: std::sync::OnceLock<arc_swap::ArcSwapOption<Applied>> = std::sync::OnceLock::new();
@@ -24,28 +26,53 @@ pub fn config_digest(text: &str) -> u64 {
     hasher.finish()
 }
 pub fn combined_config_digest(core_text: &str, routing_text: Option<&str>) -> u64 {
+    bundle_config_digest(core_text, &[], routing_text)
+}
+pub fn bundle_config_digest(
+    core_text: &str,
+    node_files: &[ConfigFileSnapshot],
+    routing_text: Option<&str>,
+) -> u64 {
     use std::hash::Hasher;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     hasher.write(core_text.as_bytes());
     hasher.write_u8(0xff);
     hasher.write(routing_text.unwrap_or("").as_bytes());
+    if !node_files.is_empty() {
+        hasher.write_u8(0xfe);
+        for file in node_files {
+            hasher.write(file.path.to_string_lossy().as_bytes());
+            hasher.write_u8(0xfd);
+            hasher.write(file.text.as_bytes());
+            hasher.write_u8(0xfc);
+        }
+    }
     hasher.finish()
 }
 pub fn applied(path: &std::path::Path, text: &str) {
     applied_with_routing(path, text, None);
 }
 pub fn applied_with_routing(path: &std::path::Path, text: &str, routing_text: Option<&str>) {
-    publish_applied(applied_state(), path, text, routing_text);
+    applied_bundle(path, text, &[], routing_text);
+}
+pub fn applied_bundle(
+    path: &std::path::Path,
+    text: &str,
+    node_files: &[ConfigFileSnapshot],
+    routing_text: Option<&str>,
+) {
+    publish_applied(applied_state(), path, text, node_files, routing_text);
 }
 fn publish_applied(
     state: &arc_swap::ArcSwapOption<Applied>,
     path: &std::path::Path,
     text: &str,
+    node_files: &[ConfigFileSnapshot],
     routing_text: Option<&str>,
 ) {
     state.store(Some(std::sync::Arc::new(Applied {
         path: path.to_owned(),
-        digest: combined_config_digest(text, routing_text),
+        digest: bundle_config_digest(text, node_files, routing_text),
     })));
 }
 

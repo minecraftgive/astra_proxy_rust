@@ -44,6 +44,7 @@ pub(super) struct Pending {
     digest: u64,
     config_text: String,
     routing_config: Option<String>,
+    node_files: Vec<astra_model::control::ConfigFileSnapshot>,
     previous_pid: Option<u32>,
     /// Dropping the sender aborts a hand-off that is still waiting for sudo.
     _cancel: Option<oneshot::Sender<()>>,
@@ -127,9 +128,17 @@ pub(super) async fn prepare(
     let active = control::config_snapshot(&socket)
         .await
         .context("Read the active configuration")?;
+    let disk_core = read_config(&instance.config)?;
+    let disk_digest = combined_digest_for_core(&instance.config, &disk_core)?;
+    let active_digest = control::bundle_config_digest(
+        &active.text,
+        &active.node_files,
+        active.routing_text.as_deref(),
+    );
     anyhow::ensure!(
         fs::canonicalize(&active.path)? == fs::canonicalize(&instance.config)?
-            && active.text == read_config(&instance.config)?,
+            && active.text == disk_core
+            && active_digest == disk_digest,
         "Configuration changed on disk; reload it before enabling TUN"
     );
     anyhow::ensure!(
@@ -189,10 +198,10 @@ pub(super) async fn prepare(
         hub.begin_elevation(&name, &ticket);
     }
     let (cancel, cancelled) = oneshot::channel();
-    let digest = control::config_digest(&active.text);
-    let routing_config = read_routing_text_if_needed(&instance.config, &active.text)
-        .ok()
-        .flatten();
+    let digest = active_digest;
+    let routing_config = active
+        .routing_text
+        .or_else(|| read_routing_text_if_needed(&instance.config, &active.text).ok().flatten());
     manager.elevations.insert(
         name.clone(),
         Pending {
@@ -200,6 +209,7 @@ pub(super) async fn prepare(
             digest,
             config_text: active.text,
             routing_config,
+            node_files: active.node_files,
             previous_pid: pid,
             _cancel: Some(cancel),
         },
@@ -441,7 +451,8 @@ async fn commit(
         }
     };
     if !read_config(&instance.config)
-        .is_ok_and(|text| control::config_digest(&text) == pending.digest)
+        .and_then(|text| combined_digest_for_core(&instance.config, &text))
+        .is_ok_and(|digest| digest == pending.digest)
     {
         drop(lifeline);
         return fail("Configuration changed while enabling TUN".into());
@@ -503,6 +514,7 @@ async fn commit(
                                 )),
                                 config: pending.config_text,
                                 routing_config: pending.routing_config,
+                                node_files: pending.node_files,
                                 config_path: instance.config,
                                 boot_id: None,
                             },
@@ -522,7 +534,7 @@ async fn commit(
             Ok(_) => last_error = "elevated core reported a different PID".into(),
             Err(error) => last_error = format!("{error:#}"),
         }
-        sleep(Duration::from_millis(100)).await;
+        sleep(Duration::from_millis(15)).await;
     }
     #[cfg(target_os = "linux")]
     let _ = kill_process(prepared.pid, start_ticks, libc::SIGKILL);

@@ -654,7 +654,7 @@ impl ElevatedChild {
             if let Some(status) = self.try_wait()? {
                 return Ok(status);
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         }
     }
     pub async fn kill(&mut self) -> io::Result<()> {

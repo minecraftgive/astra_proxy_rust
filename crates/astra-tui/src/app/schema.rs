@@ -135,9 +135,26 @@ pub fn rows_for_scope(
         server_rows(doc, path, t)
     } else if scope == crate::app::editor::EditorScope::Routing {
         routing_rows(doc, path, platform, t)
+    } else if scope == crate::app::editor::EditorScope::Nodes {
+        nodes_rows(doc, path, platform, t)
     } else {
         rows(doc, path, true, platform, t)
     }
+}
+
+pub fn nodes_rows(
+    doc: &DocumentMut,
+    path: &[Part],
+    platform: Platform,
+    t: fn(&str) -> &str,
+) -> Vec<Row> {
+    if path.is_empty() {
+        return vec![Row::Group {
+            key: "outbounds".into(),
+            label: t("出站节点").into(),
+        }];
+    }
+    rows(doc, path, true, platform, t)
 }
 
 pub fn routing_rows(
@@ -597,6 +614,15 @@ pub fn rows(
                     false,
                 )
             },
+            Spec {
+                kind: Type::StringList,
+                ..text(
+                    "node_files",
+                    t("External node files"),
+                    "[]",
+                    false,
+                )
+            },
             auto_start(t),
         ]
     } else if matches!(path, [Part::Key(root), Part::Key(_)] if root == "process_bindings") {
@@ -636,12 +662,7 @@ pub fn rows(
         ]
     } else if path.len() == 2 && proxy_group_name(path).is_some() {
         let mut fields = vec![
-            text(
-                "interface",
-                t("Egress adapter (physical or virtual)"),
-                "",
-                false,
-            ),
+            text("interface", t("出口网卡"), "", false),
             choice(
                 "mode",
                 t("Group mode"),
@@ -735,6 +756,12 @@ pub fn rows(
             });
         }
         fields
+    } else if last_key(path) == Some("egress") {
+        vec![
+            text("interface", t("出口网卡"), "auto", false),
+            text("gateway", t("IPv4 网关"), "auto", false),
+            text("gateway6", t("IPv6 网关"), "auto", false),
+        ]
     } else if last_key(path) == Some("system_proxy") {
         vec![Spec {
             kind: Type::StringList,
@@ -911,10 +938,6 @@ pub fn rows(
         vec![
             Spec {
                 kind: Type::Boolean,
-                ..text("auto_gateway", "自动跟随所选网卡的网关", "true", false)
-            },
-            Spec {
-                kind: Type::Boolean,
                 ..text(
                     "sniff",
                     "从 TLS/HTTP 识别域名以匹配规则（保留原始目标 IP）",
@@ -930,7 +953,12 @@ pub fn rows(
             number("mtu", "TUN MTU", 1500, 1280, 9000),
             Spec {
                 kind: Type::StringList,
-                ..text("routes", t("接管的 CIDR 列表"), "[]", false)
+                ..text(
+                    "routes",
+                    t("接管的 CIDR 列表"),
+                    "[\"0.0.0.0/1\", \"128.0.0.0/1\"]",
+                    false,
+                )
             },
             Spec {
                 kind: Type::StringList,
@@ -941,14 +969,6 @@ pub fn rows(
                     false,
                 )
             },
-            text("gateway", t("原出口网关"), "", false),
-            text("gateway6", t("原出口 IPv6 网关（可选）"), "", false),
-            text(
-                "interface",
-                t("Egress adapter (physical or virtual)"),
-                "",
-                false,
-            ),
         ]
     } else if matches!(last_key(path), Some("tproxy" | "redirect")) {
         vec![text(
@@ -1136,6 +1156,9 @@ pub fn rows(
             "auto_start" if path.is_empty() => {
                 t("Start this instance when TUI or silent startup runs.").into()
             }
+            "node_files" if path.is_empty() => {
+                t("TOML list of external node files relative to this profile; companion <name>.nodes.toml is loaded automatically").into()
+            }
             "action" | "default_action" => {
                 t("Select direct / block / a proxy node; manual proxy:tag is supported").into()
             }
@@ -1160,6 +1183,20 @@ pub fn rows(
             "fingerprint" => t("客户端 ClientHello 样式，例如 chrome；不是服务端证书哈希").into(),
             "cert_pin_sha256" => {
                 t("服务端证书 SHA-256：64 位十六进制；替代 CA 验证，不与自定义 CA / REALITY 合用")
+                    .into()
+            }
+            "interface" if last_key(path) == Some("egress") => {
+                t("auto 自动识别物理网卡；system 跟随系统路由（非 TUN 模式不绑定）；或选择指定网卡")
+                    .into()
+            }
+            "gateway" if last_key(path) == Some("egress") => {
+                t("auto 自动探测当前默认 IPv4 网关；none 直连链路无网关；或填写网关 IPv4").into()
+            }
+            "gateway6" if last_key(path) == Some("egress") => {
+                t("auto 自动探测当前默认 IPv6 网关；none 直连链路无网关；或填写网关 IPv6").into()
+            }
+            "interface" if proxy_group_name(path).is_some() => {
+                t("留空继承全局出口；auto 自动识别主物理网卡；system 跟随系统路由；或指定网卡")
                     .into()
             }
             "mode" if last_key(path) == Some("transport") => {
@@ -1187,17 +1224,27 @@ pub fn rows(
         .map(Row::Field)
         .collect();
     let groups: Vec<(&str, &str)> = if path.is_empty() {
-        vec![
+        let mut groups = vec![
+            ("egress", t("出口与网卡")),
             ("system_proxy", t("系统代理（SOCKS）")),
             ("tun", t("TUN 接管")),
             ("dns", "DNS / Fake IP"),
             ("tproxy", "TPROXY (TCP/UDP)"),
             ("redirect", "REDIRECT (TCP)"),
             ("process_bindings", t("分应用代理（仅 Windows）")),
-            ("outbounds", t("出站节点")),
+        ];
+        let has_inline_outbounds = doc.get("outbounds").is_some_and(|item| {
+            item.as_array_of_tables().is_some_and(|a| !a.is_empty())
+                || item.as_array().is_some_and(|a| !a.is_empty())
+        });
+        if has_inline_outbounds {
+            groups.push(("outbounds", t("Inline outbounds (legacy)")));
+        }
+        groups.extend([
             ("proxy_groups", t("Proxy groups")),
             ("subscriptions", t("Subscriptions")),
-        ]
+        ]);
+        groups
     } else if get("kind") == "native" && matches!(path.last(), Some(Part::Index(_))) {
         vec![("config", t("协议参数"))]
     } else if last_key(path) == Some("config") {

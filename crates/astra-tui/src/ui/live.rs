@@ -707,11 +707,55 @@ impl Ui {
         ]
     }
 
-    pub(super) fn runtime_controls_height(&self, width: u16) -> u16 {
-        if self.active_core().is_none() {
-            return 0;
+    fn live_egress_summary(&self) -> Option<String> {
+        let _ = self.live()?;
+        let egress = self.runtime.telemetry.as_ref()?.egress.as_deref()?;
+        let mode = match egress.mode.as_str() {
+            "auto" => t("自动识别"),
+            "system" => t("跟随系统路由"),
+            "manual" => t("指定网卡"),
+            other => other,
+        };
+        let mut parts = Vec::new();
+        if !mode.is_empty() {
+            parts.push(mode.to_owned());
         }
-        let inner_width = width.saturating_sub(2) as usize;
+        let nic = egress
+            .interface
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|iface| {
+                match egress
+                    .friendly_name
+                    .as_deref()
+                    .filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case(iface))
+                {
+                    Some(friendly) => format!("{friendly} ({iface})"),
+                    None => iface.to_owned(),
+                }
+            })
+            .or_else(|| {
+                egress
+                    .configured_interface
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        if let Some(nic) = nic {
+            parts.push(nic);
+        }
+        let gateways: Vec<&str> = [egress.gateway.as_deref(), egress.gateway6.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !gateways.is_empty() {
+            parts.push(format!("{} {}", t("网关"), gateways.join(", ")));
+        }
+        (!parts.is_empty()).then(|| format!(" {}: {}", t("出口网卡"), parts.join(" · ")))
+    }
+
+    fn runtime_actions_second_row(&self, inner_width: usize) -> bool {
         let items = self.runtime_control_items(inner_width < 90);
         let controls_width = items.iter().map(|(line, _)| line.width()).sum::<usize>()
             + items.len().saturating_sub(1);
@@ -721,11 +765,17 @@ impl Ui {
             .map(|(label, _)| Line::from(*label).width() + 2)
             .sum::<usize>()
             + actions.len().saturating_sub(1);
-        if !items.is_empty() && controls_width + 2 + actions_width > inner_width {
-            4
-        } else {
-            3
+        !items.is_empty() && controls_width + 2 + actions_width > inner_width
+    }
+
+    pub(super) fn runtime_controls_height(&self, width: u16) -> u16 {
+        if self.active_core().is_none() {
+            return 0;
         }
+        let inner_width = width.saturating_sub(2) as usize;
+        let second_row = self.runtime_actions_second_row(inner_width);
+        let has_egress = self.live_egress_summary().is_some();
+        3 + u16::from(second_row) + u16::from(has_egress)
     }
 
     /// Mode switches stay left; profile actions occupy the right edge of Controls.
@@ -742,7 +792,8 @@ impl Ui {
         let items = self.runtime_control_items(inner.width < 90);
         let action_index = items.len();
         let actions = self.runtime_control_actions();
-        let second_row = self.runtime_controls_height(area.width) == 4 && inner.height > 1;
+        let second_row =
+            self.runtime_actions_second_row(inner.width as usize) && inner.height > 1;
         let action_y = inner.y + u16::from(second_row);
         let mut action_left = inner.right();
         for (index, (label, target)) in actions.into_iter().enumerate().rev() {
@@ -778,6 +829,16 @@ impl Ui {
             f.render_widget(Paragraph::new(line), rect);
             self.hit(rect, Target::Runtime(command));
             x = x.saturating_add(width + 1);
+        }
+        if let Some(summary) = self.live_egress_summary() {
+            let egress_y = action_y + 1;
+            if egress_y < inner.bottom() {
+                let text = crate::kit::text::truncate_cells(&summary, inner.width as usize, "…");
+                f.render_widget(
+                    Paragraph::new(Span::styled(text, Style::default().fg(MUTED))),
+                    Rect::new(inner.x, egress_y, inner.width, 1),
+                );
+            }
         }
     }
 

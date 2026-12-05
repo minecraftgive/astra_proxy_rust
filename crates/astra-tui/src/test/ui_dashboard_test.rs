@@ -703,7 +703,7 @@ fn overview_resizes_follows_active_profile_and_palette_runs_commands() {
         let text = screen(&render(&ui, 140, 40));
         for value in [
             "1 Overview",
-            "7 Profiles",
+            "8 Profiles",
             "Connected",
             "proxy-00",
             "SOCKS5 127.0.0.1:7890",
@@ -720,7 +720,7 @@ fn overview_resizes_follows_active_profile_and_palette_runs_commands() {
             Input::Run(Action::Stop(name), _) if name == "proxy-00"
         ));
         ui.key(event::KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
-        for c in "node".chars() {
+        for c in "node test".chars() {
             ui.key(event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
         render(&ui, 100, 30);
@@ -729,8 +729,8 @@ fn overview_resizes_follows_active_profile_and_palette_runs_commands() {
             Input::Run(Action::Diagnostics(name), _) if name == "proxy-00"
         ));
         assert!(ui.palette.is_none());
-        // Profiles (7) selects a profile with Enter to make it active everywhere.
-        ui.key(event::KeyEvent::new(KeyCode::Char('7'), KeyModifiers::NONE));
+        // Profiles (8) selects a profile with Enter to make it active everywhere.
+        ui.key(event::KeyEvent::new(KeyCode::Char('8'), KeyModifiers::NONE));
         ui.key(event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         ui.key(event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -1112,14 +1112,15 @@ fn dns_page_handles_small_sizes_empty_and_older_cores() {
 #[test]
 fn reordered_dns_page_keeps_shortcuts_tabs_and_palette_consistent() {
     crate::i18n::with_language(crate::i18n::Language::English, || {
-        use super::super::shell::{CONNECTIONS, DNS, LOGS, RULES, SETTINGS};
+        use super::super::shell::{CONNECTIONS, DNS, LOGS, NODES, RULES, SETTINGS};
         let mut ui = dns_sample();
         for (key, page) in [
             ('4', DNS),
-            ('5', RULES),
-            ('6', LOGS),
-            ('7', PROFILES),
-            ('8', SETTINGS),
+            ('5', NODES),
+            ('6', RULES),
+            ('7', LOGS),
+            ('8', PROFILES),
+            ('9', SETTINGS),
         ] {
             ui.key(event::KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
             assert_eq!(ui.page, page);
@@ -1134,16 +1135,18 @@ fn reordered_dns_page_keeps_shortcuts_tabs_and_palette_consistent() {
         let help = ui.command_help();
         for label in [
             "4  DNS queries",
-            "5  Rules",
-            "6  Logs",
-            "7  Profiles",
-            "8  Settings",
+            "5  Nodes",
+            "6  Rules",
+            "7  Logs",
+            "8  Profiles",
+            "9  Settings",
         ] {
             assert!(help.contains(label), "{label}");
         }
         let screen = screen(&render(&ui, 160, 35));
         assert!(screen.find("3 Connections").unwrap() < screen.find("4 DNS queries").unwrap());
-        assert!(screen.find("4 DNS queries").unwrap() < screen.find("5 Rules").unwrap());
+        assert!(screen.find("4 DNS queries").unwrap() < screen.find("5 Nodes").unwrap());
+        assert!(screen.find("5 Nodes").unwrap() < screen.find("6 Rules").unwrap());
         let tab = ui
             .hits
             .borrow()

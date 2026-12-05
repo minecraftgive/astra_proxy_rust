@@ -41,7 +41,7 @@ async fn tun_direct_keeps_loopback_and_rejects_unscoped_link_local() {
         .connect_resolved(&link_local, &RouteAction::Direct)
         .await;
     match result {
-        Err(error) => assert!(error.to_string().contains("tun.interface"), "{error:#}"),
+        Err(error) => assert!(error.to_string().contains("egress.interface"), "{error:#}"),
         Ok(_) => panic!("unscoped link-local must be rejected before dialing"),
     }
 }

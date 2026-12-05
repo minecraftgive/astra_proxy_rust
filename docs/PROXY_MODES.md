@@ -70,17 +70,20 @@ mtu = 1500
 routes = []
 ```
 
-全局 IPv4 接管示例，必须替换物理网卡、网关、节点和 DNS 地址：
+全局 IPv4 接管示例（出口参数放在顶层 `[egress]`；使用自动探测时可全部设为 `"auto"` 或省略 `[egress]`，若静态指定则需替换为真实物理网卡、网关、节点和 DNS 地址）：
 
 ```toml
+[egress]
+interface = "auto" # 或 "Wi-Fi" / "en0" / "eth0" / "system"
+gateway = "auto"   # 或 "none" / "192.168.1.1"
+gateway6 = "auto"  # 或 "none" / "fe80::1"
+
 [tun]
 name = "utun20" # macOS；Linux 可用 astra0，也可省略自动分配
 address = "198.18.0.1"
 prefix = 30
 mtu = 1500
-interface = "en0" # Linux 示例 eth0，必须是接管前的物理出口
 routes = ["0.0.0.0/1", "128.0.0.0/1"]
-gateway = "192.168.1.1"
 bypass = ["203.0.113.10/32", "8.8.8.8/32"] # 节点 IP + 原 DNS
 ```
 
@@ -94,9 +97,9 @@ TUI manager 持有系统返回的进程句柄，继续校验核心 PID、读取�
 
 Windows 使用 [Wintun 官方签名 DLL](https://www.wintun.net/)。运行前按 [安装说明](INSTALL.md) 准备匹配架构的 DLL 和许可文件；准备脚本只下载和复制文件，不加载驱动。DLL 默认从可执行文件目录按完整路径加载，也可由 `ASTRA_WINTUN_DLL` 指定可信路径。同名设备存在时尝试打开已有 Wintun 并建立会话，成功后按配置设置地址、MTU 和 metric；设备被占用、不是 Wintun 或无法访问时返回底层错误。退出时关闭本次会话和句柄，不卸载共享驱动；打开外部创建的设备不会取得其删除所有权。
 
-Windows 配置模板见 `configs/windows.toml`，两项模式默认关闭。启用 TUN 时 `name` 可用 `Astra`，`interface` 填实际物理网卡别名（如 `Ethernet`、`Wi-Fi`、中文别名）或接口索引。不能将 `interface` 指向 TUN 本身。托管路由使用 Windows IP Helper API 的临时路由，保留物理默认路由并使用两个 `/1` 接管路由；不接受 `/0`。已有冲突路由会拒绝，不覆盖外部条目；失败时清理本次新建项。直连 TCP/UDP 使用 `IP_UNICAST_IF` / `IPV6_UNICAST_IF` 绑定原出口，回环目的地址保持回环。
+Windows 配置模板见 `configs/windows.toml`，两项模式默认关闭。启用 TUN 时 `tun.name` 可用 `Astra`，`egress.interface` 默认 `"auto"` 自动探测物理网卡，也可填实际物理网卡别名（如 `Ethernet`、`Wi-Fi`、中文别名）或接口索引（macOS 亦支持 Hardware Port 友好名如 `"Wi-Fi"` 或 `"en0"`）。不能将 `egress.interface` 指向 TUN 本身。托管路由使用 Windows IP Helper API 的临时路由，保留物理默认路由并使用两个 `/1` 接管路由；不接受 `/0`。已有冲突路由会拒绝，不覆盖外部条目；失败时清理本次新建项。直连 TCP/UDP 在未显式固定网卡时会优先保留局域网/VPN 子网直连并回退到物理出口，通过 `IP_UNICAST_IF` / `IPV6_UNICAST_IF` 绑定出口，回环目的地址保持回环。
 
-可选 `ipv6_address = "fd00:198:18::1"`、`ipv6_prefix = 126` 配置 TUN 的 IPv6 地址；Windows 托管 IPv6 路由必须有该地址。双栈时 IPv4 网关写 `gateway`，IPv6 网关写 `gateway6`，例如 `fe80::1`；链路本地 IPv6 网关的 scope 根据物理 `interface` 填入。接管 IPv6 时使用 `::/1`、`8000::/1`，同时为 IPv6 节点和 DNS 添加更具体的 bypass。只有 IPv4 配置不会自动接管 IPv6。Windows 网卡和路由管理要求管理员权限，由启动时按需提权的代理核心承担，非管理员 manager 无需重启为管理员。
+可选 `ipv6_address = "fd00:198:18::1"`、`ipv6_prefix = 126` 配置 TUN 的 IPv6 地址；Windows 托管 IPv6 路由必须有该地址。双栈时 IPv4 网关写 `[egress].gateway`，IPv6 网关写 `[egress].gateway6`（默认均 `"auto"` 自动探测，或 `"none"` / 静态地址如 `fe80::1`）；链路本地 IPv6 网关的 scope 根据物理 `egress.interface` 填入。接管 IPv6 时使用 `::/1`、`8000::/1`，同时为 IPv6 节点和 DNS 添加更具体的 bypass。只有 IPv4 配置不会自动接管 IPv6。Windows 网卡和路由管理要求管理员权限，由启动时按需提权的代理核心承担，非管理员 manager 无需重启为管理员。
 
 先安装 bypass，再安装接管路由；只添加自己拥有的路由，遇到已有冲突路由时拒绝并回滚新添加项，不覆盖外部路由。运行前检查被接管范围内的节点 IP 是否被 bypass 覆盖，防止节点连接回到 TUN。域名节点在准备时解析并检查所有结果；DNS 本身也应走原网关，节点 DNS 记录改变后需要更新 bypass。局域网 DNS 若已有比接管路由更具体的物理接口路由，则不会被接管，不需重复添加 bypass；不要重复添加原网关已有的主机路由。直连 TCP/UDP 绑定指定物理接口，避免直连规则形成循环。未接管的 IPv6 不会因上述 IPv4 配置而自动进入 TUN，IPv6 路由与 bypass 需要另行配置匹配的网关。
 
@@ -184,4 +187,4 @@ cargo test -p astra-core platform::tun::tests
 
 系统代理支持回环监听及通配监听：`0.0.0.0:PORT` 自动使用 `127.0.0.1:PORT` 作为系统代理目标，`[::]:PORT` 自动使用 `[::1]:PORT`。监听绑定不变；零端口及仅绑定非回环具体 IP 的配置仍会被拒绝。Windows 使用 HTTP 监听，macOS/Linux 使用 SOCKS5 监听。
 
-省略 `tun.interface` 时，TUN 会跟随物理默认出口。设置 `interface="Wi-Fi"` 可固定出口网卡，默认仍跟随该网卡的网关。使用静态网关时设置 `auto_gateway=false`。旧配置的兼容规则见[出口切换](EGRESS_SWITCHING.md)。
+全局出口网卡与网关由顶层 `[egress]` 统一控制（默认 `interface = "auto"`、`gateway = "auto"`、`gateway6 = "auto"`），在所有代理模式下自动探测物理默认出口，避免 TUN 回环并保留子网感知的 `DIRECT` 路由；也可设 `interface = "system"`（非 TUN 时跟随系统路由）、`"Wi-Fi"` 等 macOS Hardware Port 友好名称或网卡名固定出口，以及用 `gateway = "none"` 或静态 IP 控制网关。NetTools 可直接消费运行中核心的 `telemetry.egress` 自动出口快照进行诊断。包含旧 `[tun]` 出口字段的配置可通过 `astra-convert migrate-config --kind core --stdin` 迁移，详见[出口切换](EGRESS_SWITCHING.md)。

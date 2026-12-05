@@ -1,5 +1,6 @@
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Subscription {
@@ -43,5 +44,46 @@ impl Subscription {
             "invalid subscription user agent"
         );
         Ok(())
+    }
+}
+
+/// Pure subscription-only overlay entry persisted independently of user-authored config/node TOML.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SubscriptionOverlay {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outbounds: Vec<super::protocol::OutboundConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, crate::groups::Group>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_nodes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_groups: Vec<String>,
+}
+
+/// Pure-overlay subscription cache shared between `astra-core` and `astra-ipc`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionOverlayCache {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subscriptions: BTreeMap<String, SubscriptionOverlay>,
+}
+
+impl SubscriptionOverlayCache {
+    pub const VERSION: u32 = 1;
+
+    pub fn new(subscriptions: BTreeMap<String, SubscriptionOverlay>) -> Self {
+        Self {
+            version: Self::VERSION,
+            subscriptions,
+        }
+    }
+}
+
+impl Default for SubscriptionOverlayCache {
+    fn default() -> Self {
+        Self::new(BTreeMap::new())
     }
 }

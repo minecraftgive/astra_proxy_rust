@@ -42,24 +42,7 @@ fn enabled() -> bool {
 }
 
 pub fn routing_path_for(config_path: &std::path::Path) -> std::path::PathBuf {
-    if config_path.extension().and_then(|e| e.to_str()) == Some("toml") {
-        if let Some(stem) = config_path.file_stem() {
-            let mut name = stem.to_os_string();
-            name.push(".routing.toml");
-            return config_path.with_file_name(name);
-        }
-    }
-    let mut name = config_path
-        .file_name()
-        .map(std::ffi::OsStr::to_os_string)
-        .unwrap_or_default();
-    if name.is_empty() {
-        let mut full = config_path.as_os_str().to_os_string();
-        full.push(".routing.toml");
-        return std::path::PathBuf::from(full);
-    }
-    name.push(".routing.toml");
-    config_path.with_file_name(name)
+    super::companion_path_for(config_path, ".routing.toml")
 }
 
 pub fn parse_action(input: &str) -> anyhow::Result<crate::RouteAction> {

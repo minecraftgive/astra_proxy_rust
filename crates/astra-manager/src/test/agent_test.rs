@@ -909,3 +909,348 @@ async fn routing_document_and_save_routing_enforce_scope_conflict_and_validation
     supervisor.shutdown().await.unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn node_sources_and_nodes_document_enforce_scope_writability_and_path_confinement() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let config_dir = std::fs::canonicalize(root.path()).unwrap().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let agent = AgentService::new(ManagerConfig {
+        state_dir: root.path().join("state"),
+        config_dir: config_dir.clone(),
+        bin_dir: root.path().join("bin"),
+        ..Default::default()
+    })
+    .unwrap();
+    let server_path = config_dir.join("srv.server.toml");
+    std::fs::write(
+        &server_path,
+        astra_model::config::template(astra_model::CoreKind::Server),
+    )
+    .unwrap();
+    agent.registry.add_server("srv", &server_path).unwrap();
+
+    let shared_path = config_dir.join("nodes/shared.toml");
+    std::fs::create_dir_all(shared_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &shared_path,
+        "[[outbounds]]\ntag = 's1'\nkind = 'socks5'\nserver = '127.0.0.1:1081'\n\
+         [[outbounds]]\ntag = 's2'\nkind = 'http'\nserver = '127.0.0.1:1082'\n",
+    )
+    .unwrap();
+    let readonly_path = config_dir.join("nodes/ro.toml");
+    std::fs::write(
+        &readonly_path,
+        "[[outbounds]]\ntag = 'ro1'\nkind = 'socks5'\nserver = '127.0.0.1:1083'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&readonly_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let core_config = config_dir.join("core.toml");
+    std::fs::write(
+        &core_config,
+        "socks5_listen = '127.0.0.1:1080'\nnode_files = ['nodes/shared.toml', 'nodes/ro.toml']\n",
+    )
+    .unwrap();
+    agent
+        .registry
+        .add_instance(crate::registry::StoredInstance {
+            name: "core".into(),
+            kind: astra_model::CoreKind::Core,
+            config: core_config.clone(),
+            log_level: Default::default(),
+        })
+        .unwrap();
+    let task = agent.start_native().await.unwrap();
+    let supervisor = agent.supervisor().unwrap().clone();
+
+    let srv_sources = agent
+        .handle(Request::new(
+            "srv-sources",
+            RequestBody::Query(Query::NodeSources {
+                instance: "srv".into(),
+            }),
+        ))
+        .await;
+    assert!(matches!(
+        srv_sources.result,
+        Err(ApiError {
+            code: ErrorCode::Unsupported,
+            ..
+        })
+    ));
+
+    let sources_reply = agent
+        .handle(Request::new(
+            "core-sources",
+            RequestBody::Query(Query::NodeSources {
+                instance: "core".into(),
+            }),
+        ))
+        .await;
+    let ResponseBody::NodeSources(sources) = sources_reply.result.unwrap() else {
+        panic!("expected NodeSources");
+    };
+    assert_eq!(sources.len(), 3);
+    assert_eq!(sources[0].kind, NodeSourceKind::Companion);
+    assert_eq!(sources[0].relative_or_name, "core.nodes.toml");
+    assert!(!sources[0].exists);
+    assert!(sources[0].writable);
+    assert_eq!(sources[0].outbound_count, 0);
+
+    assert_eq!(sources[1].kind, NodeSourceKind::External);
+    assert_eq!(sources[1].relative_or_name, "nodes/shared.toml");
+    assert!(sources[1].exists);
+    assert!(sources[1].writable);
+    assert_eq!(sources[1].outbound_count, 2);
+
+    assert_eq!(sources[2].kind, NodeSourceKind::External);
+    assert_eq!(sources[2].relative_or_name, "nodes/ro.toml");
+    assert!(sources[2].exists);
+    assert!(!sources[2].writable);
+    assert_eq!(sources[2].outbound_count, 1);
+
+    let companion_path = astra_model::config::nodes::nodes_path_for(&core_config);
+    let doc_reply = agent
+        .handle(Request::new(
+            "core-nodes-doc",
+            RequestBody::Query(Query::NodesDocument {
+                instance: "core".into(),
+                path: None,
+            }),
+        ))
+        .await;
+    let ResponseBody::NodesDocument(doc) = doc_reply.result.unwrap() else {
+        panic!("expected NodesDocument");
+    };
+    assert!(!doc.exists);
+    assert!(doc.writable);
+    assert!(doc.text.is_empty());
+    assert_eq!(doc.path, companion_path);
+    assert!(!companion_path.exists(), "must not auto-create companion");
+
+    let shared_doc = agent
+        .handle(Request::new(
+            "shared-doc",
+            RequestBody::Query(Query::NodesDocument {
+                instance: "core".into(),
+                path: Some(shared_path.clone()),
+            }),
+        ))
+        .await;
+    let ResponseBody::NodesDocument(shared_doc) = shared_doc.result.unwrap() else {
+        panic!("expected shared NodesDocument");
+    };
+    assert!(shared_doc.exists);
+    assert!(shared_doc.writable);
+    assert!(shared_doc.text.contains("s1"));
+
+    let outside = config_dir.join("outside.toml");
+    std::fs::write(&outside, "").unwrap();
+    let rejected = agent
+        .handle(Request::new(
+            "outside-doc",
+            RequestBody::Query(Query::NodesDocument {
+                instance: "core".into(),
+                path: Some(outside),
+            }),
+        ))
+        .await;
+    assert!(matches!(
+        rejected.result,
+        Err(ApiError {
+            code: ErrorCode::InvalidRequest,
+            ..
+        })
+    ));
+
+    let _ = std::fs::set_permissions(&readonly_path, std::fs::Permissions::from_mode(0o600));
+    supervisor.shutdown().await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn save_nodes_and_save_bundle_validate_backup_and_roll_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(root.path()).unwrap();
+    let bin_dir = base.join("bin");
+    let config_dir = base.join("config");
+    let state_dir = base.join("state");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    let log_file = base.join("core-cli.log");
+    let mock_core = bin_dir.join(astra_platform::platform::executable("astra-core"));
+    std::fs::write(
+        &mock_core,
+        format!(
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> '{}'\ncat > '{}.stdin'\nexit 0\n",
+            log_file.display(),
+            log_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_core, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let agent = AgentService::new(ManagerConfig {
+        state_dir: state_dir.clone(),
+        config_dir: config_dir.clone(),
+        bin_dir,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let core_path = config_dir.join("core.toml");
+    let initial_core = "socks5_listen = '127.0.0.1:1080'\n";
+    let routing_path = astra_model::config::routing::routing_path_for(&core_path);
+    let initial_routing = "default_action = 'direct'\n";
+    std::fs::write(&core_path, initial_core).unwrap();
+    std::fs::write(&routing_path, initial_routing).unwrap();
+    agent
+        .registry
+        .add_instance(crate::registry::StoredInstance {
+            name: "core".into(),
+            kind: astra_model::CoreKind::Core,
+            config: core_path.clone(),
+            log_level: Default::default(),
+        })
+        .unwrap();
+    let task = agent.start_native().await.unwrap();
+    let supervisor = agent.supervisor().unwrap().clone();
+
+    // 1. SaveNodes creates companion file when original is None.
+    let node_v1 = "[[outbounds]]\ntag = 'n1'\nkind = 'socks5'\nserver = '127.0.0.1:1081'\n";
+    let save_new = agent
+        .handle(Request::new(
+            "save-nodes-new",
+            RequestBody::Execute {
+                operation_id: "save-nodes-new".into(),
+                command: Command::SaveNodes {
+                    instance: "core".into(),
+                    path: None,
+                    original: None,
+                    text: node_v1.into(),
+                },
+            },
+        ))
+        .await;
+    let ResponseBody::SaveOutcome(outcome) = save_new.result.unwrap() else {
+        panic!("expected SaveOutcome");
+    };
+    assert!(matches!(outcome.state, SaveState::NextStart));
+    let companion_path = astra_model::config::nodes::nodes_path_for(&core_path);
+    assert_eq!(std::fs::read_to_string(&companion_path).unwrap(), node_v1);
+    let cli_log = std::fs::read_to_string(&log_file).unwrap();
+    assert!(cli_log.contains("--check-nodes-stdin"));
+    assert!(!cli_log.contains("--node-file"));
+
+    // 2. SaveNodes with original: None conflicts now that companion exists.
+    let conflict = agent
+        .handle(Request::new(
+            "save-nodes-conflict",
+            RequestBody::Execute {
+                operation_id: "save-nodes-conflict".into(),
+                command: Command::SaveNodes {
+                    instance: "core".into(),
+                    path: None,
+                    original: None,
+                    text: node_v1.into(),
+                },
+            },
+        ))
+        .await;
+    assert!(matches!(
+        conflict.result.unwrap_err().code,
+        ErrorCode::Conflict
+    ));
+
+    // 3. SaveBundle updates core.toml + routing.toml + creates new external node_files entry atomically.
+    let ext_path = config_dir.join("nodes/ext.toml");
+    let updated_core = "socks5_listen = '127.0.0.1:1080'\nnode_files = ['nodes/ext.toml']\n";
+    let updated_routing = "default_action = 'proxy:PROXY'\n";
+    let ext_nodes = "[[outbounds]]\ntag = 'e1'\nkind = 'http'\nserver = '127.0.0.1:1082'\n";
+    let bundle_res = agent
+        .handle(Request::new(
+            "save-bundle-1",
+            RequestBody::Execute {
+                operation_id: "save-bundle-1".into(),
+                command: Command::SaveBundle {
+                    instance: "core".into(),
+                    files: vec![
+                        BundleFileWrite {
+                            scope: FileScope::Config,
+                            path: None,
+                            original: Some(initial_core.into()),
+                            text: updated_core.into(),
+                        },
+                        BundleFileWrite {
+                            scope: FileScope::Routing,
+                            path: None,
+                            original: Some(initial_routing.into()),
+                            text: updated_routing.into(),
+                        },
+                        BundleFileWrite {
+                            scope: FileScope::Nodes,
+                            path: Some(ext_path.clone()),
+                            original: None,
+                            text: ext_nodes.into(),
+                        },
+                    ],
+                },
+            },
+        ))
+        .await;
+    let ResponseBody::SaveOutcome(bundle_out) = bundle_res.result.unwrap() else {
+        panic!("expected bundle SaveOutcome");
+    };
+    assert!(matches!(bundle_out.state, SaveState::NextStart));
+    assert_eq!(std::fs::read_to_string(&core_path).unwrap(), updated_core);
+    assert_eq!(std::fs::read_to_string(&routing_path).unwrap(), updated_routing);
+    assert_eq!(std::fs::read_to_string(&ext_path).unwrap(), ext_nodes);
+    assert_eq!(
+        std::fs::read_to_string(state_dir.join("backups/core.toml.bak")).unwrap(),
+        initial_core
+    );
+    assert_eq!(
+        std::fs::read_to_string(state_dir.join("backups/core.routing.toml.bak")).unwrap(),
+        initial_routing
+    );
+    let cli_log = std::fs::read_to_string(&log_file).unwrap();
+    assert!(cli_log.contains("--check-bundle-stdin"));
+
+    // 4. SaveNodes on external node file passes --node-file and creates hashed .bak backup.
+    let ext_nodes_v2 = "[[outbounds]]\ntag = 'e2'\nkind = 'http'\nserver = '127.0.0.1:1083'\n";
+    agent
+        .handle(Request::new(
+            "save-nodes-ext",
+            RequestBody::Execute {
+                operation_id: "save-nodes-ext".into(),
+                command: Command::SaveNodes {
+                    instance: "core".into(),
+                    path: Some(ext_path.clone()),
+                    original: Some(ext_nodes.into()),
+                    text: ext_nodes_v2.into(),
+                },
+            },
+        ))
+        .await
+        .result
+        .unwrap();
+    let cli_log = std::fs::read_to_string(&log_file).unwrap();
+    assert!(cli_log.contains("--node-file"));
+    let has_hashed_bak = std::fs::read_dir(state_dir.join("backups"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("core.node.") && name.ends_with(".toml.bak")
+        });
+    assert!(has_hashed_bak);
+
+    supervisor.shutdown().await.unwrap();
+    task.await.unwrap().unwrap();
+}

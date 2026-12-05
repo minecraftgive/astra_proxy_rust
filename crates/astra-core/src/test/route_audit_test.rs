@@ -329,3 +329,93 @@ fn check_stdin_and_check_routing_stdin_validate_companion_routing() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn check_nodes_stdin_and_check_bundle_stdin_cli_flags() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let dir = Temp(std::env::temp_dir().join(format!(
+        "astra-check-bundle-cli-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
+    std::fs::create_dir_all(dir.0.join("nodes")).unwrap();
+    let core_path = dir.0.join("core.toml");
+    let ext_path = dir.0.join("nodes/shared.toml");
+    let routing_path = dir.0.join("core.routing.toml");
+    let core_toml = "socks5_listen = \"127.0.0.1:1080\"\nnode_files = [\"nodes/shared.toml\"]\n";
+    let ext_toml = "[[outbounds]]\nkind = \"socks5\"\ntag = \"shared-node\"\nserver = \"127.0.0.1:1081\"\n";
+    let routing_toml = "default_action = \"proxy:comp-node\"\n";
+    std::fs::write(&core_path, core_toml).unwrap();
+    std::fs::write(&ext_path, ext_toml).unwrap();
+    std::fs::write(&routing_path, routing_toml).unwrap();
+
+    let run_cli = |args: &[&str], stdin_bytes: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_astra-core"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let comp_toml = "[[outbounds]]\nkind = \"socks5\"\ntag = \"comp-node\"\nserver = \"127.0.0.1:1082\"\n";
+    let out = run_cli(
+        &["--check-nodes-stdin", &core_path.to_string_lossy()],
+        comp_toml.as_bytes(),
+    );
+    assert!(
+        out.status.success(),
+        "--check-nodes-stdin failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Duplicate against nodes/shared.toml must fail.
+    let dup_toml = "[[outbounds]]\nkind = \"socks5\"\ntag = \"shared-node\"\nserver = \"127.0.0.1:1082\"\n";
+    let out = run_cli(
+        &["--check-nodes-stdin", &core_path.to_string_lossy()],
+        dup_toml.as_bytes(),
+    );
+    assert!(!out.status.success());
+
+    // --check-nodes-stdin --node-file targeting declared nodes/shared.toml.
+    std::fs::write(dir.0.join("core.nodes.toml"), comp_toml).unwrap();
+    let out = run_cli(
+        &[
+            "--check-nodes-stdin",
+            &core_path.to_string_lossy(),
+            "--node-file",
+            &ext_path.to_string_lossy(),
+        ],
+        ext_toml.as_bytes(),
+    );
+    assert!(
+        out.status.success(),
+        "--check-nodes-stdin --node-file failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // --check-bundle-stdin validating full split bundle.
+    let bundle_json = serde_json::json!({
+        "core": "socks5_listen = \"127.0.0.1:1080\"\n",
+        "routing": "default_action = \"proxy:comp-only\"\n",
+        "nodes": [
+            { "path": "core.nodes.toml", "text": "[[outbounds]]\nkind = \"socks5\"\ntag = \"comp-only\"\nserver = \"127.0.0.1:1099\"\n" }
+        ]
+    });
+    let out = run_cli(
+        &["--check-bundle-stdin", &core_path.to_string_lossy()],
+        bundle_json.to_string().as_bytes(),
+    );
+    assert!(
+        out.status.success(),
+        "--check-bundle-stdin failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

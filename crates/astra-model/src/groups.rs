@@ -107,26 +107,43 @@ pub fn ensure_default(
     }
     Ok(())
 }
+fn validate_filter_pattern(value: &Option<String>) -> Result<Option<regex::Regex>, String> {
+    value
+        .as_ref()
+        .map(|value| {
+            if value.len() > 4096 {
+                return Err("group filter exceeds 4096 bytes".into());
+            }
+            regex::RegexBuilder::new(value)
+                .size_limit(2 * 1024 * 1024)
+                .build()
+                .map_err(|e| format!("invalid group filter: {e}"))
+        })
+        .transpose()
+}
+
+fn validate_relay_flags(name: &str, source: &Group) -> Result<(), String> {
+    if source.mode == Mode::Relay
+        && (source.include_all
+            || source.include_all_groups
+            || source.filter.is_some()
+            || source.exclude_filter.is_some()
+            || source.subscription.is_some()
+            || source.selected.is_some())
+    {
+        return Err(format!(
+            "relay {name}: use explicit ordered members; selection and dynamic membership are not supported"
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve dynamic membership afresh from saved node/group definitions, without
 /// serializing the expanded snapshot back into the user's configuration.
 pub fn expand(
     groups: &BTreeMap<String, Group>,
     nodes: &HashSet<String>,
 ) -> Result<BTreeMap<String, Group>, String> {
-    fn pattern(value: &Option<String>) -> Result<Option<regex::Regex>, String> {
-        value
-            .as_ref()
-            .map(|value| {
-                if value.len() > 4096 {
-                    return Err("group filter exceeds 4096 bytes".into());
-                }
-                regex::RegexBuilder::new(value)
-                    .size_limit(2 * 1024 * 1024)
-                    .build()
-                    .map_err(|e| format!("invalid group filter: {e}"))
-            })
-            .transpose()
-    }
     let mut result = groups.clone();
     let subscription_nodes: HashSet<_> = groups
         .values()
@@ -134,19 +151,11 @@ pub fn expand(
         .flat_map(|g| g.members.iter().cloned())
         .collect();
     for (name, source) in groups {
-        if source.mode == Mode::Relay
-            && (source.include_all
-                || source.include_all_groups
-                || source.filter.is_some()
-                || source.exclude_filter.is_some()
-                || source.subscription.is_some()
-                || source.selected.is_some())
-        {
-            return Err(format!("relay {name}: use explicit ordered members; selection and dynamic membership are not supported"));
-        }
-        let filter = pattern(&source.filter).map_err(|e| format!("proxy group {name}: {e}"))?;
-        let exclude =
-            pattern(&source.exclude_filter).map_err(|e| format!("proxy group {name}: {e}"))?;
+        validate_relay_flags(name, source)?;
+        let filter =
+            validate_filter_pattern(&source.filter).map_err(|e| format!("proxy group {name}: {e}"))?;
+        let exclude = validate_filter_pattern(&source.exclude_filter)
+            .map_err(|e| format!("proxy group {name}: {e}"))?;
         let mut seen = HashSet::new();
         for member in &source.members {
             if !seen.insert(member.clone()) {
@@ -292,92 +301,64 @@ fn subscription_descendant(groups: &BTreeMap<String, Group>, root: &str) -> bool
         .chain(member_choices(groups, root))
         .any(|name| groups.get(&name).is_some_and(|g| g.subscription.is_some()))
 }
-/// Child groups precede their parents; cycles and ambiguous references are rejected.
-pub fn validate(
-    groups: &BTreeMap<String, Group>,
+fn validate_group_fields(
+    name: &str,
+    group: &Group,
     nodes: &HashSet<String>,
-) -> Result<Vec<String>, String> {
-    let groups = expand(groups, nodes)?;
-    validate_expanded(&groups, nodes)
+    total: &mut usize,
+) -> Result<(), String> {
+    if group.interface.as_ref().is_some_and(|iface| {
+        iface.trim().is_empty() || iface.len() > 256 || iface.chars().any(char::is_control)
+    }) {
+        return Err(format!("proxy group {name}: invalid egress interface"));
+    }
+    if name.trim().is_empty()
+        || name.len() > 64
+        || name.chars().any(char::is_control)
+        || nodes.contains(name)
+    {
+        return Err(format!(
+            "invalid, reserved or duplicate proxy group name: {name}"
+        ));
+    }
+    *total += group.members.len();
+    if (group.members.is_empty()
+        && !group.include_all
+        && !group.include_all_groups
+        && group.subscription.is_none())
+        || group.members.len() > 1024
+        || *total > 4096
+    {
+        return Err(format!(
+            "proxy group {name}: expected 1..1024 members, at most 4096 in total"
+        ));
+    }
+    if !(1..=86400).contains(&group.interval)
+        || !(100..=30000).contains(&group.timeout_ms)
+        || group.tolerance_ms > 10000
+    {
+        return Err(format!(
+            "proxy group {name}: invalid interval, timeout or tolerance"
+        ));
+    }
+    if group.mode != Mode::Select
+        && !(group.url.starts_with("http://") || group.url.starts_with("https://"))
+    {
+        return Err(format!("proxy group {name}: test URL must use HTTP(S)"));
+    }
+    if group.mode != Mode::Select {
+        let url = crate::config::validate_remote_url(&group.url)
+            .map_err(|_| format!("proxy group {name}: invalid test URL"))?;
+        if group.url.contains(['#', '@']) || url.port_or_known_default() == Some(0) {
+            return Err(format!(
+                "proxy group {name}: test URL must not contain credentials, fragments or zero ports"
+            ));
+        }
+    }
+    Ok(())
 }
-fn validate_expanded(
-    groups: &BTreeMap<String, Group>,
-    nodes: &HashSet<String>,
-) -> Result<Vec<String>, String> {
-    if groups.len() > 128 {
-        return Err("at most 128 proxy groups are supported".into());
-    }
-    let mut total = 0;
-    for (name, group) in groups {
-        if group.interface.as_ref().is_some_and(|name| {
-            name.trim().is_empty() || name.len() > 256 || name.chars().any(char::is_control)
-        }) {
-            return Err(format!("proxy group {name}: invalid egress interface"));
-        }
-        if name.trim().is_empty()
-            || name.len() > 64
-            || name.chars().any(char::is_control)
-            || nodes.contains(name)
-        {
-            return Err(format!(
-                "invalid, reserved or duplicate proxy group name: {name}"
-            ));
-        }
-        total += group.members.len();
-        if (group.members.is_empty()
-            && !group.include_all
-            && !group.include_all_groups
-            && group.subscription.is_none())
-            || group.members.len() > 1024
-            || total > 4096
-        {
-            return Err(format!(
-                "proxy group {name}: expected 1..1024 members, at most 4096 in total"
-            ));
-        }
-        let mut seen = HashSet::new();
-        for member in &group.members {
-            if !seen.insert(member)
-                || (member == name && !builtin(name))
-                || (!builtin(member) && !nodes.contains(member) && !groups.contains_key(member))
-            {
-                return Err(format!(
-                    "proxy group {name}: duplicate or undefined member {member}"
-                ));
-            }
-        }
-        if group.selected.as_ref().is_some_and(|s| {
-            member_path(groups, name, s).is_none()
-                && !(!nodes.contains(s)
-                    && !groups.contains_key(s)
-                    && !builtin(s)
-                    && subscription_descendant(groups, name))
-        }) {
-            return Err(format!(
-                "proxy group {name}: selected must be a reachable member"
-            ));
-        }
-        if !(1..=86400).contains(&group.interval)
-            || !(100..=30000).contains(&group.timeout_ms)
-            || group.tolerance_ms > 10000
-        {
-            return Err(format!(
-                "proxy group {name}: invalid interval, timeout or tolerance"
-            ));
-        }
-        if group.mode != Mode::Select
-            && !(group.url.starts_with("http://") || group.url.starts_with("https://"))
-        {
-            return Err(format!("proxy group {name}: test URL must use HTTP(S)"));
-        }
-        if group.mode != Mode::Select {
-            let url = crate::config::validate_remote_url(&group.url)
-                .map_err(|_| format!("proxy group {name}: invalid test URL"))?;
-            if group.url.contains(['#', '@']) || url.port_or_known_default() == Some(0) {
-                return Err(format!("proxy group {name}: test URL must not contain credentials, fragments or zero ports"));
-            }
-        }
-    }
+
+fn validate_group_cycles(groups: &BTreeMap<String, Group>) -> Result<Vec<String>, String> {
     fn visit(
         name: &str,
         groups: &BTreeMap<String, Group>,
@@ -407,6 +388,85 @@ fn validate_expanded(
         visit(name, groups, &mut HashSet::new(), &mut done, &mut order)?;
     }
     Ok(order)
+}
+
+/// Local syntax and group-level validation without failing when referenced outbounds live in external node files.
+pub fn validate_local(
+    groups: &BTreeMap<String, Group>,
+    inline_nodes: &HashSet<String>,
+) -> Result<(), String> {
+    if groups.len() > 128 {
+        return Err("at most 128 proxy groups are supported".into());
+    }
+    let mut total = 0;
+    for (name, group) in groups {
+        validate_relay_flags(name, group)?;
+        validate_filter_pattern(&group.filter).map_err(|e| format!("proxy group {name}: {e}"))?;
+        validate_filter_pattern(&group.exclude_filter)
+            .map_err(|e| format!("proxy group {name}: {e}"))?;
+        validate_group_fields(name, group, inline_nodes, &mut total)?;
+        let mut seen = HashSet::new();
+        for member in &group.members {
+            if !seen.insert(member) || (member == name && !builtin(name)) {
+                return Err(format!(
+                    "proxy group {name}: duplicate or self-referencing member {member}"
+                ));
+            }
+        }
+        if group
+            .selected
+            .as_ref()
+            .is_some_and(|s| s.trim().is_empty() || (s == name && !builtin(name)))
+        {
+            return Err(format!("proxy group {name}: invalid selected member"));
+        }
+    }
+    validate_group_cycles(groups)?;
+    Ok(())
+}
+
+/// Child groups precede their parents; cycles and ambiguous references are rejected.
+pub fn validate(
+    groups: &BTreeMap<String, Group>,
+    nodes: &HashSet<String>,
+) -> Result<Vec<String>, String> {
+    let groups = expand(groups, nodes)?;
+    validate_expanded(&groups, nodes)
+}
+fn validate_expanded(
+    groups: &BTreeMap<String, Group>,
+    nodes: &HashSet<String>,
+) -> Result<Vec<String>, String> {
+    if groups.len() > 128 {
+        return Err("at most 128 proxy groups are supported".into());
+    }
+    let mut total = 0;
+    for (name, group) in groups {
+        validate_group_fields(name, group, nodes, &mut total)?;
+        let mut seen = HashSet::new();
+        for member in &group.members {
+            if !seen.insert(member)
+                || (member == name && !builtin(name))
+                || (!builtin(member) && !nodes.contains(member) && !groups.contains_key(member))
+            {
+                return Err(format!(
+                    "proxy group {name}: duplicate or undefined member {member}"
+                ));
+            }
+        }
+        if group.selected.as_ref().is_some_and(|s| {
+            member_path(groups, name, s).is_none()
+                && !(!nodes.contains(s)
+                    && !groups.contains_key(s)
+                    && !builtin(s)
+                    && subscription_descendant(groups, name))
+        }) {
+            return Err(format!(
+                "proxy group {name}: selected must be a reachable member"
+            ));
+        }
+    }
+    validate_group_cycles(groups)
 }
 
 #[cfg(test)]

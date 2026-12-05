@@ -165,3 +165,45 @@ fn explicit_proxy_relay_keeps_subscription_hops_in_the_requested_order() {
     assert_eq!(expanded["PROXY"].members, ["managed", "local"]);
     validate(&groups, &nodes).unwrap();
 }
+
+#[test]
+fn validate_local_allows_external_members_but_rejects_syntax_and_cycles() {
+    let groups = BTreeMap::from([(
+        "main".into(),
+        Group {
+            members: vec!["external-node".into()],
+            selected: Some("external-node".into()),
+            ..Default::default()
+        },
+    )]);
+    assert!(validate_local(&groups, &HashSet::new()).is_ok());
+    assert!(validate(&groups, &HashSet::new()).is_err());
+
+    let bad_regex = BTreeMap::from([(
+        "main".into(),
+        Group {
+            include_all: true,
+            filter: Some("[".into()),
+            ..Default::default()
+        },
+    )]);
+    assert!(validate_local(&bad_regex, &HashSet::new()).is_err());
+
+    let cycle = BTreeMap::from([
+        (
+            "a".into(),
+            Group {
+                members: vec!["b".into()],
+                ..Default::default()
+            },
+        ),
+        (
+            "b".into(),
+            Group {
+                members: vec!["a".into()],
+                ..Default::default()
+            },
+        ),
+    ]);
+    assert!(validate_local(&cycle, &HashSet::new()).is_err());
+}

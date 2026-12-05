@@ -1,14 +1,23 @@
-//! Physical default-route discovery; command details are isolated from runtime policy.
-use super::egress::PhysicalEgress;
-#[cfg(target_os = "linux")]
-use anyhow::Context;
-use anyhow::Result;
+//! Physical default-route discovery and non-capturing direct subnet route table.
+use super::egress::{DirectRouteTable, PhysicalEgress};
+use anyhow::{ensure, Result};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::collections::HashSet;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
 pub(super) fn physical_egress(
     selected: Option<&str>,
     exclude: Option<&str>,
 ) -> Result<PhysicalEgress> {
+    let resolved_selected = selected
+        .map(astra_platform::egress_os::resolve_interface_name)
+        .transpose()?;
+    if let (Some(iface), Some(ex)) = (resolved_selected.as_deref(), exclude) {
+        ensure!(iface != ex, "TUN cannot be its own egress");
+    }
+    let selected = resolved_selected.as_deref();
+
     #[cfg(target_os = "linux")]
     {
         let mut defaults = vec![];
@@ -54,11 +63,14 @@ pub(super) fn physical_egress(
             }
         }
         defaults.sort_by_key(|(ipv6, metric, _, _)| (*ipv6, *metric));
-        let interface = defaults
-            .first()
-            .context("no active physical default route; specify tun.interface")?
-            .2
-            .clone();
+        let interface = match selected {
+            Some(name) => name.to_owned(),
+            None => defaults
+                .first()
+                .context("no active physical default route; configure egress.interface")?
+                .2
+                .clone(),
+        };
         let mut result = PhysicalEgress {
             interface: interface.clone(),
             gateway: None,
@@ -81,17 +93,27 @@ pub(super) fn physical_egress(
     }
     #[cfg(target_os = "macos")]
     {
+        let (inet, inet6) = std::thread::scope(|s| {
+            let v4 = s.spawn(|| {
+                astra_platform::command::output(
+                    Command::new("/usr/sbin/netstat").args(["-rn", "-f", "inet"]),
+                )
+            });
+            let v6 = s.spawn(|| {
+                astra_platform::command::output(
+                    Command::new("/usr/sbin/netstat").args(["-rn", "-f", "inet6"]),
+                )
+            });
+            (v4.join(), v6.join())
+        });
         let mut result = PhysicalEgress {
-            interface: String::new(),
+            interface: selected.unwrap_or_default().to_owned(),
             gateway: None,
             gateway6: None,
         };
-        for family in ["inet", "inet6"] {
-            // A route lookup can return the capturing tunnel. Inspect actual
-            // /0 rows, including scoped defaults for the physical adapter.
-            let output = astra_platform::command::output(
-                Command::new("/usr/sbin/netstat").args(["-rn", "-f", family]),
-            )?;
+        for (family, output) in [("inet", inet), ("inet6", inet6)] {
+            let output =
+                output.map_err(|_| anyhow::anyhow!("read {family} default routes panicked"))??;
             anyhow::ensure!(
                 output.status.success(),
                 "read {family} default routes failed"
@@ -110,7 +132,7 @@ pub(super) fn physical_egress(
         }
         anyhow::ensure!(
             !result.interface.is_empty(),
-            "no active default route for the physical egress; specify tun.interface"
+            "no active default route for the physical egress; configure egress.interface"
         );
         Ok(result)
     }
@@ -118,7 +140,61 @@ pub(super) fn physical_egress(
     anyhow::bail!("automatic egress discovery unsupported on this OS")
 }
 
-/// Linux routes through VLANs, bridges and bonds name the logical interface.
+pub(super) fn direct_routes(exclude: Option<&str>) -> DirectRouteTable {
+    #[cfg(target_os = "macos")]
+    {
+        let (inet, inet6) = std::thread::scope(|s| {
+            let v4 = s.spawn(|| {
+                astra_platform::command::output(
+                    Command::new("/usr/sbin/netstat").args(["-rn", "-f", "inet"]),
+                )
+            });
+            let v6 = s.spawn(|| {
+                astra_platform::command::output(
+                    Command::new("/usr/sbin/netstat").args(["-rn", "-f", "inet6"]),
+                )
+            });
+            (v4.join(), v6.join())
+        });
+        let v4_table = inet
+            .ok()
+            .and_then(Result::ok)
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .unwrap_or_default();
+        let v6_table = inet6
+            .ok()
+            .and_then(Result::ok)
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .unwrap_or_default();
+        return parse_mac_direct_routes(&v4_table, &v6_table, exclude);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut rows_v4 = Vec::new();
+        let mut rows_v6 = Vec::new();
+        for (family, dst) in [("-4", &mut rows_v4), ("-6", &mut rows_v6)] {
+            if let Ok(output) = astra_platform::command::output(
+                Command::new("ip").args(["-j", family, "route", "show"]),
+            ) {
+                if output.status.success() {
+                    if let Ok(parsed) = serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout)
+                    {
+                        *dst = parsed;
+                    }
+                }
+            }
+        }
+        return parse_linux_direct_routes(&rows_v4, &rows_v6, exclude);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = exclude;
+        DirectRouteTable::default()
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn hardware_backed(link: &std::path::Path, depth: usize) -> bool {
     link.join("device").exists()
@@ -129,6 +205,199 @@ fn hardware_backed(link: &std::path::Path, depth: usize) -> bool {
                         && hardware_backed(&entry.path(), depth + 1)
                 })
             }))
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_linux_direct_routes(
+    v4_rows: &[serde_json::Value],
+    v6_rows: &[serde_json::Value],
+    exclude: Option<&str>,
+) -> DirectRouteTable {
+    let mut capturing: HashSet<String> = HashSet::new();
+    if let Some(ex) = exclude {
+        capturing.insert(ex.to_owned());
+    }
+    for row in v4_rows.iter().chain(v6_rows.iter()) {
+        let Some(dev) = row["dev"].as_str() else { continue };
+        let dst = row["dst"].as_str().unwrap_or("");
+        if dev != "lo"
+            && !hardware_backed(&std::path::Path::new("/sys/class/net").join(dev), 0)
+            && (dst == "default"
+                || dst
+                    .parse::<ipnet::IpNet>()
+                    .is_ok_and(|net| net.prefix_len() <= 1))
+        {
+            capturing.insert(dev.to_owned());
+        }
+    }
+    let mut routes = Vec::new();
+    for (ipv6, row) in v4_rows
+        .iter()
+        .map(|r| (false, r))
+        .chain(v6_rows.iter().map(|r| (true, r)))
+    {
+        let Some(dev) = row["dev"].as_str() else { continue };
+        if dev == "lo" || capturing.contains(dev) {
+            continue;
+        }
+        let Some(dst) = row["dst"].as_str() else { continue };
+        if dst == "default" {
+            continue;
+        }
+        let Ok(net) = dst.parse::<ipnet::IpNet>() else {
+            if let Ok(ip) = dst.parse::<std::net::IpAddr>() {
+                let net = ipnet::IpNet::from(ip);
+                if keep_direct_net(net, ipv6) {
+                    routes.push((net, dev.to_owned()));
+                }
+            }
+            continue;
+        };
+        if keep_direct_net(net, ipv6) {
+            routes.push((net, dev.to_owned()));
+        }
+    }
+    DirectRouteTable::from_routes(routes)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_cidr(dest: &str, ipv6: bool) -> Option<ipnet::IpNet> {
+    if dest == "default" {
+        return None;
+    }
+    if ipv6 {
+        let clean = dest.split('%').next()?;
+        if let Ok(net) = clean.parse::<ipnet::IpNet>() {
+            return Some(net.trunc());
+        }
+        if let Ok(ip) = clean.parse::<std::net::Ipv6Addr>() {
+            return Some(ipnet::IpNet::from(std::net::IpAddr::V6(ip)));
+        }
+        return None;
+    }
+    let (raw_ip, raw_prefix) = match dest.split_once('/') {
+        Some((ip, p)) => (ip, Some(p)),
+        None => (dest, None),
+    };
+    let mut octets: Vec<u8> = raw_ip
+        .split('.')
+        .map(|part| part.parse::<u8>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if octets.is_empty() || octets.len() > 4 {
+        return None;
+    }
+    let default_prefix = match (raw_prefix, octets.len()) {
+        (Some(p), _) => p.parse::<u8>().ok()?,
+        (None, 1) => 8,
+        (None, 2) => 16,
+        (None, 3) => 24,
+        (None, _) => 32,
+    };
+    while octets.len() < 4 {
+        octets.push(0);
+    }
+    let ip = std::net::Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
+    ipnet::Ipv4Net::new(ip, default_prefix)
+        .ok()
+        .map(|n| ipnet::IpNet::V4(n.trunc()))
+}
+
+fn keep_direct_net(net: ipnet::IpNet, ipv6: bool) -> bool {
+    let min_prefix = if ipv6 { 16 } else { 8 };
+    if net.prefix_len() < min_prefix {
+        return false;
+    }
+    let synthetic: ipnet::Ipv4Net = ipnet::Ipv4Net::new(std::net::Ipv4Addr::new(198, 18, 0, 0), 15).unwrap();
+    match net.addr() {
+        std::net::IpAddr::V4(ip) => {
+            !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_multicast()
+                && !ip.is_broadcast()
+                && !synthetic.contains(&ip)
+        }
+        std::net::IpAddr::V6(ip) => {
+            !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !ip.is_multicast()
+                && (ip.segments()[0] & 0xffc0) != 0xfe80
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_mac_direct_routes(
+    v4_table: &str,
+    v6_table: &str,
+    exclude: Option<&str>,
+) -> DirectRouteTable {
+    let mut capturing: HashSet<String> = HashSet::new();
+    if let Some(ex) = exclude {
+        capturing.insert(ex.to_owned());
+    }
+    let parse_rows = |table: &str, ipv6: bool| -> Vec<(String, String, String, String)> {
+        table
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let dst = fields.next()?;
+                let gw = fields.next()?;
+                let flags = fields.next()?;
+                let iface = fields.next()?;
+                if !flags.contains('U') || flags.contains(['R', 'B', 'm']) {
+                    return None;
+                }
+                if iface == "lo0"
+                    || iface.starts_with("awdl")
+                    || iface.starts_with("llw")
+                    || iface.starts_with("anpi")
+                    || iface.starts_with("gif")
+                    || iface.starts_with("stf")
+                {
+                    return None;
+                }
+                let _ = ipv6;
+                Some((
+                    dst.to_owned(),
+                    gw.to_owned(),
+                    flags.to_owned(),
+                    iface.to_owned(),
+                ))
+            })
+            .collect()
+    };
+    let rows_v4 = parse_rows(v4_table, false);
+    let rows_v6 = parse_rows(v6_table, true);
+    for (ipv6, rows) in [(false, &rows_v4), (true, &rows_v6)] {
+        for (dst, gw, flags, iface) in rows {
+            if !(iface.starts_with("utun") || iface.starts_with("tun")) {
+                continue;
+            }
+            let captures_default = (dst == "default" && !flags.contains('I'))
+                || parse_macos_cidr(&dst, ipv6).is_some_and(|n| n.prefix_len() <= 1)
+                || gw.starts_with("198.18.");
+            if captures_default {
+                capturing.insert(iface.clone());
+            }
+        }
+    }
+    let mut routes = Vec::new();
+    for (ipv6, rows) in [(false, &rows_v4), (true, &rows_v6)] {
+        for (dst, _, _, iface) in rows {
+            if capturing.contains(iface) {
+                continue;
+            }
+            let Some(net) = parse_macos_cidr(dst, ipv6) else {
+                continue;
+            };
+            if keep_direct_net(net, ipv6) {
+                routes.push((net, iface.clone()));
+            }
+        }
+    }
+    DirectRouteTable::from_routes(routes)
 }
 
 #[cfg(target_os = "macos")]
@@ -202,5 +471,36 @@ mod tests {
             Some(("en7", Some("fe80::1".parse().unwrap())))
         );
         assert!(mac_default(v6, Some("en0"), None).is_none());
+    }
+
+    #[test]
+    fn mac_direct_routes_keep_tailscale_vpn_and_exclude_capturing_tuns() {
+        let v4 = "\
+default            172.20.10.1        UGScg              en0
+default            link#27            UCSg               utun9
+default            link#18            UCSIg              utun2
+1/8                198.18.0.1         UGSc               utun9
+100.64/10          link#18            UCS                utun2
+100.100.100.100    100.100.100.100    UH                 utun2
+128.0/1            198.18.0.1         UGSc               utun9
+172.20.10/28       link#12            UCS                en0
+192.168.50/24      link#15            UCS                en4
+";
+        let routes = parse_mac_direct_routes(v4, "", None);
+        assert_eq!(
+            routes.lookup("100.89.84.100".parse().unwrap()),
+            Some("utun2")
+        );
+        assert_eq!(
+            routes.lookup("100.100.100.100".parse().unwrap()),
+            Some("utun2")
+        );
+        assert_eq!(
+            routes.lookup("192.168.50.10".parse().unwrap()),
+            Some("en4")
+        );
+        // Capturing third-party proxy TUN utun9 must never capture direct traffic.
+        assert_eq!(routes.lookup("1.1.1.1".parse().unwrap()), None);
+        assert_eq!(routes.lookup("8.8.8.8".parse().unwrap()), None);
     }
 }

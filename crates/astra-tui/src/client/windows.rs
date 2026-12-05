@@ -9,6 +9,7 @@ pub enum View {
     Proxies,
     Connections,
     Dns,
+    Nodes,
     Rules,
     Logs,
     Profiles,
@@ -23,6 +24,7 @@ impl View {
             "proxies" => Self::Proxies,
             "connections" => Self::Connections,
             "dns" => Self::Dns,
+            "nodes" => Self::Nodes,
             // Tools were split into Rules (route queries) and Proxies (diagnostics).
             "rules" | "tools" => Self::Rules,
             "logs" => Self::Logs,
@@ -39,6 +41,7 @@ impl View {
             Self::Proxies => "proxies",
             Self::Connections => "connections",
             Self::Dns => "dns",
+            Self::Nodes => "nodes",
             Self::Rules => "rules",
             Self::Logs => "logs",
             Self::Profiles => "profiles",
@@ -47,7 +50,7 @@ impl View {
             Self::Diagnostics => "diagnostics",
         }
     }
-    /// Page index shared by the page bar, 1–8 and Alt+1–8.
+    /// Page index shared by the page bar, 1–9 and Alt+1–9.
     pub fn page(self) -> Option<usize> {
         use crate::client::navigation;
         match self {
@@ -55,6 +58,7 @@ impl View {
             Self::Proxies => Some(navigation::PROXIES),
             Self::Connections => Some(navigation::CONNECTIONS),
             Self::Dns => Some(navigation::DNS),
+            Self::Nodes => Some(navigation::NODES),
             Self::Rules => Some(navigation::RULES),
             Self::Logs => Some(navigation::LOGS),
             Self::Profiles => Some(navigation::PROFILES),

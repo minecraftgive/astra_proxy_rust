@@ -13,7 +13,12 @@ impl Client {
                 self.kind == Kind::Core,
                 "Configuration does not match this core"
             );
-            let editor = self.editor.as_ref().context("Missing editor")?;
+            let editor = self.active_editor().context("Missing editor")?;
+            anyhow::ensure!(
+                editor.scope == crate::client::editor::EditorScope::Nodes,
+                "{}",
+                crate::client::i18n::t("Manage nodes on the Nodes page (5)")
+            );
             anyhow::ensure!(
                 editor.browsing(),
                 "Confirm or cancel the field before exporting"
@@ -44,10 +49,19 @@ impl Client {
             self.kind == Kind::Core,
             "Configuration does not match this core"
         );
-        let name = self.editor.as_ref().context("Missing editor")?.name.clone();
+        let editor = self.active_editor().context("Missing editor")?;
+        anyhow::ensure!(
+            editor.scope == crate::client::editor::EditorScope::Nodes,
+            "{}",
+            crate::client::i18n::t("Manage nodes on the Nodes page (5)")
+        );
+        let name = editor.name.clone();
+        let path = editor
+            .source_path
+            .clone()
+            .unwrap_or_else(|| self.default_nodes_path(&name));
         let candidates = crate::client::import::node_candidates_at(input, &self.working_dir)?;
         let selected = (0..candidates.tags.len()).collect();
-        let path = self.draft_key(&name).1;
         self.prompt(Prompt::ImportNodeSelection {
             name,
             path,
@@ -198,13 +212,17 @@ impl Client {
         else {
             return Ok(());
         };
+        let current_path = self
+            .active_editor()
+            .and_then(|editor| editor.source_path.clone())
+            .unwrap_or_else(|| self.default_nodes_path(name));
         anyhow::ensure!(
-            self.kind == Kind::Core && self.draft_key(name).1 == *path,
+            self.kind == Kind::Core && current_path == *path,
             "Import target changed; reopen node import"
         );
-        let editor = self.editor.as_mut().context("Missing editor")?;
+        let editor = self.active_editor_mut().context("Missing editor")?;
         anyhow::ensure!(
-            editor.name == *name,
+            editor.scope == crate::client::editor::EditorScope::Nodes && editor.name == *name,
             "Import target changed; reopen node import"
         );
         let imported = crate::client::import::merge_selected_nodes(
@@ -214,6 +232,7 @@ impl Client {
             *mode,
         )?;
         editor.import(imported.text)?;
+        self.sync_editor_tags();
         self.message = "Imported nodes to draft · Ctrl-S save".into();
         Ok(())
     }

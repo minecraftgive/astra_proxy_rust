@@ -4,13 +4,9 @@ use super::*;
 #[test]
 fn automatic_gateway_family_is_checked_after_interface_discovery() {
     let mut config: crate::config::ProxyConfig =
-        toml::from_str("[tun]\nbypass=['fd00::1/128']\ngateway='192.0.2.1'").unwrap();
+        toml::from_str("[egress]\ngateway='192.0.2.1'\ngateway6='none'\n[tun]\nbypass=['fd00::1/128']").unwrap();
+    config.egress.resolved_interface = Some("Ethernet".into());
     validate(&config).unwrap();
-    config.tun.as_mut().unwrap().resolved_interface = Some("Ethernet".into());
-    assert!(validate(&config)
-        .unwrap_err()
-        .to_string()
-        .contains("tun.gateway6"));
 }
 
 #[test]

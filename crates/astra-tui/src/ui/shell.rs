@@ -7,7 +7,7 @@ use astra_model::runtime::Mode;
 use ratatui::{layout::Rect, style::Modifier};
 
 pub use crate::client::navigation::{
-    CONNECTIONS, DNS, LOGS, OVERVIEW, PAGES, PROFILES, PROXIES, RULES, SETTINGS,
+    CONNECTIONS, DNS, LOGS, NODES, OVERVIEW, PAGES, PROFILES, PROXIES, RULES, SETTINGS,
 };
 
 pub(super) fn page_at(index: usize) -> usize {
@@ -146,6 +146,7 @@ impl Ui {
                     self.prompt(Prompt::Find(page));
                     return Some(Input::Idle);
                 }
+                NODES => return Some(self.node_search()),
                 RULES => return Some(self.rule_search()),
                 CONNECTIONS => {
                     self.live_state.connection_filtering = true;
@@ -160,7 +161,7 @@ impl Ui {
         {
             return None;
         }
-        if let KeyCode::Char(c @ '1'..='8') = key.code {
+        if let KeyCode::Char(c @ '1'..='9') = key.code {
             return Some(self.navigate(page_at(c as usize - '1' as usize)));
         }
         if self.page == PROFILES || self.viewer.is_some() {
@@ -172,8 +173,10 @@ impl Ui {
         Some(match (self.page, key.code) {
             (_, KeyCode::Char('q')) => self.run_command(commands::Id::Quit),
             (_, KeyCode::Char('c')) => self.toggle_active(),
-            (page, KeyCode::Char('r')) if page != RULES => self.active_operation(Operation::Reload),
-            (page, KeyCode::Char('R')) if page != RULES => {
+            (page, KeyCode::Char('r')) if !matches!(page, NODES | RULES) => {
+                self.active_operation(Operation::Reload)
+            }
+            (page, KeyCode::Char('R')) if !matches!(page, NODES | RULES) => {
                 self.active_operation(Operation::Restart)
             }
             (_, KeyCode::Char('U')) => self.active_operation(Operation::UpdateSubscriptions),
@@ -182,6 +185,14 @@ impl Ui {
                 self.active_operation(Operation::Diagnostics)
             }
             (OVERVIEW | PROXIES, KeyCode::Char('N')) => self.active_operation(Operation::NetTools),
+            (NODES, KeyCode::Char('[')) => self.cycle_node_source(-1),
+            (NODES, KeyCode::Char(']')) => self.cycle_node_source(1),
+            (NODES, KeyCode::Char('A')) => {
+                self.editor_action(crate::client::intents::EditorAction::AttachNodeFile)
+            }
+            (NODES, KeyCode::Char('X')) => {
+                self.editor_action(crate::client::intents::EditorAction::DetachNodeFile)
+            }
             (RULES, KeyCode::Char('t')) => self.explain_active_route(),
             (LOGS, KeyCode::Enter | KeyCode::Char('[')) => match self.log_source() {
                 Some(name) => self.open_logs(name),
@@ -206,7 +217,7 @@ impl Ui {
                 let name = self.log_source()?;
                 Some(self.open_logs(name))
             }
-            KeyCode::Char(c @ '1'..='8') => Some(self.navigate(page_at(c as usize - '1' as usize))),
+            KeyCode::Char(c @ '1'..='9') => Some(self.navigate(page_at(c as usize - '1' as usize))),
             _ => None,
         }
     }
@@ -364,7 +375,7 @@ impl Ui {
         let Some(row) = self.active_core() else {
             let mut spans = brand;
             spans.push(Span::styled(
-                t("No profile yet · 7 then n to create one"),
+                t("No profile yet · 8 then n to create one"),
                 muted,
             ));
             f.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -646,6 +657,8 @@ impl Ui {
             "Enter confirm · Esc cancel · Ctrl-U clear"
         } else if self.editor.is_some() {
             "Enter edit · Space toggle · c connect/stop · Ctrl-S save · Ctrl-Z/Y undo/redo · Esc leave"
+        } else if self.editing_nodes() {
+            "n add node · Enter edit · d delete · [ ] source · A attach · X detach · Ctrl-I import · Ctrl-S save"
         } else if self.editing_routing() {
             "n add rule · Enter edit · d delete · K/J move · / search · t test route · c connect/stop · Ctrl-S save"
         } else if self.viewer.is_some() {
@@ -658,6 +671,7 @@ impl Ui {
                 PROXIES => "↑↓ group · Enter members · / find · t test · D node tests · U update subscriptions",
                 CONNECTIONS => "↑↓ select · / filter · x close · X close all · Esc clear filter",
                 DNS => "↑↓ select · Enter details · / filter · Space pause · Esc back",
+                NODES => "e edit nodes · [ ] source · A attach · X detach · / search",
                 RULES => "t test a route · / search rules",
                 LOGS => "Enter open · [ core log · F7 TUI log",
                 SETTINGS => "↑↓ select · ←→ change · PgUp/PgDn scroll · Home top · r refresh",

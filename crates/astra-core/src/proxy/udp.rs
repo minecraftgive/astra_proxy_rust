@@ -95,12 +95,8 @@ pub(crate) async fn open_planned(
     action: RouteAction,
     lease: super::group_sessions::Lease,
 ) -> Result<PacketConnection> {
-    let interface = lease.1.as_deref().or_else(|| {
-        app.config
-            .tun
-            .as_ref()
-            .and_then(|tun| tun.egress_interface())
-    });
+    let (resolved_iface, explicit_pin) = app.resolve_outbound_interface(lease.1.as_deref());
+    let interface = resolved_iface.as_deref();
     let traffic = super::traffic::Traffic::new(
         &app.metrics,
         Some(source),
@@ -123,8 +119,16 @@ pub(crate) async fn open_planned(
                         .into_iter()
                         .next()
                         .context("UDP destination has no addresses")?;
-                    if interface.is_some() || app.config.tun.is_some() {
-                        destination = crate::egress::scoped_destination(destination, interface)?;
+                    let direct_iface = if destination.ip().is_loopback()
+                        && inbound != Inbound::ProcessCapture
+                    {
+                        None
+                    } else {
+                        app.direct_interface_for(destination.ip(), interface, explicit_pin)
+                    };
+                    if direct_iface.is_some() || app.config.tun.is_some() {
+                        destination =
+                            crate::egress::scoped_destination(destination, direct_iface.as_deref())?;
                     }
                     let socket = UdpSocket::bind(if destination.is_ipv4() {
                         "0.0.0.0:0"
@@ -135,11 +139,7 @@ pub(crate) async fn open_planned(
                     allow_max_datagrams(&socket)?;
                     crate::egress::bind_interface(
                         &socket,
-                        if destination.ip().is_loopback() && inbound != Inbound::ProcessCapture {
-                            None
-                        } else {
-                            interface
-                        },
+                        direct_iface.as_deref(),
                         destination.is_ipv4(),
                     )?;
                     socket.connect(destination).await?;

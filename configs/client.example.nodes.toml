@@ -1,0 +1,1172 @@
+# CLIENT ONLY：client.example.toml 的伴随节点配置文件（client.example.nodes.toml）。
+# 所有服务器、UUID、密码、公钥和 pin 都是占位数据，使用前替换。
+# 本文件仅包含 [[outbounds]]（NodesConfig 格式）；在 client.example.toml 的 [proxy_groups] 与 client.example.routing.toml 中按 tag 选用。
+
+# ---------- 配置语法与协议公共字段 ----------
+# [[outbounds]] 是数组；tag 在本文件必须唯一，对应规则 action="proxy:TAG"。
+# kind 可取 native / socks5 / http。
+# kind=native 的字段放在 [outbounds.config]：
+# protocol/server/port：协议枚举、主机名或裸 IP（IPv6 不加 []）、非零端口。
+# uuid：VLESS/VMess/TUIC；password：Trojan/SS/Hysteria2/TUIC。
+# cipher：VMess 或 SS；flow：仅 VLESS，空/省略或 xtls-rprx-vision。
+# encryption：仅 VLESS，默认 none；支持 mlkem768x25519plus.native/xorpub/random.0rtt/1rtt.KEY。
+# cert_pin_sha256：TLS 表内的服务端证书 SHA-256（64 位十六进制），不同于 fingerprint。
+# pin 替代 CA 验证，不可与 ca_file/REALITY 合用；TUIC/HY2 不使用此字段。
+# mux：仅 VLESS/VMess，smux/yamux/h2mux/muxcool（省略则不复用）。
+# obfs_password/pin_sha256：仅 Hysteria2。
+# tuic_udp_mode/tuic_idle_timeout_secs/congestion_control：仅 TUIC。
+# 不要把不相关字段复制到其他协议；示例按有效组合分别列出。
+# TLS/transport 为嵌套表，不存在顶层全局 TLS 或全局 transport。
+# [outbounds.config.tls] 全部字段：
+# server_name：证书校验名/SNI；ca_file：附加 PEM CA，路径相对本配置文件。
+# fingerprint：chrome/chrome120/firefox/firefox120/safari/safari16/ios/android/edge/random；
+#              省略使用默认 TLS 后端。TUIC 不支持此字段；HY2 不使用它。
+# reality_public_key：服务端 32 字节 X25519 公钥的 base64url（不带 =）。
+# reality_short_id：偶数长度十六进制，最多 16 字符；空串表示全零，需要与服务端一致。
+# REALITY 仅 TCP/gRPC/XHTTP；不要混用 ca_file 和 REALITY 作为证书验证替代选项。
+# [outbounds.config.transport] 全部字段：
+# kind=tcp/ws/grpc/http_upgrade/xhttp（默认 tcp）；path 默认 /，必须以 / 开头。
+# host 默认 tls.server_name，否则 server；service_name 默认 GunService（仅 gRPC）。
+# mode 仅 XHTTP：stream-one（默认）/stream-up/packet-up/auto，当前仅 HTTP/2。
+# auto：普通 TLS 选 packet-up，REALITY 选 stream-one；不是轮流尝试模式。
+# headers：额外 HTTP 头，最多 64 个；仅 WS/HTTPUpgrade/XHTTP，不能用于 TCP/gRPC。
+# 无 TLS 的 VMess/VLESS 传输仅适用于明确需要该配置的服务端/可信链路。
+
+# socks5-plain
+[[outbounds]]
+kind = "socks5"
+tag = "socks5-plain"
+server = "127.0.0.1:1081"
+
+# socks5-auth
+[[outbounds]]
+kind = "socks5"
+tag = "socks5-auth"
+server = "127.0.0.1:1081"
+username = "replace-user"
+password = "replace-password"
+
+# http-plain
+[[outbounds]]
+kind = "http"
+tag = "http-plain"
+server = "127.0.0.1:1081"
+
+# http-auth
+[[outbounds]]
+kind = "http"
+tag = "http-auth"
+server = "127.0.0.1:1081"
+username = "replace-user"
+password = "replace-password"
+# SOCKS5/HTTP 的 server 使用 host:port，IPv6 例 [::1]:1081。
+# 认证字段必须同时设置或同时省略；各为非空且最多 255 字节。HTTP 使用 Basic。
+# HTTP 上游仅支持 TCP，SOCKS5 上游支持 TCP/UDP。
+
+# ---------- vless-plain-tcp ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-plain-tcp"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.transport]
+kind = "tcp" # 默认传输，后续 TCP 节点省略此表
+
+# ---------- vless-tls ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-tls"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+# ca_file = "certs/private-ca.pem" # 使用自签/私有 CA 时取消注释并提供文件
+# fingerprint = "chrome" # 可选；所有支持值见文件顶部
+
+# ---------- vless-tls-ws ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-tls-ws"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+[outbounds.config.transport]
+kind = "ws"
+host = "node.example.com"
+path = "/astra-path"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# ---------- vless-tls-grpc ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-tls-grpc"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+[outbounds.config.transport]
+kind = "grpc"
+host = "node.example.com"
+service_name = "astra-service"
+
+# ---------- vless-tls-http_upgrade ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-tls-http_upgrade"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+[outbounds.config.transport]
+kind = "http_upgrade"
+host = "node.example.com"
+path = "/astra-path"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# ---------- vless-tls-xhttp-stream-one ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-tls-xhttp-stream-one"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+[outbounds.config.transport]
+kind = "xhttp"
+host = "node.example.com"
+path = "/astra-path"
+mode = "stream-one"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# ---------- vless-tls-xhttp-stream-up ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-tls-xhttp-stream-up"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+[outbounds.config.transport]
+kind = "xhttp"
+host = "node.example.com"
+path = "/astra-path"
+mode = "stream-up"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# ---------- vless-tls-xhttp-packet-up ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-tls-xhttp-packet-up"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+[outbounds.config.transport]
+kind = "xhttp"
+host = "node.example.com"
+path = "/astra-path"
+mode = "packet-up"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# ---------- vless-reality-tcp ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-reality-tcp"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+fingerprint = "chrome"
+reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
+reality_short_id = "0123456789abcdef"
+
+# ---------- vless-reality-grpc ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-reality-grpc"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+fingerprint = "chrome"
+reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
+reality_short_id = "0123456789abcdef"
+[outbounds.config.transport]
+kind = "grpc"
+host = "node.example.com"
+service_name = "astra-service"
+
+# ---------- vless-reality-xhttp-stream-one ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-reality-xhttp-stream-one"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+fingerprint = "chrome"
+reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
+reality_short_id = "0123456789abcdef"
+[outbounds.config.transport]
+kind = "xhttp"
+host = "node.example.com"
+path = "/astra-path"
+mode = "stream-one"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# ---------- vless-reality-xhttp-stream-up ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-reality-xhttp-stream-up"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+fingerprint = "chrome"
+reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
+reality_short_id = "0123456789abcdef"
+[outbounds.config.transport]
+kind = "xhttp"
+host = "node.example.com"
+path = "/astra-path"
+mode = "stream-up"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# ---------- vless-reality-xhttp-packet-up ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-reality-xhttp-packet-up"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+fingerprint = "chrome"
+reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
+reality_short_id = "0123456789abcdef"
+[outbounds.config.transport]
+kind = "xhttp"
+host = "node.example.com"
+path = "/astra-path"
+mode = "packet-up"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# ---------- vmess-plain-tcp ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-plain-tcp"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+
+# ---------- vmess-tls ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-tls"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+cipher = "auto"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# ---------- vmess-tls-ws ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-tls-ws"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+[outbounds.config.transport]
+kind = "ws"
+host = "node.example.com"
+path = "/astra-path"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# ---------- vmess-tls-grpc ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-tls-grpc"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+[outbounds.config.transport]
+kind = "grpc"
+host = "node.example.com"
+service_name = "astra-service"
+
+# ---------- vmess-tls-http_upgrade ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-tls-http_upgrade"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+[outbounds.config.transport]
+kind = "http_upgrade"
+host = "node.example.com"
+path = "/astra-path"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# ---------- vmess-tls-xhttp-stream-one ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-tls-xhttp-stream-one"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+[outbounds.config.transport]
+kind = "xhttp"
+host = "node.example.com"
+path = "/astra-path"
+mode = "stream-one"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# ---------- vmess-tls-xhttp-stream-up ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-tls-xhttp-stream-up"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+[outbounds.config.transport]
+kind = "xhttp"
+host = "node.example.com"
+path = "/astra-path"
+mode = "stream-up"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# ---------- vmess-tls-xhttp-packet-up ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-tls-xhttp-packet-up"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+[outbounds.config.transport]
+kind = "xhttp"
+host = "node.example.com"
+path = "/astra-path"
+mode = "packet-up"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# 以下非 VLESS 的 REALITY 组合需确认服务端支持，互通记录见 docs/COMPATIBILITY.md。
+
+# ---------- vmess-reality-tcp ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-reality-tcp"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+fingerprint = "chrome"
+reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
+reality_short_id = "0123456789abcdef"
+
+
+# ---------- vmess-reality-grpc ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-reality-grpc"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+fingerprint = "chrome"
+reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
+reality_short_id = "0123456789abcdef"
+[outbounds.config.transport]
+kind = "grpc"
+host = "node.example.com"
+service_name = "astra-service"
+
+
+# ---------- vmess-reality-xhttp-stream-one ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-reality-xhttp-stream-one"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+fingerprint = "chrome"
+reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
+reality_short_id = "0123456789abcdef"
+[outbounds.config.transport]
+kind = "xhttp"
+host = "node.example.com"
+path = "/astra-path"
+mode = "stream-one"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+
+# ---------- vmess-reality-xhttp-stream-up ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-reality-xhttp-stream-up"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+fingerprint = "chrome"
+reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
+reality_short_id = "0123456789abcdef"
+[outbounds.config.transport]
+kind = "xhttp"
+host = "node.example.com"
+path = "/astra-path"
+mode = "stream-up"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+
+# ---------- vmess-reality-xhttp-packet-up ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-reality-xhttp-packet-up"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+[outbounds.config.tls]
+server_name = "node.example.com"
+fingerprint = "chrome"
+reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
+reality_short_id = "0123456789abcdef"
+[outbounds.config.transport]
+kind = "xhttp"
+host = "node.example.com"
+path = "/astra-path"
+mode = "packet-up"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# ---------- trojan-tls ----------
+[[outbounds]]
+kind = "native"
+tag = "trojan-tls"
+[outbounds.config]
+protocol = "trojan"
+server = "node.example.com"
+port = 443
+password = "replace-password"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# ---------- trojan-tls-ws ----------
+[[outbounds]]
+kind = "native"
+tag = "trojan-tls-ws"
+[outbounds.config]
+protocol = "trojan"
+server = "node.example.com"
+port = 443
+password = "replace-password"
+[outbounds.config.tls]
+server_name = "node.example.com"
+[outbounds.config.transport]
+kind = "ws"
+host = "node.example.com"
+path = "/astra-path"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# ---------- trojan-tls-grpc ----------
+[[outbounds]]
+kind = "native"
+tag = "trojan-tls-grpc"
+[outbounds.config]
+protocol = "trojan"
+server = "node.example.com"
+port = 443
+password = "replace-password"
+[outbounds.config.tls]
+server_name = "node.example.com"
+[outbounds.config.transport]
+kind = "grpc"
+host = "node.example.com"
+service_name = "astra-service"
+
+# ---------- trojan-tls-http_upgrade ----------
+[[outbounds]]
+kind = "native"
+tag = "trojan-tls-http_upgrade"
+[outbounds.config]
+protocol = "trojan"
+server = "node.example.com"
+port = 443
+password = "replace-password"
+[outbounds.config.tls]
+server_name = "node.example.com"
+[outbounds.config.transport]
+kind = "http_upgrade"
+host = "node.example.com"
+path = "/astra-path"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# ---------- trojan-tls-xhttp-stream-one ----------
+[[outbounds]]
+kind = "native"
+tag = "trojan-tls-xhttp-stream-one"
+[outbounds.config]
+protocol = "trojan"
+server = "node.example.com"
+port = 443
+password = "replace-password"
+[outbounds.config.tls]
+server_name = "node.example.com"
+[outbounds.config.transport]
+kind = "xhttp"
+host = "node.example.com"
+path = "/astra-path"
+mode = "stream-one"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# ---------- trojan-tls-xhttp-stream-up ----------
+[[outbounds]]
+kind = "native"
+tag = "trojan-tls-xhttp-stream-up"
+[outbounds.config]
+protocol = "trojan"
+server = "node.example.com"
+port = 443
+password = "replace-password"
+[outbounds.config.tls]
+server_name = "node.example.com"
+[outbounds.config.transport]
+kind = "xhttp"
+host = "node.example.com"
+path = "/astra-path"
+mode = "stream-up"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# ---------- trojan-tls-xhttp-packet-up ----------
+[[outbounds]]
+kind = "native"
+tag = "trojan-tls-xhttp-packet-up"
+[outbounds.config]
+protocol = "trojan"
+server = "node.example.com"
+port = 443
+password = "replace-password"
+[outbounds.config.tls]
+server_name = "node.example.com"
+[outbounds.config.transport]
+kind = "xhttp"
+host = "node.example.com"
+path = "/astra-path"
+mode = "packet-up"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+
+# ---------- trojan-reality-tcp ----------
+[[outbounds]]
+kind = "native"
+tag = "trojan-reality-tcp"
+[outbounds.config]
+protocol = "trojan"
+server = "node.example.com"
+port = 443
+password = "replace-password"
+[outbounds.config.tls]
+server_name = "node.example.com"
+fingerprint = "chrome"
+reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
+reality_short_id = "0123456789abcdef"
+
+
+# ---------- trojan-reality-grpc ----------
+[[outbounds]]
+kind = "native"
+tag = "trojan-reality-grpc"
+[outbounds.config]
+protocol = "trojan"
+server = "node.example.com"
+port = 443
+password = "replace-password"
+[outbounds.config.tls]
+server_name = "node.example.com"
+fingerprint = "chrome"
+reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
+reality_short_id = "0123456789abcdef"
+[outbounds.config.transport]
+kind = "grpc"
+host = "node.example.com"
+service_name = "astra-service"
+
+
+# ---------- trojan-reality-xhttp-stream-one ----------
+[[outbounds]]
+kind = "native"
+tag = "trojan-reality-xhttp-stream-one"
+[outbounds.config]
+protocol = "trojan"
+server = "node.example.com"
+port = 443
+password = "replace-password"
+[outbounds.config.tls]
+server_name = "node.example.com"
+fingerprint = "chrome"
+reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
+reality_short_id = "0123456789abcdef"
+[outbounds.config.transport]
+kind = "xhttp"
+host = "node.example.com"
+path = "/astra-path"
+mode = "stream-one"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+
+# ---------- trojan-reality-xhttp-stream-up ----------
+[[outbounds]]
+kind = "native"
+tag = "trojan-reality-xhttp-stream-up"
+[outbounds.config]
+protocol = "trojan"
+server = "node.example.com"
+port = 443
+password = "replace-password"
+[outbounds.config.tls]
+server_name = "node.example.com"
+fingerprint = "chrome"
+reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
+reality_short_id = "0123456789abcdef"
+[outbounds.config.transport]
+kind = "xhttp"
+host = "node.example.com"
+path = "/astra-path"
+mode = "stream-up"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+
+# ---------- trojan-reality-xhttp-packet-up ----------
+[[outbounds]]
+kind = "native"
+tag = "trojan-reality-xhttp-packet-up"
+[outbounds.config]
+protocol = "trojan"
+server = "node.example.com"
+port = 443
+password = "replace-password"
+[outbounds.config.tls]
+server_name = "node.example.com"
+fingerprint = "chrome"
+reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
+reality_short_id = "0123456789abcdef"
+[outbounds.config.transport]
+kind = "xhttp"
+host = "node.example.com"
+path = "/astra-path"
+mode = "packet-up"
+[outbounds.config.transport.headers]
+"X-Astra-Example" = "replace-or-remove" # 服务端必须允许此头；可删除该 headers 表
+
+# ---------- vmess-aes-128-gcm ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-aes-128-gcm"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+cipher = "aes-128-gcm"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# ---------- vmess-chacha20-poly1305 ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-chacha20-poly1305"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+cipher = "chacha20-poly1305"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# 下项是 Vision TLS/REALITY + TCP；HTTP 隧道 + Encryption 示例见文件末尾。Vision 不能与 mux 叠加。
+
+# ---------- vless-vision-tls ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-vision-tls"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+flow = "xtls-rprx-vision"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# 下项是 Vision TLS/REALITY + TCP；HTTP 隧道 + Encryption 示例见文件末尾。Vision 不能与 mux 叠加。
+
+# ---------- vless-vision-reality ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-vision-reality"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+flow = "xtls-rprx-vision"
+[outbounds.config.tls]
+server_name = "node.example.com"
+fingerprint = "chrome"
+reality_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 占位公钥，必须替换
+reality_short_id = "0123456789abcdef"
+
+# ---------- vless-mux-smux ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-mux-smux"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+mux = "smux"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# ---------- vless-mux-yamux ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-mux-yamux"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+mux = "yamux"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# ---------- vless-mux-h2mux ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-mux-h2mux"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+mux = "h2mux"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# ---------- vless-mux-muxcool ----------
+[[outbounds]]
+kind = "native"
+tag = "vless-mux-muxcool"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+mux = "muxcool"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# ---------- vmess-mux-smux ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-mux-smux"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+mux = "smux"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# ---------- vmess-mux-yamux ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-mux-yamux"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+mux = "yamux"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# ---------- vmess-mux-h2mux ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-mux-h2mux"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+mux = "h2mux"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# ---------- vmess-mux-muxcool ----------
+[[outbounds]]
+kind = "native"
+tag = "vmess-mux-muxcool"
+[outbounds.config]
+protocol = "vmess"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+mux = "muxcool"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# SS 只支持自身 TCP/UDP；不能叠加本配置的 TLS/HTTP 传输/mux。
+# SS2022 密码为 base64 PSK：AES128 16 字节，其余下面两种 32 字节。
+
+# ---------- ss-aes-128-gcm ----------
+[[outbounds]]
+kind = "native"
+tag = "ss-aes-128-gcm"
+[outbounds.config]
+protocol = "shadowsocks"
+server = "node.example.com"
+port = 443
+password = "replace-password"
+cipher = "aes-128-gcm"
+
+# ---------- ss-aes-256-gcm ----------
+[[outbounds]]
+kind = "native"
+tag = "ss-aes-256-gcm"
+[outbounds.config]
+protocol = "shadowsocks"
+server = "node.example.com"
+port = 443
+password = "replace-password"
+cipher = "aes-256-gcm"
+
+# ---------- ss-chacha20-ietf-poly1305 ----------
+[[outbounds]]
+kind = "native"
+tag = "ss-chacha20-ietf-poly1305"
+[outbounds.config]
+protocol = "shadowsocks"
+server = "node.example.com"
+port = 443
+password = "replace-password"
+cipher = "chacha20-ietf-poly1305"
+
+# ---------- ss-2022-blake3-aes-128-gcm ----------
+[[outbounds]]
+kind = "native"
+tag = "ss-2022-blake3-aes-128-gcm"
+[outbounds.config]
+protocol = "shadowsocks"
+server = "node.example.com"
+port = 443
+password = "AAECAwQFBgcICQoLDA0ODw=="
+cipher = "2022-blake3-aes-128-gcm"
+
+# ---------- ss-2022-blake3-aes-256-gcm ----------
+[[outbounds]]
+kind = "native"
+tag = "ss-2022-blake3-aes-256-gcm"
+[outbounds.config]
+protocol = "shadowsocks"
+server = "node.example.com"
+port = 443
+password = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+cipher = "2022-blake3-aes-256-gcm"
+
+# ---------- ss-2022-blake3-chacha20-poly1305 ----------
+[[outbounds]]
+kind = "native"
+tag = "ss-2022-blake3-chacha20-poly1305"
+[outbounds.config]
+protocol = "shadowsocks"
+server = "node.example.com"
+port = 443
+password = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+cipher = "2022-blake3-chacha20-poly1305"
+
+# 旧 SS stream-cipher 兼容（未逐一做真实服务端验收，不建议新部署）：
+# 在任意 SS 节点只替换 cipher，password 使用普通字符串；无需新增其他字段。
+# plain（别名 none）；table（空 cipher 也映射 table）；rc4；rc4-md5；chacha20-ietf；
+# aes-{128,192,256}-ctr / -cfb / -cfb128（-cfb 别名）/ -cfb1 / -cfb8 / -ofb；
+# camellia-{128,192,256}-ctr / -cfb / -cfb128（-cfb 别名）/ -cfb1 / -cfb8 / -ofb。
+# 当前构建未启用 extra cipher：CCM/GCM-SIV/xchacha20/sm4/SS2022 chacha8 等不列为可用。
+
+# Hysteria2 自带 QUIC；transport.kind=tcp 只是公共字段的默认占位，不代表底层走 TCP。
+# 不支持 ca_file、REALITY、mux、HTTP 传输；省略 pin 时验证系统根证书。
+
+# ---------- hysteria2-system-roots ----------
+[[outbounds]]
+kind = "native"
+tag = "hysteria2-system-roots"
+[outbounds.config]
+protocol = "hysteria2"
+server = "node.example.com"
+port = 443
+password = "replace-password"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# ---------- hysteria2-pin ----------
+[[outbounds]]
+kind = "native"
+tag = "hysteria2-pin"
+[outbounds.config]
+protocol = "hysteria2"
+server = "node.example.com"
+port = 443
+password = "replace-password"
+pin_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# ---------- hysteria2-salamander ----------
+[[outbounds]]
+kind = "native"
+tag = "hysteria2-salamander"
+[outbounds.config]
+protocol = "hysteria2"
+server = "node.example.com"
+port = 443
+password = "replace-password"
+obfs_password = "replace-obfs-password"
+[outbounds.config.tls]
+server_name = "node.example.com"
+# pin_sha256 可与 obfs_password 同时使用；pin 是服务端叶证书 DER 的 SHA-256 十六进制，非公钥指纹。
+
+# TUIC v5 自带 QUIC + TLS；必须设置 TLS。禁止 TLS fingerprint/REALITY/mux/HTTP 传输。
+# native=QUIC datagram（可分片）；quic=单向 QUIC stream；ALPN 固定 h3。
+# tuic_idle_timeout_secs 默认 15，范围 3..3600；活跃时每 timeout/3 心跳。
+
+# ---------- tuic-native-cubic ----------
+[[outbounds]]
+kind = "native"
+tag = "tuic-native-cubic"
+[outbounds.config]
+protocol = "tuic"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+password = "replace-password"
+tuic_udp_mode = "native"
+tuic_idle_timeout_secs = 15
+congestion_control = "cubic"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# ---------- tuic-native-bbr ----------
+[[outbounds]]
+kind = "native"
+tag = "tuic-native-bbr"
+[outbounds.config]
+protocol = "tuic"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+password = "replace-password"
+tuic_udp_mode = "native"
+tuic_idle_timeout_secs = 15
+congestion_control = "bbr"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# ---------- tuic-native-new_reno ----------
+[[outbounds]]
+kind = "native"
+tag = "tuic-native-new_reno"
+[outbounds.config]
+protocol = "tuic"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+password = "replace-password"
+tuic_udp_mode = "native"
+tuic_idle_timeout_secs = 15
+congestion_control = "new_reno"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# ---------- tuic-quic-cubic ----------
+[[outbounds]]
+kind = "native"
+tag = "tuic-quic-cubic"
+[outbounds.config]
+protocol = "tuic"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+password = "replace-password"
+tuic_udp_mode = "quic"
+tuic_idle_timeout_secs = 15
+congestion_control = "cubic"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# ---------- tuic-quic-bbr ----------
+[[outbounds]]
+kind = "native"
+tag = "tuic-quic-bbr"
+[outbounds.config]
+protocol = "tuic"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+password = "replace-password"
+tuic_udp_mode = "quic"
+tuic_idle_timeout_secs = 15
+congestion_control = "bbr"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# ---------- tuic-quic-new_reno ----------
+[[outbounds]]
+kind = "native"
+tag = "tuic-quic-new_reno"
+[outbounds.config]
+protocol = "tuic"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+password = "replace-password"
+tuic_udp_mode = "quic"
+tuic_idle_timeout_secs = 15
+congestion_control = "new_reno"
+[outbounds.config.tls]
+server_name = "node.example.com"
+
+# 不要将其他项目同名字段直接复制到这里，未知字段会被拒绝。
+# XHTTP packet-up 无独立上传 EOF；Xray 空包/大包与半关闭边界见兼容性说明。
+
+# ---------- VLESS Encryption + Vision + XHTTP auto ----------
+# 此节点同时演示 encryption、flow、客户端 TLS 指纹、服务端证书 pin 和 XHTTP auto。
+# encryption 原字符串放在 [outbounds.config]，不要填入 TLS/REALITY 公钥或证书指纹字段。
+# Vision 叠加 HTTP 传输时必须启用 native/xorpub VLESS Encryption。
+# Vision DIRECT 在 Encryption 记录层与其下方 HTTP 隧道之间切换，不绕过 HTTP/TLS。
+[[outbounds]]
+kind = "native"
+tag = "vless-encryption-vision-xhttp-auto"
+[outbounds.config]
+protocol = "vless"
+server = "node.example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+flow = "xtls-rprx-vision"
+encryption = "mlkem768x25519plus.native.0rtt.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" # 示例公钥，需替换
+[outbounds.config.tls]
+server_name = "node.example.com"
+fingerprint = "chrome"
+cert_pin_sha256 = "1111111111111111111111111111111111111111111111111111111111111111" # 需替换
+[outbounds.config.transport]
+kind = "xhttp"
+path = "/your-path"
+mode = "auto"
+

@@ -1,4 +1,4 @@
-//! Typed management v6. All counters and revisions crossing JSON are decimal strings.
+//! Typed management v7. All counters and revisions crossing JSON are decimal strings.
 pub use astra_model::{logging::LogLevel, CoreKind, SubscriptionNodes};
 pub use astra_platform::program_info::ProgramInfo;
 use serde::{Deserialize, Serialize};
@@ -9,8 +9,8 @@ pub use network::*;
 mod core_network;
 pub use core_network::*;
 
-pub const VERSION: u16 = 6;
-pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const VERSION: u16 = 7;
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
@@ -53,6 +53,14 @@ pub enum Query {
     },
     RoutingDocument {
         instance: String,
+    },
+    NodeSources {
+        instance: String,
+    },
+    NodesDocument {
+        instance: String,
+        #[serde(default)]
+        path: Option<PathBuf>,
     },
     NodeTags {
         instance: String,
@@ -147,6 +155,18 @@ pub enum Command {
         instance: String,
         original: String,
         text: String,
+    },
+    SaveNodes {
+        instance: String,
+        #[serde(default)]
+        path: Option<PathBuf>,
+        #[serde(default)]
+        original: Option<String>,
+        text: String,
+    },
+    SaveBundle {
+        instance: String,
+        files: Vec<BundleFileWrite>,
     },
     SaveConfig {
         instance: String,
@@ -263,6 +283,8 @@ pub enum ResponseBody {
     ProgramInfo(ProgramInfo),
     Instances(Vec<Instance>),
     Document(Document),
+    NodeSources(Vec<NodeSourceInfo>),
+    NodesDocument(NodesDocument),
     SaveOutcome(SaveOutcome),
     StartOutcome(StartOutcome),
     NodeTags(Vec<String>),
@@ -404,6 +426,51 @@ pub struct Document {
     pub text: String,
     pub revision: String,
     pub kind: CoreKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeSourceKind {
+    Companion,
+    External,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSourceInfo {
+    pub path: PathBuf,
+    pub relative_or_name: String,
+    pub kind: NodeSourceKind,
+    pub exists: bool,
+    pub writable: bool,
+    pub outbound_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodesDocument {
+    pub instance: String,
+    pub path: PathBuf,
+    pub exists: bool,
+    pub writable: bool,
+    pub text: String,
+    pub revision: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileScope {
+    Config,
+    Routing,
+    Nodes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleFileWrite {
+    pub scope: FileScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
+    pub text: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

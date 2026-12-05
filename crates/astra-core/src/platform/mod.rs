@@ -89,7 +89,7 @@ pub(crate) fn system_listener_changed(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod unix_elevated;
+pub(crate) mod unix_elevated;
 /// Perform privileged hand-offs before starting worker threads.
 pub fn entry() -> anyhow::Result<()> {
     // Metadata must not initialize routing, privileges, profiles or workers.

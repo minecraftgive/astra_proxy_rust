@@ -67,14 +67,24 @@ fn overwrite_conflict_and_quit_unsaved_prompts_handle_confirmation_and_reload() 
             observed_disk: Some("disk=3\n".into()),
         },
     );
-    assert!(Prompt::OverwriteConflict { routing: false }.confirmation());
+    assert!(Prompt::OverwriteConflict {
+        scope: crate::client::editor::EditorScope::Config,
+        path: None,
+    }
+    .confirmation());
     assert!(Prompt::QuitUnsaved.confirmation());
-    client.prompt(Prompt::OverwriteConflict { routing: false });
+    client.prompt(Prompt::OverwriteConflict {
+        scope: crate::client::editor::EditorScope::Config,
+        path: None,
+    });
     let input = client.submit_prompt("yes".into()).unwrap();
     assert!(
         matches!(input, Input::Run(Action::Save { ref name, ref original, ref text }, _) if name == "proxy" && original == "disk=3\n" && text == "new=2\n")
     );
-    client.prompt(Prompt::OverwriteConflict { routing: false });
+    client.prompt(Prompt::OverwriteConflict {
+        scope: crate::client::editor::EditorScope::Config,
+        path: None,
+    });
     let reload = client.submit_prompt("reload".into()).unwrap();
     assert!(matches!(reload, Input::Run(Action::Read(ref name), _) if name == "proxy"));
     assert!(client.editor.is_none());
@@ -83,9 +93,10 @@ fn overwrite_conflict_and_quit_unsaved_prompts_handle_confirmation_and_reload() 
 #[test]
 fn picker_submit_validates_before_dismissing_and_retains_the_draft_on_error() {
     let mut client = Client::new(Kind::Core);
-    client.editor = Some(
-        crate::client::editor::Editor::new("proxy".into(), "auto_start=true\n".into())
-            .with_kind(Kind::Core),
+    client.page = crate::client::navigation::NODES;
+    client.node_editor = Some(
+        crate::client::editor::Editor::new_nodes("proxy".into(), String::new())
+            .with_source_path(Some("proxy.nodes.toml".into())),
     );
     client
         .prepare_node_import(
@@ -93,73 +104,77 @@ fn picker_submit_validates_before_dismissing_and_retains_the_draft_on_error() {
             crate::client::import::MergeMode::Append,
         )
         .unwrap();
-    let original = client.editor.as_ref().unwrap().text();
+    let original = client.node_editor.as_ref().unwrap().text();
     client.node_transfer(crate::client::node_transfer::TransferAction::ToggleAll);
     assert!(client.submit_prompt(String::new()).is_err());
     assert!(matches!(
         client.prompt,
         Some(Prompt::ImportNodeSelection { .. })
     ));
-    assert_eq!(client.editor.as_ref().unwrap().text(), original);
+    assert_eq!(client.node_editor.as_ref().unwrap().text(), original);
     client.node_transfer(crate::client::node_transfer::TransferAction::ToggleIndex(0));
     assert!(matches!(
         client.submit_prompt(String::new()),
         Ok(Input::Idle)
     ));
     assert!(client.prompt.is_none());
-    assert!(client.editor.as_ref().unwrap().text().contains("edge"));
+    assert!(client.node_editor.as_ref().unwrap().text().contains("edge"));
 }
 
 #[test]
 fn routing_import_works_on_rule_editor_and_rules_are_rejected_in_config_modal() {
-    let mut client = Client::new(Kind::Core);
-    client.editor = Some(
-        crate::client::editor::Editor::new("proxy".into(), "auto_start=false\n".into())
-            .with_kind(Kind::Core),
-    );
-    assert!(matches!(
-        client.editor_action(crate::client::intents::EditorAction::ImportItems { rules: true }),
-        Input::Idle
-    ));
-    assert!(client.prompt.is_none());
-    assert!(client.message.contains("Rules page"));
-    client.prompt(Prompt::ImportRule(crate::client::import::MergeMode::Append));
-    let Err(err) = client
-        .submit_prompt("rules=[{kind='domain_exact',value='a.test',action='block'}]\n".into())
-    else {
-        panic!("expected rejection on config modal");
-    };
-    assert!(err.error.to_string().contains("Rules page"));
+    crate::client::i18n::with_language(crate::client::i18n::Language::English, || {
+        let mut client = Client::new(Kind::Core);
+        client.editor = Some(
+            crate::client::editor::Editor::new("proxy".into(), "auto_start=false\n".into())
+                .with_kind(Kind::Core),
+        );
+        assert!(matches!(
+            client.editor_action(crate::client::intents::EditorAction::ImportItems { rules: true }),
+            Input::Idle
+        ));
+        assert!(client.prompt.is_none());
+        assert!(client.message.contains("Rules page"));
+        client.prompt(Prompt::ImportRule(crate::client::import::MergeMode::Append));
+        let Err(err) = client
+            .submit_prompt("rules=[{kind='domain_exact',value='a.test',action='block'}]\n".into())
+        else {
+            panic!("expected rejection on config modal");
+        };
+        assert!(err.error.to_string().contains("Rules page"));
 
-    client.editor = None;
-    client.page = crate::client::navigation::RULES;
-    client.rule_editor = Some(crate::client::editor::Editor::new_routing(
-        "proxy".into(),
-        "default_action='direct'\n".into(),
-    ));
-    client.prompt(Prompt::ImportRule(crate::client::import::MergeMode::Append));
-    assert!(client
-        .submit_prompt("rules=[{kind='domain_exact',value='blocked.test',action='block'}]\n".into())
-        .is_ok());
-    assert!(client
-        .rule_editor
-        .as_ref()
-        .unwrap()
-        .text()
-        .contains("blocked.test"));
+        client.editor = None;
+        client.page = crate::client::navigation::RULES;
+        client.rule_editor = Some(crate::client::editor::Editor::new_routing(
+            "proxy".into(),
+            "default_action='direct'\n".into(),
+        ));
+        client.prompt(Prompt::ImportRule(crate::client::import::MergeMode::Append));
+        assert!(client
+            .submit_prompt(
+                "rules=[{kind='domain_exact',value='blocked.test',action='block'}]\n".into()
+            )
+            .is_ok());
+        assert!(client
+            .rule_editor
+            .as_ref()
+            .unwrap()
+            .text()
+            .contains("blocked.test"));
 
-    client.prompt(Prompt::Import);
-    assert!(client
-        .submit_prompt(
-            "[routing]\ndefault_action='block'\n[[routing.rules]]\nkind='domain_suffix'\nvalue='ads.test'\naction='block'\n".into(),
-        )
-        .is_ok());
-    if matches!(&client.prompt, Some(Prompt::ImportConfirm { .. })) {
-        assert!(client.submit_prompt("yes".into()).is_ok());
-    }
-    let text = client.rule_editor.as_ref().unwrap().text();
-    assert!(text.contains("ads.test"));
-    assert!(!text.contains("[routing]"));
+        client.prompt(Prompt::Import);
+        assert!(client
+            .submit_prompt(
+                "[routing]\ndefault_action='block'\n[[routing.rules]]\nkind='domain_suffix'\nvalue='ads.test'\naction='block'\n".into(),
+            )
+            .is_ok());
+        if matches!(&client.prompt, Some(Prompt::ImportConfirm { .. })) {
+            assert!(client.submit_prompt("yes".into()).is_ok());
+        }
+        let text = client.rule_editor.as_ref().unwrap().text();
+        assert!(text.contains("ads.test"));
+        assert!(!text.contains("[routing]"));
+    });
 }
 
 #[test]
@@ -191,8 +206,11 @@ fn save_routing_error_preserves_rule_draft_and_editor_error() {
 #[test]
 fn overwrite_conflict_body_mentions_only_bound_o_key() {
     crate::client::i18n::with_language(crate::client::i18n::Language::English, || {
-        let body = Prompt::OverwriteConflict { routing: false }
-            .body()
+        let body = Prompt::OverwriteConflict {
+            scope: crate::client::editor::EditorScope::Config,
+            path: None,
+        }
+        .body()
             .expect("overwrite conflict body");
         assert!(body.contains("o overwrite"), "{body}");
         assert!(!body.contains("y/o overwrite"), "{body}");

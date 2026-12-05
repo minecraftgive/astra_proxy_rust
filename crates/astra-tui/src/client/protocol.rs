@@ -2,7 +2,8 @@
 use anyhow::Result;
 pub use crate::client::logs::{LogChunk, LogCursor, LogSession};
 pub use astra_ipc::management::v2::{
-    self, InstanceDetails, LogLevel, StoragePaths, SubscriptionNodes,
+    self, BundleFileWrite, FileScope, InstanceDetails, LogLevel, NodeSourceInfo, NodeSourceKind,
+    NodesDocument, StoragePaths, SubscriptionNodes,
 };
 use astra_ipc::management::{v2 as v, ManagerClient};
 pub use astra_model::CoreKind as Kind;
@@ -56,16 +57,50 @@ pub enum Action {
     Reload(String),
     SetConfig(String, PathBuf),
     Read(String),
+    ReadNodes {
+        name: String,
+        path: Option<PathBuf>,
+    },
     ReadRouting(String),
     Save {
         name: String,
         original: String,
         text: String,
     },
+    SaveNodes {
+        name: String,
+        path: Option<PathBuf>,
+        original: Option<String>,
+        text: String,
+    },
     SaveRouting {
         name: String,
         original: String,
         text: String,
+    },
+    SaveBundle {
+        name: String,
+        files: Vec<BundleFileWrite>,
+    },
+    SplitInlineNodes {
+        name: String,
+        original: String,
+        text: String,
+    },
+    AttachNodeFile {
+        name: String,
+        entry: String,
+    },
+    DetachNodeFile {
+        name: String,
+        path: PathBuf,
+    },
+    ImportBundle {
+        name: String,
+        core_original: String,
+        core_toml: String,
+        nodes_toml: Option<String>,
+        routing_toml: Option<String>,
     },
     CloneConfig(String, PathBuf),
     Validate(String),
@@ -114,9 +149,16 @@ impl Action {
             Self::Reload(_) => "Reload",
             Self::SetConfig(_, _) => "Config path",
             Self::Read(_) => "Read configuration",
+            Self::ReadNodes { .. } => "Read nodes configuration",
             Self::ReadRouting(_) => "Read routing rules",
             Self::Save { .. } => "Save",
+            Self::SaveNodes { .. } => "Save nodes configuration",
             Self::SaveRouting { .. } => "Save routing rules",
+            Self::SaveBundle { .. } => "Save configuration bundle",
+            Self::SplitInlineNodes { .. } => "Split inline outbounds",
+            Self::AttachNodeFile { .. } => "Attach external node file",
+            Self::DetachNodeFile { .. } => "Detach external node file",
+            Self::ImportBundle { .. } => "Import profile bundle",
             Self::CloneConfig(_, _) => "Copy config",
             Self::Validate(_) => "Validate",
             Self::Logs(_) => "Logs",
@@ -320,6 +362,24 @@ pub async fn routing_document(socket: &Path, instance: String) -> Result<String>
     }
 }
 
+pub async fn node_sources(socket: &Path, instance: String) -> Result<Vec<NodeSourceInfo>> {
+    match query(socket, v::Query::NodeSources { instance }).await? {
+        v::ResponseBody::NodeSources(sources) => Ok(sources),
+        other => anyhow::bail!("Expected node sources, received {other:?}"),
+    }
+}
+
+pub async fn nodes_document(
+    socket: &Path,
+    instance: String,
+    path: Option<PathBuf>,
+) -> Result<NodesDocument> {
+    match query(socket, v::Query::NodesDocument { instance, path }).await? {
+        v::ResponseBody::NodesDocument(doc) => Ok(doc),
+        other => anyhow::bail!("Expected nodes document, received {other:?}"),
+    }
+}
+
 fn save_outcome(
     body: v::ResponseBody,
     failure_fallback: &str,
@@ -369,6 +429,48 @@ pub async fn save_routing_document(
         .await?,
         "Save routing configuration failed",
         "saved routing outcome",
+    )
+}
+
+pub async fn save_nodes_document(
+    p: &Path,
+    name: String,
+    path: Option<PathBuf>,
+    original: Option<String>,
+    text: String,
+) -> Result<String> {
+    save_outcome(
+        execute(
+            p,
+            v::Command::SaveNodes {
+                instance: name,
+                path,
+                original,
+                text,
+            },
+        )
+        .await?,
+        "Save nodes configuration failed",
+        "saved nodes outcome",
+    )
+}
+
+pub async fn save_bundle(
+    p: &Path,
+    name: String,
+    files: Vec<BundleFileWrite>,
+) -> Result<String> {
+    save_outcome(
+        execute(
+            p,
+            v::Command::SaveBundle {
+                instance: name,
+                files,
+            },
+        )
+        .await?,
+        "Save configuration bundle failed",
+        "saved bundle outcome",
     )
 }
 

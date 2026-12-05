@@ -6,4 +6,4 @@ pub mod highlight;
 pub mod import;
 pub mod node_transfer;
 
-pub use editor::{Editor, EditorScope};
+pub use editor::{Choice, Editor, EditorScope};

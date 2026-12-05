@@ -58,7 +58,12 @@ impl Kind {
                 .is_some()
         };
         match self {
-            Self::Core => table.contains_key("subscription") || field("tun", "auto_interface"),
+            Self::Core => {
+                table.contains_key("subscription")
+                    || ["auto_interface", "interface", "auto_gateway", "gateway", "gateway6"]
+                        .iter()
+                        .any(|key| field("tun", key))
+            }
             Self::Manager => {
                 ["role", "upstream", "web"]
                     .iter()

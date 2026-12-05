@@ -18,6 +18,12 @@ SOCKS5/HTTP CONNECT 同样支持已知 Fake IP 的域名还原。未知/过期�
 路由日志记录 `destination_ip`；TUN 的 `phase="destination"` 另记录 `original`、`host`、
 `dial`，可区分原始 IP、规则域名与实际连接地址。节点握手失败与分流结果分别诊断。
 
+## 出口分离与子网感知直连
+
+`[tun]` 仅负责虚拟网卡参数、接管路由（`routes`）、绕过列表（`bypass`）与域名嗅探（`sniff`）；物理出口网卡与网关由顶层 `[egress]` 统一控制（`interface` / `gateway` / `gateway6`，默认均为 `"auto"`）。`egress.interface` 支持 `"auto"`（全模式自动探测物理网卡）、`"system"`（非 TUN 时跟随 OS 路由）或具体网卡名（macOS 支持 `"Wi-Fi"` 等 Hardware Port 友好名称及 `"en0"`）。
+
+在 `auto` 或 `system` 模式下，命中 `DIRECT` 的连接会优先按最长前缀匹配系统路由表中的非接管直连子网（保留局域网与旁路 VPN 子网可达），其余流量回退至 `[egress]` 解析出的物理出口；仅当在 `[egress]` 或代理组中显式固定了具体网卡时，`DIRECT` 才无条件绑定该网卡。NetTools 诊断同样支持直接读取核心运行时的自动出口。包含旧 `tun.interface` / `tun.auto_interface` / `tun.auto_gateway` / `tun.gateway` / `tun.gateway6` 的配置可用 `astra-convert migrate-config --kind core --stdin` 迁移，详见[出口切换](EGRESS_SWITCHING.md)与 [Mihomo 配置转换工具](MIHOMO_CONVERTER.md)。
+
 控制 IPC 版本为 5（管理协议 v2 为 6）。更新时请一起替换 `astra-core`、`astra-tui`、`astra-convert`，
 避免新旧版本混用。回归覆盖规则顺序、GeoIP、显式代理本地监听地址隔离、Fake IP、
 跨记录 TLS SNI、HTTP 读取/回放及内存 TUN TCP 完整握手；不会更改系统网卡或路由。

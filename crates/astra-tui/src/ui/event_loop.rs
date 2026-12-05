@@ -45,6 +45,7 @@ pub(super) async fn run_local(
     let mut last_frame = Instant::now() - Duration::from_secs(1);
     let mut last_notice = (ui.client.message.clone(), false);
     let mut last_health = (ui.runtime_health(), ui.runtime_rates_available());
+    let mut attempted_nodes: Option<(String, Option<std::path::PathBuf>)> = None;
     let mut attempted_routing: Option<String> = None;
     let shutdown = astra_platform::platform::shutdown_signal();
     tokio::pin!(shutdown);
@@ -58,8 +59,14 @@ pub(super) async fn run_local(
             if feeds.ready {
                 if let Some(launch) = initial.take() {
                     if let Some(action) = ui.apply_launch(&launch) {
-                        if let Action::ReadRouting(name) = &action {
-                            attempted_routing = Some(name.clone());
+                        match &action {
+                            Action::ReadNodes { name, path } => {
+                                attempted_nodes = Some((name.clone(), path.clone()));
+                            }
+                            Action::ReadRouting(name) => {
+                                attempted_routing = Some(name.clone());
+                            }
+                            _ => {}
                         }
                         jobs.start(&mut ui, action, None);
                     }
@@ -102,6 +109,31 @@ pub(super) async fn run_local(
                 if let Some(action) = startup.poll(&mut ui, &socket, feeds.ready).await {
                     jobs.start(&mut ui, action, None);
                     redraw = true;
+                }
+            }
+            if ui.page != shell::NODES || ui.kind != Kind::Core {
+                attempted_nodes = None;
+            } else if let Some(editor) = &ui.node_editor {
+                if ui.active_node_source.is_none() || editor.source_path == ui.active_node_source {
+                    attempted_nodes = Some((editor.name.clone(), editor.source_path.clone()));
+                }
+            }
+            if ui.page == shell::NODES
+                && ui.kind == Kind::Core
+                && ui.node_editor.is_none()
+                && feeds.ready
+                && ui.editor.is_none()
+                && ui.prompt.is_none()
+            {
+                let key = ui
+                    .active_core()
+                    .map(|row| (row.instance.name.clone(), ui.active_node_source.clone()));
+                if key.is_some() && key != attempted_nodes {
+                    attempted_nodes = key;
+                    if let Input::Run(action, origin) = ui.ensure_node_editor() {
+                        jobs.start(&mut ui, action, origin.map(|origin| *origin));
+                        redraw = true;
+                    }
                 }
             }
             if ui.page != shell::RULES || ui.kind != Kind::Core {

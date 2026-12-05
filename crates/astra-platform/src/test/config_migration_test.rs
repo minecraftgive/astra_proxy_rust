@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn current_profiles_borrow_source_without_invoking_converter() {
-    let source = "# [subscription]\r\n[tun]\r\ninterface = 'auto_interface'\r\n";
+    let source = "# [subscription]\r\n[egress]\r\ninterface = 'auto'\r\n[tun]\r\nmtu = 1500\r\n";
     assert!(matches!(core(source).unwrap(), Cow::Borrowed(text) if text == source));
     assert!(matches!(
         manager("[unrelated.agent]\nname='keep'").unwrap(),
@@ -16,8 +16,12 @@ fn recognizes_only_legacy_field_paths() {
         "subscription = {}",
         "tun = {auto_interface=false}",
         "tun.\"auto_interfac\\u0065\"=true",
+        "tun.interface='en0'",
+        "tun.auto_gateway=true",
+        "tun.gateway='192.168.1.1'",
+        "tun.gateway6='fe80::1'",
     ] {
-        assert!(Kind::Core.legacy(&toml::from_str(source).unwrap()));
+        assert!(Kind::Core.legacy(&toml::from_str(source).unwrap()), "{source}");
     }
     for source in [
         "role='agent'",

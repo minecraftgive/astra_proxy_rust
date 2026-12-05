@@ -46,7 +46,7 @@ impl Reattached {
             if let Some(status) = self.try_wait()? {
                 return Ok(status);
             }
-            sleep(Duration::from_millis(50)).await;
+            sleep(Duration::from_millis(15)).await;
         }
     }
     pub async fn kill(&self) -> std::io::Result<()> {
@@ -196,10 +196,14 @@ impl Manager {
         let snapshot = control::config_snapshot(&record.endpoint)
             .await
             .context("Loaded configuration snapshot unavailable; retained without adoption")?;
-        let routing_config = read_routing_text_if_needed(&record.config, &snapshot.text)
-            .ok()
-            .flatten();
-        let expected_digest = combined_digest_for_core(&record.config, &snapshot.text)?;
+        let routing_config = snapshot
+            .routing_text
+            .or_else(|| read_routing_text_if_needed(&record.config, &snapshot.text).ok().flatten());
+        let expected_digest = control::bundle_config_digest(
+            &snapshot.text,
+            &snapshot.node_files,
+            routing_config.as_deref(),
+        );
         anyhow::ensure!(
             snapshot.pid == identity.process.pid
                 && fs::canonicalize(&snapshot.path)? == record.config
@@ -210,6 +214,7 @@ impl Manager {
             "Loaded configuration snapshot does not match core identity"
         );
         let config = snapshot.text;
+        let node_files = snapshot.node_files;
         let boot_id = identity.boot_id.clone();
         record.identity = identity;
         astra_platform::storage::write_json(&path, &record)?;
@@ -222,6 +227,7 @@ impl Manager {
                 }),
                 config,
                 routing_config,
+                node_files,
                 config_path: record.config,
                 boot_id: Some(boot_id),
             },

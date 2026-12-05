@@ -10,11 +10,15 @@
 //! network recovery journal before it is applied, restored in reverse order
 //! when TUN stops, and replayed by crash recovery. Only the exact resolver
 //! commands below are accepted from a recovery document.
+#[cfg(target_os = "macos")]
+mod macos_native;
 mod ownership;
 mod search;
+#[cfg(windows)]
+mod windows_native;
 use super::mode_config::Tun;
 use anyhow::{bail, ensure, Context, Result};
-use astra_model::config::dns::valid_search_domain;
+use astra_model::config::{dns::valid_search_domain, proxy::EgressConfig};
 pub(super) use ownership::Setting;
 #[cfg(target_os = "macos")]
 pub(super) use search::mac_service_id;
@@ -227,6 +231,36 @@ fn run_with_marker(argv: &[String], marker: Option<&std::fs::File>) -> Result<St
     if argv[0] == search::MAC_DYNAMIC {
         return search::mac_service(&argv[1]).map(|(_, domains)| domains);
     }
+    #[cfg(target_os = "macos")]
+    if argv[0] == NETWORKSETUP {
+        match (argv.get(1).map(String::as_str), argv.len()) {
+            (Some("-listallnetworkservices"), 2) => {
+                if let Ok(services) = macos_native::list_services() {
+                    let mut lines = Vec::with_capacity(services.len() + 1);
+                    lines.push(
+                        "An asterisk (*) denotes that a network service is disabled.".to_owned(),
+                    );
+                    lines.extend(services);
+                    return Ok(lines.join("\n"));
+                }
+            }
+            (Some("-getdnsservers"), 3) => {
+                if let Ok(output) = macos_native::read_dns_servers(&argv[2]) {
+                    return Ok(output);
+                }
+            }
+            (Some("-getsearchdomains"), 3) => {
+                if let Ok(output) = macos_native::read_search_domains(&argv[2]) {
+                    return Ok(output);
+                }
+            }
+            _ => {}
+        }
+    }
+    #[cfg(windows)]
+    if let Some(result) = windows_native::try_run(argv) {
+        return result;
+    }
     let mut command = if matches!(
         argv[0].as_str(),
         search::WIN_SET | search::WIN_SERVERS_READ | search::WIN_SERVERS_SET | search::WIN_BY_GUID
@@ -259,20 +293,26 @@ fn run_with_marker(argv: &[String], marker: Option<&std::fs::File>) -> Result<St
 }
 /// Best effort: drop answers cached from the previous resolver.
 fn flush() {
-    let commands: &[&[&str]] = if cfg!(target_os = "macos") {
-        &[
-            &["dscacheutil", "-flushcache"],
-            &["killall", "-HUP", "mDNSResponder"],
-        ]
-    } else if cfg!(target_os = "linux") {
-        &[&[RESOLVECTL, "flush-caches"]]
-    } else if cfg!(windows) {
-        &[&["ipconfig", "/flushdns"]]
-    } else {
-        &[]
-    };
-    for command in commands {
-        let _ = run(&args(command));
+    #[cfg(target_os = "macos")]
+    {
+        macos_native::flush_parallel();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        #[cfg(windows)]
+        if windows_native::flush_native() {
+            return;
+        }
+        let commands: &[&[&str]] = if cfg!(target_os = "linux") {
+            &[&[RESOLVECTL, "flush-caches"]]
+        } else if cfg!(windows) {
+            &[&["ipconfig", "/flushdns"]]
+        } else {
+            &[]
+        };
+        for command in commands {
+            let _ = run(&args(command));
+        }
     }
 }
 
@@ -284,17 +324,14 @@ impl Guard {
         Self::apply_settings(plan(Os::current()?, interface, address, domain, run)?)
     }
     fn apply_settings(changes: Vec<Change>) -> Result<Self> {
-        let mut guard = Self { active: Vec::new() };
-        for change in changes {
-            guard.active.push(ownership::Active::apply(change)?);
-        }
+        let active = ownership::Active::apply_all(changes)?;
         flush();
-        Ok(guard)
+        Ok(Self { active })
     }
 }
 impl Drop for Guard {
     fn drop(&mut self) {
-        while self.active.pop().is_some() {}
+        ownership::Active::restore_all(&mut self.active);
         flush();
     }
 }
@@ -313,6 +350,7 @@ pub(crate) fn dns_address(tun: &Tun) -> Option<Ipv4Addr> {
 pub(crate) fn server_routes(
     servers: &[IpAddr],
     tun: &Tun,
+    egress: &EgressConfig,
     fake_ranges: &[ipnet::IpNet],
 ) -> Vec<String> {
     let tun4 = ipnet::Ipv4Net::new(tun.address, tun.prefix).ok();
@@ -320,13 +358,15 @@ pub(crate) fn server_routes(
         .ipv6_address
         .and_then(|address| ipnet::Ipv6Net::new(address, tun.ipv6_prefix).ok());
     let bypass: Vec<ipnet::IpNet> = tun.bypass.iter().filter_map(|c| c.parse().ok()).collect();
+    let gw4 = egress.effective_gateway4().map(IpAddr::V4);
+    let gw6 = egress.effective_gateway6().map(IpAddr::V6);
     let mut routes = Vec::new();
     for ip in servers {
         let skip = ip.is_unspecified()
             || ip.is_loopback()
             || ip.is_multicast()
-            || Some(*ip) == tun.gateway
-            || tun.gateway6.map(IpAddr::V6) == Some(*ip)
+            || Some(*ip) == gw4
+            || Some(*ip) == gw6
             || bypass.iter().any(|net| net.contains(ip))
             || fake_ranges.iter().any(|net| net.contains(ip))
             || match ip {
@@ -394,6 +434,7 @@ pub(crate) enum Key {
     Tun {
         interface: String,
         tun: Tun,
+        egress: EgressConfig,
         fake_ranges: Vec<ipnet::IpNet>,
         takeover: bool,
         route: bool,
@@ -420,6 +461,7 @@ impl Key {
         Some(Self::Tun {
             interface: interface?,
             tun,
+            egress: config.egress.clone(),
             fake_ranges: dns.active_fake_ranges().collect(),
             takeover: dns.system_takeover,
             route: dns.route_system_dns,
@@ -461,6 +503,7 @@ impl Takeover {
             Key::Tun {
                 interface,
                 tun,
+                egress,
                 fake_ranges,
                 takeover,
                 route,
@@ -475,7 +518,7 @@ impl Takeover {
                 if *route {
                     // Read before A changes the OS resolver.
                     let servers = astra_platform::network_snapshot::dns_servers().await;
-                    cidrs.extend(server_routes(&servers, tun, fake_ranges));
+                    cidrs.extend(server_routes(&servers, tun, egress, fake_ranges));
                 }
                 for cidr in cidrs {
                     if let Err(error) = routes.add_into(&cidr, interface) {

@@ -106,13 +106,12 @@ enum GeoDatabase {
 }
 impl GeoDatabase {
     fn decode(bytes: &[u8], categories: &[String]) -> Result<Self> {
-        if maxminddb::Reader::from_source(bytes).is_ok() {
-            Ok(Self::Mmdb(maxminddb::Reader::from_source(bytes.to_vec())?))
-        } else {
-            Ok(Self::Dat(
+        match maxminddb::Reader::from_source(bytes.to_vec()) {
+            Ok(reader) => Ok(Self::Mmdb(reader)),
+            Err(_) => Ok(Self::Dat(
                 crate::routing::data::geoip::Database::decode_selected(bytes, categories)
                     .context("expected a valid MMDB or geoip.dat database")?,
-            ))
+            )),
         }
     }
 }

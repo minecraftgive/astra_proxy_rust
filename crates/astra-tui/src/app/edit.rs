@@ -115,15 +115,17 @@ pub fn proxy_group_name(path: &[Part]) -> Option<&str> {
         _ => None,
     }
 }
-pub fn proxy_targets(doc: &DocumentMut) -> Vec<String> {
-    let mut tags: Vec<String> = doc
-        .get("outbounds")
+pub fn doc_outbound_tags(doc: &DocumentMut) -> Vec<String> {
+    doc.get("outbounds")
         .and_then(Item::as_array_of_tables)
         .into_iter()
         .flat_map(|nodes| nodes.iter())
         .filter_map(|node| node.get("tag").and_then(Item::as_str))
         .map(str::to_owned)
-        .collect();
+        .collect()
+}
+pub fn proxy_targets(doc: &DocumentMut) -> Vec<String> {
+    let mut tags = doc_outbound_tags(doc);
     if let Some(groups) = doc.get("proxy_groups").and_then(Item::as_table_like) {
         tags.extend(groups.iter().map(|(name, _)| name.to_owned()));
     }
@@ -418,6 +420,29 @@ pub fn parse_editor_document(
                 }
             }
         }
+    }
+    Ok(doc)
+}
+
+pub fn parse_nodes_editor_document(text: &str, t: fn(&str) -> &str) -> Result<DocumentMut> {
+    let mut doc: DocumentMut = text
+        .parse()
+        .context(t("配置格式无法解析。原草稿已保留，请修复配置后重新打开"))?;
+    anyhow::ensure!(
+        doc.iter().all(|(key, _)| key == "outbounds"),
+        t("Nodes configuration only supports [[outbounds]]")
+    );
+    if let Some(array) = doc.get("outbounds").and_then(Item::as_array) {
+        let mut tables = ArrayOfTables::new();
+        for item in array.iter() {
+            tables.push(
+                item.as_inline_table()
+                    .context(t("列表中需要参数条目"))?
+                    .clone()
+                    .into_table(),
+            );
+        }
+        doc["outbounds"] = Item::ArrayOfTables(tables);
     }
     Ok(doc)
 }

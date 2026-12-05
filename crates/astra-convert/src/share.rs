@@ -1,5 +1,5 @@
 //! Node share links are credentials: never include the original URI in errors.
-use crate::{convert, Converted, Options};
+use crate::{convert, extract_nodes_from_yaml, Converted, ConvertedNodes, Options};
 pub mod export;
 mod other;
 use anyhow::{ensure, Context, Result};
@@ -56,6 +56,39 @@ fn put(map: &mut Mapping, key: &str, value: impl Into<String>) {
     map.insert(Y::String(key.into()), Y::String(value.into()));
 }
 pub fn convert_links(input: &str, options: &Options) -> Result<Converted> {
+    let (yaml, expected_nodes, spider_fallback) = parse_links_to_yaml(input)?;
+    let mut converted = convert(&yaml, options)?;
+    ensure!(
+        converted.nodes == expected_nodes,
+        "share link contains an unsupported or invalid node"
+    );
+    converted.warnings.clear();
+    if spider_fallback {
+        converted
+            .warnings
+            .push("已导入 REALITY 节点；默认 spx=/ 未应用，当前内核不支持 HTTP spider 回退".into());
+    }
+    Ok(converted)
+}
+
+/// Convert share links into clean `NodesConfig` TOML (`[[outbounds]]` only) without synthetic listeners.
+pub fn convert_links_nodes(input: &str, _options: &Options) -> Result<ConvertedNodes> {
+    let (yaml, expected_nodes, spider_fallback) = parse_links_to_yaml(input)?;
+    let mut converted = extract_nodes_from_yaml(&yaml, true)?;
+    ensure!(
+        converted.nodes == expected_nodes,
+        "share link contains an unsupported or invalid node"
+    );
+    converted.warnings.clear();
+    if spider_fallback {
+        converted
+            .warnings
+            .push("已导入 REALITY 节点；默认 spx=/ 未应用，当前内核不支持 HTTP spider 回退".into());
+    }
+    Ok(converted)
+}
+
+fn parse_links_to_yaml(input: &str) -> Result<(String, usize, bool)> {
     ensure!(input.len() <= 8 * 1024 * 1024, "share input exceeds 8 MiB");
     let input = normalize_input(input);
     let decoded;
@@ -249,16 +282,5 @@ pub fn convert_links(input: &str, options: &Options) -> Result<Converted> {
     let expected_nodes = nodes.len();
     let mut root = Mapping::new();
     root.insert(Y::String("proxies".into()), Y::Sequence(nodes));
-    let mut converted = convert(&serde_yaml::to_string(&root)?, options)?;
-    ensure!(
-        converted.nodes == expected_nodes,
-        "share link contains an unsupported or invalid node"
-    );
-    converted.warnings.clear();
-    if spider_fallback {
-        converted
-            .warnings
-            .push("已导入 REALITY 节点；默认 spx=/ 未应用，当前内核不支持 HTTP spider 回退".into());
-    }
-    Ok(converted)
+    Ok((serde_yaml::to_string(&root)?, expected_nodes, spider_fallback))
 }

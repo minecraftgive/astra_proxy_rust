@@ -11,6 +11,7 @@ pub(super) use crate::theme::{BLUE, MUTED};
 pub(super) enum Target {
     TaskDetails,
     Page(usize),
+    NodeSource(std::path::PathBuf),
     Row(usize),
     Back,
     Runtime(astra_model::runtime::Command),
@@ -1170,6 +1171,9 @@ impl Ui {
                 Input::Idle
             }
             Some(Target::Page(page)) if self.can_switch_page() => self.navigate(page),
+            Some(Target::NodeSource(path)) if self.can_switch_page() => {
+                self.switch_node_source(path)
+            }
             Some(Target::Setting(row, choice)) => self.click_setting(row, choice),
             Some(Target::Row(index)) => {
                 self.selected_profile = index;

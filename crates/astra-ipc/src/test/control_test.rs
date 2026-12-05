@@ -52,6 +52,7 @@ fn publisher_panic_cannot_poison_applied_snapshots() {
             &publisher,
             std::path::Path::new("first.toml"),
             "first",
+            &[],
             None,
         );
         panic!("injected publisher failure");
@@ -65,6 +66,7 @@ fn publisher_panic_cannot_poison_applied_snapshots() {
         &state,
         std::path::Path::new("next.toml"),
         "next",
+        &[],
         Some("default_action = 'direct'"),
     );
     let next = state.load_full().unwrap();
@@ -99,6 +101,24 @@ fn combined_config_digest_tracks_core_and_routing_separately() {
     assert_eq!(
         snapshot.digest,
         combined_config_digest("core", Some("default_action = 'direct'"))
+    );
+    let node_files = [ConfigFileSnapshot {
+        path: PathBuf::from("profile.nodes.toml"),
+        text: "[[outbounds]]\ntag = 'a'\n".into(),
+    }];
+    assert_ne!(
+        bundle_config_digest("core", &node_files, Some("default_action = 'direct'")),
+        combined_config_digest("core", Some("default_action = 'direct'"))
+    );
+    applied_bundle(
+        std::path::Path::new("profile.toml"),
+        "core",
+        &node_files,
+        Some("default_action = 'direct'"),
+    );
+    assert_eq!(
+        applied_snapshot().unwrap().digest,
+        bundle_config_digest("core", &node_files, Some("default_action = 'direct'"))
     );
 }
 #[test]
@@ -155,6 +175,11 @@ async fn snapshot_uses_bounded_management_frames_without_changing_status_replies
                         pid: std::process::id(),
                         path: PathBuf::from("loaded.toml"),
                         text: "x".repeat(32 * 1024),
+                        routing_text: Some("default_action = \"proxy:PROXY\"\n".into()),
+                        node_files: vec![ConfigFileSnapshot {
+                            path: PathBuf::from("loaded.nodes.toml"),
+                            text: "n".repeat(1200 * 1024),
+                        }],
                     })
                 },
             )
@@ -165,6 +190,13 @@ async fn snapshot_uses_bounded_management_frames_without_changing_status_replies
     assert_eq!(snapshot.text.len(), 32 * 1024);
     assert_eq!(snapshot.path, PathBuf::from("loaded.toml"));
     assert_eq!(snapshot.pid, std::process::id());
+    assert_eq!(
+        snapshot.routing_text.as_deref(),
+        Some("default_action = \"proxy:PROXY\"\n")
+    );
+    assert_eq!(snapshot.node_files.len(), 1);
+    assert_eq!(snapshot.node_files[0].path, PathBuf::from("loaded.nodes.toml"));
+    assert_eq!(snapshot.node_files[0].text.len(), 1200 * 1024);
     assert!(request(&path, Command::GetConfig).await.is_err());
     assert!(request(&path, Command::Status).await.is_ok());
     request(&path, Command::Stop).await.unwrap();

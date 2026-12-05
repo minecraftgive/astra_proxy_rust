@@ -8,8 +8,21 @@ fn key(code: KeyCode) -> event::KeyEvent {
 
 fn ui() -> Ui {
     let mut ui = Ui::new(Kind::Core);
-    ui.page = PROFILES;
-    let mut editor = Editor::new("proxy".into(), NODES.into()).with_kind(Kind::Core);
+    ui.rows.push(Row {
+        instance: Instance {
+            name: "proxy".into(),
+            kind: Kind::Core,
+            config: "proxy.toml".into(),
+        },
+        pid: None,
+        state: "Stopped".into(),
+        uptime: 0,
+        changed: false,
+    });
+    ui.active_profile = Some("proxy".into());
+    ui.page = shell::NODES;
+    let mut editor = Editor::new_nodes("proxy".into(), NODES.into())
+        .with_source_path(Some("proxy.nodes.toml".into()));
     for _ in 0..100 {
         if editor.selected_node_tag().ok().as_deref() == Some("first") {
             break;
@@ -18,7 +31,7 @@ fn ui() -> Ui {
     }
     assert_eq!(editor.selected_node_tag().unwrap(), "first");
     editor.key(key(KeyCode::Char('V'))).unwrap();
-    ui.editor = Some(editor);
+    ui.node_editor = Some(editor);
     ui
 }
 
@@ -26,7 +39,7 @@ fn ui() -> Ui {
 fn node_transfer_exports_selected_nodes_to_new_folders_and_never_overwrites() {
     let fixture = crate::import::tests::Fixture::new();
     let mut ui = ui();
-    let original = ui.editor.as_ref().unwrap().text();
+    let original = ui.node_editor.as_ref().unwrap().text();
     ui.key(event::KeyEvent::new(
         KeyCode::Char('e'),
         KeyModifiers::CONTROL,
@@ -54,7 +67,7 @@ fn node_transfer_exports_selected_nodes_to_new_folders_and_never_overwrites() {
     assert_eq!(value["outbounds"].as_array().unwrap().len(), 2);
     assert!(ui.submit(prompt, file.display().to_string()).is_err());
     assert_eq!(std::fs::read_to_string(file).unwrap(), text);
-    assert_eq!(ui.editor.as_ref().unwrap().text(), original);
+    assert_eq!(ui.node_editor.as_ref().unwrap().text(), original);
     assert_eq!(
         export_path("new/folder/", &fixture.0, true).unwrap(),
         fixture.0.join("new/folder/nodes.txt")
@@ -106,14 +119,14 @@ fn node_transfer_clipboard_uses_selected_share_links_and_reports_failure() {
 #[test]
 fn node_transfer_multiline_import_reviews_selection_and_keeps_cancel_and_undo() {
     let mut ui = ui();
-    ui.editor = Some(
-        Editor::new(
+    ui.node_editor = Some(
+        Editor::new_nodes(
             "proxy".into(),
             "[[outbounds]]\ntag='first'\nkind='direct'\n".into(),
         )
-        .with_kind(Kind::Core),
+        .with_source_path(Some("proxy.nodes.toml".into())),
     );
-    let before = ui.editor.as_ref().unwrap().text();
+    let before = ui.node_editor.as_ref().unwrap().text();
     ui.prompt(Prompt::ImportNode(crate::import::MergeMode::Append));
     ui.paste_prompt(NODES);
     assert_eq!(ui.input, NODES);
@@ -121,9 +134,9 @@ fn node_transfer_multiline_import_reviews_selection_and_keeps_cancel_and_undo() 
     assert!(
         matches!(&ui.prompt, Some(Prompt::ImportNodeSelection { selected, .. }) if selected == &[0, 1])
     );
-    assert_eq!(ui.editor.as_ref().unwrap().text(), before);
+    assert_eq!(ui.node_editor.as_ref().unwrap().text(), before);
     ui.key(key(KeyCode::Esc));
-    assert_eq!(ui.editor.as_ref().unwrap().text(), before);
+    assert_eq!(ui.node_editor.as_ref().unwrap().text(), before);
 
     ui.prepare_node_import(NODES, crate::import::MergeMode::Append)
         .unwrap();
@@ -133,15 +146,15 @@ fn node_transfer_multiline_import_reviews_selection_and_keeps_cancel_and_undo() 
         "conflicting selected tag must be rejected"
     );
     assert!(matches!(ui.prompt, Some(Prompt::ImportNodeSelection { .. })));
-    assert_eq!(ui.editor.as_ref().unwrap().text(), before);
+    assert_eq!(ui.node_editor.as_ref().unwrap().text(), before);
     ui.key(key(KeyCode::Char(' ')));
     ui.key(key(KeyCode::Enter));
     assert!(ui.prompt.is_none());
-    let doc: toml::Value = toml::from_str(&ui.editor.as_ref().unwrap().text()).unwrap();
+    let doc: toml::Value = toml::from_str(&ui.node_editor.as_ref().unwrap().text()).unwrap();
     assert_eq!(doc["outbounds"].as_array().unwrap().len(), 2);
     assert_eq!(doc["outbounds"][0]["kind"].as_str(), Some("direct"));
     assert_eq!(doc["outbounds"][1]["tag"].as_str(), Some("second"));
-    ui.editor
+    ui.node_editor
         .as_mut()
         .unwrap()
         .key(event::KeyEvent::new(
@@ -149,7 +162,7 @@ fn node_transfer_multiline_import_reviews_selection_and_keeps_cancel_and_undo() 
             KeyModifiers::CONTROL,
         ))
         .unwrap();
-    assert_eq!(ui.editor.as_ref().unwrap().text(), before);
+    assert_eq!(ui.node_editor.as_ref().unwrap().text(), before);
 }
 
 #[test]
@@ -167,7 +180,7 @@ fn quoted_reality_batch_pastes_and_imports_selected_nodes_from_both_shortcuts() 
     let batch = format!("\"{lines}\"");
     for shortcut in ['i', 'o'] {
         let mut ui = ui();
-        let before = ui.editor.as_ref().unwrap().text();
+        let before = ui.node_editor.as_ref().unwrap().text();
         ui.key(event::KeyEvent::new(
             KeyCode::Char(shortcut),
             KeyModifiers::CONTROL,
@@ -193,7 +206,7 @@ fn quoted_reality_batch_pastes_and_imports_selected_nodes_from_both_shortcuts() 
         assert_eq!(candidates.tags, ["🌏 香港", "🚀 日本", "🌟 新加坡"]);
         assert_eq!(selected, &[0, 1, 2]);
         let preview: toml::Value = toml::from_str(&candidates.text).unwrap();
-        assert_eq!(ui.editor.as_ref().unwrap().text(), before);
+        assert_eq!(ui.node_editor.as_ref().unwrap().text(), before);
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| ui.render(frame)).unwrap();
         let rendered: String = terminal
@@ -212,7 +225,8 @@ fn quoted_reality_batch_pastes_and_imports_selected_nodes_from_both_shortcuts() 
         ui.key(key(KeyCode::Char(' ')));
         ui.key(key(KeyCode::Enter));
         assert!(ui.prompt.is_none(), "{}", ui.message);
-        let document: toml::Value = toml::from_str(&ui.editor.as_ref().unwrap().text()).unwrap();
+        let document: toml::Value =
+            toml::from_str(&ui.node_editor.as_ref().unwrap().text()).unwrap();
         let nodes = document["outbounds"].as_array().unwrap();
         assert_eq!(nodes.len(), 4);
         assert_eq!(nodes[0]["tag"].as_str(), Some("first"));
@@ -249,7 +263,7 @@ fn node_transfer_picklists_render_in_chinese_and_reject_empty_or_changed_targets
         assert!(ui.apply_node_import(&prompt).is_err());
         ui.key(key(KeyCode::Char('a')));
         let prompt = ui.prompt.as_ref().unwrap().clone();
-        ui.editor.as_mut().unwrap().name = "different".into();
+        ui.node_editor.as_mut().unwrap().name = "different".into();
         assert!(ui
             .apply_node_import(&prompt)
             .unwrap_err()
@@ -261,17 +275,6 @@ fn node_transfer_picklists_render_in_chinese_and_reject_empty_or_changed_targets
 #[test]
 fn node_transfer_selection_is_bound_to_config_path_and_ignores_repeat_toggles() {
     let mut ui = ui();
-    ui.rows.push(Row {
-        instance: Instance {
-            name: "proxy".into(),
-            kind: Kind::Core,
-            config: "first.toml".into(),
-        },
-        pid: None,
-        state: "Stopped".into(),
-        uptime: 0,
-        changed: false,
-    });
     ui.prepare_node_import(NODES, crate::import::MergeMode::Append)
         .unwrap();
     let mut held = key(KeyCode::Char(' '));
@@ -292,7 +295,7 @@ fn node_transfer_selection_is_bound_to_config_path_and_ignores_repeat_toggles() 
         Some(Prompt::ImportNodeSelection { .. })
     ));
     let prompt = ui.prompt.as_ref().unwrap().clone();
-    ui.rows[0].instance.config = "different.toml".into();
+    ui.node_editor.as_mut().unwrap().source_path = Some("different.nodes.toml".into());
     assert!(ui
         .apply_node_import(&prompt)
         .unwrap_err()

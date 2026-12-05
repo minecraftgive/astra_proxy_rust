@@ -338,9 +338,10 @@ pub(super) struct Active {
     lease: Lease,
     file: File,
     path: PathBuf,
+    disarmed: bool,
 }
 impl Active {
-    pub(super) fn apply(change: Change) -> Result<Self> {
+    fn prepare(change: Change) -> Result<Self> {
         let identity = change.identity()?.context("DNS target vanished")?;
         let setting = Setting {
             change,
@@ -388,27 +389,84 @@ impl Active {
                 return Err(error);
             }
         };
-        let active = Self {
+        Ok(Self {
             setting,
             lease,
             file,
             path,
-        };
-        let change = &active.setting.change;
+            disarmed: false,
+        })
+    }
+
+    fn apply_prepared(&self) -> Result<()> {
+        let change = &self.setting.change;
         if change.apply != change.restore {
-            super::run_with_marker(&change.apply, Some(&active.file))?;
+            super::run_with_marker(&change.apply, Some(&self.file))?;
             ensure!(
                 change.current()?.as_ref() == Some(&change.apply),
                 "DNS takeover readback failed"
             );
         }
-        active.lease.commit()?;
+        self.lease.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn apply(change: Change) -> Result<Self> {
+        let active = Self::prepare(change)?;
+        active.apply_prepared()?;
         Ok(active)
     }
-}
-impl Drop for Active {
-    fn drop(&mut self) {
-        let restored = self.setting.restore(&self.file);
+
+    pub(super) fn apply_all(changes: Vec<Change>) -> Result<Vec<Self>> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut actives = Vec::with_capacity(changes.len());
+            for change in changes {
+                actives.push(Self::apply(change)?);
+            }
+            Ok(actives)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if changes.len() <= 1 || unsafe { libc::geteuid() != 0 } {
+                let mut actives = Vec::with_capacity(changes.len());
+                for change in changes {
+                    actives.push(Self::apply(change)?);
+                }
+                return Ok(actives);
+            }
+            let mut actives = Vec::with_capacity(changes.len());
+            for change in changes {
+                actives.push(Self::prepare(change)?);
+            }
+            let commands: Vec<Vec<String>> = actives
+                .iter()
+                .filter(|active| active.setting.change.apply != active.setting.change.restore)
+                .map(|active| active.setting.change.apply.clone())
+                .collect();
+            if commands.is_empty() || matches!(super::macos_native::apply_batch(&commands), Ok(true))
+            {
+                for active in &actives {
+                    let change = &active.setting.change;
+                    if change.apply != change.restore {
+                        ensure!(
+                            change.current()?.as_ref() == Some(&change.apply),
+                            "DNS takeover readback failed"
+                        );
+                    }
+                    active.lease.commit()?;
+                }
+            } else {
+                for active in &actives {
+                    active.apply_prepared()?;
+                }
+            }
+            Ok(actives)
+        }
+    }
+
+    fn finish_restored(&mut self, restored: Result<()>) {
+        self.disarmed = true;
         // A failed recorded change needs its token for retry. An unrecorded
         // failure is reported by finish() and has no guardian to retry it.
         let release_marker = restored.is_ok() || !network_recovery::enabled();
@@ -421,5 +479,78 @@ impl Drop for Active {
             self.lease.failed(&error);
             tracing::error!(%error, "DNS restoration incomplete");
         }
+    }
+
+    pub(super) fn restore_all(actives: &mut Vec<Self>) {
+        #[cfg(not(target_os = "macos"))]
+        while actives.pop().is_some() {}
+        #[cfg(target_os = "macos")]
+        {
+            if actives.len() <= 1 || unsafe { libc::geteuid() != 0 } {
+                while actives.pop().is_some() {}
+                return;
+            }
+            let mut reversed = Vec::with_capacity(actives.len());
+            while let Some(active) = actives.pop() {
+                reversed.push(active);
+            }
+            let mut pending = Vec::new();
+            for mut active in reversed {
+                let precheck: Result<bool> = (|| {
+                    if !active.setting.present()? {
+                        return Ok(false);
+                    }
+                    let Some(current) = active.setting.change.current()? else {
+                        return Ok(false);
+                    };
+                    if current == active.setting.change.restore {
+                        return Ok(false);
+                    }
+                    ensure!(
+                        current == active.setting.change.apply,
+                        "DNS setting changed externally; preserving it"
+                    );
+                    Ok(true)
+                })();
+                match precheck {
+                    Ok(true) => pending.push(active),
+                    Ok(false) => active.finish_restored(Ok(())),
+                    Err(error) => active.finish_restored(Err(error)),
+                }
+            }
+            if pending.is_empty() {
+                return;
+            }
+            let commands: Vec<Vec<String>> = pending
+                .iter()
+                .map(|active| active.setting.change.restore.clone())
+                .collect();
+            if matches!(super::macos_native::apply_batch(&commands), Ok(true)) {
+                for mut active in pending {
+                    let verified = (|| -> Result<()> {
+                        let actual = active.setting.change.current()?;
+                        ensure!(
+                            actual
+                                .as_ref()
+                                .is_none_or(|v| v == &active.setting.change.restore),
+                            "DNS restoration readback failed"
+                        );
+                        Ok(())
+                    })();
+                    active.finish_restored(verified);
+                }
+            }
+            // If apply_batch returned Ok(false) or Err(_), dropping `pending`
+            // runs Active::drop per item as a transparent fallback.
+        }
+    }
+}
+impl Drop for Active {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let restored = self.setting.restore(&self.file);
+        self.finish_restored(restored);
     }
 }

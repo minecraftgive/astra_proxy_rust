@@ -1,9 +1,12 @@
 # Mihomo 配置转换工具
 
-`astra-convert` 是独立的原生 Rust 命令行工具和 Rust library。CLI 对本地 mihomo YAML、stdin、订阅 URL 和分享链接默认只提取节点并生成单份 `core.toml`（仅节点模式，不生成规则文件）；显式添加 `--include-config` 才采用来源的代理组、规则、DNS 和监听配置，并将代理/DNS/监听写入 `core.toml`（不含 `[routing]`），将规则与规则集写入伴随的 `core.routing.toml`。运行时不需要 Python、mihomo 或代理核心；URL 输入和 HTTP proxy-provider 会在转换时下载，规则集由 `astra-core` 启动后加载并按 interval 更新，转换不会连接节点。只编译此工具也不需要代理协议库、CMake 或 libclang。
+`astra-convert` 是独立的原生 Rust 命令行工具和 Rust library。CLI 对本地 mihomo YAML、stdin 和分享链接默认只提取节点并生成单份 `core.nodes.toml`（纯 `NodesConfig` 仅含 `[[outbounds]]`，不生成合成监听与规则文件）；指定 URL 或 `--subscribe` 绑定订阅时默认生成 `core.toml`（含 `[subscriptions.primary]` 与本地代理组）；显式添加 `--include-config` 时采用来源的代理组、规则、DNS 和监听配置，并输出三件套：`core.toml`（核心设置与 `proxy_groups`，不含内联 `[[outbounds]]`）、伴随的 `core.nodes.toml`（`[[outbounds]]`）与伴随的 `core.routing.toml`（规则与规则集）。另外提供 `astra-convert split-nodes` 将现有单文件中的内联 `[[outbounds]]` 拆分为独立的 `.nodes.toml`。运行时不需要 Python、mihomo 或代理核心；URL 输入和 HTTP proxy-provider 会在转换时下载，规则集由 `astra-core` 启动后加载并按 interval 更新，转换不会连接节点。只编译此工具也不需要代理协议库、CMake 或 libclang。
 
 ```sh
 cargo build --release -p astra-convert
+# 默认仅提取节点到 converted/core.nodes.toml：
+target/<本机 Rust target>/release/astra-convert configs/mihomo-example.yaml -o converted
+# 完整转换三件套（converted/core.toml + core.nodes.toml + core.routing.toml）：
 target/<本机 Rust target>/release/astra-convert configs/mihomo-rulesets-example.yaml --include-config -o converted
 # 指定代理组成员；多个代理组可重复 --select：
 target/<本机 Rust target>/release/astra-convert your-mihomo.yaml --include-config -o your-config --select 'Proxy=节点名称'
@@ -11,6 +14,9 @@ target/<本机 Rust target>/release/astra-convert your-mihomo.yaml --include-con
 target/<本机 Rust target>/release/astra-convert your-mihomo.yaml --check
 # 标准输入：
 cat your-mihomo.yaml | target/<本机 Rust target>/release/astra-convert - -o converted-stdin
+# 从现有 core.toml 拆分内联 [[outbounds]]（默认只输出到 stdout；加 --in-place 才修改原文件）：
+target/<本机 Rust target>/release/astra-convert split-nodes core.toml
+target/<本机 Rust target>/release/astra-convert split-nodes core.toml --output-nodes core.nodes.toml --in-place
 # 合并旧双核配置为 converted/core.toml 与伴随 converted/core.routing.toml：
 target/<本机 Rust target>/release/astra-convert merge-legacy <legacy-proxy.toml> <legacy-rule.toml> -o converted/core.toml
 ```
@@ -28,6 +34,14 @@ target/<本机 Rust target>/release/astra-core converted/core.toml
 
 完整转换中跳过节点、代理组、规则和规则集的提示附带输入 YAML 中条目的原始行号。CLI 以 `── 完整输入路径 ──` 作为分隔，只显示一次源文件路径；下面逐条显示 `提示: [第 42 行] 跳过节点 example: 不支持的协议 ssr`。行号从 1 开始，按原文计算，保留注释、空行、CRLF、行内列表及锚点引用的位置；多行字符串定位到内容起始行。独立条目使用别名时定位到引用行，整个列表通过合并/别名继承时定位到定义中的条目。默认节点提取和 provider 展开后的行号对应提取/展开后的 YAML。标准输入以 `── <stdin> ──` 分隔。`--include-config --strict` 的规则/规则集错误也带行号；TUI 导入使用同样的提示。
 
+## 拆分内联节点（`split-nodes`）
+
+`astra-convert split-nodes <core.toml> [--output-nodes <path>] [--in-place]` 用于将旧版单文件 `core.toml` 中的内联 `[[outbounds]]` 提取为独立的 `NodesConfig` 文件，保留原文件注释与排版：
+
+- 默认非破坏性：只将提取出的 `[[outbounds]]` 写入标准输出，不修改 `<core.toml>`，也不写入磁盘文件。
+- `--output-nodes <path>`：将提取的节点写入指定路径（已有文件不会覆盖，Unix 权限 `0600`）；未加 `--in-place` 时仍不改动 `<core.toml>`。
+- `--in-place`：将提取的节点写入伴随 `<stem>.nodes.toml`（或 `--output-nodes` 指定路径，拒绝覆盖已有文件），并通过 `toml_edit` 保留注释与格式后原子移除 `<core.toml>` 中的内联 `[[outbounds]]`。
+
 ## 迁移原生 TOML
 
 `astra-convert migrate-config --kind core --stdin` 从标准输入读取客户端配置，`--kind manager` 用于管理器部署配置。成功时，标准输出返回迁移后的 UTF-8 TOML；已有规范配置按原文返回。输入和输出上限均为 1 MiB。失败时进程返回非零状态，诊断写到标准错误。源文件由调用方管理。
@@ -37,7 +51,12 @@ astra-convert migrate-config --kind core --stdin < old-core.toml > migrated-core
 astra-convert migrate-config --kind manager --stdin < old-manager.toml > migrated-manager.toml
 ```
 
-客户端迁移识别旧 `[subscription]` 和 `tun.auto_interface`。管理器迁移识别旧的本地 Agent 部署声明（`role`、`[upstream]`、`[web]`）以及已停用的 `agent.name`、`limits.upload_bytes`。有冲突的订阅名称、错误的字段类型或仍启用的远程管理设置会导致迁移失败。
+客户端迁移识别旧 `[subscription]` 以及旧 `[tun]` 出口字段（`auto_interface`、`interface`、`auto_gateway`、`gateway`、`gateway6`），并将其迁移至顶层 `[egress]`（`interface`、`gateway`、`gateway6`），同时保持 `[tun]` 整洁（即使 `[tun]` 中不再有其他键，也会保留空的 `[tun]` 表）：
+- `tun.auto_interface = true` 时移除已记录的网卡名，回落到默认的 `[egress]` 自动探测；`auto_interface = false` 时将非空的 `tun.interface`（包括 `"Wi-Fi"` 等 macOS Hardware Port 友好名、`"en0"`、`"Ethernet"` 等）迁至 `egress.interface`。
+- `tun.auto_gateway = true` 时省略静态网关以使用默认的自动探测；`auto_gateway = false` 时将 `tun.gateway` / `tun.gateway6` 迁至 `egress.gateway` / `egress.gateway6`（若未填写静态网关则生成 `gateway = "none"`）。
+- 若所有迁移后的 `[egress]` 字段均为默认值 `"auto"`，则按规范化省略或仅保留必要的表结构。
+
+管理器迁移识别旧的本地 Agent 部署声明（`role`、`[upstream]`、`[web]`）以及已停用的 `agent.name`、`limits.upload_bytes`。有冲突的订阅名称、错误的字段类型或仍启用的远程管理设置会导致迁移失败。
 
 更早的双核心配置仍需用 `astra-convert merge-legacy` 显式指定代理文件和规则文件。
 
@@ -154,7 +173,7 @@ converter 也能生成包含订阅链接的代理配置：
 astra-convert "https://example.com/clash?token=YOUR_TOKEN" -o configs/subscribed --interval 3600
 ```
 
-订阅默认只生成 `core.toml`（仅含节点与订阅信息），不采用订阅的组、规则、DNS/Fake IP、代理监听或 TUN 设置。默认 `PROXY` 仍是本地动态节点组。普通本地 YAML、stdin 和使用 `--subscribe URL` 绑定订阅的转换也默认仅节点；所有输入都需要显式 `--include-config` 才采用来源的其他配置。
+绑定订阅（URL 输入或 `--subscribe URL`）默认生成 `core.toml`（含 `[subscriptions.primary]` 与节点/组信息），不采用订阅的组、规则、DNS/Fake IP、代理监听或 TUN 设置；未绑定订阅的本地 YAML、stdin 与分享链接默认仅生成 `core.nodes.toml`（纯节点，不添加合成监听）。所有输入都需要显式 `--include-config` 才采用来源的其他配置并输出三件套（`core.toml` + `core.nodes.toml` + `core.routing.toml`）。
 
 需要首次转换时额外采用源配置的组、规则、DNS 和监听配置，可显式使用 `--include-config`；绑定订阅时还会设置 `import_groups = true`，后续核心更新节点及订阅管理的组。定时更新始终不会覆盖本地已有 `.routing.toml` 规则、本地 DNS 和入站设置。只有设置 `import_groups = true` 时，订阅里的组定义才参与周期转换与校验；默认节点模式会忽略无效或不支持的远程规则、组、DNS 和监听设置。
 

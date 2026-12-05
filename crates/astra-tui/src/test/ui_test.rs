@@ -571,9 +571,17 @@ fn yaml_import_review_renders_in_three_languages_and_small_windows() {
             }
         });
     }
-    press(&mut ui, KeyCode::Char('y'));
-    assert_eq!(ui.editor.as_ref().unwrap().original, "auto_start=true\n");
-    assert!(ui.editor.as_ref().unwrap().text().contains("1088"));
+    assert!(matches!(
+        press(&mut ui, KeyCode::Char('y')),
+        Input::Run(
+            Action::ImportBundle {
+                ref core_toml,
+                ref routing_toml,
+                ..
+            },
+            _,
+        ) if core_toml.contains("1088") && routing_toml.is_some()
+    ));
 }
 #[tokio::test]
 #[ignore = "requires freshly built core binaries"]
@@ -966,7 +974,10 @@ async fn save_conflicts_read_disk_once_and_keep_original_and_draft() {
         assert_eq!(ui.editor.as_ref().unwrap().original, original);
         assert!(matches!(
             ui.prompt,
-            Some(Prompt::OverwriteConflict { routing: false })
+            Some(Prompt::OverwriteConflict {
+                scope: crate::client::editor::EditorScope::Config,
+                path: None,
+            })
         ));
         let observed = ui.drafts.values().next().unwrap();
         assert!(observed.conflict);
@@ -978,12 +989,18 @@ async fn save_conflicts_read_disk_once_and_keep_original_and_draft() {
         assert_eq!(ui.editor.as_ref().unwrap().text(), changed);
 
         // 'o' overwrites disk with draft; 'l' reloads from disk.
-        ui.prompt(Prompt::OverwriteConflict { routing: false });
+        ui.prompt(Prompt::OverwriteConflict {
+            scope: crate::client::editor::EditorScope::Config,
+            path: None,
+        });
         assert!(matches!(
             ui.key(key('o')),
             Input::Run(Action::Save { name, text, .. }, _) if name == "proxy" && text == changed
         ));
-        ui.prompt(Prompt::OverwriteConflict { routing: false });
+        ui.prompt(Prompt::OverwriteConflict {
+            scope: crate::client::editor::EditorScope::Config,
+            path: None,
+        });
         assert!(matches!(
             ui.key(key('l')),
             Input::Run(Action::Read(name), _) if name == "proxy"
@@ -1717,7 +1734,10 @@ fn vim_chords_palette_and_editor_fold_never_conflict_with_connect_or_inputs() {
     assert!(ui.editor.as_ref().unwrap().browsing());
 
     // OverwriteConflict preserves single-key `l` reload.
-    ui.prompt(Prompt::OverwriteConflict { routing: false });
+    ui.prompt(Prompt::OverwriteConflict {
+        scope: crate::client::editor::EditorScope::Config,
+        path: None,
+    });
     assert!(matches!(
         ui.key(key('l')),
         Input::Run(Action::Read(ref name), _) if name == "proxy"
@@ -1946,4 +1966,151 @@ fn prompt_strip_selection_status_and_page_help_use_track_a_styling() {
         let title_row: String = (0..80).map(|x| buf[(x, corner.1)].symbol()).collect();
         assert!(title_row.contains(" Page operations "));
     });
+}
+
+#[test]
+fn nodes_page_disambiguates_i18n_switches_sources_tracks_dirty_dots_and_syncs_tag_union() {
+    use crate::client::protocol::{NodeSourceInfo, NodeSourceKind};
+    use ratatui::backend::TestBackend;
+
+    // i18n keeps Nodes config distinct from Node tests in Chinese & English.
+    crate::i18n::with_language(crate::i18n::Language::Simplified, || {
+        assert_eq!(t("Nodes"), "节点配置");
+        assert_eq!(t("Node tests"), "节点测试");
+    });
+
+    let mut ui = Ui::new(Kind::Core);
+    ui.rows.push(Row {
+        instance: Instance {
+            name: "proxy".into(),
+            kind: Kind::Core,
+            config: "/tmp/proxy.toml".into(),
+        },
+        pid: None,
+        state: "Stopped".into(),
+        uptime: 0,
+        changed: false,
+    });
+    ui.active_profile = Some("proxy".into());
+    ui.page = shell::NODES;
+
+    let companion = PathBuf::from("/tmp/proxy.nodes.toml");
+    let external = PathBuf::from("/tmp/nodes/hk.nodes.toml");
+    ui.node_sources_instance = Some("proxy".into());
+    ui.node_sources = vec![
+        NodeSourceInfo {
+            path: companion.clone(),
+            relative_or_name: "proxy.nodes.toml".into(),
+            kind: NodeSourceKind::Companion,
+            exists: false,
+            writable: true,
+            outbound_count: 0,
+        },
+        NodeSourceInfo {
+            path: external.clone(),
+            relative_or_name: "nodes/hk.nodes.toml".into(),
+            kind: NodeSourceKind::External,
+            exists: true,
+            writable: true,
+            outbound_count: 1,
+        },
+    ];
+    ui.active_node_source = Some(companion.clone());
+    ui.cached_node_tags.insert("proxy".into(), vec!["hk-ext".into()]);
+    let mut node_ed = Editor::new_nodes(
+        "proxy".into(),
+        crate::app::Document::nodes_template().to_owned(),
+    )
+    .with_source_path(Some(companion.clone()))
+    .with_new_file(true);
+    // Dirty the companion editor and check SaveNodes carries original: None.
+    node_ed
+        .import("[[outbounds]]\ntag='cmp-1'\nkind='socks5'\nserver='127.0.0.1:1080'\n".into())
+        .unwrap();
+    ui.node_editor = Some(node_ed);
+    ui.rule_editor = Some(Editor::new_routing("proxy".into(), "default_action='direct'\n".into()));
+    ui.sync_editor_tags();
+
+    // Routing action choices receive the merged union (unsaved cmp-1 + external hk-ext).
+    let rdoc = ui.rule_editor.as_ref().unwrap().document().unwrap();
+    let action_choices = ui
+        .rule_editor
+        .as_ref()
+        .unwrap()
+        .field_choices(&rdoc, "default_action", &crate::kit::TextInput::default())
+        .unwrap();
+    assert!(
+        action_choices.iter().any(|c| c.value == "proxy:cmp-1"),
+        "{action_choices:?}"
+    );
+    assert!(
+        action_choices.iter().any(|c| c.value == "proxy:hk-ext"),
+        "{action_choices:?}"
+    );
+
+    // Ctrl-S emits Action::SaveNodes with original: None for non-existent companion.
+    let save_input = ui.key(event::KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    ));
+    assert!(matches!(
+        save_input,
+        Input::Run(
+            Action::SaveNodes {
+                ref name,
+                path: Some(ref p),
+                original: None,
+                ..
+            },
+            _,
+        ) if name == "proxy" && *p == companion
+    ));
+
+    // Render Nodes page in English and verify Source Selector bar with dirty dot & count.
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| ui.render(frame)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Companion (1)"), "{text}");
+        assert!(text.contains("nodes/hk.nodes.toml (1)"), "{text}");
+        assert!(text.contains("●"), "{text}");
+    });
+
+    // `]` switches to external source and emits Action::ReadNodes for it;
+    // dirty companion draft stays stashed in node_drafts and restores immediately on `[`.
+    let next_input = ui.key(key(']'));
+    assert!(matches!(
+        next_input,
+        Input::Run(Action::ReadNodes { ref name, path: Some(ref p) }, _) if name == "proxy" && *p == external
+    ));
+    assert_eq!(ui.active_node_source.as_ref(), Some(&external));
+    let prev_input = ui.key(key('['));
+    assert!(matches!(prev_input, Input::Idle));
+    assert_eq!(ui.active_node_source.as_ref(), Some(&companion));
+    assert!(ui.node_editor.as_ref().unwrap().text().contains("cmp-1"));
+
+    // `A` opens AttachNodeFile prompt -> Action::AttachNodeFile.
+    ui.key(key('A'));
+    assert!(matches!(ui.prompt, Some(Prompt::AttachNodeFile)));
+    let attach_input = ui.submit_prompt("nodes/sg.nodes.toml".into());
+    assert!(matches!(
+        attach_input,
+        Input::Run(Action::AttachNodeFile { ref name, ref entry }, _) if name == "proxy" && entry == "nodes/sg.nodes.toml"
+    ));
+
+    // `X` on external source opens DetachNodeFile confirmation -> Action::DetachNodeFile.
+    ui.active_node_source = Some(external.clone());
+    ui.key(key('X'));
+    assert!(matches!(ui.prompt, Some(Prompt::DetachNodeFile { .. })));
+    let detach_input = ui.submit_prompt("yes".into());
+    assert!(matches!(
+        detach_input,
+        Input::Run(Action::DetachNodeFile { ref name, ref path }, _) if name == "proxy" && *path == external
+    ));
 }

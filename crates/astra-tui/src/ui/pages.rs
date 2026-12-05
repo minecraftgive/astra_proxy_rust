@@ -11,12 +11,120 @@ use ratatui::{
 };
 
 impl Ui {
+    pub(super) fn render_nodes(&self, f: &mut Frame<'_>, area: Rect) {
+        let Some(core) = self.active_core() else {
+            let block = self.focused_card("Nodes", focus::Region::Main);
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            widgets::empty_state(f, inner, t("No profile yet · 8 then n to create one"), None);
+            return;
+        };
+        let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).split(area);
+        let source_area = rows[0];
+        let mut x = source_area.x;
+        let label = format!(" {} ", t("Source"));
+        let label_w = (crate::kit::text::width(&label) as u16).min(source_area.width);
+        f.render_widget(
+            Paragraph::new(Span::styled(label, theme::label())),
+            Rect::new(x, source_area.y, label_w, 1),
+        );
+        x = x.saturating_add(label_w);
+        for source in &self.node_sources {
+            let active = self.active_node_source.as_ref() == Some(&source.path);
+            let (dirty, count) = self.node_source_status(source);
+            let base = if source.kind == crate::client::protocol::NodeSourceKind::Companion {
+                t("Companion").to_owned()
+            } else {
+                source.relative_or_name.clone()
+            };
+            let dot = if dirty { "● " } else { "" };
+            let miss = if !source.exists {
+                format!(" · {}", t("new"))
+            } else {
+                String::new()
+            };
+            let ro = if !source.writable {
+                format!(" · {}", t("ro"))
+            } else {
+                String::new()
+            };
+            let chip_text = format!(" {dot}{base} ({count}){miss}{ro} ");
+            let width = crate::kit::text::width(&chip_text) as u16;
+            let avail = source_area.right().saturating_sub(x);
+            if avail < 4 {
+                break;
+            }
+            let draw_w = width.min(avail);
+            let rect = Rect::new(x, source_area.y, draw_w, 1);
+            f.render_widget(
+                Paragraph::new(Span::styled(chip_text, theme::chip(active, dirty))),
+                rect,
+            );
+            self.hit(rect, Target::NodeSource(source.path.clone()));
+            x = x.saturating_add(draw_w + 1);
+        }
+        let avail = source_area.right().saturating_sub(x);
+        if avail > 6 {
+            let hints = Line::from(crate::theme::key_hints_fit(
+                "[ ] source · A attach · X detach",
+                avail as usize,
+                "",
+            ));
+            f.render_widget(
+                Paragraph::new(hints),
+                Rect::new(x, source_area.y, avail, 1),
+            );
+        }
+        let editor_ref = self.node_editor.as_ref().filter(|e| {
+            e.name == core.instance.name
+                && (self.active_node_source.is_none() || e.source_path == self.active_node_source)
+        });
+        let dirty = editor_ref.is_some_and(Editor::is_dirty);
+        let banner = if editor_ref.is_none() {
+            self.editor_error
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|err| (err.to_owned(), Tone::Danger))
+        } else if editor_ref.is_some_and(|e| e.read_only) {
+            Some((
+                t("External node file is read-only").to_owned(),
+                Tone::Warning,
+            ))
+        } else if core.changed && !dirty {
+            Some((
+                t("Changed on disk but not applied · r reload").to_owned(),
+                Tone::Warning,
+            ))
+        } else {
+            None
+        };
+        let body = if let Some((warning, tone)) = banner {
+            let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).split(rows[1]);
+            f.render_widget(
+                Paragraph::new(format!(" {} {warning}", tone.icon()))
+                    .style(Style::default().fg(tone.color())),
+                parts[0],
+            );
+            parts[1]
+        } else {
+            rows[1]
+        };
+        if let Some(editor) = editor_ref {
+            crate::editor::render(editor, f, body);
+        } else {
+            let block = self.focused_card("Nodes", focus::Region::Main);
+            let inner = block.inner(body);
+            f.render_widget(block, body);
+            widgets::empty_state(f, inner, t("Loading nodes…"), None);
+        }
+    }
+
     pub(super) fn render_rules(&self, f: &mut Frame<'_>, area: Rect) {
         let Some(core) = self.active_core() else {
             let block = self.focused_card("Rules", focus::Region::Main);
             let inner = block.inner(area);
             f.render_widget(block, area);
-            widgets::empty_state(f, inner, t("No profile yet · 7 then n to create one"), None);
+            widgets::empty_state(f, inner, t("No profile yet · 8 then n to create one"), None);
             return;
         };
         let editor_ref = self
@@ -89,7 +197,7 @@ impl Ui {
                 if core.is_some() {
                     t("Log closed · Enter or [ opens the core log")
                 } else {
-                    t("No profile yet · 7 then n to create one")
+                    t("No profile yet · 8 then n to create one")
                 },
                 None,
             );

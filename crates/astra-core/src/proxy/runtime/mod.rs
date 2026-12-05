@@ -31,6 +31,7 @@ pub struct State {
     generation: u64,
     path: PathBuf,
     text: String,
+    node_files: Vec<astra_model::control::ConfigFileSnapshot>,
     routing_text: String,
     current: Current,
     listeners: HashMap<Key, Listener>,
@@ -66,38 +67,78 @@ impl State {
     }
     async fn refresh_egress(
         &mut self,
-        pending: &mut Option<crate::mode_config::Tun>,
+        pending: &mut Option<astra_model::config::proxy::EgressConfig>,
     ) -> Result<bool> {
-        let Some(mut observed) = self.current.load().config.tun.clone() else {
-            *pending = None;
-            return Ok(false);
-        };
-        if !observed.detects_interface() && !observed.auto_gateway {
+        let app = self.current.load_full();
+        let tun = app.config.tun.clone();
+        if !app.config.egress.needs_discovery(tun.is_some()) {
             *pending = None;
             return Ok(false);
         }
+        let mut observed = app.config.egress.clone();
         let previous = observed.clone();
-        observed = tokio::task::spawn_blocking(move || -> Result<_> {
-            crate::egress::prepare_interface(&mut observed)?;
-            Ok(observed)
+        let (observed, direct_routes) = tokio::task::spawn_blocking(move || {
+            let routes = crate::egress::prepare_egress(&mut observed, tun.as_ref())?;
+            Ok::<_, anyhow::Error>((observed, routes))
         })
         .await??;
-        if !crate::egress::settled_update(&previous, observed, pending) {
+        app.direct_routes.store(Arc::new(direct_routes));
+        if !crate::egress::settled_update(&previous, observed.clone(), pending) {
             return Ok(false);
         }
+        let tun_enabled = app.config.tun.is_some();
+        let iface_changed = previous.effective_interface(tun_enabled)
+            != observed.effective_interface(tun_enabled);
+        let bypass_v4 = app
+            .config
+            .tun
+            .as_ref()
+            .is_some_and(|t| t.bypass.iter().any(|c| !c.contains(':')))
+            && previous.effective_gateway4() != observed.effective_gateway4();
+        let bypass_v6 = app
+            .config
+            .tun
+            .as_ref()
+            .is_some_and(|t| t.bypass.iter().any(|c| c.contains(':')))
+            && previous.effective_gateway6() != observed.effective_gateway6();
         let path = self.path.clone();
         let text = self.text.clone();
+        let node_files = self.node_files.clone();
         let routing_text = (!self.routing_text.is_empty()).then(|| self.routing_text.clone());
-        let previous = self.current.load().subscription_cache.clone();
+        let cache = app.subscription_cache.clone();
         let candidate = tokio::task::spawn_blocking(move || {
-            App::from_texts(&path, text, routing_text)
-                .map(|app| crate::subscription::restore_app(&path, app, previous))
+            App::from_bundle(
+                &path,
+                text,
+                crate::NodeOverrides::Snapshots(node_files),
+                crate::RoutingOverride::Text(routing_text),
+                None,
+            )
+            .map(|app| crate::subscription::restore_app(&path, app, cache))
         })
         .await??;
         self.apply(self.path.clone(), candidate).await?;
         *pending = None;
-        if let Some(tun) = &self.current.load().config.tun {
-            tracing::info!(interface=?tun.egress_interface(),gateway=?tun.gateway,gateway6=?tun.gateway6,"physical egress changed; new connections use the updated interface");
+        let updated = self.current.load();
+        let _ = crate::egress::cache_egress(
+            &self.path,
+            &updated.config.egress,
+            updated.config.tun.is_some(),
+        );
+        if iface_changed || bypass_v4 || bypass_v6 {
+            tracing::info!(
+                interface = ?updated.config.egress.effective_interface(updated.config.tun.is_some()),
+                gateway = ?updated.config.egress.effective_gateway4(),
+                gateway6 = ?updated.config.egress.effective_gateway6(),
+                "physical egress changed; new connections use the updated interface"
+            );
+        } else {
+            tracing::debug!(
+                interface = ?updated.config.egress.effective_interface(updated.config.tun.is_some()),
+                gateway = ?updated.config.egress.effective_gateway4(),
+                gateway6 = ?updated.config.egress.effective_gateway6(),
+                "egress gateway updated without dropping active sessions"
+            );
         }
         Ok(true)
     }
@@ -194,8 +235,16 @@ impl State {
         } else {
             None
         };
-        if let Some(tun) = &mut candidate.config.tun {
-            crate::egress::prepare_interface(tun)?;
+        {
+            let mut egress = candidate.config.egress.clone();
+            let tun = candidate.config.tun.clone();
+            let (egress, direct_routes) = tokio::task::spawn_blocking(move || {
+                let routes = crate::egress::prepare_egress(&mut egress, tun.as_ref())?;
+                Ok::<_, anyhow::Error>((egress, routes))
+            })
+            .await??;
+            candidate.config.egress = egress;
+            candidate.direct_routes.store(Arc::new(direct_routes));
         }
         crate::mode_config::validate(&candidate.config)?;
         let mut keys = vec![];
@@ -265,6 +314,7 @@ impl State {
             || (candidate.config.system_proxy.is_some()
                 && (self.listeners.is_empty() || system_listener_changed));
         let text = candidate.source_text.clone();
+        let node_files = candidate.node_file_snapshots();
         let routing_text = candidate.routing_text.clone();
         candidate.route_leases = takeover.route_leases(&old);
         // This is the last await before publishing live state.
@@ -275,21 +325,35 @@ impl State {
         // This is the default binding; a group can override it per connection.
         // A rejected reload drops the new
         // owner and restores the previous owner; old sessions keep their sockets.
-        let outbound_interface = candidate
-            .config
-            .tun
-            .as_ref()
-            .and_then(|tun| tun.egress_interface())
+        let (default_interface, _) = candidate.resolve_outbound_interface(None);
+        let outbound_interface = default_interface
+            .as_deref()
             .map(meow_common::outbound_iface::install_outbound_interface)
             .transpose()?;
         if replace_system {
-            inbound::takeover::switch_system_proxy(
-                &mut self.system,
-                &candidate.config,
-                &old.config,
-                &self.system_journal,
-                &self.consistency,
-            )?;
+            let mut system = std::mem::take(&mut self.system);
+            let candidate_config = candidate.config.clone();
+            let old_config = old.config.clone();
+            let journal = self.system_journal.clone();
+            let consistency = self.consistency.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let outcome = inbound::takeover::switch_system_proxy(
+                    &mut system,
+                    &candidate_config,
+                    &old_config,
+                    &journal,
+                    &consistency,
+                );
+                (system, outcome)
+            })
+            .await;
+            match result {
+                Ok((system, outcome)) => {
+                    self.system = system;
+                    outcome?;
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
         candidate.permits = old.permits.clone();
         candidate.udp_permits = old.udp_permits.clone();
@@ -310,16 +374,34 @@ impl State {
         if let Some(revision) = candidate.rules.revision() {
             astra_model::observe::gauge!("rule.revision", "当前规则版本", "count").set(revision);
         }
-        let egress_key = |tun: Option<&crate::mode_config::Tun>| {
-            tun.map(|tun| {
-                (
-                    tun.egress_interface().map(str::to_owned),
-                    tun.gateway,
-                    tun.gateway6,
-                )
-            })
+        let effective_iface = |app: &App| -> Option<String> {
+            app.config
+                .egress
+                .effective_interface(app.config.tun.is_some())
+                .map(str::to_owned)
         };
-        if egress_key(candidate.config.tun.as_ref()) == egress_key(old.config.tun.as_ref()) {
+        let bypass_gateways = |app: &App| -> (Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>) {
+            let Some(tun) = &app.config.tun else {
+                return (None, None);
+            };
+            let v4 = tun
+                .bypass
+                .iter()
+                .any(|c| !c.contains(':'))
+                .then(|| app.config.egress.effective_gateway4())
+                .flatten();
+            let v6 = tun
+                .bypass
+                .iter()
+                .any(|c| c.contains(':'))
+                .then(|| app.config.egress.effective_gateway6())
+                .flatten();
+            (v4, v6)
+        };
+        if old.config.tun.is_some() == candidate.config.tun.is_some()
+            && effective_iface(&candidate) == effective_iface(&old)
+            && bypass_gateways(&candidate) == bypass_gateways(&old)
+        {
             candidate.egress_signal = old.egress_signal.clone();
         } else {
             old.egress_signal.send_replace(true);
@@ -365,18 +447,21 @@ impl State {
         }
         self.listeners.retain(|key, _| keys.contains(key));
         self.takeover.activate(takeover, &self.current).await;
-        if let Some(tun) = &self.current.load().config.tun {
-            if let Err(error) = crate::egress::cache_interface(&path, tun) {
-                tracing::warn!(%error,"could not save diagnostic egress cache");
-            }
+        let active = self.current.load();
+        if let Err(error) =
+            crate::egress::cache_egress(&path, &active.config.egress, active.config.tun.is_some())
+        {
+            tracing::warn!(%error, "could not save diagnostic egress cache");
         }
         self.path = path;
         self.text = text;
+        self.node_files = node_files;
         self.routing_text = routing_text;
         self.generation = self.generation.wrapping_add(1);
-        astra_ipc::control::applied_with_routing(
+        astra_ipc::control::applied_bundle(
             &self.path,
             &self.text,
+            &self.node_files,
             (!self.routing_text.is_empty()).then_some(self.routing_text.as_str()),
         );
         if let Some(checkpoint) = &mut override_checkpoint {
@@ -386,22 +471,51 @@ impl State {
         Ok(())
     }
     async fn reload(&mut self, path: Option<PathBuf>) -> Result<()> {
-        let path = std::fs::canonicalize(path.unwrap_or_else(|| self.path.clone()))?;
-        astra_ipc::progress::report("Read configuration", path.display().to_string());
-        let load_path = path.clone();
-        let same_profile = path == self.path;
+        let elevated_uid = crate::platform::privilege::elevated_owner_uid()?;
+        self.reload_with_owner(path, elevated_uid).await
+    }
+    async fn reload_with_owner(
+        &mut self,
+        path: Option<PathBuf>,
+        elevated_uid: Option<u32>,
+    ) -> Result<()> {
+        let raw_path = path.unwrap_or_else(|| self.path.clone());
+        let load_path = if elevated_uid.is_some() {
+            anyhow::ensure!(
+                raw_path.is_absolute(),
+                "elevated reload requires an absolute configuration path"
+            );
+            raw_path
+        } else {
+            std::fs::canonicalize(raw_path)?
+        };
+        astra_ipc::progress::report("Read configuration", load_path.display().to_string());
+        let same_profile = std::fs::canonicalize(&load_path).unwrap_or_else(|_| load_path.clone())
+            == self.path
+            || load_path == self.path;
         let previous = self.current.load().subscription_cache.clone();
-        let app = tokio::task::spawn_blocking(move || {
-            App::load(&load_path).map(|app| {
-                if same_profile {
-                    crate::subscription::restore_app(&load_path, app, previous)
-                } else {
-                    crate::subscription::cached_app(&load_path, app)
-                }
-            })
+        let (final_path, app) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, App)> {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let app = if let Some(uid) = elevated_uid {
+                crate::platform::unix_elevated::load_elevated_app(&load_path, uid, None)?
+            } else {
+                App::load(&load_path)?
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let app = {
+                let _ = elevated_uid;
+                App::load(&load_path)?
+            };
+            let final_path = std::fs::canonicalize(&load_path)?;
+            let app = if same_profile {
+                crate::subscription::restore_app(&final_path, app, previous)
+            } else {
+                crate::subscription::cached_app(&final_path, app)
+            };
+            Ok((final_path, app))
         })
         .await??;
-        self.apply(path, app).await?;
+        self.apply(final_path, app).await?;
         self.save_subscription_cache().await;
         Ok(())
     }
@@ -457,7 +571,13 @@ async fn run_inner(
     if elevated_tun {
         overrides.tun = Some(true);
     }
-    app.overrides.store(Arc::new(overrides));
+    let app = tokio::task::spawn_blocking({
+        let path = path.clone();
+        move || crate::subscription::cached_app(&path, app)
+    })
+    .await?;
+    app.overrides.store(Arc::new(overrides.clone()));
+    let first = app.clone_for_mode_switch(&overrides)?;
     let current = Arc::new(ArcSwap::from_pointee(app));
     // Node hostnames resolved inside protocol adapters follow the current
     // generation's encrypted resolver instead of the system resolver.
@@ -481,6 +601,7 @@ async fn run_inner(
         generation: 0,
         system_journal,
         text: String::new(),
+        node_files: Vec::new(),
         routing_text: String::new(),
         path: path.clone(),
         current: current.clone(),
@@ -492,7 +613,6 @@ async fn run_inner(
         dns: None,
         system: Default::default(),
     };
-    let first = crate::subscription::cached_app(&path, App::load(&path)?);
     state.apply(path, first).await?;
     state.save_subscription_cache().await;
     let state = Arc::new(Mutex::new(state));
@@ -601,7 +721,7 @@ async fn run_inner(
     let mut watch = {
         let state = state.clone();
         Task::spawn("runtime watchdog", async move {
-            let mut previous_failure: Option<(String, Option<String>)> = None;
+            let mut previous_failure: Option<WatchCandidate> = None;
             let mut previous_egress_failure = String::new();
             let mut pending_egress = None;
             let mut egress_tick = 0u8;
@@ -635,19 +755,32 @@ async fn run_inner(
                     }
                     let mut reloaded = false;
                     if state.current.load().config.watch_config {
-                        if let Ok(text) = tokio::fs::read_to_string(&state.path).await {
-                            let routing_path =
-                                astra_model::config::routing::routing_path_for(&state.path);
-                            let routing_text = tokio::fs::read_to_string(&routing_path).await.ok();
-                            let core_changed = text != state.text;
-                            let routing_changed = state.current.load().config.needs_routing()
-                                && routing_text.is_some()
-                                && routing_text.as_deref() != Some(state.routing_text.as_str());
-                            if core_changed || routing_changed {
-                                let candidate_key = (text, routing_text);
-                                if previous_failure.as_ref() != Some(&candidate_key) {
+                        let watch_path = state.path.clone();
+                        let candidate = tokio::task::spawn_blocking(move || {
+                            read_watch_candidate(&watch_path)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(candidate) = candidate {
+                            let core_changed = candidate.core_text != state.text;
+                            let nodes_changed = match &candidate.nodes {
+                                Ok(files) => files != &state.node_files,
+                                Err(_) => true,
+                            };
+                            let current_routing = (!state.routing_text.is_empty())
+                                .then(|| state.routing_text.as_str());
+                            let routing_changed = match &candidate.routing {
+                                Ok(Some(text)) => {
+                                    candidate.needs_routing && Some(text.as_str()) != current_routing
+                                }
+                                Ok(None) => false,
+                                Err(_) => true,
+                            };
+                            if core_changed || nodes_changed || routing_changed {
+                                if previous_failure.as_ref() != Some(&candidate) {
                                     if let Err(error) = state.reload(None).await {
-                                        previous_failure = Some(candidate_key);
+                                        previous_failure = Some(candidate);
                                         tracing::warn!(%error, "automatic reload rejected; current configuration retained");
                                     } else {
                                         previous_failure = None;
@@ -762,6 +895,10 @@ async fn run_inner(
                         dns_resolver: Some(Box::new(DnsResolverStatus::from_config(
                             app.config.dns.as_ref(),
                         ))),
+                        egress: Some(Box::new(crate::egress::to_status(
+                            &app.config.egress,
+                            app.config.tun.is_some(),
+                        ))),
                         ..Default::default()
                     }),
                 };
@@ -790,6 +927,9 @@ async fn run_inner(
                     pid: std::process::id(),
                     path: state.path.clone(),
                     text: state.text.clone(),
+                    routing_text: (!state.routing_text.is_empty())
+                        .then(|| state.routing_text.clone()),
+                    node_files: state.node_files.clone(),
                 })
             }
         },
@@ -885,6 +1025,331 @@ async fn run_inner(
         )),
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+struct WatchCandidate {
+    core_text: String,
+    nodes: std::result::Result<Vec<astra_model::control::ConfigFileSnapshot>, String>,
+    needs_routing: bool,
+    routing: std::result::Result<Option<String>, String>,
+}
+
+fn read_watch_candidate(core_path: &std::path::Path) -> Option<WatchCandidate> {
+    match crate::platform::privilege::elevated_owner_uid() {
+        Ok(owner_uid) => read_watch_candidate_with_owner(core_path, owner_uid),
+        Err(error) => Some(WatchCandidate {
+            core_text: String::new(),
+            nodes: Err(format!("{error:#}")),
+            needs_routing: false,
+            routing: Ok(None),
+        }),
+    }
+}
+
+fn read_watch_candidate_with_owner(
+    core_path: &std::path::Path,
+    owner_uid: Option<u32>,
+) -> Option<WatchCandidate> {
+    use astra_model::config::{
+        nodes::nodes_path_for, routing::routing_path_for, DOCUMENT_LIMIT, NODES_DOCUMENT_LIMIT,
+    };
+    use astra_model::control::ConfigFileSnapshot;
+
+    let core_dir = core_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let core_text = if let Some(uid) = owner_uid {
+        if let Err(error) = crate::platform::unix_elevated::user_directory(core_dir, uid, false) {
+            return Some(WatchCandidate {
+                core_text: String::new(),
+                nodes: Err(format!("{error:#}")),
+                needs_routing: false,
+                routing: Ok(None),
+            });
+        }
+        match crate::platform::unix_elevated::read_optional_limited(
+            core_path,
+            uid,
+            DOCUMENT_LIMIT,
+            "configuration",
+        ) {
+            Ok(Some(text)) => text,
+            Ok(None) => return None,
+            Err(error) => {
+                return Some(WatchCandidate {
+                    core_text: String::new(),
+                    nodes: Err(format!("{error:#}")),
+                    needs_routing: false,
+                    routing: Ok(None),
+                });
+            }
+        }
+    } else {
+        crate::read_bounded_file(core_path, DOCUMENT_LIMIT, "configuration").ok()?
+    };
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let core_text = {
+        let _ = owner_uid;
+        crate::read_bounded_file(core_path, DOCUMENT_LIMIT, "configuration").ok()?
+    };
+
+    let parsed = (|| -> Result<crate::config::ProxyConfig> {
+        let (effective, _) = astra_platform::config_migration::core_for_host(&core_text)?;
+        Ok(toml::from_str(&effective)?)
+    })();
+    let Ok(config) = parsed else {
+        return Some(WatchCandidate {
+            core_text,
+            nodes: Err("invalid core configuration".into()),
+            needs_routing: false,
+            routing: Ok(None),
+        });
+    };
+
+    let nodes = (|| -> Result<Vec<ConfigFileSnapshot>> {
+        let mut snapshots = Vec::with_capacity(config.node_files.len() + 1);
+        for entry in &config.node_files {
+            let resolved = astra_model::config::resolve(core_dir, entry);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let text = if let Some(uid) = owner_uid {
+                let resolved_parent = resolved.parent().with_context(|| {
+                    format!("node file {} has no parent directory", resolved.display())
+                })?;
+                if crate::normalize_path_for_match(resolved_parent)
+                    != crate::normalize_path_for_match(core_dir)
+                {
+                    crate::platform::unix_elevated::user_directory(resolved_parent, uid, false)
+                        .with_context(|| {
+                            format!(
+                                "validate external node_files directory {}",
+                                resolved_parent.display()
+                            )
+                        })?;
+                }
+                crate::platform::unix_elevated::read_limited(
+                    &resolved,
+                    uid,
+                    NODES_DOCUMENT_LIMIT,
+                    "node file",
+                )?
+            } else {
+                crate::read_bounded_file(&resolved, NODES_DOCUMENT_LIMIT, "node file")?
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let text = crate::read_bounded_file(&resolved, NODES_DOCUMENT_LIMIT, "node file")?;
+
+            let path = std::fs::canonicalize(&resolved)
+                .with_context(|| format!("canonicalize node file {}", resolved.display()))?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(uid) = owner_uid {
+                let canonical_parent = path.parent().with_context(|| {
+                    format!("node file {} has no parent directory", path.display())
+                })?;
+                crate::platform::unix_elevated::user_directory(canonical_parent, uid, false)
+                    .with_context(|| {
+                        format!(
+                            "validate node_files directory {}",
+                            canonical_parent.display()
+                        )
+                    })?;
+            }
+            snapshots.push(ConfigFileSnapshot { path, text });
+        }
+        let companion = nodes_path_for(core_path);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let companion_text = if let Some(uid) = owner_uid {
+            crate::platform::unix_elevated::read_optional_limited(
+                &companion,
+                uid,
+                NODES_DOCUMENT_LIMIT,
+                "companion nodes",
+            )?
+        } else {
+            crate::read_optional_bounded_file(&companion, NODES_DOCUMENT_LIMIT, "companion nodes")?
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let companion_text =
+            crate::read_optional_bounded_file(&companion, NODES_DOCUMENT_LIMIT, "companion nodes")?;
+
+        if let Some(text) = companion_text {
+            let path = std::fs::canonicalize(&companion).unwrap_or(companion);
+            snapshots.push(ConfigFileSnapshot { path, text });
+        }
+        Ok(snapshots)
+    })()
+    .map_err(|error| format!("{error:#}"));
+
+    let needs_routing = config.needs_routing();
+    let routing = if needs_routing {
+        let routing_path = routing_path_for(core_path);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let res = if let Some(uid) = owner_uid {
+            crate::platform::unix_elevated::read_optional_limited(
+                &routing_path,
+                uid,
+                DOCUMENT_LIMIT,
+                "routing configuration",
+            )
+        } else {
+            crate::read_optional_bounded_file(&routing_path, DOCUMENT_LIMIT, "routing configuration")
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let res =
+            crate::read_optional_bounded_file(&routing_path, DOCUMENT_LIMIT, "routing configuration");
+        res.map_err(|error| format!("{error:#}"))
+    } else {
+        Ok(None)
+    };
+
+    Some(WatchCandidate {
+        core_text,
+        nodes,
+        needs_routing,
+        routing,
+    })
+}
+
 #[cfg(test)]
 #[path = "../../test/proxy_runtime_egress_test.rs"]
 mod egress_tests;
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    #[test]
+    fn read_watch_candidate_tracks_node_files_and_companion_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let core_path = std::fs::canonicalize(dir.path()).unwrap().join("core.toml");
+        let ext_path = dir.path().join("extra.toml");
+        let companion_path = astra_model::config::nodes::nodes_path_for(&core_path);
+        let routing_path = astra_model::config::routing::routing_path_for(&core_path);
+
+        std::fs::write(
+            &ext_path,
+            "[[outbounds]]\ntag = 'ext'\nkind = 'socks5'\nserver = '127.0.0.1:2001'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &core_path,
+            "watch_config = true\nsocks5_listen = '127.0.0.1:1080'\nnode_files = ['extra.toml']\n",
+        )
+        .unwrap();
+        std::fs::write(&routing_path, "default_action = 'direct'\n").unwrap();
+
+        let first = read_watch_candidate(&core_path).unwrap();
+        let first_nodes = first.nodes.as_ref().unwrap();
+        assert_eq!(first_nodes.len(), 1);
+        assert_eq!(first_nodes[0].path, std::fs::canonicalize(&ext_path).unwrap());
+
+        // Newly created companion .nodes.toml is detected.
+        std::fs::write(
+            &companion_path,
+            "[[outbounds]]\ntag = 'comp'\nkind = 'socks5'\nserver = '127.0.0.1:2002'\n",
+        )
+        .unwrap();
+        let second = read_watch_candidate(&core_path).unwrap();
+        assert_ne!(first, second);
+        let second_nodes = second.nodes.as_ref().unwrap();
+        assert_eq!(second_nodes.len(), 2);
+        assert_eq!(
+            second_nodes[1].path,
+            std::fs::canonicalize(&companion_path).unwrap()
+        );
+
+        // Deleted companion .nodes.toml returns to 1 snapshot.
+        std::fs::remove_file(&companion_path).unwrap();
+        let third = read_watch_candidate(&core_path).unwrap();
+        assert_eq!(third, first);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn elevated_watch_and_reload_reject_wrong_owner_and_symlinked_node_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let uid = unsafe { libc::geteuid() };
+        let dir = tempfile::tempdir().unwrap();
+        let profile_dir = std::fs::canonicalize(dir.path()).unwrap().join("profile");
+        let ext_dir = std::fs::canonicalize(dir.path()).unwrap().join("ext");
+        std::fs::create_dir(&profile_dir).unwrap();
+        std::fs::create_dir(&ext_dir).unwrap();
+        std::fs::set_permissions(&profile_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&ext_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let core_path = profile_dir.join("core.toml");
+        let ext_path = ext_dir.join("shared.toml");
+        let companion_path = astra_model::config::nodes::nodes_path_for(&core_path);
+        let routing_path = astra_model::config::routing::routing_path_for(&core_path);
+
+        let core_text = "watch_config = true\nsocks5_listen = '127.0.0.1:1080'\nnode_files = ['../ext/shared.toml']\n";
+        let ext_text = "[[outbounds]]\ntag = 'ext'\nkind = 'socks5'\nserver = '127.0.0.1:2001'\n";
+        let routing_text = "default_action = 'direct'\n";
+        std::fs::write(&core_path, core_text).unwrap();
+        std::fs::write(&ext_path, ext_text).unwrap();
+        std::fs::write(&routing_path, routing_text).unwrap();
+
+        let mut app = crate::platform::unix_elevated::load_elevated_app(&core_path, uid, None).unwrap();
+        app.config.tun = None;
+        let mut state = State {
+            consistency: Default::default(),
+            generation: 1,
+            path: core_path.clone(),
+            text: core_text.into(),
+            node_files: app.node_file_snapshots(),
+            routing_text: routing_text.into(),
+            current: Arc::new(ArcSwap::from_pointee(app)),
+            listeners: Default::default(),
+            takeover: Default::default(),
+            dns: None,
+            system: Default::default(),
+            system_journal: profile_dir.join("journal"),
+            group_worker: None,
+            outbound_interface: None,
+            elevated_tun: true,
+        };
+
+        // Symlinked companion .nodes.toml must be rejected by both elevated watch and elevated reload.
+        let real_comp = ext_dir.join("real.nodes.toml");
+        std::fs::write(
+            &real_comp,
+            "[[outbounds]]\ntag = 'comp'\nkind = 'socks5'\nserver = '127.0.0.1:2002'\n",
+        )
+        .unwrap();
+        symlink(&real_comp, &companion_path).unwrap();
+
+        let watch = read_watch_candidate_with_owner(&core_path, Some(uid)).unwrap();
+        assert!(watch.nodes.is_err());
+        assert!(state.reload_with_owner(None, Some(uid)).await.is_err());
+        std::fs::remove_file(&companion_path).unwrap();
+
+        // Wrong-owner check on elevated watch & reload.
+        let wrong_watch = read_watch_candidate_with_owner(&core_path, Some(uid.wrapping_add(1))).unwrap();
+        assert!(wrong_watch.nodes.is_err());
+        assert!(state
+            .reload_with_owner(None, Some(uid.wrapping_add(1)))
+            .await
+            .is_err());
+
+        // Symlinked external node_files entry must be rejected by both elevated watch and elevated reload.
+        let real_ext = ext_dir.join("real-ext.toml");
+        std::fs::rename(&ext_path, &real_ext).unwrap();
+        symlink(&real_ext, &ext_path).unwrap();
+        let watch = read_watch_candidate_with_owner(&core_path, Some(uid)).unwrap();
+        assert!(watch.nodes.is_err());
+        assert!(state.reload_with_owner(None, Some(uid)).await.is_err());
+        std::fs::remove_file(&ext_path).unwrap();
+        std::fs::rename(&real_ext, &ext_path).unwrap();
+
+        // Symlinked Command::Reload target path must be rejected before canonicalize.
+        let symlink_core = profile_dir.join("link.toml");
+        symlink(&core_path, &symlink_core).unwrap();
+        assert!(state
+            .reload_with_owner(Some(symlink_core), Some(uid))
+            .await
+            .is_err());
+    }
+}

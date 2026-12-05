@@ -322,11 +322,19 @@ fn confirm_popups_render_centered_rounded_panels_with_tone_borders_and_zh_transl
         (Prompt::Shutdown, Color::Red),
         (Prompt::Discard, Color::Red),
         (Prompt::QuitUnsaved, Color::Red),
-        (Prompt::OverwriteConflict { routing: false }, Color::Yellow),
+        (
+            Prompt::OverwriteConflict {
+                scope: crate::client::editor::EditorScope::Config,
+                path: None,
+            },
+            Color::Yellow,
+        ),
         (Prompt::ForceStart("core-a".into()), Color::Yellow),
         (
             Prompt::ImportConfirm {
                 text: String::new(),
+                nodes_toml: None,
+                routing_toml: None,
                 notices: "draft warning".into(),
             },
             Color::Yellow,

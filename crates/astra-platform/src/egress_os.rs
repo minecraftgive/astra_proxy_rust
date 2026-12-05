@@ -83,16 +83,166 @@ pub fn bind_socket(socket: &impl AsRawSocket, interface: &str, ipv4: bool) -> Re
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+pub fn macos_hardware_ports() -> Vec<(String, String)> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<(String, String)>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((updated, pairs)) = guard.as_ref() {
+            if updated.elapsed() < Duration::from_secs(2) {
+                return pairs.clone();
+            }
+        }
+    }
+    let pairs = read_macos_hardware_ports();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), pairs.clone()));
+    }
+    pairs
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_hardware_ports() -> Vec<(String, String)> {
+    let Ok(output) = crate::command::output(
+        std::process::Command::new("/usr/sbin/networksetup").arg("-listallhardwareports"),
+    ) else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_macos_hardware_ports(&text)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_hardware_ports(text: &str) -> Vec<(String, String)> {
+    let mut result = Vec::new();
+    let mut current_port: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(port) = trimmed.strip_prefix("Hardware Port:") {
+            let port = port.trim();
+            current_port = (!port.is_empty()).then(|| port.to_owned());
+        } else if let Some(device) = trimmed.strip_prefix("Device:") {
+            let device = device.trim();
+            if let (Some(port), false) = (current_port.take(), device.is_empty()) {
+                result.push((device.to_owned(), port));
+            }
+        }
+    }
+    result
+}
+
+/// Resolve a user-configured adapter name or friendly alias into the OS kernel/alias identifier.
+pub fn resolve_interface_name(interface: &str) -> Result<String> {
+    let trimmed = interface.trim();
+    ensure!(
+        !trimmed.is_empty() && !trimmed.contains('\0') && !trimmed.chars().any(char::is_control),
+        "invalid interface {interface:?}"
+    );
+    #[cfg(windows)]
+    {
+        return interface_alias(trimmed);
+    }
+    #[cfg(unix)]
+    {
+        let raw = CString::new(trimmed)?;
+        if unsafe { libc::if_nametoindex(raw.as_ptr()) } != 0 {
+            return Ok(trimmed.to_owned());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for (device, port) in macos_hardware_ports() {
+                if port.eq_ignore_ascii_case(trimmed) {
+                    if let Ok(c_device) = CString::new(device.as_str()) {
+                        if unsafe { libc::if_nametoindex(c_device.as_ptr()) } != 0 {
+                            return Ok(device);
+                        }
+                    }
+                }
+            }
+        }
+        anyhow::bail!("unknown egress interface {interface}");
+    }
+}
+
+/// Best-effort human-friendly adapter label (e.g., "Wi-Fi" for "en0" on macOS).
+pub fn friendly_interface_name(interface: &str) -> Option<String> {
+    let trimmed = interface.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let ports = macos_hardware_ports();
+        if let Some((_, port)) = ports.iter().find(|(dev, _)| dev == trimmed) {
+            return Some(port.clone());
+        }
+        if let Some((_, port)) = ports
+            .iter()
+            .find(|(_, port)| port.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(port.clone());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut row = MIB_IF_ROW2 {
+            InterfaceIndex: interface_index(trimmed).ok()?,
+            ..Default::default()
+        };
+        if check(unsafe { GetIfEntry2(&mut row) }).is_ok() {
+            let desc_end = row
+                .Description
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(row.Description.len());
+            let desc = String::from_utf16_lossy(&row.Description[..desc_end])
+                .trim()
+                .to_owned();
+            let alias_end = row
+                .Alias
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(row.Alias.len());
+            let alias = String::from_utf16_lossy(&row.Alias[..alias_end])
+                .trim()
+                .to_owned();
+            if !desc.is_empty() && desc != alias {
+                return Some(desc);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn unix_interface_index(interface: &str) -> Result<u32> {
+    if let Ok(name) = CString::new(interface) {
+        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        if index != 0 {
+            return Ok(index);
+        }
+    }
+    let resolved = resolve_interface_name(interface)?;
+    let name = CString::new(resolved.as_str())?;
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    ensure!(index != 0, "unknown egress interface {interface}");
+    Ok(index)
+}
+
 #[cfg(unix)]
 pub fn bind_interface(socket: &impl AsRawFd, interface: Option<&str>, ipv4: bool) -> Result<()> {
     let Some(interface) = interface else {
         return Ok(());
     };
-    let name = CString::new(interface)?;
     #[cfg(target_os = "macos")]
     {
-        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-        ensure!(index != 0, "unknown egress interface {interface}");
+        let index = unix_interface_index(interface)?;
         let result = unsafe {
             libc::setsockopt(
                 socket.as_raw_fd(),
@@ -119,6 +269,8 @@ pub fn bind_interface(socket: &impl AsRawFd, interface: Option<&str>, ipv4: bool
     #[cfg(target_os = "linux")]
     {
         let _ = ipv4;
+        let resolved = resolve_interface_name(interface)?;
+        let name = CString::new(resolved.as_str())?;
         let result = unsafe {
             libc::setsockopt(
                 socket.as_raw_fd(),
@@ -158,19 +310,38 @@ pub fn scoped_destination(
     if let std::net::SocketAddr::V6(ref mut address) = address {
         if address.ip().is_unicast_link_local() {
             let interface = interface.context(
-                "TUN IPv6 link-local destination requires tun.interface with a physical egress",
+                "TUN IPv6 link-local destination requires egress.interface with a physical egress",
             )?;
             #[cfg(windows)]
             let index = interface_index(interface)?;
             #[cfg(unix)]
-            let index = {
-                let name = CString::new(interface)?;
-                let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-                ensure!(index != 0, "unknown egress interface {interface}");
-                index
-            };
+            let index = unix_interface_index(interface)?;
             address.set_scope_id(index);
         }
     }
     Ok(address)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_macos_hardware_port_output() {
+        let sample = "\
+Hardware Port: Wi-Fi\n\
+Device: en0\n\
+Ethernet Address: a4:83:e7:00:00:01\n\
+\n\
+Hardware Port: Thunderbolt Bridge\n\
+Device: bridge0\n\
+Ethernet Address: 82:00:00:00:00:00\n";
+        assert_eq!(
+            parse_macos_hardware_ports(sample),
+            vec![
+                ("en0".into(), "Wi-Fi".into()),
+                ("bridge0".into(), "Thunderbolt Bridge".into()),
+            ]
+        );
+    }
 }

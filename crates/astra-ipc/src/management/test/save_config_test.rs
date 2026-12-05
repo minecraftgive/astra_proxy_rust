@@ -160,8 +160,128 @@ fn removed_draft_wire_variants_fail_to_deserialize() {
 }
 
 #[test]
-fn v6_instance_details_and_start_outcome_roundtrip() {
-    assert_eq!(VERSION, 6);
+fn v7_node_sources_documents_and_bundle_roundtrip() {
+    assert_eq!(VERSION, 7);
+    assert_eq!(MAX_FRAME_BYTES, 8 * 1024 * 1024);
+
+    let sources_query = Query::NodeSources {
+        instance: "proxy".into(),
+    };
+    let encoded_sources = serde_json::to_value(&sources_query).unwrap();
+    assert_eq!(encoded_sources["type"], "node_sources");
+    assert!(matches!(
+        serde_json::from_value::<Query>(encoded_sources).unwrap(),
+        Query::NodeSources { instance } if instance == "proxy"
+    ));
+
+    let nodes_query_default: Query = serde_json::from_value(serde_json::json!({
+        "type": "nodes_document",
+        "data": { "instance": "proxy" }
+    }))
+    .unwrap();
+    assert!(matches!(
+        nodes_query_default,
+        Query::NodesDocument { instance, path: None } if instance == "proxy"
+    ));
+
+    let nodes_query_path = Query::NodesDocument {
+        instance: "proxy".into(),
+        path: Some(PathBuf::from("nodes/extra.toml")),
+    };
+    let encoded_nodes_query = serde_json::to_value(&nodes_query_path).unwrap();
+    assert_eq!(encoded_nodes_query["type"], "nodes_document");
+    assert_eq!(encoded_nodes_query["data"]["path"], "nodes/extra.toml");
+
+    let save_nodes = Command::SaveNodes {
+        instance: "proxy".into(),
+        path: None,
+        original: None,
+        text: "[[outbounds]]\ntag = 'n1'\nkind = 'socks5'\nserver = '127.0.0.1:1080'\n".into(),
+    };
+    let encoded_save_nodes = serde_json::to_value(&save_nodes).unwrap();
+    assert_eq!(encoded_save_nodes["type"], "save_nodes");
+    let decoded_save_nodes: Command = serde_json::from_value(encoded_save_nodes).unwrap();
+    assert!(matches!(
+        decoded_save_nodes,
+        Command::SaveNodes { instance, path: None, original: None, .. } if instance == "proxy"
+    ));
+
+    let save_bundle = Command::SaveBundle {
+        instance: "proxy".into(),
+        files: vec![
+            BundleFileWrite {
+                scope: FileScope::Config,
+                path: None,
+                original: Some("old".into()),
+                text: "new".into(),
+            },
+            BundleFileWrite {
+                scope: FileScope::Nodes,
+                path: Some(PathBuf::from("/tmp/proxy.nodes.toml")),
+                original: None,
+                text: "nodes".into(),
+            },
+            BundleFileWrite {
+                scope: FileScope::Routing,
+                path: None,
+                original: Some("r1".into()),
+                text: "r2".into(),
+            },
+        ],
+    };
+    let encoded_bundle = serde_json::to_value(&save_bundle).unwrap();
+    assert_eq!(encoded_bundle["type"], "save_bundle");
+    assert_eq!(encoded_bundle["data"]["files"][0]["scope"], "config");
+    assert_eq!(encoded_bundle["data"]["files"][1]["scope"], "nodes");
+    assert_eq!(encoded_bundle["data"]["files"][2]["scope"], "routing");
+    let decoded_bundle: Command = serde_json::from_value(encoded_bundle).unwrap();
+    assert!(matches!(decoded_bundle, Command::SaveBundle { files, .. } if files.len() == 3));
+
+    let sources_reply = Response::success(
+        "ns-1".into(),
+        ResponseBody::NodeSources(vec![
+            NodeSourceInfo {
+                path: PathBuf::from("/tmp/proxy.nodes.toml"),
+                relative_or_name: "proxy.nodes.toml".into(),
+                kind: NodeSourceKind::Companion,
+                exists: true,
+                writable: true,
+                outbound_count: 3,
+            },
+            NodeSourceInfo {
+                path: PathBuf::from("/tmp/nodes/ext.toml"),
+                relative_or_name: "nodes/ext.toml".into(),
+                kind: NodeSourceKind::External,
+                exists: true,
+                writable: false,
+                outbound_count: 5,
+            },
+        ]),
+    );
+    let decoded_sources_reply: Response =
+        serde_json::from_value(serde_json::to_value(&sources_reply).unwrap()).unwrap();
+    assert!(matches!(
+        decoded_sources_reply.result,
+        Ok(ResponseBody::NodeSources(items)) if items.len() == 2 && items[0].kind == NodeSourceKind::Companion
+    ));
+
+    let nodes_doc_reply = Response::success(
+        "nd-1".into(),
+        ResponseBody::NodesDocument(NodesDocument {
+            instance: "proxy".into(),
+            path: PathBuf::from("/tmp/proxy.nodes.toml"),
+            exists: false,
+            writable: true,
+            text: String::new(),
+            revision: String::new(),
+        }),
+    );
+    let decoded_nodes_doc: Response =
+        serde_json::from_value(serde_json::to_value(&nodes_doc_reply).unwrap()).unwrap();
+    assert!(matches!(
+        decoded_nodes_doc.result,
+        Ok(ResponseBody::NodesDocument(doc)) if !doc.exists && doc.writable && doc.instance == "proxy"
+    ));
 
     let defaulted: InstanceDetails = serde_json::from_value(serde_json::json!({})).unwrap();
     assert_eq!(defaulted.control_socket, None);

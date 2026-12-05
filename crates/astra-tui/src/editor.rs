@@ -13,12 +13,18 @@ use ratatui::{
 use toml_edit::{DocumentMut, Item};
 pub(crate) fn render(editor: &Editor, frame: &mut Frame<'_>, area: Rect) {
     let dirty = editor.text() != editor.original;
-    let label = if editor.scope == EditorScope::Routing {
-        tr!("Rules · {}{}", editor.name, "")
-    } else {
-        tr!("Configuration · {}{}", editor.name, "")
+    let label = match editor.scope {
+        EditorScope::Routing => tr!("Rules · {}{}", editor.name, ""),
+        EditorScope::Nodes => tr!("Nodes · {}{}", editor.name, ""),
+        EditorScope::Config => tr!("Configuration · {}{}", editor.name, ""),
     };
     let mut title = vec![Span::raw(format!(" {label} "))];
+    if editor.read_only {
+        title.push(Span::styled(
+            format!("· {} ", t("read-only")),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
     if dirty {
         title.push(Span::styled(
             tr!("● {} ", t("unsaved")),
@@ -100,7 +106,7 @@ fn render_rows(
     // Fields changed since the last save carry a marker in the left gutter.
     let saved = editor.saved_document.as_deref();
     let expanded_groups = if editor.scope == EditorScope::Config && editor.is_core(doc) {
-        expanded_proxy_groups(doc, &editor.subscription_nodes).ok()
+        expanded_proxy_groups_with_tags(doc, &editor.subscription_nodes, &editor.node_tags).ok()
     } else {
         None
     };
@@ -169,8 +175,9 @@ fn render_rows(
                                     Style::default().fg(Color::Yellow),
                                 )]
                             } else {
+                                let displayed = editor.display_field_value(path, &spec.key, &text);
                                 crate::highlight::spans(
-                                    &text.replace('\n', " ↵ "),
+                                    &displayed.replace('\n', " ↵ "),
                                     Editor::flavor(spec, table),
                                 )
                             }
@@ -188,9 +195,16 @@ fn render_rows(
                                 Style::default().fg(Color::Yellow),
                             )]
                         } else if spec.default.is_empty() {
-                            vec![Span::styled("—", dim)]
+                            let displayed = editor.display_field_value(path, &spec.key, "");
+                            if displayed.is_empty() {
+                                vec![Span::styled("—", dim)]
+                            } else {
+                                vec![Span::styled(displayed, dim)]
+                            }
                         } else {
-                            vec![Span::styled(tr!("{} {}", t("default"), spec.default), dim)]
+                            let displayed =
+                                editor.display_field_value(path, &spec.key, &spec.default);
+                            vec![Span::styled(tr!("{} {}", t("default"), displayed), dim)]
                         };
                         let mut spans = vec![Span::raw(label)];
                         spans.extend(value);
@@ -316,6 +330,16 @@ fn render_rows(
                         tr!("{}↻ {} · Ctrl-R", indent, t("Update subscriptions")),
                         Style::default().fg(Color::Cyan),
                     )],
+                    FlatRow::SplitInlineNodes => vec![Span::styled(
+                        tr!(
+                            "{}→ {} · Enter",
+                            indent,
+                            t("Split inline outbounds to .nodes.toml")
+                        ),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    )],
                     FlatRow::Info { label, .. } => {
                         vec![Span::styled(format!("{indent}{label}"), dim)]
                     }
@@ -394,10 +418,16 @@ fn render_footer(editor: &Editor, frame: &mut Frame<'_>, area: Rect, rows: &[Fla
     let second = Line::styled(
         format!(
             " {}",
-            t(if editor.scope == EditorScope::Routing {
-                "n add rule · Enter edit · d delete · K/J move · / search · t test route · Ctrl-S save"
-            } else {
-                "/ search · Ctrl-Z undo · Ctrl-Y redo · Ctrl-S save · ? all keys · Esc back"
+            t(match editor.scope {
+                EditorScope::Routing => {
+                    "n add rule · Enter edit · d delete · K/J move · / search · t test route · Ctrl-S save"
+                }
+                EditorScope::Nodes => {
+                    "n add node · Enter edit · d delete · [ ] source · A attach · X detach · Ctrl-I import · Ctrl-S save"
+                }
+                EditorScope::Config => {
+                    "/ search · Ctrl-Z undo · Ctrl-Y redo · Ctrl-S save · ? all keys · Esc back"
+                }
             })
         ),
         dim,
@@ -422,7 +452,7 @@ fn render_popup(
                 key, input, error, ..
             } => {
                 let choices = editor
-                    .suggestions(doc, key, input)
+                    .field_choices(doc, key, input)
                     .map_or(0, |values| values.len().clamp(1, 6) as u16);
                 let help = editor
                     .current_spec(doc, key)
@@ -482,13 +512,20 @@ fn render_popup(
                 let colored = if secret { vec![Span::raw(display.clone())] } else { crate::highlight::spans(&display, flavor) };
                 let mut first = vec![Span::raw("> ")];
                 first.extend(crate::highlight::with_cursor(colored, input.cursor.min(display.chars().count())));
-                let suggestions = editor.suggestions(doc, key, input);
+                let suggestions = editor.field_choices(doc, key, input);
                 let choices = suggestions.as_ref().map(|values| {
                     if values.is_empty() { return t("No matches").to_owned(); }
                     let selected = input.candidate.as_ref().unwrap_or(&input.text);
-                    let at = values.iter().position(|value| value == selected).unwrap_or(0);
+                    let at = values.iter().position(|choice| &choice.value == selected).unwrap_or(0);
                     let start = at.saturating_sub(2).min(values.len().saturating_sub(6));
-                    values.iter().skip(start).take(6).map(|value| format!("{} {}",if value == selected {"›"} else {" "},editor.reference_label(doc,key,value))).collect::<Vec<_>>().join("\n")
+                    values.iter().skip(start).take(6).map(|choice| {
+                        let label = if choice.label == choice.value {
+                            editor.reference_label(doc, key, &choice.value)
+                        } else {
+                            choice.label.clone()
+                        };
+                        format!("{} {}", if &choice.value == selected { "›" } else { " " }, label)
+                    }).collect::<Vec<_>>().join("\n")
                 }).unwrap_or_default();
                 let hint = if suggestions.is_some() { t("Type to filter · ↑↓ select · Tab complete · Enter confirm · Esc cancel") } else { t("Enter confirm · Esc cancel · Ctrl-U clear · F2 reveal") };
                 let help = spec.as_ref().map(|s| s.help.as_str()).filter(|help| !Editor::generic_help(help)).unwrap_or("");

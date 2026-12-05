@@ -160,7 +160,7 @@ fn contract_b_drafts_activation_toggle_connect_and_command_specs() {
         .iter()
         .find(|s| s.id == commands::Id::Settings)
         .unwrap();
-    assert_eq!(settings.key, "8");
+    assert_eq!(settings.key, "9");
     let restart = commands::SPECS
         .iter()
         .find(|s| s.id == commands::Id::Restart)

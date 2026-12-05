@@ -14,6 +14,19 @@ pub fn bootstrap() -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Returns the invoking user's UID when running as a root-retained macOS elevated core.
+/// Fails closed if `geteuid() == 0` on macOS and `ASTRA_ELEVATED_OWNER` is malformed.
+pub(crate) fn elevated_owner_uid() -> Result<Option<u32>> {
+    #[cfg(target_os = "macos")]
+    {
+        super::unix_elevated::elevated_owner_uid()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(None)
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn has_net_admin() -> bool {
     std::fs::read_to_string("/proc/self/status")

@@ -68,15 +68,22 @@ pub fn physical_default_interface(exclude: Option<&str>) -> Result<String> {
         .into_iter()
         .next()
         .map(|(_, _, _, name)| name)
-        .context("no active physical default route; configure tun.interface explicitly")
+        .context("no active physical default route; configure egress.interface explicitly")
 }
 
 pub(super) fn physical_egress(
     selected: Option<&str>,
     exclude: Option<&str>,
 ) -> Result<super::egress::PhysicalEgress> {
+    let manual = selected.is_some();
     let interface = match selected {
-        Some(interface) => interface_alias(interface)?,
+        Some(interface) => {
+            let resolved = interface_alias(interface)?;
+            if exclude.is_some_and(|ex| ex == resolved) {
+                anyhow::bail!("TUN cannot be its own egress");
+            }
+            resolved
+        }
         None => physical_default_interface(exclude)?,
     };
     let index = interface_index(&interface)?;
@@ -85,10 +92,12 @@ pub(super) fn physical_egress(
         ..Default::default()
     };
     check(unsafe { GetIfEntry2(&mut adapter) })?;
-    ensure!(
-        adapter.OperStatus == windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp,
-        "egress interface {interface} is disconnected"
-    );
+    if !manual {
+        ensure!(
+            adapter.OperStatus == windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp,
+            "egress interface {interface} is disconnected"
+        );
+    }
     let mut pointer = std::ptr::null_mut();
     check(unsafe { GetIpForwardTable2(AF_UNSPEC, &mut pointer) })?;
     let table = RouteTable(pointer);
@@ -105,12 +114,10 @@ pub(super) fn physical_egress(
         gateway: None,
         gateway6: None,
     };
-    let mut found = false;
     for row in defaults {
         let Some((gateway, _)) = address(row.NextHop) else {
             continue;
         };
-        found = true;
         match gateway {
             IpAddr::V4(ip) if result.gateway.is_none() && !ip.is_unspecified() => {
                 result.gateway = Some(ip)
@@ -121,12 +128,89 @@ pub(super) fn physical_egress(
             _ => {}
         }
     }
-    ensure!(
-        found,
-        "no active default gateway on egress interface {}",
-        result.interface
-    );
     Ok(result)
+}
+
+pub(super) fn direct_routes(exclude: Option<&str>) -> super::egress::DirectRouteTable {
+    let mut pointer = std::ptr::null_mut();
+    if unsafe { GetIpForwardTable2(AF_UNSPEC, &mut pointer) } != 0 {
+        return super::egress::DirectRouteTable::default();
+    }
+    let table = RouteTable(pointer);
+    let rows = unsafe {
+        std::slice::from_raw_parts((*table.0).Table.as_ptr(), (*table.0).NumEntries as usize)
+    };
+    let mut capturing = std::collections::HashSet::new();
+    let mut aliases = std::collections::HashMap::new();
+    let synthetic = ipnet::Ipv4Net::new(std::net::Ipv4Addr::new(198, 18, 0, 0), 15).unwrap();
+    for row in rows {
+        let alias = aliases.entry(row.InterfaceIndex).or_insert_with(|| {
+            let mut adapter = MIB_IF_ROW2 {
+                InterfaceIndex: row.InterfaceIndex,
+                ..Default::default()
+            };
+            if unsafe { GetIfEntry2(&mut adapter) } != 0
+                || adapter.Type == 24
+                || adapter.OperStatus
+                    != windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp
+            {
+                return None;
+            }
+            let end = adapter
+                .Alias
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(adapter.Alias.len());
+            let name = String::from_utf16_lossy(&adapter.Alias[..end]);
+            let hw = adapter.InterfaceAndOperStatusFlags._bitfield & 1 != 0;
+            Some((name, hw))
+        });
+        let Some((name, hw)) = alias else { continue };
+        if exclude == Some(name.as_str())
+            || (!*hw && row.DestinationPrefix.PrefixLength <= 1)
+        {
+            capturing.insert(row.InterfaceIndex);
+        }
+    }
+    let mut routes = Vec::new();
+    for row in rows {
+        if capturing.contains(&row.InterfaceIndex) {
+            continue;
+        }
+        let Some(Some((name, _))) = aliases.get(&row.InterfaceIndex) else {
+            continue;
+        };
+        let Some((prefix, _)) = address(row.DestinationPrefix.Prefix) else {
+            continue;
+        };
+        let Ok(net) = ipnet::IpNet::new(prefix, row.DestinationPrefix.PrefixLength) else {
+            continue;
+        };
+        let min_prefix = if prefix.is_ipv6() { 16 } else { 8 };
+        if net.prefix_len() < min_prefix {
+            continue;
+        }
+        let keep = match net.addr() {
+            IpAddr::V4(ip) => {
+                !ip.is_unspecified()
+                    && !ip.is_loopback()
+                    && !ip.is_link_local()
+                    && !ip.is_multicast()
+                    && !ip.is_broadcast()
+                    && !synthetic.contains(&ip)
+            }
+            IpAddr::V6(ip) => {
+                !ip.is_unspecified()
+                    && !ip.is_loopback()
+                    && !ip.is_multicast()
+                    && !ip.is_unicast_link_local()
+            }
+        };
+        if keep {
+            routes.push((net, name.clone()));
+        }
+    }
+    super::egress::DirectRouteTable::from_routes(routes)
 }
 
 #[cfg(test)]

@@ -52,6 +52,17 @@ pub fn export_config(text: &str) -> Result<String> {
     full_config(text)
 }
 
+/// Validate a standalone `NodesConfig` TOML document (`[[outbounds]]`).
+pub fn full_nodes(text: &str) -> Result<String> {
+    let source = without_bom(text);
+    ensure!(
+        source.len() <= astra_model::config::NODES_DOCUMENT_LIMIT,
+        "Nodes configuration exceeds 2 MiB"
+    );
+    astra_model::config::nodes::validate_nodes_text(source).map_err(anyhow::Error::msg)?;
+    Ok(source.to_owned())
+}
+
 /// Extract one outbound by its native `tag`.
 ///
 /// The result is a valid TOML fragment containing exactly one `[[outbounds]]`
@@ -97,7 +108,7 @@ fn matching_nodes(text: &str, tags: &[String]) -> Result<Vec<toml::Value>> {
         ensure_name(tag, "node tag")?;
     }
     let requested: BTreeSet<_> = tags.iter().map(String::as_str).collect();
-    let value = parse(text)?;
+    let value = parse_nodes_source(text)?;
     let nodes = value
         .get("outbounds")
         .and_then(toml::Value::as_array)
@@ -432,6 +443,15 @@ pub fn write_new(path: &Path, text: &str) -> Result<()> {
 fn parse(text: &str) -> Result<toml::Value> {
     let source = without_bom(text);
     ensure_size(source)?;
+    toml::from_str(source).context("Invalid TOML configuration")
+}
+
+fn parse_nodes_source(text: &str) -> Result<toml::Value> {
+    let source = without_bom(text);
+    ensure!(
+        source.len() <= astra_model::config::NODES_DOCUMENT_LIMIT,
+        "Nodes configuration exceeds 2 MiB"
+    );
     toml::from_str(source).context("Invalid TOML configuration")
 }
 

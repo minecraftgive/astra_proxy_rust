@@ -25,6 +25,8 @@ async fn cancellation_before_start_does_not_spawn_a_core() {
         diagnostic_executable: root.path().join("nonexistent-manager"),
         config_path: root.path().join("config.toml"),
         text: String::new(),
+        routing_text: None,
+        node_files: None,
         running: false,
         control: None,
     };
@@ -88,6 +90,8 @@ mod unix {
             diagnostic_executable: binary,
             config_path: root.path().join("config.toml"),
             text: "sensitive config".into(),
+            routing_text: None,
+            node_files: None,
             running: false,
             control: None,
         };
@@ -177,6 +181,8 @@ mod unix {
                                     pid: std::process::id(),
                                     path: config.clone(),
                                     text: "active".into(),
+                                    routing_text: None,
+                                    node_files: Vec::new(),
                                 },
                             ))),
                         )
@@ -200,6 +206,8 @@ mod unix {
                 diagnostic_executable: root.path().join("unused-manager"),
                 config_path: path,
                 text: "old cached text".into(),
+                routing_text: None,
+                node_files: None,
                 running: true,
                 control: Some((socket, Some(std::process::id()))),
             };
@@ -232,6 +240,8 @@ mod unix {
             diagnostic_executable: root.path().join("unused-manager"),
             config_path: root.path().join("config.toml"),
             text: String::new(),
+            routing_text: None,
+            node_files: None,
             running: false,
             control: None,
         };

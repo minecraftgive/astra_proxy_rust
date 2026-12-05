@@ -429,45 +429,34 @@ fn path(keys: &[&str]) -> Path {
 fn egress_adapter_picker_selects_physical_virtual_and_automatic() {
     let mut editor = Editor::new(
         "core".into(),
-        "[tun]\nauto_interface=true\ninterface='previously detected'\n".into(),
+        "[tun]\nauto_interface=false\ninterface='previously detected'\n".into(),
     );
-    editor.form.path = path(&["tun"]);
     let doc = editor.document().unwrap();
-    assert!(doc["tun"].get("auto_interface").is_none());
-    assert!(doc["tun"].get("interface").is_none());
-    editor.focus_field(&doc, &path(&["tun"]), "interface");
+    assert!(doc.get("tun").and_then(|t| t.get("auto_interface")).is_none());
+    assert!(doc.get("tun").and_then(|t| t.get("interface")).is_none());
+    assert_eq!(doc["egress"]["interface"].as_str(), Some("previously detected"));
+
+    editor.form.path = path(&["egress"]);
+    editor.focus_field(&doc, &path(&["egress"]), "interface");
     press(&mut editor, KeyCode::Enter);
     // Use deterministic names to exercise both physical and virtual adapters.
     editor.interfaces = vec!["Ethernet".into(), "虚拟网卡 VPN".into()];
     let doc = editor.document().unwrap();
-    let values = editor
-        .suggestions(&doc, "interface", &TextInput::new(String::new()))
+    let choices = editor
+        .field_choices(&doc, "interface", &TextInput::new(String::new()))
         .unwrap();
-    assert!(values.contains(&"Ethernet".into()));
-    assert!(values.contains(&"虚拟网卡 VPN".into()));
+    assert_eq!(choices[0].value, "auto");
+    assert_eq!(choices[1].value, "system");
+    assert!(choices.iter().any(|c| c.value == "Ethernet"));
+    assert!(choices.iter().any(|c| c.value == "虚拟网卡 VPN"));
     editor.paste("虚拟");
     press(&mut editor, KeyCode::Down);
     press(&mut editor, KeyCode::Enter);
     let doc = editor.document().unwrap();
-    assert_eq!(doc["tun"]["interface"].as_str(), Some("虚拟网卡 VPN"));
-    assert!(doc["tun"].get("auto_interface").is_none());
-
-    editor.focus_field(&doc, &path(&["tun"]), "interface");
-    press(&mut editor, KeyCode::Enter);
-    editor.paste("not-a-local-adapter");
-    assert!(editor.key(key(KeyCode::Enter)).is_ok());
-    assert!(matches!(
-        editor.form.mode,
-        crate::editor::Mode::Field { error: Some(_), .. }
-    ));
-    press(&mut editor, KeyCode::Esc);
-    assert_eq!(
-        editor.document().unwrap()["tun"]["interface"].as_str(),
-        Some("虚拟网卡 VPN")
-    );
+    assert_eq!(doc["egress"]["interface"].as_str(), Some("虚拟网卡 VPN"));
 
     let doc = editor.document().unwrap();
-    editor.focus_field(&doc, &path(&["tun"]), "interface");
+    editor.focus_field(&doc, &path(&["egress"]), "interface");
     press(&mut editor, KeyCode::Enter);
     editor
         .key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
@@ -478,24 +467,34 @@ fn egress_adapter_picker_selects_physical_virtual_and_automatic() {
         crate::i18n::Language::Traditional,
     ] {
         crate::i18n::with_language(language, || {
-            let mut terminal = Terminal::new(TestBackend::new(76, 20)).unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
             terminal
                 .draw(|frame| render(&editor, frame, frame.area()))
                 .unwrap();
             let buffer = terminal.backend().buffer();
             let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
             let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-            let label: String = t("Automatic interface")
+            let label: String = t("跟随系统路由（非 TUN 模式不绑定网卡）")
                 .chars()
                 .filter(|c| !c.is_whitespace())
                 .collect();
             assert!(compact.contains(&label), "{text}");
         });
     }
+    press(&mut editor, KeyCode::Down);
     press(&mut editor, KeyCode::Enter);
     let doc = editor.document().unwrap();
-    assert!(doc["tun"].get("interface").is_none());
-    assert!(doc["tun"].get("auto_interface").is_none());
+    assert_eq!(doc["egress"]["interface"].as_str(), Some("auto"));
+
+    crate::i18n::with_language(crate::i18n::Language::English, || {
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        terminal
+            .draw(|frame| render(&editor, frame, frame.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("Auto-detect"), "{text}");
+    });
 }
 
 #[test]

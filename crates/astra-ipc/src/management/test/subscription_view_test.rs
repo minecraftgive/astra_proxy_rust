@@ -1,6 +1,21 @@
 use super::*;
+use astra_model::config::{
+    protocol::OutboundConfig,
+    subscription::{SubscriptionOverlay, SubscriptionOverlayCache},
+};
+
+fn socks_node(tag: &str, password: Option<&str>) -> OutboundConfig {
+    OutboundConfig::Socks5 {
+        tag: tag.into(),
+        dialer_proxy: None,
+        server: "127.0.0.1:7890".into(),
+        username: password.map(|_| "user".into()),
+        password: password.map(str::to_owned),
+    }
+}
+
 #[test]
-fn sources_are_separate_and_stale_or_invalid_caches_are_ignored() {
+fn overlay_caches_stay_valid_across_core_edits_and_reject_mismatched_urls_or_legacy_format() {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -11,34 +26,77 @@ fn sources_are_separate_and_stale_or_invalid_caches_are_ignored() {
     ));
     std::fs::create_dir(&directory).unwrap();
     let path = directory.join("proxy.toml");
-    let base="[subscriptions.a]\nurl='https://example.com/a'\n[subscriptions.b]\nurl='https://example.com/b'\nmanaged_nodes=['old']\n";
+    let base = "[subscriptions.a]\nurl='https://example.com/a'\n[subscriptions.b]\nurl='https://example.com/b'\nmanaged_nodes=['old']\n";
     std::fs::write(&path, base).unwrap();
-    let cache = serde_json::json!({"base":base,"effective":"[[outbounds]]\ntag='one'\npassword='credential'\n[[outbounds]]\ntag='two'\n","subscriptions":{"a":{"url":"https://example.com/a","managed_nodes":["one","missing","one"]},"b":{"url":"https://example.com/b","managed_nodes":["two"]}}});
+
+    let cache = SubscriptionOverlayCache::new(BTreeMap::from([
+        (
+            "a".into(),
+            SubscriptionOverlay {
+                url: "https://example.com/a".into(),
+                outbounds: vec![socks_node("one", Some("credential"))],
+                managed_nodes: vec!["one".into(), "missing".into(), "one".into()],
+                ..Default::default()
+            },
+        ),
+        (
+            "b".into(),
+            SubscriptionOverlay {
+                url: "https://example.com/b".into(),
+                outbounds: vec![socks_node("two", None)],
+                managed_nodes: vec!["two".into()],
+                ..Default::default()
+            },
+        ),
+    ]));
     let cache_path = path.with_extension("subscription-cache.json");
-    std::fs::write(&cache_path, cache.to_string()).unwrap();
+    std::fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+
     let views = read(&path).unwrap();
     assert_eq!(views["a"].tags, ["one"]);
     assert_eq!(views["b"].tags, ["two"]);
     assert!(!serde_json::to_string(&views)
         .unwrap()
         .contains("credential"));
-    std::fs::write(&path, format!("{base}\n#changed")).unwrap();
-    assert!(read(&path).unwrap()["a"].tags.is_empty());
+
+    // Editing unrelated comments or core settings does NOT invalidate pure-overlay cache.
+    std::fs::write(&path, format!("{base}\n#changed\nsocks5_listen='127.0.0.1:1080'\n")).unwrap();
+    assert_eq!(read(&path).unwrap()["a"].tags, ["one"]);
+
+    // Changing a subscription URL ignores stale overlay for that subscription only.
+    std::fs::write(
+        &path,
+        base.replace("https://example.com/a", "https://example.com/a-v2"),
+    )
+    .unwrap();
+    let views = read(&path).unwrap();
+    assert!(views["a"].tags.is_empty());
+    assert_eq!(views["b"].tags, ["two"]);
+
+    // Invalid or legacy {base, effective} cache falls back to core.toml managed_nodes.
+    std::fs::write(&path, base).unwrap();
     std::fs::write(&cache_path, "invalid").unwrap();
     assert_eq!(read(&path).unwrap()["b"].tags, ["old"]);
+
+    let legacy_cache = serde_json::json!({
+        "base": base,
+        "effective": "[[outbounds]]\ntag='one'\n",
+        "subscriptions": { "a": { "url": "https://example.com/a", "managed_nodes": ["one"] } }
+    });
+    std::fs::write(&cache_path, legacy_cache.to_string()).unwrap();
+    assert!(read(&path).unwrap()["a"].tags.is_empty());
+
+    // Legacy [subscription] in core.toml migrates to __legacy__ and reads overlay cache.
     let old_base = base.replace("[subscriptions.a]", "[subscription]");
     std::fs::write(&path, &old_base).unwrap();
-    let mut old_cache = cache.clone();
-    old_cache["base"] = old_base.into();
-    old_cache["ownership"] = old_cache["subscriptions"]
-        .as_object_mut()
-        .unwrap()
-        .remove("a")
-        .unwrap();
-    std::fs::write(&cache_path, old_cache.to_string()).unwrap();
+    let mut legacy_overlay = cache.clone();
+    let a = legacy_overlay.subscriptions.remove("a").unwrap();
+    legacy_overlay.subscriptions.insert("__legacy__".into(), a);
+    std::fs::write(&cache_path, serde_json::to_vec(&legacy_overlay).unwrap()).unwrap();
     let views = read(&path).unwrap();
     assert_eq!(views["__legacy__"].tags, ["one"]);
     assert_eq!(views["b"].tags, ["two"]);
+
     std::fs::remove_file(cache_path).unwrap();
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(directory).unwrap();

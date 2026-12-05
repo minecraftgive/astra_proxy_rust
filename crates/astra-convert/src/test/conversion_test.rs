@@ -1,4 +1,6 @@
-use astra_convert::{convert, merge_legacy, Options};
+use astra_convert::{
+    convert, convert_bundle, convert_nodes_only, merge_legacy, split_nodes_from_core, Options,
+};
 use std::{fs, process::Command};
 
 const FIXTURE: &str = include_str!("../../../../configs/mihomo-example.yaml");
@@ -51,7 +53,7 @@ fn native_migration_cli_uses_only_stdio_and_redacts_invalid_input() {
         assert_eq!(migrate("core", &text).stdout, text.as_bytes());
     }
 
-    let old = format!("{canonical}\n[subscription]\nurl='https://example.test/feed' # keep URL\n[tun]\nauto_interface=true\ninterface='observed'\n");
+    let old = format!("{canonical}\n[subscription]\nurl='https://example.test/feed' # keep URL\n[tun]\nauto_interface=true\nauto_gateway=true\ninterface='observed'\n");
     assert!(toml::from_str::<astra_model::config::proxy::ProxyConfig>(&old).is_err());
     let converted = migrate("core", &old);
     assert!(converted.status.success() && converted.stderr.is_empty());
@@ -64,6 +66,28 @@ fn native_migration_cli_uses_only_stdio_and_redacts_invalid_input() {
     );
     assert!(core.contains("# keep URL") && !core.contains("observed"));
     assert_eq!(migrate("core", &core).stdout, core.as_bytes());
+
+    let manual_egress = "[tun]\nauto_interface=false\ninterface='Wi-Fi'\nauto_gateway=false\ngateway='192.168.1.1'\ngateway6='fe80::1'\n";
+    let converted_manual = migrate("core", manual_egress);
+    assert!(converted_manual.status.success() && converted_manual.stderr.is_empty());
+    let manual_core = String::from_utf8(converted_manual.stdout).unwrap();
+    let manual_model: astra_model::config::proxy::ProxyConfig = toml::from_str(&manual_core).unwrap();
+    assert_eq!(
+        manual_model.egress.interface,
+        astra_model::config::proxy::InterfaceMode::Named("Wi-Fi".into())
+    );
+    assert_eq!(
+        manual_model.egress.gateway,
+        astra_model::config::proxy::GatewayMode::Static("192.168.1.1".parse().unwrap())
+    );
+    assert_eq!(
+        manual_model.egress.gateway6,
+        astra_model::config::proxy::GatewayMode::Static("fe80::1".parse().unwrap())
+    );
+    assert_eq!(
+        migrate("core", &manual_core).stdout,
+        manual_core.as_bytes()
+    );
 
     let old_manager = "[agent]\nid='node' # keep id\nname='old'\n[limits]\nupload_bytes=256\n";
     let converted = migrate("manager", old_manager);
@@ -501,36 +525,51 @@ fn cli_defaults_to_nodes_only_for_files_stdin_and_bound_subscriptions() {
             String::from_utf8_lossy(&result.stderr)
         );
         assert!(result.stdout.is_empty());
-        let core = toml(&fs::read_to_string(output.join("core.toml")).unwrap());
         assert!(!output.join("rule.toml").exists());
         assert!(!output.join("proxy.toml").exists());
-        assert!(core.get("routing").is_none());
-        assert_eq!(core["outbounds"].as_array().unwrap().len(), 7);
         if mode == "full" {
+            let core = toml(&fs::read_to_string(output.join("core.toml")).unwrap());
+            let nodes_text = fs::read_to_string(output.join("core.nodes.toml")).unwrap();
+            let nodes_cfg = astra_model::config::nodes::validate_nodes_text(&nodes_text).unwrap();
+            let routing_doc = toml(&fs::read_to_string(output.join("core.routing.toml")).unwrap());
+            assert!(core.get("routing").is_none());
+            assert!(core.get("outbounds").is_none());
+            assert_eq!(nodes_cfg.outbounds.len(), 7);
             assert!(core.get("dns").is_some());
             assert!(core.get("mixed_listen").is_some());
             assert!(core["proxy_groups"].get("Proxy").is_some());
-            let routing_doc = toml(&fs::read_to_string(output.join("core.routing.toml")).unwrap());
             assert!(!routing_doc["rules"].as_array().unwrap().is_empty());
+            fs::remove_file(output.join("core.toml")).unwrap();
+            fs::remove_file(output.join("core.nodes.toml")).unwrap();
             fs::remove_file(output.join("core.routing.toml")).unwrap();
-        } else {
+        } else if mode == "subscription" {
+            let core = toml(&fs::read_to_string(output.join("core.toml")).unwrap());
+            assert!(core.get("routing").is_none());
+            assert_eq!(core["outbounds"].as_array().unwrap().len(), 7);
             assert!(!output.join("core.routing.toml").exists());
             assert!(core.get("dns").is_none());
             assert!(core.get("mixed_listen").is_none());
             assert!(core["proxy_groups"].get("Proxy").is_none());
-            if mode == "subscription" {
-                assert!(core.get("subscription").is_none());
-                assert_eq!(
-                    core["subscriptions"]["primary"]["import_groups"].as_bool(),
-                    Some(false)
-                );
-                assert_eq!(
-                    core["subscriptions"]["primary"]["user_agent"].as_str(),
-                    Some("mihomo/1.19.0")
-                );
-            }
+            assert!(core.get("subscription").is_none());
+            assert_eq!(
+                core["subscriptions"]["primary"]["import_groups"].as_bool(),
+                Some(false)
+            );
+            assert_eq!(
+                core["subscriptions"]["primary"]["user_agent"].as_str(),
+                Some("mihomo/1.19.0")
+            );
+            fs::remove_file(output.join("core.toml")).unwrap();
+        } else {
+            assert!(!output.join("core.toml").exists());
+            assert!(!output.join("core.routing.toml").exists());
+            let nodes_text = fs::read_to_string(output.join("core.nodes.toml")).unwrap();
+            let nodes_cfg = astra_model::config::nodes::validate_nodes_text(&nodes_text).unwrap();
+            assert_eq!(nodes_cfg.outbounds.len(), 7);
+            assert!(!nodes_text.contains("socks5_listen"));
+            assert!(!nodes_text.contains("proxy_groups"));
+            fs::remove_file(output.join("core.nodes.toml")).unwrap();
         }
-        fs::remove_file(output.join("core.toml")).unwrap();
         fs::remove_dir(output).unwrap();
     }
     fs::remove_file(input).unwrap();
@@ -563,12 +602,24 @@ fn cli_never_overwrites_and_check_does_not_write() {
         fs::read_to_string(dir.join("core.toml")).unwrap(),
         "original"
     );
+    assert!(!dir.join("core.nodes.toml").exists());
     assert!(!dir.join("core.routing.toml").exists());
     fs::remove_file(dir.join("core.toml")).unwrap();
+
+    fs::write(dir.join("core.nodes.toml"), "original-nodes").unwrap();
+    assert!(!run(&["--include-config"]).status.success());
+    assert!(!dir.join("core.toml").exists());
+    assert!(!dir.join("core.routing.toml").exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("core.nodes.toml")).unwrap(),
+        "original-nodes"
+    );
+    fs::remove_file(dir.join("core.nodes.toml")).unwrap();
 
     fs::write(dir.join("core.routing.toml"), "original-routing").unwrap();
     assert!(!run(&["--include-config"]).status.success());
     assert!(!dir.join("core.toml").exists());
+    assert!(!dir.join("core.nodes.toml").exists());
     assert_eq!(
         fs::read_to_string(dir.join("core.routing.toml")).unwrap(),
         "original-routing"
@@ -578,9 +629,11 @@ fn cli_never_overwrites_and_check_does_not_write() {
     assert!(run(&["--include-config"]).status.success());
     assert!(!dir.join("rule.toml").exists());
     let original = fs::read(dir.join("core.toml")).unwrap();
+    let original_nodes = fs::read(dir.join("core.nodes.toml")).unwrap();
     let original_routing = fs::read(dir.join("core.routing.toml")).unwrap();
     assert!(!run(&["--include-config"]).status.success());
     assert_eq!(fs::read(dir.join("core.toml")).unwrap(), original);
+    assert_eq!(fs::read(dir.join("core.nodes.toml")).unwrap(), original_nodes);
     assert_eq!(
         fs::read(dir.join("core.routing.toml")).unwrap(),
         original_routing
@@ -588,7 +641,7 @@ fn cli_never_overwrites_and_check_does_not_write() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for file in ["core.toml", "core.routing.toml"] {
+        for file in ["core.toml", "core.nodes.toml", "core.routing.toml"] {
             assert_eq!(
                 fs::metadata(dir.join(file)).unwrap().permissions().mode() & 0o777,
                 0o600
@@ -700,7 +753,8 @@ fn cli_defaults_to_yaml_directory_and_stdin_to_working_directory() {
     fs::write(&input, "rules: ['MATCH,DIRECT']\n").unwrap();
     let binary = env!("CARGO_BIN_EXE_astra-convert");
     let clear = |path: &std::path::Path| {
-        fs::remove_file(path.join("core.toml")).unwrap();
+        fs::remove_file(path.join("core.nodes.toml")).unwrap();
+        assert!(!path.join("core.toml").exists());
         assert!(!path.join("rule.toml").exists());
         assert!(!path.join("proxy.toml").exists());
     };
@@ -711,7 +765,7 @@ fn cli_defaults_to_yaml_directory_and_stdin_to_working_directory() {
         .output()
         .unwrap();
     assert!(result.status.success());
-    assert!(!source.join("core.toml").exists());
+    assert!(!source.join("core.nodes.toml").exists());
     for (cwd, input_arg) in [
         (&work, std::path::PathBuf::from("../配置/sample.yaml")),
         (&work, input.clone()),
@@ -727,9 +781,10 @@ fn cli_defaults_to_yaml_directory_and_stdin_to_working_directory() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert!(source.join("core.toml").exists());
+        assert!(source.join("core.nodes.toml").exists());
+        assert!(!source.join("core.toml").exists());
         assert!(!source.join("rule.toml").exists());
-        assert!(!work.join("core.toml").exists() && !work.join("converted").exists());
+        assert!(!work.join("core.nodes.toml").exists() && !work.join("converted").exists());
         clear(&source);
     }
     let result = Command::new(binary)
@@ -739,8 +794,8 @@ fn cli_defaults_to_yaml_directory_and_stdin_to_working_directory() {
         .output()
         .unwrap();
     assert!(result.status.success());
-    assert!(explicit.join("core.toml").exists());
-    assert!(!source.join("core.toml").exists());
+    assert!(explicit.join("core.nodes.toml").exists());
+    assert!(!source.join("core.nodes.toml").exists());
     let mut child = Command::new(binary)
         .current_dir(&work)
         .arg("-")
@@ -763,8 +818,8 @@ fn cli_defaults_to_yaml_directory_and_stdin_to_working_directory() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert!(work.join("core.toml").exists());
-    assert!(!source.join("core.toml").exists());
+    assert!(work.join("core.nodes.toml").exists());
+    assert!(!source.join("core.nodes.toml").exists());
     clear(&work);
     clear(&explicit);
     fs::remove_dir(explicit).unwrap();
@@ -1139,4 +1194,236 @@ fn cli_merge_legacy_writes_valid_core_and_routing_toml_and_honors_check_and_no_o
     assert!(alias_out.is_file() && alias_routing.is_file());
 
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn convert_bundle_and_nodes_only_library_apis_produce_clean_split_documents() {
+    let bundle = convert_bundle(FIXTURE, &Options::default()).unwrap();
+    let core: astra_model::config::proxy::ProxyConfig = ::toml::from_str(&bundle.core_toml).unwrap();
+    assert!(core.outbounds.is_empty(), "core_toml must not embed inline outbounds");
+    assert!(!core.proxy_groups.is_empty());
+    let nodes_cfg = astra_model::config::nodes::validate_nodes_text(&bundle.nodes_toml).unwrap();
+    assert_eq!(nodes_cfg.outbounds.len(), 7);
+    let routing_cfg: astra_model::config::routing::RoutingConfig =
+        ::toml::from_str(&bundle.routing_toml).unwrap();
+    let sourced: Vec<_> = nodes_cfg
+        .outbounds
+        .iter()
+        .map(|outbound| astra_model::config::SourcedOutbound {
+            outbound,
+            source_label: "core.nodes.toml",
+        })
+        .collect();
+    core.validate_resolved_with_routing(&sourced, Some(&routing_cfg))
+        .unwrap();
+
+    // Nodes-only library conversion emits clean NodesConfig without synthetic socks5_listen.
+    let no_listeners = "proxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1081}\nproxy-groups: invalid\nrules: invalid\n";
+    let nodes_only = convert_nodes_only(no_listeners, &Options::default()).unwrap();
+    assert_eq!(nodes_only.nodes, 1);
+    assert!(!nodes_only.nodes_toml.contains("socks5_listen"));
+    assert!(!nodes_only.nodes_toml.contains("proxy_groups"));
+    let parsed_nodes =
+        astra_model::config::nodes::validate_nodes_text(&nodes_only.nodes_toml).unwrap();
+    assert_eq!(parsed_nodes.outbounds[0].tag(), "edge");
+}
+
+#[test]
+fn split_nodes_preserves_comments_and_cli_is_non_destructive_by_default() {
+    let original = r#"# top header comment
+socks5_listen = "127.0.0.1:1080" # inline listen comment
+
+# node comment
+[[outbounds]]
+tag = "edge"
+kind = "socks5"
+server = "127.0.0.1:1081" # inline node comment
+
+# group comment
+[proxy_groups.PROXY]
+mode = "select"
+include_all = true
+"#;
+    let split = split_nodes_from_core(original).unwrap();
+    assert_eq!(split.extracted, 1);
+    assert!(split.core_toml.contains("# top header comment"));
+    assert!(split.core_toml.contains("# inline listen comment"));
+    assert!(split.core_toml.contains("# group comment"));
+    assert!(!split.core_toml.contains("[[outbounds]]"));
+    assert!(split.nodes_toml.contains("# node comment"));
+    assert!(split.nodes_toml.contains("# inline node comment"));
+    let nodes_cfg = astra_model::config::nodes::validate_nodes_text(&split.nodes_toml).unwrap();
+    assert_eq!(nodes_cfg.outbounds.len(), 1);
+    let core_cfg: astra_model::config::proxy::ProxyConfig =
+        ::toml::from_str(&split.core_toml).unwrap();
+    let sourced = [astra_model::config::SourcedOutbound {
+        outbound: &nodes_cfg.outbounds[0],
+        source_label: "core.nodes.toml",
+    }];
+    core_cfg.validate_resolved(&sourced).unwrap();
+
+    // CLI split-nodes behavior
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("astra-split-nodes-{}-{nonce}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let core_path = dir.join("profile.toml");
+    let custom_nodes = dir.join("custom.nodes.toml");
+    let companion_nodes = dir.join("profile.nodes.toml");
+    fs::write(&core_path, original).unwrap();
+
+    let binary = env!("CARGO_BIN_EXE_astra-convert");
+    // 1. Default: prints nodes to stdout, does NOT modify core_path or write files.
+    let stdout_res = Command::new(binary)
+        .arg("split-nodes")
+        .arg(&core_path)
+        .output()
+        .unwrap();
+    assert!(stdout_res.status.success());
+    let stdout_text = String::from_utf8(stdout_res.stdout).unwrap();
+    assert_eq!(
+        astra_model::config::nodes::validate_nodes_text(&stdout_text)
+            .unwrap()
+            .outbounds
+            .len(),
+        1
+    );
+    assert_eq!(fs::read_to_string(&core_path).unwrap(), original);
+    assert!(!companion_nodes.exists());
+
+    // 2. --output-nodes without --in-place: writes custom file, keeps core_path untouched.
+    let out_res = Command::new(binary)
+        .args(["split-nodes"])
+        .arg(&core_path)
+        .arg("--output-nodes")
+        .arg(&custom_nodes)
+        .output()
+        .unwrap();
+    assert!(out_res.status.success());
+    assert!(custom_nodes.is_file());
+    assert_eq!(fs::read_to_string(&core_path).unwrap(), original);
+    assert!(!Command::new(binary)
+        .args(["split-nodes"])
+        .arg(&core_path)
+        .arg("--output-nodes")
+        .arg(&custom_nodes)
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    // 3. --in-place: writes companion profile.nodes.toml and updates profile.toml cleanly.
+    let inplace_res = Command::new(binary)
+        .args(["split-nodes"])
+        .arg(&core_path)
+        .arg("--in-place")
+        .output()
+        .unwrap();
+    assert!(
+        inplace_res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inplace_res.stderr)
+    );
+    assert!(companion_nodes.is_file());
+    let updated_core = fs::read_to_string(&core_path).unwrap();
+    assert!(!updated_core.contains("[[outbounds]]"));
+    assert!(updated_core.contains("# top header comment"));
+    assert!(updated_core.contains("# group comment"));
+
+    // 4. --in-place again when no inline outbounds remain: leaves profile.toml untouched.
+    let noop_res = Command::new(binary)
+        .args(["split-nodes"])
+        .arg(&core_path)
+        .arg("--in-place")
+        .output()
+        .unwrap();
+    assert!(noop_res.status.success());
+    assert_eq!(fs::read_to_string(&core_path).unwrap(), updated_core);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn repository_example_configs_validate_against_astra_model() {
+    use astra_model::config::{
+        nodes::validate_nodes_text, proxy::ProxyConfig, routing::RoutingConfig, SourcedOutbound,
+    };
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let shared_nodes_text =
+        fs::read_to_string(root.join("configs/nodes/shared.example.toml")).unwrap();
+    let shared_nodes = validate_nodes_text(&shared_nodes_text).unwrap();
+    assert!((1..=2).contains(&shared_nodes.outbounds.len()));
+
+    // Validate split example bundles (example_core.toml + configs/client.example.toml)
+    for (core_rel, nodes_rel, routing_rel, expected_nodes) in [
+        (
+            "example_core.toml",
+            "example_core.nodes.toml",
+            "example_core.routing.toml",
+            70,
+        ),
+        (
+            "configs/client.example.toml",
+            "configs/client.example.nodes.toml",
+            "configs/client.example.routing.toml",
+            70,
+        ),
+    ] {
+        let core_text = fs::read_to_string(root.join(core_rel)).unwrap();
+        let nodes_text = fs::read_to_string(root.join(nodes_rel)).unwrap();
+        let routing_text = fs::read_to_string(root.join(routing_rel)).unwrap();
+
+        let core: ProxyConfig = ::toml::from_str(&core_text).unwrap();
+        assert!(core.outbounds.is_empty(), "{core_rel} should not have inline outbounds");
+        let nodes = validate_nodes_text(&nodes_text).unwrap();
+        assert_eq!(nodes.outbounds.len(), expected_nodes, "{nodes_rel}");
+        let routing: RoutingConfig = ::toml::from_str(&routing_text).unwrap();
+        let sourced: Vec<_> = nodes
+            .outbounds
+            .iter()
+            .map(|outbound| SourcedOutbound {
+                outbound,
+                source_label: nodes_rel,
+            })
+            .collect();
+        core.validate_resolved_with_routing(&sourced, Some(&routing))
+            .unwrap();
+
+        // Also verify combining with shared.example.toml has no tag collisions.
+        let combined: Vec<_> = sourced
+            .into_iter()
+            .chain(shared_nodes.outbounds.iter().map(|outbound| SourcedOutbound {
+                outbound,
+                source_label: "configs/nodes/shared.example.toml",
+            }))
+            .collect();
+        core.validate_resolved_with_routing(&combined, Some(&routing))
+            .unwrap();
+    }
+
+    // Validate inline 1-node examples remain self-contained and valid.
+    for (core_rel, routing_rel) in [
+        ("configs/native.toml", Some("configs/native.routing.toml")),
+        ("configs/tuic.toml", Some("configs/tuic.routing.toml")),
+        ("configs/modes.toml", Some("configs/modes.routing.toml")),
+        ("configs/windows.toml", Some("configs/windows.routing.toml")),
+        (
+            "configs/client/server-reality.example.toml",
+            Some("configs/client/server-reality.example.routing.toml"),
+        ),
+    ] {
+        let core_text = fs::read_to_string(root.join(core_rel)).unwrap();
+        let core: ProxyConfig = ::toml::from_str(&core_text).unwrap();
+        assert!(
+            !core.outbounds.is_empty(),
+            "{core_rel} should keep inline outbounds intact"
+        );
+        let routing = routing_rel.map(|rel| {
+            let text = fs::read_to_string(root.join(rel)).unwrap();
+            ::toml::from_str::<RoutingConfig>(&text).unwrap()
+        });
+        core.validate_with_routing(routing.as_ref()).unwrap();
+    }
 }

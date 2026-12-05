@@ -741,9 +741,12 @@ fn proxy_modes_and_route_lists_keep_toml_types() {
     field(&mut e, "watch_config", "true");
     e.form.path = path(&["tun"]);
     field(&mut e, "routes", "[\"0.0.0.0/1\", \"128.0.0.0/1\"]");
+    e.form.path = path(&["egress"]);
     let interface = astra_platform::client_os::network_interfaces::names(None)
         .unwrap()
-        .remove(0);
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "auto".into());
     field(&mut e, "interface", &interface);
     if cfg!(target_os = "macos") {
         e.form.path = path(&["system_proxy"]);
@@ -752,6 +755,7 @@ fn proxy_modes_and_route_lists_keep_toml_types() {
     let parsed: toml::Value = toml::from_str(&e.text()).unwrap();
     assert_eq!(parsed["watch_config"].as_bool(), Some(true));
     assert_eq!(parsed["tun"]["routes"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed["egress"]["interface"].as_str(), Some(interface.as_str()));
     #[cfg(target_os = "macos")]
     assert_eq!(
         parsed["system_proxy"]["services"][0].as_str(),
@@ -1762,4 +1766,253 @@ fn vim_navigation_and_fold_chords_work_without_conflicting_with_inputs() {
         .unwrap();
     assert!(matches!(&e.form.mode, Mode::Field { input, .. } if input.text.is_empty()));
     press(&mut e, KeyCode::Esc);
+}
+
+#[test]
+fn egress_schema_field_choices_and_display_field_value() {
+    let mut e = Editor::new(
+        "proxy".into(),
+        "socks5_listen='127.0.0.1:1080'\n[process_bindings.'C:\\app.exe']\nkind='interface'\nname='eth0'\n[proxy_groups.custom]\nmembers=['DIRECT']\n"
+            .into(),
+    );
+    let doc = e.document().unwrap();
+
+    // `egress` sits right above `system_proxy` / `tun`.
+    let root_groups: Vec<String> = e
+        .schema_rows(&doc, &[])
+        .into_iter()
+        .filter_map(|r| match r {
+            Row::Group { key, .. } => Some(key),
+            _ => None,
+        })
+        .collect();
+    let egress_idx = root_groups.iter().position(|k| k == "egress").unwrap();
+    if let Some(sys_idx) = root_groups.iter().position(|k| k == "system_proxy") {
+        assert_eq!(egress_idx + 1, sys_idx);
+    }
+
+    // `tun` no longer exposes legacy gateway/interface keys and has default split routes.
+    let tun_fields: Vec<Spec> = e
+        .schema_rows(&doc, &path(&["tun"]))
+        .into_iter()
+        .filter_map(|r| match r {
+            Row::Field(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    for removed in ["auto_gateway", "gateway", "gateway6", "interface"] {
+        assert!(
+            !tun_fields.iter().any(|s| s.key == removed),
+            "tun must not expose {removed}"
+        );
+    }
+    let routes_spec = tun_fields.iter().find(|s| s.key == "routes").unwrap();
+    assert_eq!(routes_spec.default, "[\"0.0.0.0/1\", \"128.0.0.0/1\"]");
+
+    // `egress` exposes interface, gateway, gateway6 with default "auto".
+    let egress_fields: Vec<Spec> = e
+        .schema_rows(&doc, &path(&["egress"]))
+        .into_iter()
+        .filter_map(|r| match r {
+            Row::Field(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        egress_fields
+            .iter()
+            .map(|s| (s.key.as_str(), s.default.as_str()))
+            .collect::<Vec<_>>(),
+        [("interface", "auto"), ("gateway", "auto"), ("gateway6", "auto")]
+    );
+
+    // field_choices for egress.interface, egress.gateway, egress.gateway6, proxy_groups.*.interface, process_bindings.*.name.
+    e.interfaces = vec!["CustomNic".into()];
+    e.form.path = path(&["egress"]);
+    let iface_choices = e
+        .field_choices(&doc, "interface", &TextInput::new(String::new()))
+        .unwrap();
+    assert_eq!(iface_choices[0].value, "auto");
+    assert_eq!(iface_choices[1].value, "system");
+    assert!(iface_choices.iter().any(|c| c.value == "CustomNic"));
+    assert_eq!(
+        e.suggestions(&doc, "interface", &TextInput::new(String::new()))
+            .unwrap(),
+        iface_choices.iter().map(|c| c.value.clone()).collect::<Vec<_>>()
+    );
+
+    // Case-insensitive filtering matches both value and label, preserving order.
+    let mut filter = TextInput::new("CUSTOMNIC".into());
+    filter.replace = false;
+    let filtered = e.field_choices(&doc, "interface", &filter).unwrap();
+    assert_eq!(
+        filtered.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(),
+        ["CustomNic"]
+    );
+    let mut label_filter = TextInput::new("跟随系统".into());
+    label_filter.replace = false;
+    crate::app::i18n::with_language(crate::app::i18n::Language::Simplified, || {
+        let filtered = e.field_choices(&doc, "interface", &label_filter).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].value, "system");
+    });
+
+    for gw_key in ["gateway", "gateway6"] {
+        let gw_choices = e
+            .field_choices(&doc, gw_key, &TextInput::new(String::new()))
+            .unwrap();
+        assert_eq!(gw_choices[0].value, "auto");
+        assert_eq!(gw_choices[1].value, "none");
+    }
+
+    e.form.path = path(&["proxy_groups", "custom"]);
+    let group_choices = e
+        .field_choices(&doc, "interface", &TextInput::new(String::new()))
+        .unwrap();
+    assert_eq!(group_choices[0].value, "");
+    assert_eq!(group_choices[1].value, "auto");
+    assert_eq!(group_choices[2].value, "system");
+    assert!(group_choices.iter().any(|c| c.value == "CustomNic"));
+
+    e.form.path = path(&["process_bindings", "C:\\app.exe"]);
+    let binding_choices = e
+        .field_choices(&doc, "name", &TextInput::new(String::new()))
+        .unwrap();
+    assert!(!binding_choices.iter().any(|c| c.value == "auto" || c.value.is_empty()));
+    assert!(binding_choices.iter().any(|c| c.value == "CustomNic"));
+
+    // display_field_value formatting.
+    crate::app::i18n::with_language(crate::app::i18n::Language::English, || {
+        assert_eq!(
+            e.display_field_value(&path(&["egress"]), "interface", "auto"),
+            "Auto-detect"
+        );
+        assert_eq!(
+            e.display_field_value(&path(&["egress"]), "interface", "system"),
+            "Follow system route"
+        );
+        assert_eq!(
+            e.display_field_value(&path(&["egress"]), "gateway", "none"),
+            "No gateway (On-Link)"
+        );
+        assert_eq!(
+            e.display_field_value(&path(&["proxy_groups", "custom"]), "interface", ""),
+            "Inherit global egress"
+        );
+        assert_eq!(
+            e.display_field_value(&path(&["proxy_groups", "custom"]), "interface", "inherit"),
+            "Inherit global egress"
+        );
+    });
+
+    // Committing "auto" on egress.* and "" on proxy_groups.*.interface.
+    e.form.path = path(&["egress"]);
+    field(&mut e, "interface", "CustomNic");
+    field(&mut e, "interface", "auto");
+    assert_eq!(e.document().unwrap()["egress"]["interface"].as_str(), Some("auto"));
+    field(&mut e, "gateway", "192.168.1.1");
+    assert_eq!(
+        e.document().unwrap()["egress"]["gateway"].as_str(),
+        Some("192.168.1.1")
+    );
+    open_field(&mut e, "gateway");
+    e.paste("not-an-ip");
+    assert!(e.commit_field().is_err());
+    press(&mut e, KeyCode::Esc);
+
+    open_field(&mut e, "gateway6");
+    e.paste("not-ipv6");
+    assert!(e.commit_field().is_err());
+    press(&mut e, KeyCode::Esc);
+    field(&mut e, "gateway6", "none");
+    assert_eq!(
+        e.document().unwrap()["egress"]["gateway6"].as_str(),
+        Some("none")
+    );
+
+    e.form.path = path(&["proxy_groups", "custom"]);
+    field(&mut e, "interface", "auto");
+    assert_eq!(
+        e.document().unwrap()["proxy_groups"]["custom"]["interface"].as_str(),
+        Some("auto")
+    );
+    field(&mut e, "interface", "");
+    assert!(e.document().unwrap()["proxy_groups"]["custom"]
+        .get("interface")
+        .is_none());
+}
+
+#[test]
+fn nodes_scope_edits_outbounds_checks_other_tags_and_uses_dialer_union() {
+    let mut nodes = Editor::new_nodes(
+        "proxy".into(),
+        "[[outbounds]]\ntag='hk'\nkind='socks5'\nserver='127.0.0.1:1080'\n".into(),
+    )
+    .with_new_file(true);
+    assert_eq!(nodes.scope, EditorScope::Nodes);
+    assert_eq!(nodes.original_for_save(), None);
+    nodes.set_original(nodes.text());
+    assert_eq!(nodes.original_for_save(), Some(nodes.text()));
+
+    nodes.set_other_node_tags(vec!["jp-ext".into()]);
+    nodes.set_node_tags(vec!["hk".into(), "jp-ext".into()]);
+
+    // Adding an outbound uses Mode::NewOutbound in Nodes scope.
+    nodes.new_entry().unwrap();
+    assert!(matches!(nodes.form.mode, Mode::NewOutbound(_)));
+    press(&mut nodes, KeyCode::Esc);
+
+    // Duplicate tag check catches tags defined in other .nodes.toml sources.
+    nodes.form.path = vec![Part::Key("outbounds".into()), Part::Index(0)];
+    open_field(&mut nodes, "tag");
+    nodes.paste("jp-ext");
+    assert!(nodes.commit_field().is_err());
+    press(&mut nodes, KeyCode::Esc);
+
+    // dialer_proxy choices expose merged node tags across sources + own nodes.
+    let doc = nodes.document().unwrap();
+    let choices = nodes
+        .field_choices(&doc, "dialer_proxy", &crate::kit::TextInput::default())
+        .unwrap();
+    assert!(choices.iter().any(|c| c.value == "jp-ext"), "{choices:?}");
+
+    // Non-outbounds root keys are rejected in Nodes scope.
+    assert!(nodes.import("socks5_listen='127.0.0.1:1080'\n".into()).is_err());
+}
+
+#[test]
+fn config_scope_exposes_node_files_and_split_inline_nodes_action() {
+    let inline = "socks5_listen='127.0.0.1:1080'\nnode_files=['nodes/hk.nodes.toml']\n[[outbounds]]\ntag='legacy-1'\nkind='socks5'\nserver='127.0.0.1:2080'\n";
+    let mut cfg = Editor::new("proxy".into(), inline.into()).with_kind(CoreKind::Core);
+    assert!(cfg.has_inline_outbounds());
+    let doc = cfg.document().unwrap();
+    let rows = cfg.visible_rows(&doc);
+    assert!(rows.iter().any(|r| matches!(r, FlatRow::SplitInlineNodes)));
+    assert!(rows
+        .iter()
+        .any(|r| matches!(r, FlatRow::Field { spec, .. } if spec.key == "node_files")));
+
+    let split_row = rows
+        .iter()
+        .position(|r| matches!(r, FlatRow::SplitInlineNodes))
+        .unwrap();
+    cfg.form.selected = split_row;
+    assert!(cfg.requests_split_inline_nodes(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+
+    let (core_toml, nodes_toml) = cfg
+        .split_inline_nodes(Some(
+            "[[outbounds]]\ntag='existing'\nkind='direct'\n",
+        ))
+        .unwrap();
+    assert!(!core_toml.contains("legacy-1"));
+    assert!(core_toml.contains("node_files"));
+    assert!(nodes_toml.contains("legacy-1"));
+    assert!(nodes_toml.contains("existing"));
+
+    // Once outbounds are absent, Config root omits SplitInlineNodes and legacy outbounds row.
+    let clean = Editor::new("proxy".into(), core_toml).with_kind(CoreKind::Core);
+    assert!(!clean.has_inline_outbounds());
+    let clean_doc = clean.document().unwrap();
+    let clean_rows = clean.visible_rows(&clean_doc);
+    assert!(!clean_rows.iter().any(|r| matches!(r, FlatRow::SplitInlineNodes)));
 }

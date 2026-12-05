@@ -109,22 +109,22 @@ fn automatic_mode_stays_automatic_and_cache_is_only_diagnostic() {
         std::env::temp_dir().join(format!("astra-egress-auto-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&directory).unwrap();
     let path = directory.join("client.toml");
-    let source = "# preserve\n[tun]\n";
+    let source = "# preserve\n[egress]\n[tun]\n";
     std::fs::write(&path, source).unwrap();
-    let mut tun: crate::mode_config::Tun = toml::from_str("").unwrap();
-    tun.resolved_interface = Some("Ethernet".into());
-    tun.gateway = Some("192.0.2.1".parse().unwrap());
+    let mut egress: astra_model::config::proxy::EgressConfig = toml::from_str("").unwrap();
+    egress.resolved_interface = Some("Ethernet".into());
+    egress.resolved_gateway = Some("192.0.2.1".parse().unwrap());
 
-    cache_interface(&path, &tun).unwrap();
-    tun.resolved_interface = Some("Wi-Fi".into());
-    tun.gateway = Some("192.0.2.254".parse().unwrap());
-    cache_interface(&path, &tun).unwrap();
+    cache_egress(&path, &egress, true).unwrap();
+    egress.resolved_interface = Some("Wi-Fi".into());
+    egress.resolved_gateway = Some("192.0.2.254".parse().unwrap());
+    cache_egress(&path, &egress, true).unwrap();
     let cache: serde_json::Value = serde_json::from_slice(
         &std::fs::read(astra_platform::storage::runtime_path(&path, "egress").unwrap()).unwrap(),
     )
     .unwrap();
     assert_eq!(cache["interface"], "Wi-Fi");
-    assert_eq!(cache["auto_interface"], true);
+    assert_eq!(cache["mode"], "auto");
     assert_eq!(cache["gateway"], "192.0.2.254");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     std::fs::remove_file(astra_platform::storage::runtime_path(&path, "egress").unwrap()).unwrap();
@@ -133,22 +133,27 @@ fn automatic_mode_stays_automatic_and_cache_is_only_diagnostic() {
 }
 #[test]
 fn automatic_discovery_is_debounced_and_manual_selection_is_explicit() {
-    let mut previous: crate::mode_config::Tun = toml::from_str("").unwrap();
-    assert!(previous.detects_interface());
+    let mut previous: astra_model::config::proxy::EgressConfig = toml::from_str("").unwrap();
+    assert!(previous.detects_interface(true));
     previous.resolved_interface = Some("Ethernet".into());
     let mut detected = previous.clone();
     detected.resolved_interface = Some("Wi-Fi".into());
-    detected.gateway = Some("192.0.2.254".parse().unwrap());
+    detected.resolved_gateway = Some("192.0.2.254".parse().unwrap());
     let mut pending = None;
     assert!(!settled_update(&previous, detected.clone(), &mut pending));
     assert!(settled_update(&previous, detected.clone(), &mut pending));
     assert!(!settled_update(&previous, previous.clone(), &mut pending));
     assert!(pending.is_none());
     assert!(!settled_update(&previous, detected, &mut pending));
-    let explicit: crate::mode_config::Tun = toml::from_str("interface='Wi-Fi'").unwrap();
-    assert!(!explicit.detects_interface());
-    let automatic: crate::mode_config::Tun = toml::from_str("").unwrap();
-    assert!(automatic.detects_interface());
+    let explicit: astra_model::config::proxy::EgressConfig =
+        toml::from_str("interface='Wi-Fi'").unwrap();
+    assert!(!explicit.detects_interface(true));
+    let automatic: astra_model::config::proxy::EgressConfig = toml::from_str("").unwrap();
+    assert!(automatic.detects_interface(true));
+    let system: astra_model::config::proxy::EgressConfig =
+        toml::from_str("interface='system'").unwrap();
+    assert!(!system.detects_interface(false));
+    assert!(system.detects_interface(true));
 }
 
 #[test]
@@ -158,14 +163,14 @@ fn runtime_egress_does_not_rewrite_source_or_subscription_cache() {
     let path = directory.join("config.toml");
     let source = "# user comment\n[tun]\nname = 'astra-test' # keep\n";
     std::fs::write(&path, source).unwrap();
-    let mut tun: crate::mode_config::Tun = toml::from_str("name='astra-test'").unwrap();
-    tun.resolved_interface = Some("Ethernet 2".into());
-    cache_interface(&path, &tun).unwrap();
+    let mut egress = astra_model::config::proxy::EgressConfig::default();
+    egress.resolved_interface = Some("Ethernet 2".into());
+    cache_egress(&path, &egress, true).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
     std::fs::write(&path, "# edited meanwhile\n").unwrap();
-    tun.resolved_interface = Some("Wi-Fi".into());
-    cache_interface(&path, &tun).unwrap();
+    egress.resolved_interface = Some("Wi-Fi".into());
+    cache_egress(&path, &egress, true).unwrap();
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "# edited meanwhile\n"

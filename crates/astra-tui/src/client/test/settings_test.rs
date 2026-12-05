@@ -1,7 +1,7 @@
 use super::*;
 #[test]
 fn every_field_round_trips_each_choice() {
-    assert_eq!(Field::StartPage.choices().len(), 8);
+    assert_eq!(Field::StartPage.choices().len(), 9);
     assert_eq!(Field::StartPage.choices()[3], "DNS queries");
     for field in ALL_FIELDS {
         for index in 0..field.choices().len() {

@@ -871,7 +871,11 @@ fn defaults_create_parents_are_private_and_preserve_existing_files() {
     assert!(ensure_config(CoreKind::Core, &path).unwrap());
     let document: toml::Value = toml::from_str(&read_config(&path).unwrap()).unwrap();
     assert!(document.get("routing").is_none());
-    assert!(document.get("outbounds").is_some());
+    assert!(document.get("outbounds").is_none());
+    let nodes_path = astra_model::config::nodes::nodes_path_for(&path);
+    let nodes_doc: astra_model::config::nodes::NodesConfig =
+        toml::from_str(&nodes::read_nodes_text(&nodes_path).unwrap()).unwrap();
+    assert!(!nodes_doc.outbounds.is_empty());
     let routing_path = astra_model::config::routing::routing_path_for(&path);
     let routing: astra_model::config::routing::RoutingConfig =
         toml::from_str(&read_config(&routing_path).unwrap()).unwrap();
@@ -885,6 +889,10 @@ fn defaults_create_parents_are_private_and_preserve_existing_files() {
             0o600
         );
         assert_eq!(
+            fs::metadata(&nodes_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
             fs::metadata(&routing_path).unwrap().permissions().mode() & 0o777,
             0o600
         );
@@ -892,6 +900,9 @@ fn defaults_create_parents_are_private_and_preserve_existing_files() {
     fs::write(&path, "# user configuration").unwrap();
     assert!(!ensure_config(CoreKind::Core, &path).unwrap());
     assert_eq!(read_config(&path).unwrap(), "# user configuration");
+    fs::write(&nodes_path, "# user nodes").unwrap();
+    assert_eq!(nodes::ensure_nodes_config(&path).unwrap(), nodes_path);
+    assert_eq!(nodes::read_nodes_text(&nodes_path).unwrap(), "# user nodes");
     fs::write(&routing_path, "# user routing").unwrap();
     assert_eq!(ensure_routing_config(&path).unwrap(), routing_path);
     assert_eq!(read_config(&routing_path).unwrap(), "# user routing");
@@ -1284,4 +1295,253 @@ fn ensure_routing_config_adapts_default_action_to_core_config() {
     assert!(read_config(&proxied_routing)
         .unwrap()
         .contains("default_action = \"proxy:PROXY\""));
+}
+
+#[tokio::test]
+async fn clone_config_copies_nodes_and_cleans_up_partial_destination_on_error() {
+    let temp = Temp::new();
+    let dir = fs::canonicalize(&temp.0).unwrap();
+    let config = dir.join("src.toml");
+    let routing_path = astra_model::config::routing::routing_path_for(&config);
+    let nodes_path = astra_model::config::nodes::nodes_path_for(&config);
+    let core_text = "socks5_listen = '127.0.0.1:1080'\n";
+    let routing_text = "default_action = 'proxy:PROXY'\n";
+    let nodes_text = "[[outbounds]]\ntag = 'edge'\nkind = 'socks5'\nserver = '127.0.0.1:1081'\n";
+    fs::write(&config, core_text).unwrap();
+    fs::write(&routing_path, routing_text).unwrap();
+    fs::write(&nodes_path, nodes_text).unwrap();
+
+    let mut manager = Manager::load(dir.join("state"), PathBuf::from("unused"))
+        .await
+        .unwrap();
+    manager
+        .insert_test_instance(SupervisedInstance {
+            name: "src".into(),
+            kind: CoreKind::Core,
+            config: config.clone(),
+        })
+        .await
+        .unwrap();
+
+    let dst = dir.join("dst.toml");
+    manager
+        .execute_clone_config("src".into(), dst.clone())
+        .await
+        .unwrap();
+    assert_eq!(read_config(&dst).unwrap(), core_text);
+    assert_eq!(
+        read_config(&astra_model::config::routing::routing_path_for(&dst)).unwrap(),
+        routing_text
+    );
+    assert_eq!(
+        nodes::read_nodes_text(&astra_model::config::nodes::nodes_path_for(&dst)).unwrap(),
+        nodes_text
+    );
+
+    // Pre-existing destination .nodes.toml triggers failure and cleans up partial dst.toml / dst.routing.toml.
+    let partial = dir.join("partial.toml");
+    let partial_nodes = astra_model::config::nodes::nodes_path_for(&partial);
+    fs::write(&partial_nodes, "keep me").unwrap();
+    assert!(manager
+        .execute_clone_config("src".into(), partial.clone())
+        .await
+        .is_err());
+    assert!(!partial.exists());
+    assert!(!astra_model::config::routing::routing_path_for(&partial).exists());
+    assert_eq!(fs::read_to_string(&partial_nodes).unwrap(), "keep me");
+}
+
+#[tokio::test]
+async fn multi_source_outbounds_aggregate_in_details_node_tags_and_changed() {
+    let temp = Temp::new();
+    let dir = fs::canonicalize(&temp.0).unwrap();
+    let config = dir.join("core.toml");
+    let nodes_path = astra_model::config::nodes::nodes_path_for(&config);
+    let ext_path = dir.join("ext.toml");
+    let routing_path = astra_model::config::routing::routing_path_for(&config);
+
+    let core_text = "socks5_listen = '127.0.0.1:1080'\nnode_files = ['ext.toml']\n\
+                     [[outbounds]]\ntag = 'inline-n'\nkind = 'socks5'\nserver = '127.0.0.1:1081'\n";
+    let ext_text = "[[outbounds]]\ntag = 'ext-n'\nkind = 'socks5'\nserver = '127.0.0.1:1082'\n";
+    let comp_text = "[[outbounds]]\ntag = 'comp-n'\nkind = 'socks5'\nserver = '127.0.0.1:1083'\n";
+    let routing_text = "default_action = 'proxy:PROXY'\n";
+
+    fs::write(&config, core_text).unwrap();
+    fs::write(&ext_path, ext_text).unwrap();
+    fs::write(&nodes_path, comp_text).unwrap();
+    fs::write(&routing_path, routing_text).unwrap();
+
+    let mut manager = Manager::load(dir.join("state"), PathBuf::from("unused"))
+        .await
+        .unwrap();
+    let instance = SupervisedInstance {
+        name: "core".into(),
+        kind: CoreKind::Core,
+        config: config.clone(),
+    };
+    manager.insert_test_instance(instance.clone()).await.unwrap();
+
+    let tags = manager.node_tags("core").unwrap();
+    assert!(tags.contains(&"ext-n".into()));
+    assert!(tags.contains(&"comp-n".into()));
+    assert!(tags.contains(&"inline-n".into()));
+    assert!(tags.contains(&"PROXY".into()));
+
+    let details = manager.details(&instance);
+    assert_eq!(details.outbound_count, 4);
+    assert_eq!(
+        details.outbounds,
+        ["ext-n", "comp-n", "inline-n", "PROXY [select]"]
+    );
+
+    // Prefer live ConfigSnapshot in node_tags_with_snapshot.
+    let snapshot = astra_model::control::ConfigSnapshot {
+        api_version: astra_ipc::API_VERSION,
+        pid: 1,
+        path: config.clone(),
+        text: "socks5_listen = '127.0.0.1:1080'\n".into(),
+        routing_text: Some(routing_text.into()),
+        node_files: vec![astra_model::control::ConfigFileSnapshot {
+            path: nodes_path.clone(),
+            text: "[[outbounds]]\ntag = 'live-only'\nkind = 'socks5'\nserver = '127.0.0.1:1084'\n"
+                .into(),
+        }],
+    };
+    let live_tags = manager
+        .node_tags_with_snapshot("core", Some(&snapshot))
+        .unwrap();
+    assert_eq!(live_tags, ["PROXY", "live-only"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn save_nodes_and_save_bundle_roll_back_on_reload_failure_including_new_files() {
+    use astra_ipc::management::v2::{BundleFileWrite, FileScope, SaveState};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let temp = Temp::new();
+    let dir = fs::canonicalize(&temp.0).unwrap();
+    let bin_dir = dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let mock_core = bin_dir.join(astra_platform::platform::executable("astra-core"));
+    fs::write(&mock_core, "#!/bin/sh\ncat >/dev/null\nexit 0\n").unwrap();
+    fs::set_permissions(&mock_core, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let config = dir.join("core.toml");
+    let routing_path = astra_model::config::routing::routing_path_for(&config);
+    let nodes_path = astra_model::config::nodes::nodes_path_for(&config);
+    let core_text = "socks5_listen = '127.0.0.1:1080'\n";
+    let routing_text = "default_action = 'direct'\n";
+    fs::write(&config, core_text).unwrap();
+    fs::write(&routing_path, routing_text).unwrap();
+
+    let mut manager = Manager::load_with_runtime(
+        dir.join("state"),
+        dir.clone(),
+        bin_dir,
+        Some(dir.join("runtime")),
+    )
+    .await
+    .unwrap();
+    manager
+        .insert_test_instance(SupervisedInstance {
+            name: "core".into(),
+            kind: CoreKind::Core,
+            config: config.clone(),
+        })
+        .await
+        .unwrap();
+
+    let socket = manager.socket("core");
+    let control = control::Control::bind(Some(socket.clone())).unwrap();
+    control::applied_bundle(&config, core_text, &[], Some(routing_text));
+    let reload_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let reload_counter = reload_calls.clone();
+    let task = tokio::spawn(async move {
+        control
+            .run_with_runtime(
+                move |_| {
+                    let count = reload_counter.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if count % 2 == 0 {
+                            Err("simulated reload failure".into())
+                        } else {
+                            Ok(())
+                        }
+                    }
+                },
+                || async { Err("no snapshot".into()) },
+                |_| async { Err("no explain".into()) },
+                || async { Ok(()) },
+                |_| async { Err("no runtime".into()) },
+            )
+            .await
+    });
+    let identity = control::identity(&socket).await.unwrap();
+    manager
+        .start_with_options(
+            "core",
+            Some(ManagedChild::Reattached(recovery::Reattached {
+                identity,
+                endpoint: socket.clone(),
+            })),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    // 1. SaveNodes with original: None removes newly created file on reload failure.
+    let err = manager
+        .save_nodes(
+            "core".into(),
+            None,
+            None,
+            "[[outbounds]]\ntag = 'new'\nkind = 'socks5'\nserver = '127.0.0.1:1081'\n".into(),
+        )
+        .await
+        .unwrap_err();
+    let failure = err.downcast_ref::<crate::save::SaveFailure>().unwrap();
+    assert!(matches!(failure.outcome.state, SaveState::Restored));
+    assert!(!nodes_path.exists(), "new nodes file must be deleted on rollback");
+
+    // 2. SaveBundle restores modified files and removes newly created file on reload failure.
+    let next_core = "socks5_listen = '127.0.0.1:1081'\n";
+    let next_routing = "default_action = 'proxy:PROXY'\n";
+    let next_nodes = "[[outbounds]]\ntag = 'n1'\nkind = 'socks5'\nserver = '127.0.0.1:1082'\n";
+    let err = manager
+        .save_bundle(
+            "core".into(),
+            vec![
+                BundleFileWrite {
+                    scope: FileScope::Config,
+                    path: None,
+                    original: Some(core_text.into()),
+                    text: next_core.into(),
+                },
+                BundleFileWrite {
+                    scope: FileScope::Routing,
+                    path: None,
+                    original: Some(routing_text.into()),
+                    text: next_routing.into(),
+                },
+                BundleFileWrite {
+                    scope: FileScope::Nodes,
+                    path: None,
+                    original: None,
+                    text: next_nodes.into(),
+                },
+            ],
+        )
+        .await
+        .unwrap_err();
+    let failure = err.downcast_ref::<crate::save::SaveFailure>().unwrap();
+    assert!(matches!(failure.outcome.state, SaveState::Restored));
+    assert_eq!(fs::read_to_string(&config).unwrap(), core_text);
+    assert_eq!(fs::read_to_string(&routing_path).unwrap(), routing_text);
+    assert!(!nodes_path.exists(), "new bundle nodes file must be deleted on rollback");
+
+    manager.running.remove("core");
+    control::request(&socket, Command::Stop).await.unwrap();
+    let _ = task.await.unwrap();
 }

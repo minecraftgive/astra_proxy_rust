@@ -1,20 +1,35 @@
 //! Bounded reconnecting v2 subscriptions with injected frontend wake-ups.
 use crate::client::protocol::*;
 use anyhow::Result;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock, Weak},
+    time::Duration,
+};
 use tokio::{
     sync::{watch, Notify},
     task::JoinHandle,
 };
 
+const INITIAL_RECONNECT_DELAY_MS: u64 = 50;
+const MAX_RECONNECT_DELAY_MS: u64 = 2000;
+
 pub struct Feed<T> {
     receiver: watch::Receiver<Option<Result<T, String>>>,
+    nudge: Arc<Notify>,
     handle: JoinHandle<()>,
 }
 
 impl<T> Drop for Feed<T> {
     fn drop(&mut self) {
         self.handle.abort();
+    }
+}
+
+impl<T> Feed<T> {
+    pub fn nudge(&self) {
+        self.nudge.notify_one();
     }
 }
 
@@ -31,8 +46,10 @@ impl<T: Clone + Send + Sync + 'static> Feed<T> {
             + 'static,
     ) -> Self {
         let (sender, receiver) = watch::channel(None);
+        let nudge = Arc::new(Notify::new());
+        let task_nudge = nudge.clone();
         let handle = tokio::spawn(async move {
-            let mut delay = 250;
+            let mut delay = INITIAL_RECONNECT_DELAY_MS;
             let mut previous: Option<T> = None;
             let log = socket
                 .parent()
@@ -55,8 +72,11 @@ impl<T: Clone + Send + Sync + 'static> Feed<T> {
                             sender.send_replace(Some(Ok(value)));
                             notify.notify_one();
                         }
-                        delay = 250;
-                        tokio::time::sleep(interval).await;
+                        delay = INITIAL_RECONNECT_DELAY_MS;
+                        tokio::select! {
+                            _ = tokio::time::sleep(interval) => {}
+                            _ = task_nudge.notified() => {}
+                        }
                         continue;
                     }
                     Ok(Err(error)) => {
@@ -88,11 +108,23 @@ impl<T: Clone + Send + Sync + 'static> Feed<T> {
                         notify.notify_one();
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-                delay = (delay * 2).min(5000);
+                let mut nudged = false;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                    _ = task_nudge.notified() => { nudged = true; }
+                }
+                delay = if nudged {
+                    INITIAL_RECONNECT_DELAY_MS
+                } else {
+                    (delay * 2).min(MAX_RECONNECT_DELAY_MS)
+                };
             }
         });
-        Self { receiver, handle }
+        Self {
+            receiver,
+            nudge,
+            handle,
+        }
     }
 
     pub fn take(&mut self) -> Option<Result<T, String>> {
@@ -246,6 +278,7 @@ fn runtime_view_eq(
                         })
                 })
                 && ta.dns_resolver == tb.dns_resolver
+                && ta.egress == tb.egress
                 && option_eq(&ta.chains, &tb.chains, |x, y| {
                     x.connections.len() == y.connections.len()
                         && x.connections
@@ -326,6 +359,51 @@ pub struct PollUpdate {
 
 type RuntimeKey = (String, u32, Option<PathBuf>, Option<String>);
 
+#[derive(Default)]
+struct NudgeTargets {
+    list: Weak<Notify>,
+    runtime: Option<Weak<Notify>>,
+}
+
+impl NudgeTargets {
+    fn notify_all(&self) {
+        let list = self.list.upgrade();
+        let runtime = self.runtime.as_ref().and_then(Weak::upgrade);
+        if let Some(nudge) = list {
+            nudge.notify_one();
+        }
+        if let Some(nudge) = runtime {
+            nudge.notify_one();
+        }
+    }
+}
+
+type NudgeRegistry = Mutex<HashMap<usize, Vec<Weak<Mutex<NudgeTargets>>>>>;
+
+fn nudge_registry() -> &'static NudgeRegistry {
+    static REGISTRY: OnceLock<NudgeRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn nudge(notify: &Arc<Notify>) {
+    let key = Arc::as_ptr(notify) as usize;
+    let targets: Vec<Arc<Mutex<NudgeTargets>>> = {
+        let mut map = nudge_registry().lock().unwrap();
+        let Some(entries) = map.get_mut(&key) else {
+            return;
+        };
+        entries.retain(|entry| entry.strong_count() > 0);
+        let active: Vec<_> = entries.iter().filter_map(Weak::upgrade).collect();
+        if entries.is_empty() {
+            map.remove(&key);
+        }
+        active
+    };
+    for target in targets {
+        target.lock().unwrap().notify_all();
+    }
+}
+
 pub struct Feeds {
     pub ready: bool,
     socket: PathBuf,
@@ -337,11 +415,25 @@ pub struct Feeds {
     local_info: Option<JoinHandle<Result<v2::ProgramInfo, String>>>,
     list_online: bool,
     notify: Arc<Notify>,
+    targets: Arc<Mutex<NudgeTargets>>,
     local_build: astra_platform::program_info::BuildInfo,
 }
 
 impl Drop for Feeds {
     fn drop(&mut self) {
+        let key = Arc::as_ptr(&self.notify) as usize;
+        if let Ok(mut map) = nudge_registry().lock() {
+            if let Some(entries) = map.get_mut(&key) {
+                entries.retain(|entry| {
+                    entry
+                        .upgrade()
+                        .is_some_and(|arc| !Arc::ptr_eq(&arc, &self.targets))
+                });
+                if entries.is_empty() {
+                    map.remove(&key);
+                }
+            }
+        }
         if let Some((_, task)) = &self.metadata {
             task.abort();
         }
@@ -356,10 +448,23 @@ impl Drop for Feeds {
 
 impl Feeds {
     pub fn new(socket: &std::path::Path, notify: Arc<Notify>) -> Self {
+        let list = Feed::instances(socket.into(), notify.clone());
+        let targets = Arc::new(Mutex::new(NudgeTargets {
+            list: Arc::downgrade(&list.nudge),
+            runtime: None,
+        }));
+        let key = Arc::as_ptr(&notify) as usize;
+        {
+            let mut map = nudge_registry().lock().unwrap();
+            let entries = map.entry(key).or_default();
+            entries.retain(|entry| entry.strong_count() > 0);
+            entries.push(Arc::downgrade(&targets));
+        }
         Self {
             socket: socket.into(),
-            list: Feed::instances(socket.into(), notify.clone()),
+            list,
             notify,
+            targets,
             local_build: astra_platform::build_info!(),
             ready: false,
             runtime: None,
@@ -368,6 +473,13 @@ impl Feeds {
             program_info: None,
             local_info: None,
             list_online: false,
+        }
+    }
+
+    pub fn nudge(&self) {
+        self.list.nudge();
+        if let Some((_, feed)) = &self.runtime {
+            feed.nudge();
         }
     }
 
@@ -437,6 +549,10 @@ impl Feeds {
                 );
                 (key, feed)
             });
+            self.targets.lock().unwrap().runtime = self
+                .runtime
+                .as_ref()
+                .map(|(_, feed)| Arc::downgrade(&feed.nudge));
             // This is a profile/host PID transition, not a reconnect of the same Feed.
             // Clear identity before the old Snapshot is lost, including legacy peers.
             ui.reset_runtime_identity();
@@ -464,6 +580,7 @@ impl Feeds {
             update.changed = true;
             if let Ok(metadata) = task.await {
                 if ui.editor.as_ref().is_some_and(|e| e.name == name)
+                    || ui.node_editor.as_ref().is_some_and(|e| e.name == name)
                     || ui.rule_editor.as_ref().is_some_and(|e| e.name == name)
                 {
                     metadata.apply(ui);
@@ -575,5 +692,98 @@ impl Feeds {
             changed = true;
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn feed_nudge_wakes_sleeping_poll_immediately() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(Notify::new());
+        let counter = calls.clone();
+        let mut feed = Feed::spawn(
+            PathBuf::from("/unused-astra-nudge-test"),
+            "test",
+            Duration::from_secs(30),
+            notify.clone(),
+            |a: &usize, b: &usize| a == b,
+            move |_| {
+                let counter = counter.clone();
+                Box::pin(async move { Ok(counter.fetch_add(1, Ordering::SeqCst) + 1) })
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(1), notify.notified())
+            .await
+            .unwrap();
+        assert_eq!(feed.take(), Some(Ok(1)));
+
+        let start = Instant::now();
+        feed.nudge();
+        tokio::time::timeout(Duration::from_secs(1), notify.notified())
+            .await
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert_eq!(feed.take(), Some(Ok(2)));
+    }
+
+    #[tokio::test]
+    async fn feed_reconnect_uses_50ms_initial_backoff() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(Notify::new());
+        let counter = calls.clone();
+        let mut feed = Feed::spawn(
+            PathBuf::from("/unused-astra-backoff-test"),
+            "test",
+            Duration::from_secs(30),
+            notify.clone(),
+            |a: &usize, b: &usize| a == b,
+            move |_| {
+                let counter = counter.clone();
+                Box::pin(async move {
+                    if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                        anyhow::bail!("disconnected")
+                    }
+                    Ok(1usize)
+                })
+            },
+        );
+        let start = Instant::now();
+        tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                if matches!(feed.take(), Some(Ok(1))) {
+                    break;
+                }
+                notify.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(start.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn runtime_view_eq_detects_telemetry_egress_changes() {
+        let mut a = astra_model::runtime::RuntimeView {
+            snapshot: Default::default(),
+            telemetry: Some(astra_model::runtime::RuntimeTelemetry {
+                egress: Some(Box::new(astra_model::runtime::EgressStatus {
+                    mode: "auto".into(),
+                    interface: Some("en0".into()),
+                    gateway: Some("192.168.1.1".into()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+        };
+        let mut b = a.clone();
+        assert!(runtime_view_eq(&a, &b));
+        b.telemetry.as_mut().unwrap().egress.as_mut().unwrap().interface = Some("en1".into());
+        assert!(!runtime_view_eq(&a, &b));
+        a.telemetry.as_mut().unwrap().egress = None;
+        assert!(!runtime_view_eq(&a, &b));
     }
 }

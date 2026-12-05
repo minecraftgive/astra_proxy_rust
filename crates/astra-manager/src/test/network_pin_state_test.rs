@@ -69,10 +69,10 @@ async fn revalidation_refuses_reload_restart_and_selection_switch_before_probe()
     use astra_model::control::{Applied, Command, Request as ControlRequest, Response};
     use astra_model::{
         nettool::{Probe, Request},
-        runtime::{Group, Member, Snapshot as Runtime},
+        runtime::{EgressStatus, Group, Member, RuntimeTelemetry, RuntimeView, Snapshot as Runtime},
     };
     const CONFIG: &str = "[[outbounds]]\nkind='socks5'\ntag='a'\nserver='127.0.0.1:1080'\n[[outbounds]]\nkind='socks5'\ntag='b'\nserver='127.0.0.1:1081'\n[proxy_groups.outer]\nmembers=['a','b']\n";
-    for change in ["stable", "restart", "reload", "switch"] {
+    for change in ["stable", "restart", "reload", "switch", "egress_switch", "snapshot_fallback"] {
         let root = tempfile::Builder::new()
             .prefix("pin-")
             .tempdir_in("/tmp")
@@ -85,9 +85,14 @@ async fn revalidation_refuses_reload_restart_and_selection_switch_before_probe()
             0o600,
         )
         .unwrap();
+        let config_text = if change == "snapshot_fallback" {
+            format!("{CONFIG}[egress]\ninterface='en0'\n")
+        } else {
+            CONFIG.to_owned()
+        };
         let captured = astra_platform::lifecycle::identity(Some(Applied {
             path: path.clone(),
-            digest: astra_ipc::control::config_digest(CONFIG),
+            digest: astra_ipc::control::config_digest(&config_text),
         }))
         .unwrap();
         let mut observed = captured.clone();
@@ -115,23 +120,37 @@ async fn revalidation_refuses_reload_restart_and_selection_switch_before_probe()
             }],
             ..Default::default()
         };
-        let pinned = selection::rebuild(CONFIG, "outer", Some(&runtime)).unwrap();
+        let initial_egress = EgressStatus {
+            mode: "auto".into(),
+            configured_interface: None,
+            interface: Some("en0".into()),
+            friendly_name: None,
+            gateway: None,
+            gateway6: None,
+        };
+        let pinned =
+            selection::rebuild(&config_text, "outer", Some(&runtime), Some(&initial_egress))
+                .unwrap();
         let mut next = runtime;
         if change == "switch" {
             next.groups[0].selected = Some("b".into());
         }
+        let mut next_egress = initial_egress.clone();
+        if change == "egress_switch" {
+            next_egress.interface = Some("en1".into());
+        }
+        let connections = match change {
+            "restart" | "reload" => 1,
+            "snapshot_fallback" => 5,
+            _ => 4,
+        };
         let server = tokio::spawn(async move {
-            for index in 0..if matches!(change, "restart" | "reload") {
-                1
-            } else {
-                3
-            } {
+            for _ in 0..connections {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let request = astra_ipc::receive::<ControlRequest>(&mut stream)
                     .await
                     .unwrap();
-                if index == 1 {
-                    assert!(matches!(request.command, Command::Session));
+                if matches!(request.command, Command::Session) {
                     astra_ipc::send_management(
                         &mut stream,
                         &astra_ipc::session::Event::<Response>::Ready(astra_ipc::API_VERSION),
@@ -141,16 +160,40 @@ async fn revalidation_refuses_reload_restart_and_selection_switch_before_probe()
                     let request = astra_ipc::receive_management::<ControlRequest>(&mut stream)
                         .await
                         .unwrap();
-                    assert!(matches!(
-                        request.command,
-                        Command::Runtime(astra_model::runtime::Command::Snapshot)
-                    ));
-                    astra_ipc::send_management(
-                        &mut stream,
-                        &astra_ipc::session::Event::Reply(Response::Runtime(Ok(next.clone()))),
-                    )
-                    .await
-                    .unwrap();
+                    match request.command {
+                        Command::RuntimeTelemetry { .. } => {
+                            let reply = if change == "snapshot_fallback" {
+                                Response::RuntimeTelemetry(Err("unsupported".into()))
+                            } else {
+                                let view = RuntimeView {
+                                    snapshot: next.clone(),
+                                    telemetry: Some(RuntimeTelemetry {
+                                        host_boot_id: observed.boot_id.clone(),
+                                        egress: Some(Box::new(next_egress.clone())),
+                                        ..Default::default()
+                                    }),
+                                };
+                                Response::RuntimeTelemetry(Ok(serde_json::to_string(&view).unwrap()))
+                            };
+                            astra_ipc::send_management(
+                                &mut stream,
+                                &astra_ipc::session::Event::Reply(reply),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        Command::Runtime(astra_model::runtime::Command::Snapshot) => {
+                            astra_ipc::send_management(
+                                &mut stream,
+                                &astra_ipc::session::Event::Reply(Response::Runtime(Ok(
+                                    next.clone(),
+                                ))),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        other => panic!("unexpected session command: {other:?}"),
+                    }
                 } else {
                     assert!(matches!(request.command, Command::Identity));
                     astra_ipc::send_management(&mut stream, &observed)
@@ -165,7 +208,9 @@ async fn revalidation_refuses_reload_restart_and_selection_switch_before_probe()
             executable: root.path().join("unused"),
             diagnostic_executable: root.path().join("unused-manager"),
             config_path: path,
-            text: CONFIG.into(),
+            text: config_text,
+            routing_text: None,
+            node_files: None,
             running: true,
             control: None,
         };
@@ -192,6 +237,10 @@ async fn revalidation_refuses_reload_restart_and_selection_switch_before_probe()
         .await
         .unwrap();
         server.await.unwrap();
-        assert_eq!(result.is_ok(), change == "stable", "{change}: {result:?}");
+        assert_eq!(
+            result.is_ok(),
+            matches!(change, "stable" | "snapshot_fallback"),
+            "{change}: {result:?}"
+        );
     }
 }

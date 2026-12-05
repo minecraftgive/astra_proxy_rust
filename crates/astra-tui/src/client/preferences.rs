@@ -65,17 +65,19 @@ pub enum StartPage {
     Proxies,
     Connections,
     Dns,
+    Nodes,
     Rules,
     Logs,
     Profiles,
     Settings,
 }
 impl StartPage {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Overview,
         Self::Proxies,
         Self::Connections,
         Self::Dns,
+        Self::Nodes,
         Self::Rules,
         Self::Logs,
         Self::Profiles,

@@ -7,6 +7,12 @@ http_listen = "127.0.0.1:8080"
 # [system_proxy]
 # services = ["Wi-Fi"] # 仅 macOS；省略/[] 自动发现全部启用服务
 
+# 全局出口网卡与网关（作用于所有代理模式）；省略时默认全部为 "auto"。
+# [egress]
+# interface = "auto" # "auto" 自动探测物理网卡；"system" 非 TUN 时跟随 OS 路由；或指定网卡/macOS 端口名如 "Wi-Fi"、"en0"、"eth0"
+# gateway = "auto" # "auto" 自动探测、"none" 无网关，或静态 IPv4 如 "192.168.1.1"
+# gateway6 = "auto" # "auto" 自动探测、"none" 无网关，或静态 IPv6 如 "fe80::1"
+
 # 原生 Rust TUN，Linux/macOS/Windows 均需建卡权限；Windows 还需 Wintun，见 windows.toml。
 # [tun]
 # name = "utun20" # macOS；Linux 示例 astra0；省略则自动分配
@@ -14,12 +20,9 @@ http_listen = "127.0.0.1:8080"
 # prefix = 30
 # mtu = 1500
 # routes = [] # 空列表只创建设备，路由由外部管理
-# 全局 IPv4 接管示例：以下网关、物理接口、节点 IP、DNS 必须替换。
+# 全局 IPv4 接管示例：以下节点 IP、DNS 与（如手动指定）[egress] 需按实际环境替换。
 # routes = ["0.0.0.0/1", "128.0.0.0/1"]
 # bypass = ["203.0.113.8/32", "8.8.8.8/32"]
-# auto_gateway = false # 使用下方静态网关
-# gateway = "192.168.1.1"
-# interface = "en0" # Linux 示例 eth0；直连规则也绑定此物理接口
 
 # Linux TPROXY 接收 TCP/UDP；还需 nftables/策略路由，见 docs/PROXY_MODES.md。
 # [tproxy]

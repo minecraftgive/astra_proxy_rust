@@ -59,10 +59,12 @@ pub enum Mode {
 }
 use crate::kit::TextInput;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EditorScope {
     #[default]
     Config,
+    Nodes,
     Routing,
 }
 
@@ -72,6 +74,12 @@ enum RuleMove {
     Down,
     /// Insert immediately before this original index (len denotes the end).
     Before(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Choice {
+    pub value: String,
+    pub label: String,
 }
 
 #[derive(Default, Clone)]
@@ -92,6 +100,10 @@ pub struct Editor {
     pub scope: EditorScope,
     pub form: Form,
     pub node_tags: Vec<String>,
+    pub other_node_tags: Vec<String>,
+    pub source_path: Option<std::path::PathBuf>,
+    pub new_file: bool,
+    pub read_only: bool,
     pub subscription_nodes: std::collections::BTreeMap<String, astra_model::SubscriptionNodes>,
     pub history: Vec<String>,
     pub future: Vec<String>,
@@ -122,6 +134,7 @@ use crate::app::schema::{Row, Spec, Type, OUTBOUND_KINDS};
 #[derive(Clone)]
 pub enum FlatRow {
     UpdateSubscriptions,
+    SplitInlineNodes,
     Info {
         path: Path,
         label: String,
@@ -159,6 +172,7 @@ impl FlatRow {
     pub fn path(&self) -> Path {
         match self {
             Self::UpdateSubscriptions => vec![Part::Key("subscriptions".into())],
+            Self::SplitInlineNodes => vec![Part::Key("outbounds".into())],
             Self::Info { path, .. }
             | Self::Field { path, .. }
             | Self::Collection { path, .. }
@@ -180,6 +194,13 @@ pub fn expanded_proxy_groups(
     doc: &DocumentMut,
     snapshots: &std::collections::BTreeMap<String, astra_model::SubscriptionNodes>,
 ) -> Result<std::collections::BTreeMap<String, astra_model::groups::Group>> {
+    expanded_proxy_groups_with_tags(doc, snapshots, &[])
+}
+pub fn expanded_proxy_groups_with_tags(
+    doc: &DocumentMut,
+    snapshots: &std::collections::BTreeMap<String, astra_model::SubscriptionNodes>,
+    extra_tags: &[String],
+) -> Result<std::collections::BTreeMap<String, astra_model::groups::Group>> {
     let value: toml::Value = toml::from_str(&doc.to_string())?;
     let mut groups: std::collections::BTreeMap<String, astra_model::groups::Group> = value
         .get("proxy_groups")
@@ -195,6 +216,11 @@ pub fn expanded_proxy_groups(
         .filter_map(|n| n.get("tag").and_then(Item::as_str))
         .map(str::to_owned)
         .collect();
+    for tag in extra_tags {
+        if !astra_model::groups::reserved(tag) && !groups.contains_key(tag) {
+            nodes.insert(tag.clone());
+        }
+    }
     for group in groups.values_mut() {
         let Some(source) = &group.subscription else {
             continue;
@@ -249,6 +275,41 @@ pub fn rule_set_summary(doc: &DocumentMut, path: &[Part]) -> String {
         rule_set_references(doc, rule_set_name(path))
     )
 }
+fn format_adapter_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match astra_platform::egress_os::friendly_interface_name(trimmed) {
+        Some(friendly) if !friendly.is_empty() && !friendly.eq_ignore_ascii_case(trimmed) => {
+            format!("{friendly} ({trimmed})")
+        }
+        _ => trimmed.to_owned(),
+    }
+}
+
+fn push_adapter_choices(
+    choices: &mut Vec<Choice>,
+    adapters: &[astra_platform::client_os::network_interfaces::AdapterInfo],
+    extra: &[String],
+    zh: bool,
+) {
+    for adapter in adapters {
+        choices.push(Choice {
+            value: adapter.id.clone(),
+            label: adapter.display_label(zh),
+        });
+    }
+    for name in extra {
+        if !name.is_empty() && !choices.iter().any(|c| c.value == *name) {
+            choices.push(Choice {
+                value: name.clone(),
+                label: format_adapter_display(name),
+            });
+        }
+    }
+}
+
 impl Editor {
     pub fn rename_rule_set(&mut self, previous: &str, name: &str) -> Result<()> {
         anyhow::ensure!(
@@ -289,7 +350,8 @@ impl Editor {
         self.subscription_nodes = nodes;
     }
     pub fn requests_subscription_update(&self, key: KeyEvent) -> bool {
-        self.document().is_ok_and(|doc| self.is_core(&doc))
+        self.scope == EditorScope::Config
+            && self.document().is_ok_and(|doc| self.is_core(&doc))
             && self.browsing()
             && ((key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL))
                 || (key.code == KeyCode::Enter
@@ -303,19 +365,60 @@ impl Editor {
                         })
                         .unwrap_or(false)))
     }
+    pub fn has_inline_outbounds(&self) -> bool {
+        self.scope == EditorScope::Config
+            && self.document().is_ok_and(|doc| {
+                doc.get("outbounds").is_some_and(|item| {
+                    item.as_array_of_tables().is_some_and(|a| !a.is_empty())
+                        || item.as_array().is_some_and(|a| !a.is_empty())
+                })
+            })
+    }
+    pub fn requests_split_inline_nodes(&self, key: KeyEvent) -> bool {
+        self.scope == EditorScope::Config
+            && self.browsing()
+            && key.code == KeyCode::Enter
+            && self
+                .document()
+                .ok()
+                .and_then(|doc| {
+                    self.visible_rows(&doc)
+                        .get(self.form.selected)
+                        .map(|row| matches!(row, FlatRow::SplitInlineNodes))
+                })
+                .unwrap_or(false)
+    }
+    pub fn split_inline_nodes_texts(
+        core_text: &str,
+        existing_nodes_text: Option<&str>,
+    ) -> Result<(String, String)> {
+        let split = astra_convert::split_nodes_from_core(core_text)?;
+        anyhow::ensure!(split.extracted > 0, t("No inline outbounds to split"));
+        let nodes_toml = match existing_nodes_text.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(existing) => {
+                crate::app::import::append_nodes_to_text(&split.nodes_toml, existing)?.text
+            }
+            None => split.nodes_toml,
+        };
+        Ok((split.core_toml, nodes_toml))
+    }
+    pub fn split_inline_nodes(&self, existing_nodes_text: Option<&str>) -> Result<(String, String)> {
+        Self::split_inline_nodes_texts(&self.text(), existing_nodes_text)
+    }
     pub fn reference_label(&self, doc: &DocumentMut, key: &str, tag: &str) -> String {
         if key == "interface" && proxy_group_name(&self.form.path).is_some() && tag.is_empty() {
-            return t("Inherit default interface").to_owned();
-        }
-        if key == "interface" && last_key(&self.form.path) == Some("tun") && tag.is_empty() {
-            return t("Automatic interface").to_owned();
+            return t("继承全局出口（默认）").to_owned();
         }
         if tag.is_empty() {
             return t("(未设置)").to_owned();
         }
         if key == "selected" {
             if let Some(root) = proxy_group_name(&self.form.path) {
-                if let Ok(groups) = expanded_proxy_groups(doc, &self.subscription_nodes) {
+                if let Ok(groups) = expanded_proxy_groups_with_tags(
+                    doc,
+                    &self.subscription_nodes,
+                    &self.node_tags,
+                ) {
                     if let Some(path) = astra_model::groups::member_path(&groups, root, tag) {
                         return path.join(" › ");
                     }
@@ -323,6 +426,45 @@ impl Editor {
             }
         }
         tag.to_owned()
+    }
+    pub fn display_field_value(&self, path: &[Part], key: &str, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if last_key(path) == Some("egress") && key == "interface" {
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                return t("自动识别").to_owned();
+            }
+            if trimmed.eq_ignore_ascii_case("system") {
+                return t("跟随系统路由").to_owned();
+            }
+            return format_adapter_display(trimmed);
+        }
+        if proxy_group_name(path).is_some() && key == "interface" {
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("inherit") {
+                return t("继承全局出口").to_owned();
+            }
+            if trimmed.eq_ignore_ascii_case("auto") {
+                return t("自动识别").to_owned();
+            }
+            if trimmed.eq_ignore_ascii_case("system") {
+                return t("跟随系统路由").to_owned();
+            }
+            return format_adapter_display(trimmed);
+        }
+        if matches!(path, [Part::Key(root), Part::Key(_)] if root == "process_bindings")
+            && key == "name"
+        {
+            return format_adapter_display(trimmed);
+        }
+        if last_key(path) == Some("egress") && matches!(key, "gateway" | "gateway6") {
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                return t("自动识别").to_owned();
+            }
+            if trimmed.eq_ignore_ascii_case("none") {
+                return t("无网关（直连链路）").to_owned();
+            }
+            return trimmed.to_owned();
+        }
+        raw.to_owned()
     }
     #[cfg(test)]
     pub fn subscription_page(&self) -> bool {
@@ -334,6 +476,35 @@ impl Editor {
     pub fn set_node_tags(&mut self, tags: Vec<String>) {
         self.node_tags = tags;
     }
+    pub fn set_other_node_tags(&mut self, tags: Vec<String>) {
+        self.other_node_tags = tags;
+    }
+    pub fn with_new_file(mut self, new_file: bool) -> Self {
+        self.new_file = new_file;
+        self
+    }
+    pub fn with_source_path(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.source_path = path;
+        self
+    }
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+    pub fn original_for_save(&self) -> Option<String> {
+        (!self.new_file).then(|| self.original.clone())
+    }
+    fn merged_proxy_targets(&self, doc: &DocumentMut) -> Vec<String> {
+        let mut values = proxy_targets(doc);
+        for tag in &self.node_tags {
+            if !astra_model::groups::reserved(tag) && !values.contains(tag) {
+                values.push(tag.clone());
+            }
+        }
+        values.sort();
+        values.dedup();
+        values
+    }
     pub fn reference_values(&self, doc: &DocumentMut, key: &str) -> Option<Vec<String>> {
         self.reference_values_at(doc, &self.form.path, key)
     }
@@ -343,25 +514,26 @@ impl Editor {
         path: &[Part],
         key: &str,
     ) -> Option<Vec<String>> {
-        if key == "interface" && (last_key(path) == Some("tun") || proxy_group_name(path).is_some())
+        if (key == "interface"
+            && (last_key(path) == Some("egress") || proxy_group_name(path).is_some()))
+            || (matches!(path, [Part::Key(root), Part::Key(_)] if root == "process_bindings")
+                && key == "name")
+            || (last_key(path) == Some("egress") && matches!(key, "gateway" | "gateway6"))
         {
-            let mut values = vec![String::new()];
-            values.extend(self.interfaces.iter().cloned());
-            // Retain an existing override when an adapter is temporarily absent.
-            if let Some(current) = table_at(doc.as_table(), path)
-                .and_then(|table| table.get(key))
-                .and_then(Item::as_str)
-                .filter(|name| !name.is_empty() && !values.iter().any(|v| v == name))
-            {
-                values.push(current.to_owned());
-            }
-            return Some(values);
+            return self
+                .field_choices_at(doc, path, key, &TextInput::new(String::new()))
+                .map(|choices| choices.into_iter().map(|c| c.value).collect());
+        }
+        if key == "tag"
+            && matches!(path, [Part::Key(root), Part::Key(_)] if root == "process_bindings")
+        {
+            return Some(self.merged_proxy_targets(doc));
         }
         if key == "proxy"
             && matches!(path, [Part::Key(root), Part::Key(_)] if root == "subscriptions")
         {
             let mut values = vec!["PROXY".into(), "DIRECT".into()];
-            for target in proxy_targets(doc) {
+            for target in self.merged_proxy_targets(doc) {
                 if !values.contains(&target) {
                     values.push(target);
                 }
@@ -374,14 +546,16 @@ impl Editor {
                 .and_then(Item::as_str);
             let mut values = vec![String::new()];
             values.extend(
-                proxy_targets(doc)
+                self.merged_proxy_targets(doc)
                     .into_iter()
                     .filter(|name| Some(name.as_str()) != own),
             );
             return Some(values);
         }
         if key == "selected" && proxy_group_name(path).is_some() {
-            if let Ok(groups) = expanded_proxy_groups(doc, &self.subscription_nodes) {
+            if let Ok(groups) =
+                expanded_proxy_groups_with_tags(doc, &self.subscription_nodes, &self.node_tags)
+            {
                 if groups.contains_key(proxy_group_name(path).unwrap()) {
                     return Some(astra_model::groups::member_choices(
                         &groups,
@@ -434,24 +608,131 @@ impl Editor {
         }
         None
     }
-    pub fn suggestions(
+    pub fn field_choices(
         &self,
         doc: &DocumentMut,
         key: &str,
         input: &TextInput,
-    ) -> Option<Vec<String>> {
-        let values = self.reference_values(doc, key).or_else(|| {
-            self.current_spec(doc, key).ok().and_then(|s| match s.kind {
-                Type::Choice(values) => Some(values.iter().map(|s| (*s).into()).collect()),
-                Type::Boolean => Some(vec!["false".into(), "true".into()]),
-                _ => None,
-            })
-        })?;
+    ) -> Option<Vec<Choice>> {
+        self.field_choices_at(doc, &self.form.path, key, input)
+    }
+
+    pub fn field_choices_at(
+        &self,
+        doc: &DocumentMut,
+        path: &[Part],
+        key: &str,
+        input: &TextInput,
+    ) -> Option<Vec<Choice>> {
         let query = if input.replace {
             String::new()
         } else {
             input.text.to_lowercase()
         };
+        let exclude_tun = doc
+            .get("tun")
+            .and_then(Item::as_table_like)
+            .and_then(|table| table.get("name"))
+            .and_then(Item::as_str)
+            .filter(|name| !name.is_empty());
+        let zh = crate::app::i18n::language() != crate::app::i18n::Language::English;
+
+        let is_egress_interface = last_key(path) == Some("egress") && key == "interface";
+        let is_group_interface = proxy_group_name(path).is_some() && key == "interface";
+        let is_binding_name = matches!(path, [Part::Key(root), Part::Key(_)] if root == "process_bindings")
+            && key == "name";
+        let is_egress_gateway =
+            last_key(path) == Some("egress") && matches!(key, "gateway" | "gateway6");
+
+        if is_egress_interface || is_group_interface || is_binding_name || is_egress_gateway {
+            let adapters = astra_platform::client_os::network_interfaces::adapters(exclude_tun)
+                .unwrap_or_default();
+            let mut choices = Vec::new();
+            if is_egress_interface {
+                let default_label = adapters
+                    .iter()
+                    .find(|a| a.is_default)
+                    .map(|a| a.short_label());
+                choices.push(Choice {
+                    value: "auto".into(),
+                    label: match default_label {
+                        Some(def) => tr!("自动识别（推荐 · 当前: {}）", def),
+                        None => t("自动识别（推荐）").to_owned(),
+                    },
+                });
+                choices.push(Choice {
+                    value: "system".into(),
+                    label: t("跟随系统路由（非 TUN 模式不绑定网卡）").to_owned(),
+                });
+                push_adapter_choices(&mut choices, &adapters, &self.interfaces, zh);
+            } else if is_group_interface {
+                choices.push(Choice {
+                    value: String::new(),
+                    label: t("继承全局出口（默认）").to_owned(),
+                });
+                choices.push(Choice {
+                    value: "auto".into(),
+                    label: t("自动识别主物理网卡").to_owned(),
+                });
+                choices.push(Choice {
+                    value: "system".into(),
+                    label: t("跟随系统路由").to_owned(),
+                });
+                push_adapter_choices(&mut choices, &adapters, &self.interfaces, zh);
+            } else if is_binding_name {
+                push_adapter_choices(&mut choices, &adapters, &self.interfaces, zh);
+            } else {
+                let ipv6 = key == "gateway6";
+                let current_gw = adapters.iter().find(|a| a.is_default).and_then(|a| {
+                    if ipv6 {
+                        a.gateway6.map(|ip| ip.to_string())
+                    } else {
+                        a.gateway4.map(|ip| ip.to_string())
+                    }
+                });
+                choices.push(Choice {
+                    value: "auto".into(),
+                    label: match current_gw {
+                        Some(gw) => tr!("自动识别（推荐 · 当前: {}）", gw),
+                        None => t("自动识别（推荐）").to_owned(),
+                    },
+                });
+                choices.push(Choice {
+                    value: "none".into(),
+                    label: t("无网关（直连链路 On-Link）").to_owned(),
+                });
+                for adapter in adapters.iter().filter(|a| a.connected) {
+                    let gw = if ipv6 {
+                        adapter.gateway6.map(|ip| ip.to_string())
+                    } else {
+                        adapter.gateway4.map(|ip| ip.to_string())
+                    };
+                    if let Some(ip) = gw {
+                        if !choices.iter().any(|c| c.value == ip) {
+                            choices.push(Choice {
+                                label: tr!("{}（{} 当前网关）", ip, adapter.short_label()),
+                                value: ip,
+                            });
+                        }
+                    }
+                }
+            }
+            if !query.is_empty() {
+                choices.retain(|choice| {
+                    choice.value.to_lowercase().contains(&query)
+                        || choice.label.to_lowercase().contains(&query)
+                });
+            }
+            return Some(choices);
+        }
+
+        let values = self.reference_values_at(doc, path, key).or_else(|| {
+            self.current_spec_at(doc, path, key).ok().and_then(|s| match s.kind {
+                Type::Choice(values) => Some(values.iter().map(|s| (*s).into()).collect()),
+                Type::Boolean => Some(vec!["false".into(), "true".into()]),
+                _ => None,
+            })
+        })?;
         let mut matches: Vec<_> = values
             .into_iter()
             .filter(|s| s.to_lowercase().contains(&query))
@@ -463,12 +744,30 @@ impl Editor {
                         .is_some_and(|tag| tag.to_lowercase().starts_with(&query)))
             });
         }
-        Some(matches)
+        Some(
+            matches
+                .into_iter()
+                .map(|s| Choice {
+                    label: s.clone(),
+                    value: s,
+                })
+                .collect(),
+        )
+    }
+
+    pub fn suggestions(
+        &self,
+        doc: &DocumentMut,
+        key: &str,
+        input: &TextInput,
+    ) -> Option<Vec<String>> {
+        self.field_choices(doc, key, input)
+            .map(|choices| choices.into_iter().map(|c| c.value).collect())
     }
     pub fn new(name: String, text: String) -> Self {
         Self::new_config(name, text, None)
     }
-    pub(crate) fn new_config(name: String, text: String, kind: Option<CoreKind>) -> Self {
+    pub fn new_config(name: String, text: String, kind: Option<CoreKind>) -> Self {
         let mut editor = Self::from_source(name, text);
         editor.kind = kind;
         if kind != Some(CoreKind::Server) {
@@ -498,6 +797,12 @@ impl Editor {
             ..Default::default()
         }
     }
+    pub fn new_nodes(name: String, text: String) -> Self {
+        let mut editor = Self::from_source(name, text).with_kind(CoreKind::Core);
+        editor.scope = EditorScope::Nodes;
+        editor.saved_document = editor.document().ok().map(std::sync::Arc::new);
+        editor
+    }
     pub fn new_routing(name: String, text: String) -> Self {
         let mut editor = Self::from_source(name, text).with_kind(CoreKind::Core);
         editor.scope = EditorScope::Routing;
@@ -513,15 +818,24 @@ impl Editor {
         }
         editor
     }
+    pub fn new_for_scope(
+        name: String,
+        text: String,
+        kind: Option<CoreKind>,
+        scope: EditorScope,
+    ) -> Self {
+        match scope {
+            EditorScope::Config => Self::new_config(name, text, kind),
+            EditorScope::Nodes => Self::new_nodes(name, text),
+            EditorScope::Routing => Self::new_routing(name, text),
+        }
+    }
     pub(crate) fn set_original(&mut self, text: String) {
+        self.new_file = false;
         if text == self.original {
             return;
         }
-        let base = if self.scope == EditorScope::Routing {
-            Self::new_routing(String::new(), text)
-        } else {
-            Self::new_config(String::new(), text, self.kind)
-        };
+        let base = Self::new_for_scope(String::new(), text, self.kind, self.scope);
         self.original = base.original;
         self.saved_document = base.saved_document;
     }
@@ -547,10 +861,12 @@ impl Editor {
         let parsed: DocumentMut = text
             .parse()
             .context(t("配置格式无法解析。原草稿已保留，请修复配置后重新打开"))?;
-        if self.scope == EditorScope::Routing {
-            crate::app::edit::parse_routing_editor_document(&text, t)
-        } else {
-            crate::app::edit::parse_editor_document(&text, self.is_core(&parsed), t)
+        match self.scope {
+            EditorScope::Routing => crate::app::edit::parse_routing_editor_document(&text, t),
+            EditorScope::Nodes => crate::app::edit::parse_nodes_editor_document(&text, t),
+            EditorScope::Config => {
+                crate::app::edit::parse_editor_document(&text, self.is_core(&parsed), t)
+            }
         }
     }
     pub fn update(&mut self, mut doc: DocumentMut) {
@@ -587,7 +903,7 @@ impl Editor {
             );
             return Ok(());
         };
-        let text = if self.scope != EditorScope::Routing && self.kind != Some(CoreKind::Server) {
+        let text = if self.scope == EditorScope::Config && self.kind != Some(CoreKind::Server) {
             astra_platform::config_migration::core(text)?
         } else {
             std::borrow::Cow::Borrowed(text.as_str())
@@ -724,15 +1040,16 @@ impl Editor {
         )
     }
     pub fn import(&mut self, text: String) -> Result<()> {
-        let mut candidate = if self.scope == EditorScope::Routing {
-            Self::new_routing(self.name.clone(), text)
-        } else {
-            Self::new_config(self.name.clone(), text, self.kind)
-        };
+        let mut candidate =
+            Self::new_for_scope(self.name.clone(), text, self.kind, self.scope);
         candidate.kind = self.kind;
         candidate.scope = self.scope;
         candidate.interfaces = self.interfaces.clone();
         candidate.node_tags = self.node_tags.clone();
+        candidate.other_node_tags = self.other_node_tags.clone();
+        candidate.source_path = self.source_path.clone();
+        candidate.new_file = self.new_file;
+        candidate.read_only = self.read_only;
         candidate.subscription_nodes = self.subscription_nodes.clone();
         if self.scope == EditorScope::Routing {
             for collection in &self.form.expanded_collections {
@@ -765,7 +1082,7 @@ impl Editor {
         self.form.vim_z = false;
     }
     pub fn can_close(&self) -> bool {
-        self.scope != EditorScope::Routing && self.source_buffer.is_none() && self.browsing()
+        self.scope == EditorScope::Config && self.source_buffer.is_none() && self.browsing()
     }
     pub fn find_again(&mut self, backwards: bool) -> Result<()> {
         let query = self.form.last_search.clone();
@@ -915,8 +1232,18 @@ impl Editor {
                             path: child.clone(),
                             label,
                         });
+                        if self.scope == EditorScope::Config && key == "outbounds" {
+                            output.push(FlatRow::SplitInlineNodes);
+                        }
                         if key == "rules" && !self.form.expanded_collections.contains(&key) {
                             continue;
+                        }
+                        let count = collection(doc, &child).map(|a| a.len()).unwrap_or(0);
+                        if self.scope == EditorScope::Nodes && key == "outbounds" && count == 0 {
+                            output.push(FlatRow::Info {
+                                path: child.clone(),
+                                label: t("No nodes yet · n add · Ctrl-I import").into(),
+                            });
                         }
                         if let Some(array) = collection(doc, &child) {
                             let groups = if key == "rules" {
@@ -1390,17 +1717,47 @@ impl Editor {
                 astra_model::config::routing::RuleSpec::validate_value(kind, &text)?;
             }
         }
-        let input = text;
+        let input = if proxy_group_name(&self.form.path).is_some()
+            && key == "interface"
+            && text.trim().eq_ignore_ascii_case("inherit")
+        {
+            String::new()
+        } else {
+            text
+        };
         let spec = self.current_spec(&doc, &key)?;
-        let interface_selection = key == "interface" && last_key(&self.form.path) == Some("tun");
-        if interface_selection
-            || (key == "interface" && proxy_group_name(&self.form.path).is_some())
+        if (key == "interface"
+            && (last_key(&self.form.path) == Some("egress")
+                || proxy_group_name(&self.form.path).is_some()))
+            || (matches!(
+                self.form.path.as_slice(),
+                [Part::Key(root), Part::Key(_)] if root == "process_bindings"
+            ) && key == "name")
         {
             anyhow::ensure!(
-                self.reference_values(&doc, &key)
-                    .is_some_and(|values| values.contains(&input)),
-                t("Select a local network adapter with ↑↓")
+                input.len() <= 256 && !input.contains('\0') && !input.chars().any(char::is_control),
+                t("网卡名称不能包含控制字符且不超过 256 字节")
             );
+        } else if last_key(&self.form.path) == Some("egress") && key == "gateway" {
+            let trimmed = input.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("auto")
+                && !trimmed.eq_ignore_ascii_case("none")
+            {
+                trimmed
+                    .parse::<std::net::Ipv4Addr>()
+                    .context(t("请输入有效的 IPv4 网关地址，或 auto / none"))?;
+            }
+        } else if last_key(&self.form.path) == Some("egress") && key == "gateway6" {
+            let trimmed = input.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("auto")
+                && !trimmed.eq_ignore_ascii_case("none")
+            {
+                trimmed
+                    .parse::<std::net::Ipv6Addr>()
+                    .context(t("请输入有效的 IPv6 网关地址，或 auto / none"))?;
+            }
         }
         let previous_tag = if key == "tag" && node_index(&self.form.path).is_some() {
             let previous = table_at(doc.as_table(), &self.form.path)
@@ -1409,7 +1766,9 @@ impl Editor {
                 .unwrap_or("")
                 .to_owned();
             anyhow::ensure!(
-                input == previous || !proxy_targets(&doc).contains(&input),
+                input == previous
+                    || (!proxy_targets(&doc).contains(&input)
+                        && !self.other_node_tags.contains(&input)),
                 t("Proxy target name already exists")
             );
             Some(previous)
@@ -1461,10 +1820,12 @@ impl Editor {
             } else {
                 None
             };
-        let table = table_at_mut(doc.as_table_mut(), &self.form.path)?;
         if remove {
-            table.remove(&key);
+            if table_at(doc.as_table(), &self.form.path).is_some() {
+                table_at_mut(doc.as_table_mut(), &self.form.path)?.remove(&key);
+            }
         } else {
+            let table = table_at_mut(doc.as_table_mut(), &self.form.path)?;
             // Retain the existing field's whitespace and trailing comment.
             let mut item = item;
             if let (Some(old), Some(new)) = (
@@ -1594,11 +1955,6 @@ impl Editor {
                 }
             }
             FlatRow::Field { path, spec, .. } => {
-                if spec.key == "interface"
-                    && (last_key(&path) == Some("tun") || proxy_group_name(&path).is_some())
-                {
-                    self.interfaces = self.interface_names()?;
-                }
                 if proxy_group_name(&path).is_some() && spec.key == "members" {
                     let name = proxy_group_name(&path).unwrap();
                     let chosen: Vec<String> = table_at(doc.as_table(), &path)
@@ -1610,7 +1966,7 @@ impl Editor {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let mut options = proxy_targets(&doc);
+                    let mut options = self.merged_proxy_targets(&doc);
                     options.extend(["DIRECT".into(), "REJECT".into()]);
                     options.extend(chosen.iter().cloned());
                     options.sort();
@@ -1713,7 +2069,10 @@ impl Editor {
                 self.form.selected =
                     (self.form.selected + 1).min(self.visible_rows(&doc).len().saturating_sub(1));
             }
-            FlatRow::UpdateSubscriptions | FlatRow::Info { .. } | FlatRow::Section { .. } => {}
+            FlatRow::UpdateSubscriptions
+            | FlatRow::SplitInlineNodes
+            | FlatRow::Info { .. }
+            | FlatRow::Section { .. } => {}
         }
         Ok(())
     }
@@ -1746,6 +2105,7 @@ impl Editor {
             FlatRow::RuleGroup { start, .. } => format!("group:{start}"),
             FlatRow::AddHeader { .. } => "add".into(),
             FlatRow::UpdateSubscriptions => "update".into(),
+            FlatRow::SplitInlineNodes => "split_inline_nodes".into(),
             _ => String::new(),
         };
         (row.path(), kind)
@@ -1766,6 +2126,7 @@ impl Editor {
             | FlatRow::RuleGroup { label, .. }
             | FlatRow::Section { label, .. }
             | FlatRow::Info { label, .. } => label.clone(),
+            FlatRow::SplitInlineNodes => t("Split inline outbounds to .nodes.toml").to_owned(),
             FlatRow::AddHeader { .. } | FlatRow::UpdateSubscriptions => String::new(),
         }
         .to_lowercase()
@@ -1869,7 +2230,7 @@ impl Editor {
             let targets = proxy_targets(&doc);
             let tag = (2..)
                 .map(|n| format!("{base}-{n}"))
-                .find(|tag| !targets.contains(tag))
+                .find(|tag| !targets.contains(tag) && !self.other_node_tags.contains(tag))
                 .unwrap();
             copy["tag"] = value(tag);
         }
@@ -1999,12 +2360,13 @@ impl Editor {
     }
     fn insert_entry(&mut self, mut table: Table, before: Option<usize>) -> Result<()> {
         let mut doc = self.document()?;
+        let other_tags = self.other_node_tags.clone();
         let array = collection_mut(&mut doc, &self.form.path)?;
         if last_key(&self.form.path) == Some("outbounds") {
             let mut n = array.len() + 1;
-            while array
-                .iter()
-                .any(|t| t.get("tag").and_then(Item::as_str) == Some(format!("edge-{n}").as_str()))
+            while array.iter().any(|t| {
+                t.get("tag").and_then(Item::as_str) == Some(format!("edge-{n}").as_str())
+            }) || other_tags.iter().any(|tag| tag == &format!("edge-{n}"))
             {
                 n += 1;
             }
@@ -2541,7 +2903,9 @@ impl Editor {
             FlatRow::Section { path, .. } => path.len().saturating_sub(1),
             FlatRow::Info { path, .. } | FlatRow::AddHeader { path } => path.len(),
             FlatRow::Collection { path, .. } => path.len().saturating_sub(1),
-            FlatRow::Node { .. } | FlatRow::UpdateSubscriptions => 1,
+            FlatRow::Node { .. }
+            | FlatRow::UpdateSubscriptions
+            | FlatRow::SplitInlineNodes => 1,
             FlatRow::RuleGroup { .. } => 1,
             FlatRow::Rule { .. } => 2,
         };
@@ -2596,6 +2960,9 @@ impl Editor {
             }
             Some(FlatRow::Section { path, .. }) if last_key(path) == Some("tls") => {
                 t("Enter 启用/关闭 TLS；字段始终平铺；d 删除本分组参数").into()
+            }
+            Some(FlatRow::SplitInlineNodes) => {
+                t("Enter split inline outbounds to <name>.nodes.toml via SaveBundle").into()
             }
             Some(FlatRow::AddHeader { path }) => t(if last_key(path) == Some("process_bindings") {
                 "添加应用绑定"

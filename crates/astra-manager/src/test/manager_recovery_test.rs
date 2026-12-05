@@ -150,6 +150,8 @@ async fn restart_adopts_verified_boot_and_rejects_changed_boot_without_killing_i
                             pid: std::process::id(),
                             path,
                             text: core_text.into(),
+                            routing_text: Some(routing_text.into()),
+                            node_files: Vec::new(),
                         })
                     }
                 },

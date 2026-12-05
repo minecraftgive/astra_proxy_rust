@@ -79,7 +79,7 @@ interface=''
     std::fs::write(directory.0.join("profile.routing.toml"), routing_text).unwrap();
     let path = std::fs::canonicalize(path).unwrap();
     let mut app = App::load(&path).unwrap();
-    assert!(app.config.tun.as_ref().unwrap().detects_interface());
+    assert!(app.config.egress.detects_interface(true));
     assert!(app.config.proxy_groups["PROXY"].interface.is_none());
     app.config.tun = None;
     let mut state = State {
@@ -87,6 +87,7 @@ interface=''
         generation: 1,
         path: path.clone(),
         text: source.into(),
+        node_files: Vec::new(),
         routing_text: routing_text.into(),
         current: Arc::new(ArcSwap::from_pointee(app)),
         listeners: Default::default(),

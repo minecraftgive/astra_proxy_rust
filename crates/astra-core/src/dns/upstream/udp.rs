@@ -4,7 +4,7 @@ use anyhow::Result;
 use std::net::SocketAddr;
 use tokio::net::UdpSocket;
 pub(crate) async fn direct(app: &App, address: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
-    let interface = interface(app);
+    let interface = interface(app, Some(address.ip()));
     let address = egress::scoped_destination(address, interface.as_deref())?;
     let socket = UdpSocket::bind(if address.is_ipv4() {
         "0.0.0.0:0"

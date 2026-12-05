@@ -15,7 +15,13 @@ pub enum Intent {
     TestSelectedGroup,
     CloseAllConnections,
     ExplainRoute,
+    EditNodes,
     EditRules,
+    SplitInlineNodes,
+    AttachNodeFile,
+    DetachNodeFile,
+    PrevNodeSource,
+    NextNodeSource,
     NewInstance,
     /// Instance operation on the active profile.
     Op(Operation),
@@ -132,7 +138,7 @@ impl Client {
             entries.push(Entry {
                 scope: "Go to",
                 label: translate(name, language).into(),
-                key: ["1", "2", "3", "4", "5", "6", "7", "8"][index],
+                key: ["1", "2", "3", "4", "5", "6", "7", "8", "9"][index],
                 run: Intent::Page(*page_id),
                 unavailable: None,
             });
@@ -298,6 +304,7 @@ impl Client {
             Intent::ExplainRoute,
             no_explain,
         );
+        add("Nodes", "Edit nodes", "e", Intent::EditNodes, no_profile);
         add("Rules", "Edit rules", "e", Intent::EditRules, no_profile);
         add(
             "Profile",
@@ -335,10 +342,23 @@ impl Client {
             Intent::Op(Operation::ExportConfig),
             no_profile,
         );
-        if self.kind == Kind::Core && self.editor.as_ref().is_some_and(Editor::browsing) {
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.scope == crate::client::editor::EditorScope::Config && e.browsing() && e.has_inline_outbounds())
+        {
+            add(
+                "Nodes",
+                "Split inline outbounds to .nodes.toml",
+                "",
+                Intent::SplitInlineNodes,
+                None,
+            );
+        }
+        if self.editing_nodes() && self.node_editor.as_ref().is_some_and(Editor::browsing) {
             add("Nodes", "Import nodes", "Ctrl-I", Intent::NodeImport, None);
             let unavailable = self
-                .editor
+                .node_editor
                 .as_ref()
                 .unwrap()
                 .selected_node_tags()
@@ -357,6 +377,39 @@ impl Client {
                 "Ctrl-Shift-E",
                 Intent::NodeExport(true),
                 unavailable,
+            );
+            add(
+                "Nodes",
+                "Attach or create external node file",
+                "A",
+                Intent::AttachNodeFile,
+                None,
+            );
+            let no_detach = (!self
+                .active_node_source_info()
+                .is_some_and(|s| s.kind == crate::client::protocol::NodeSourceKind::External))
+            .then_some("Select an external node file first");
+            add(
+                "Nodes",
+                "Detach external node file",
+                "X",
+                Intent::DetachNodeFile,
+                no_detach,
+            );
+            let single_source = (self.node_sources.len() <= 1).then_some("Only one node source");
+            add(
+                "Nodes",
+                "Previous node source",
+                "[",
+                Intent::PrevNodeSource,
+                single_source,
+            );
+            add(
+                "Nodes",
+                "Next node source",
+                "]",
+                Intent::NextNodeSource,
+                single_source,
             );
         }
         if self.editing_routing() && self.rule_editor.as_ref().is_some_and(Editor::browsing) {
@@ -447,7 +500,13 @@ impl Client {
                 self.navigate(RULES);
                 self.explain_active_route()
             }
+            Intent::EditNodes => self.edit_nodes(),
             Intent::EditRules => self.edit_rules(),
+            Intent::SplitInlineNodes => self.editor_action(EditorAction::SplitInlineNodes),
+            Intent::AttachNodeFile => self.editor_action(EditorAction::AttachNodeFile),
+            Intent::DetachNodeFile => self.editor_action(EditorAction::DetachNodeFile),
+            Intent::PrevNodeSource => self.editor_action(EditorAction::PrevNodeSource),
+            Intent::NextNodeSource => self.editor_action(EditorAction::NextNodeSource),
             Intent::NewInstance => {
                 self.navigate(PROFILES);
                 self.prompt(Prompt::AddName(self.kind));

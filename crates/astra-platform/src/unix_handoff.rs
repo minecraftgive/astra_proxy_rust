@@ -233,6 +233,11 @@ pub fn ticket_eq(a: &str, b: &str) -> bool {
         == 0
 }
 
+/// Effective `(uid, gid)` of the current process for Unix elevation hand-offs.
+pub fn current_owner() -> (u32, u32) {
+    unsafe { (libc::geteuid(), libc::getegid()) }
+}
+
 /// The kernel's view of the process on the other end of a connected Unix
 /// socket. Both sides verify it independently of anything the peer claims.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

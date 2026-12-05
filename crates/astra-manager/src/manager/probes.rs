@@ -4,7 +4,11 @@
 //! Probes use their own slots and never hold the node test slot.
 use super::DiagnosticPlan;
 use anyhow::{Context, Result};
-use astra_model::diagnostics::{Probe, ProbeRequest, ProbeServe};
+use astra_model::{
+    control::ConfigFileSnapshot,
+    diagnostics::{Probe, ProbeRequest},
+};
+use serde::Serialize;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -27,6 +31,18 @@ struct Key {
     executable: PathBuf,
     config_path: PathBuf,
     text: String,
+    node_files: Vec<ConfigFileSnapshot>,
+    routing_text: Option<String>,
+    send_overrides: bool,
+}
+
+#[derive(Serialize)]
+struct ProbeServePayload<'a> {
+    config: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_files: Option<&'a [ConfigFileSnapshot]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routing_text: Option<&'a str>,
 }
 
 struct Worker {
@@ -55,9 +71,16 @@ impl Worker {
         })
     }
     async fn initialize(&mut self) -> Result<()> {
-        let mut first = serde_json::to_vec(&ProbeServe {
-            config: self.key.text.clone(),
-        })?;
+        let payload = ProbeServePayload {
+            config: &self.key.text,
+            node_files: self.key.send_overrides.then_some(self.key.node_files.as_slice()),
+            routing_text: if self.key.send_overrides {
+                self.key.routing_text.as_deref()
+            } else {
+                None
+            },
+        };
+        let mut first = serde_json::to_vec(&payload)?;
         first.push(b'\n');
         self.input.write_all(&first).await?;
         Ok(())
@@ -134,10 +157,23 @@ impl Probes {
             "diagnostic_connect_timeout_secs must be between 1 and 60"
         );
         let round_limit = config.diagnostic_node_timeout() + Duration::from_secs(10);
+        let (node_files, routing_text, send_overrides) = match &plan.node_files {
+            Some(files) => (files.clone(), plan.routing_text.clone(), true),
+            None => (
+                super::nodes::collect_node_snapshots_best_effort(&plan.config_path, &plan.text),
+                super::read_routing_text_if_needed(&plan.config_path, &plan.text)
+                    .ok()
+                    .flatten(),
+                false,
+            ),
+        };
         let key = Key {
             executable: plan.executable.clone(),
             config_path: plan.config_path.clone(),
             text: plan.text.clone(),
+            node_files,
+            routing_text,
+            send_overrides,
         };
         let slot = self.slot(name);
         let mut guard = slot.lock().await;

@@ -213,7 +213,7 @@ pub const SPECS: &[Spec] = &[
     Spec {
         id: Id::Settings,
         label: "Open settings",
-        key: "8",
+        key: "9",
         scope: Scope::Global,
         repeat: Repeat::Once,
     },
@@ -266,7 +266,7 @@ pub fn repeatable(key: KeyEvent) -> bool {
     })
 }
 pub fn help() -> String {
-    let mut text = String::from(t("Tab / Shift-Tab  Focus region\n↑↓ / hjkl / gg / G / Ctrl-D / Ctrl-U  Navigate & scroll\nEnter  Activate focused item\nEsc  Back; configuration drafts are retained\n1–8  Pages (outside text input)\n:  Command palette\nzc / zo / zM / zR  Fold / expand section in editor\nCtrl-Z / Ctrl-Y  Undo / redo draft\ny / n  Confirm / cancel prompt\n\n"));
+    let mut text = String::from(t("Tab / Shift-Tab  Focus region\n↑↓ / hjkl / gg / G / Ctrl-D / Ctrl-U  Navigate & scroll\nEnter  Activate focused item\nEsc  Back; configuration drafts are retained\n1–9  Pages (outside text input)\n:  Command palette\nzc / zo / zM / zR  Fold / expand section in editor\nCtrl-Z / Ctrl-Y  Undo / redo draft\ny / n  Confirm / cancel prompt\n\n"));
     for spec in SPECS.iter().filter(|s| !s.key.is_empty()) {
         text.push_str(&format!("{}  {}\n", spec.key, t(spec.label)));
     }
@@ -274,6 +274,11 @@ pub fn help() -> String {
         "\n{}\n{}\n",
         t("Logs"),
         t(crate::client::logs::KEY_HELP)
+    ));
+    text.push_str(&format!(
+        "\n{}\n{}\n",
+        t("Nodes"),
+        t("n add node · Enter fold/edit · [ ] source · A attach · X detach · v/V mark · y duplicate · d delete · K/J move · / search · Ctrl-I import · Ctrl-E export · Ctrl-S save")
     ));
     text.push_str(&format!(
         "\n{}\n{}\n",

@@ -27,8 +27,13 @@ impl Draft {
         scope: crate::client::editor::EditorScope,
         text: String,
     ) -> Result<Self> {
+        let limit = if scope == crate::client::editor::EditorScope::Nodes {
+            astra_model::config::NODES_DOCUMENT_LIMIT
+        } else {
+            480 * 1024
+        };
         ensure!(
-            text.len() <= 480 * 1024,
+            text.len() <= limit,
             t("External draft exceeds 480 KiB")
         );
         let directory = home.join("external-drafts");
@@ -38,6 +43,7 @@ impl Draft {
             .as_nanos();
         let prefix = match scope {
             crate::client::editor::EditorScope::Config => "draft",
+            crate::client::editor::EditorScope::Nodes => "nodes",
             crate::client::editor::EditorScope::Routing => "routing",
         };
         let path = directory.join(format!("{prefix}-{}-{nonce}.toml", std::process::id()));
@@ -60,12 +66,17 @@ impl Draft {
         self.migrated_base.as_deref().unwrap_or(&self.base)
     }
     pub fn read(&self) -> Result<String> {
+        let limit = if self.scope == crate::client::editor::EditorScope::Nodes {
+            astra_model::config::NODES_DOCUMENT_LIMIT
+        } else {
+            480 * 1024
+        };
         let mut data = Vec::new();
         fs::File::open(&self.path)?
-            .take(480 * 1024 + 1)
+            .take(limit as u64 + 1)
             .read_to_end(&mut data)?;
         ensure!(
-            data.len() <= 480 * 1024,
+            data.len() <= limit,
             t("External draft exceeds 480 KiB")
         );
         Ok(String::from_utf8(data)

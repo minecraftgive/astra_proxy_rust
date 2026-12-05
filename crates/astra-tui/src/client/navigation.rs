@@ -8,28 +8,31 @@ pub const OVERVIEW: usize = 0;
 pub const PROXIES: usize = 1;
 pub const CONNECTIONS: usize = 2;
 pub const DNS: usize = 3;
-pub const RULES: usize = 4;
-pub const LOGS: usize = 5;
-pub const PROFILES: usize = 6;
-pub const SETTINGS: usize = 7;
+pub const NODES: usize = 4;
+pub const RULES: usize = 5;
+pub const LOGS: usize = 6;
+pub const PROFILES: usize = 7;
+pub const SETTINGS: usize = 8;
 
-pub const PAGES: [(usize, &str); 8] = [
+pub const PAGES: [(usize, &str); 9] = [
     (OVERVIEW, "Overview"),
     (PROXIES, "Proxies"),
     (CONNECTIONS, "Connections"),
     (DNS, "DNS queries"),
+    (NODES, "Nodes"),
     (RULES, "Rules"),
     (LOGS, "Logs"),
     (PROFILES, "Profiles"),
     (SETTINGS, "Settings"),
 ];
 
-pub const PAGE_NAMES: [&str; 8] = [
+pub const PAGE_NAMES: [&str; 9] = [
     PAGES[0].1, PAGES[1].1, PAGES[2].1, PAGES[3].1, PAGES[4].1, PAGES[5].1, PAGES[6].1, PAGES[7].1,
+    PAGES[8].1,
 ];
 
-pub const PAGE_SHORT_NAMES: [&str; 8] = [
-    "Overview", "Proxies", "Conns", "DNS", "Rules", "Logs", "Profiles", "Settings",
+pub const PAGE_SHORT_NAMES: [&str; 9] = [
+    "Overview", "Proxies", "Conns", "DNS", "Nodes", "Rules", "Logs", "Profiles", "Prefs",
 ];
 
 impl Client {
@@ -38,6 +41,10 @@ impl Client {
         let page = page.min(SETTINGS);
         if self.page != page {
             self.overlays.search_on_open = false;
+        }
+        if self.page == NODES && page != NODES {
+            self.remember_node_draft();
+            self.node_editor = None;
         }
         if self.page == RULES && page != RULES {
             self.remember_routing_draft();
@@ -63,6 +70,9 @@ impl Client {
             if let Some(name) = self.log_source() {
                 return self.open_logs(name);
             }
+        }
+        if page == NODES {
+            return self.ensure_node_editor();
         }
         if page == RULES {
             return self.ensure_rule_editor();
@@ -95,7 +105,9 @@ impl Client {
             if let Some(index) = self.rows().iter().position(|r| &r.instance.name == name) {
                 self.selected_profile = index;
             }
-            if row_kind == Kind::Core && launch.view == Some(View::Rules) {
+            if row_kind == Kind::Core
+                && matches!(launch.view, Some(View::Nodes | View::Rules))
+            {
                 self.active_profile = Some(name.clone());
             }
         }
@@ -108,6 +120,10 @@ impl Client {
                 .selected()
                 .filter(|r| r.instance.kind == Kind::Core)
                 .map(|r| Action::Diagnostics(r.instance.name.clone())),
+            Some(View::Nodes) => match self.ensure_node_editor() {
+                Input::Run(action, _) => Some(action),
+                _ => None,
+            },
             Some(View::Rules) => match self.ensure_rule_editor() {
                 Input::Run(action, _) => Some(action),
                 _ => None,

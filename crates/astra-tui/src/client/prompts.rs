@@ -38,8 +38,8 @@ impl Client {
             Prompt::ForceStart(name) if input == "yes" => Some(Action::ForceStart(name)),
             Prompt::Shutdown if input == "yes" => Some(Action::Shutdown),
             Prompt::Discard if input == "yes" => self.discard_current_draft(),
-            Prompt::OverwriteConflict { routing } if input == "yes" => {
-                match self.prepare_overwrite_save(routing) {
+            Prompt::OverwriteConflict { scope, path } if input == "yes" => {
+                match self.prepare_overwrite_save(scope, path) {
                     Ok(action) => Some(action),
                     Err(error) => {
                         self.notify_error(format!("{error:#}"));
@@ -47,14 +47,37 @@ impl Client {
                     }
                 }
             }
-            Prompt::OverwriteConflict { routing } if input == "reload" => {
-                let target = if routing {
-                    self.active_core()
-                        .map(|r| Action::ReadRouting(r.instance.name.clone()))
-                } else {
-                    self.editor.as_ref().map(|e| Action::Read(e.name.clone()))
+            Prompt::OverwriteConflict { scope, path } if input == "reload" => {
+                let target = match scope {
+                    crate::client::editor::EditorScope::Routing => self
+                        .active_core()
+                        .map(|r| Action::ReadRouting(r.instance.name.clone())),
+                    crate::client::editor::EditorScope::Nodes => self.active_core().map(|r| {
+                        Action::ReadNodes {
+                            name: r.instance.name.clone(),
+                            path: path.clone().or_else(|| self.active_node_source.clone()),
+                        }
+                    }),
+                    crate::client::editor::EditorScope::Config => {
+                        self.editor.as_ref().map(|e| Action::Read(e.name.clone()))
+                    }
                 };
                 self.discard_current_draft().or(target)
+            }
+            Prompt::AttachNodeFile => {
+                anyhow::ensure!(
+                    !input.is_empty(),
+                    "{}",
+                    t("Enter a node file path (e.g. nodes/hk.nodes.toml)")
+                );
+                let name = self
+                    .active_core()
+                    .map(|r| r.instance.name.clone())
+                    .context(t("Open a configuration first"))?;
+                Some(Action::AttachNodeFile { name, entry: input })
+            }
+            Prompt::DetachNodeFile { name, path, .. } if input == "yes" => {
+                Some(Action::DetachNodeFile { name, path })
             }
             Prompt::QuitUnsaved => None,
             Prompt::Find(page) => {
@@ -89,7 +112,7 @@ impl Client {
                 anyhow::ensure!(
                     editor.scope == crate::client::editor::EditorScope::Routing,
                     "{}",
-                    t("Routing rules moved to the Rules page (5)")
+                    t("Routing rules moved to the Rules page (6)")
                 );
                 let resolved = crate::client::import::path(&input, &cwd)
                     .ok()
@@ -107,54 +130,98 @@ impl Client {
                 None
             }
             Prompt::Import => {
+                use crate::client::editor::EditorScope;
                 let share = astra_convert::share::is_share(&input);
-                let routing = self.editor.is_none() && self.editing_routing();
+                let editor = self.active_editor().context("Missing editor")?;
+                let scope = editor.scope;
                 if share {
-                    if routing {
-                        anyhow::bail!(
-                            "{}",
-                            t("Share links import nodes into a core profile, not routing rules")
-                        );
+                    if scope != EditorScope::Nodes {
+                        anyhow::bail!("{}", t("Manage nodes on the Nodes page (5)"));
                     }
                     self.prepare_node_import(&input, crate::client::import::MergeMode::Append)?;
                     return Ok(None);
                 }
-                let editor = self.active_editor().context("Missing editor")?;
                 let current = editor.text();
                 let original = editor.original.clone();
-                let (label, imported) = if routing {
-                    let resolved = crate::client::import::path(&input, &cwd)
-                        .ok()
-                        .filter(|p| p.is_file());
-                    let source = resolved
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| input.clone());
-                    let current_default = toml::from_str::<toml::Value>(&current)
-                        .ok()
-                        .and_then(|v| v.get("default_action")?.as_str().map(str::to_owned));
-                    let imported = crate::client::import::routing_file_at(
-                        &source,
-                        &cwd,
-                        current_default.as_deref(),
-                    )?;
-                    let label = resolved
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| t("Routing input").into());
-                    (label, imported)
-                } else {
-                    let path = crate::client::import::path(&input, &cwd)?;
-                    let imported = crate::client::import::load(&path, self.kind, &current)?;
-                    (path.display().to_string(), imported)
+                let other_tags = editor.other_node_tags.clone();
+                let (label, text, nodes_toml, routing_toml, warnings) = match scope {
+                    EditorScope::Routing => {
+                        let resolved = crate::client::import::path(&input, &cwd)
+                            .ok()
+                            .filter(|p| p.is_file());
+                        let source = resolved
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| input.clone());
+                        let current_default = toml::from_str::<toml::Value>(&current)
+                            .ok()
+                            .and_then(|v| v.get("default_action")?.as_str().map(str::to_owned));
+                        let imported = crate::client::import::routing_file_at(
+                            &source,
+                            &cwd,
+                            current_default.as_deref(),
+                        )?;
+                        let label = resolved
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| t("Routing input").into());
+                        (label, imported.text, None, None, imported.warnings)
+                    }
+                    EditorScope::Nodes => {
+                        let resolved = crate::client::import::path(&input, &cwd)
+                            .ok()
+                            .filter(|p| p.is_file());
+                        let source = resolved
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| input.clone());
+                        let imported = crate::client::import::nodes_file_at(&source, &cwd)?;
+                        let _ = &other_tags;
+                        let label = resolved
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| t("Nodes input").into());
+                        (label, imported.text, None, None, imported.warnings)
+                    }
+                    EditorScope::Config => {
+                        let path = crate::client::import::path(&input, &cwd)?;
+                        let imported =
+                            crate::client::import::import_config(&path, self.kind, &current)?;
+                        (
+                            path.display().to_string(),
+                            imported.core_toml,
+                            imported.nodes_toml,
+                            imported.routing_toml,
+                            imported.warnings,
+                        )
+                    }
                 };
-                if current != original || !imported.warnings.is_empty() {
+                if current != original
+                    || !warnings.is_empty()
+                    || nodes_toml.is_some()
+                    || routing_toml.is_some()
+                {
                     let mut notices = vec![label];
+                    if nodes_toml.is_some() || routing_toml.is_some() {
+                        let mut targets = vec!["core.toml"];
+                        if nodes_toml.is_some() {
+                            targets.push(".nodes.toml");
+                        }
+                        if routing_toml.is_some() {
+                            targets.push(".routing.toml");
+                        }
+                        notices.push(format!(
+                            "{}: {}",
+                            t("Writes companion files atomically"),
+                            targets.join(" + ")
+                        ));
+                    }
                     if current != original {
                         notices.push(t("Unsaved draft will be replaced").into());
                     }
-                    notices.extend(imported.warnings.iter().map(|s| t(s).to_owned()));
+                    notices.extend(warnings.iter().map(|s| t(s).to_owned()));
                     self.prompt(Prompt::ImportConfirm {
-                        text: imported.text,
+                        text,
+                        nodes_toml,
+                        routing_toml,
                         notices: notices.join("\n\n"),
                     });
                     self.overlays.scroll_reset_epoch =
@@ -162,15 +229,41 @@ impl Client {
                 } else {
                     self.active_editor_mut()
                         .context("Missing editor")?
-                        .import(imported.text)?;
+                        .import(text)?;
+                    self.sync_editor_tags();
                     self.message = "Imported to draft · Ctrl-S save".into();
                 }
                 None
             }
-            Prompt::ImportConfirm { text, .. } if input == "yes" => {
+            Prompt::ImportConfirm {
+                text,
+                nodes_toml,
+                routing_toml,
+                ..
+            } if input == "yes" => {
+                if nodes_toml.is_some() || routing_toml.is_some() {
+                    let core_original = self
+                        .active_editor()
+                        .filter(|e| e.scope == crate::client::editor::EditorScope::Config)
+                        .map(|e| e.original.clone())
+                        .unwrap_or_default();
+                    let name = self
+                        .active_editor()
+                        .map(|e| e.name.clone())
+                        .or_else(|| self.active_core().map(|r| r.instance.name.clone()))
+                        .context("Missing editor")?;
+                    return Ok(Some(Action::ImportBundle {
+                        name,
+                        core_original,
+                        core_toml: text,
+                        nodes_toml,
+                        routing_toml,
+                    }));
+                }
                 self.active_editor_mut()
                     .context("Missing editor")?
                     .import(text)?;
+                self.sync_editor_tags();
                 self.message = "Imported to draft · Ctrl-S save".into();
                 None
             }
@@ -270,6 +363,10 @@ impl Prompt {
             Self::QuitUnsaved => Some(
                 t("Unsaved configuration drafts remain. y save & quit · n discard & quit · Esc cancel").into(),
             ),
+            Self::DetachNodeFile { label, .. } => Some(format!(
+                "{label}\n\n{}",
+                t("Removes the path from node_files without deleting the file on disk.")
+            )),
             _ => None,
         }
     }

@@ -8,6 +8,42 @@ fn unchanged(before: &Identity, after: &Identity) -> bool {
         && before.applied == after.applied
 }
 
+async fn read_runtime(
+    socket: &std::path::Path,
+) -> Result<(
+    astra_model::runtime::Snapshot,
+    Option<astra_model::runtime::EgressStatus>,
+)> {
+    if let Ok(value) = astra_ipc::control::runtime_telemetry(socket).await {
+        if let Ok(view) = serde_json::from_value::<astra_model::runtime::RuntimeView>(value) {
+            let egress = view.telemetry.and_then(|t| t.egress.map(|e| *e));
+            return Ok((view.snapshot, egress));
+        }
+    }
+    let snapshot = astra_ipc::control::runtime(socket, astra_model::runtime::Command::Snapshot)
+        .await
+        .context("Read pinning runtime snapshot")?;
+    Ok((snapshot, None))
+}
+
+fn offline_egress() -> Option<astra_model::runtime::EgressStatus> {
+    let adapters = astra_platform::client_os::network_interfaces::adapters(None).ok()?;
+    let adapter = adapters.into_iter().find(|adapter| {
+        adapter.connected
+            && adapter.is_default
+            && adapter.kind
+                == astra_platform::client_os::network_interfaces::AdapterKind::Physical
+    })?;
+    Some(astra_model::runtime::EgressStatus {
+        mode: "auto".into(),
+        configured_interface: None,
+        interface: Some(adapter.id),
+        friendly_name: adapter.friendly_name,
+        gateway: adapter.gateway4.map(|ip| ip.to_string()),
+        gateway6: adapter.gateway6.map(|ip| ip.to_string()),
+    })
+}
+
 impl DiagnosticPlan {
     pub(super) async fn path_context(
         &self,
@@ -54,24 +90,43 @@ impl DiagnosticPlan {
                 "Core process changed; choose a confirmed concrete node"
             );
             self.refresh().await?;
-            let runtime =
-                astra_ipc::control::runtime(&socket, astra_model::runtime::Command::Snapshot)
-                    .await
-                    .context("Read pinning runtime snapshot")?;
+            let (runtime, runtime_egress) = read_runtime(&socket).await?;
             let after = astra_ipc::control::identity(&socket)
                 .await
                 .context("Verify pinning core identity")?;
-            let digest = crate::manager::best_effort_digest_for_core(&self.config_path, &self.text);
+            let digest = astra_ipc::control::bundle_config_digest(
+                &self.text,
+                self.node_files.as_deref().unwrap_or(&[]),
+                self.routing_text.as_deref(),
+            );
             anyhow::ensure!(unchanged(&before, &after) && runtime.pid == after.process.pid
                 && after.applied.as_ref().is_some_and(|applied| applied.digest == digest && applied.path == self.config_path),
                 "Core/configuration changed during pinning; choose a confirmed concrete node and retry");
-            let pinned = selection::rebuild(&self.text, tag, Some(&runtime))?;
+            let pinned = selection::rebuild_with_nodes(
+                Some(&self.config_path),
+                &self.text,
+                self.node_files.as_deref(),
+                tag,
+                Some(&runtime),
+                runtime_egress.as_ref(),
+            )?;
             context.running_core = Some(after);
             context.config_digest = Some(digest.to_string());
             context.config_observation = "matched_running".into();
             pinned
         } else {
-            selection::rebuild(&self.text, tag, None)?
+            let offline = tokio::task::spawn_blocking(offline_egress)
+                .await
+                .ok()
+                .flatten();
+            selection::rebuild_with_nodes(
+                Some(&self.config_path),
+                &self.text,
+                self.node_files.as_deref(),
+                tag,
+                None,
+                offline.as_ref(),
+            )?
         };
         context.actual_egress = Egress::Outbound(pinned.leaf_tag.clone());
         context.egress_source = "pinned_request".into();
@@ -103,10 +158,9 @@ impl DiagnosticPlan {
                 Some(before.process.pid) == *pid && unchanged(captured, &before),
                 "Core reloaded or restarted after pinning; choose a concrete node and retry"
             );
-            let runtime =
-                astra_ipc::control::runtime(socket, astra_model::runtime::Command::Snapshot)
-                    .await
-                    .context("Recheck selected path")?;
+            let (runtime, runtime_egress) = read_runtime(socket)
+                .await
+                .context("Recheck selected path")?;
             let after = astra_ipc::control::identity(socket)
                 .await
                 .context("Recheck pinning configuration")?;
@@ -114,7 +168,14 @@ impl DiagnosticPlan {
                 runtime.pid == after.process.pid && unchanged(&before, &after),
                 "Core changed during pinning revalidation; retry with a concrete node"
             );
-            let current = selection::rebuild(&self.text, &pinned.requested_tag, Some(&runtime))?;
+            let current = selection::rebuild_with_nodes(
+                Some(&self.config_path),
+                &self.text,
+                self.node_files.as_deref(),
+                &pinned.requested_tag,
+                Some(&runtime),
+                runtime_egress.as_ref(),
+            )?;
             anyhow::ensure!(
                 selection::same_path(pinned, &current),
                 "Selected path switched after sampling; choose a concrete node and retry"

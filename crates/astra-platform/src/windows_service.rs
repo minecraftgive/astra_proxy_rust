@@ -8,7 +8,10 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, Read},
-    os::windows::ffi::{OsStrExt, OsStringExt},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        io::AsRawHandle,
+    },
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     time::{Duration, Instant},
@@ -22,7 +25,9 @@ use windows_sys::Win32::{
         Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
         DACL_SECURITY_INFORMATION,
     },
-    Storage::FileSystem::{DELETE, READ_CONTROL, WRITE_DAC},
+    Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, READ_CONTROL, WRITE_DAC,
+    },
     System::{
         Com::CoTaskMemFree,
         Pipes::GetNamedPipeServerProcessId,
@@ -284,7 +289,7 @@ fn wait_state(service: &ServiceHandle, desired: u32) -> io::Result<SERVICE_STATU
                 "Windows service did not change state in time",
             ));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 fn start(service: &ServiceHandle) -> io::Result<SERVICE_STATUS_PROCESS> {
@@ -529,14 +534,35 @@ pub fn run_cli() -> io::Result<()> {
     }
 }
 
+fn file_identity(file: &File) -> io::Result<Option<(u32, u32, u32)>> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.dwVolumeSerialNumber == 0 && info.nFileIndexHigh == 0 && info.nFileIndexLow == 0 {
+        return Ok(None);
+    }
+    Ok(Some((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    )))
+}
+
 fn same_contents(left: &Path, right: &Path) -> io::Result<bool> {
     let mut left = File::open(left)?;
     let mut right = File::open(right)?;
     if left.metadata()?.len() != right.metadata()?.len() {
         return Ok(false);
     }
-    let mut a = [0; 64 * 1024];
-    let mut b = [0; 64 * 1024];
+    if let (Ok(Some(left_id)), Ok(Some(right_id))) = (file_identity(&left), file_identity(&right)) {
+        if left_id == right_id {
+            return Ok(true);
+        }
+    }
+    const CHUNK_SIZE: usize = 1024 * 1024;
+    let mut a = vec![0u8; CHUNK_SIZE];
+    let mut b = vec![0u8; CHUNK_SIZE];
     loop {
         let length = left.read(&mut a)?;
         if length == 0 {
@@ -587,7 +613,7 @@ pub fn spawn(exe: &Path, args: &[OsString]) -> io::Result<ElevatedChild> {
             Err(error)
                 if matches!(error.raw_os_error(), Some(2 | 231)) && Instant::now() < deadline =>
             {
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(15));
             }
             Err(error) => return Err(error),
         }

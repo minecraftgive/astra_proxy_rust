@@ -1,10 +1,14 @@
-//! Proxy Core owns the subscription's last validated runtime snapshot.
-use crate::App;
-use anyhow::{ensure, Result};
-use astra_convert::subscription::{Subscription, LEGACY_SOURCE};
-use serde::{Deserialize, Serialize};
+//! Proxy Core owns the subscription's last validated runtime overlay.
+use crate::{
+    config::{OutboundConfig, ProxyConfig},
+    App, NodeOverrides, RoutingOverride,
+};
+use anyhow::{ensure, Context, Result};
+use astra_convert::subscription::Subscription;
+use astra_model::config::subscription::{SubscriptionOverlay, SubscriptionOverlayCache};
+use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io::Read,
     path::{Path, PathBuf},
     sync::{
@@ -20,7 +24,6 @@ pub(crate) async fn download(
     user_agent: &str,
     proxy: &str,
 ) -> Result<String> {
-    use anyhow::Context;
     use astra_convert::subscription::{diagnostics, http as subscription_http};
     use http_body_util::{BodyExt, Empty};
     use hyper_util::rt::TokioIo;
@@ -184,34 +187,26 @@ pub(crate) async fn download(
     })?
 }
 
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Cache {
-    pub base: String,
-    pub effective: String,
-    #[serde(default)]
-    pub subscriptions: BTreeMap<String, Subscription>,
-    #[serde(rename = "ownership", skip_serializing)]
-    legacy_ownership: Option<Subscription>,
-    #[serde(skip)]
-    saved: AtomicBool,
+pub(crate) struct OverlayState {
+    pub(crate) cache: SubscriptionOverlayCache,
+    pub(crate) saved: AtomicBool,
 }
 
-impl Cache {
-    fn new(base: String, effective: String, app: &App) -> Self {
+impl OverlayState {
+    fn new(cache: SubscriptionOverlayCache, saved: bool) -> Self {
         Self {
-            base,
-            effective,
-            subscriptions: app.config.subscription_sources(),
-            legacy_ownership: None,
-            saved: false.into(),
+            cache,
+            saved: AtomicBool::new(saved),
         }
     }
+}
 
-    fn attach(self, app: &mut App) {
-        // Management snapshots expose the saved local configuration.
-        app.source_text.clone_from(&self.base);
-        app.subscription_cache = Some(Arc::new(self));
-    }
+#[derive(Deserialize, Default)]
+struct ConvertedOverlayPayload {
+    #[serde(default)]
+    outbounds: Vec<OutboundConfig>,
+    #[serde(default)]
+    proxy_groups: BTreeMap<String, astra_model::groups::Group>,
 }
 
 fn path(config: &Path) -> Result<PathBuf> {
@@ -221,8 +216,8 @@ fn path(config: &Path) -> Result<PathBuf> {
     )?)
 }
 
-fn read(config: &Path) -> Option<Cache> {
-    let load = || -> Result<Cache> {
+fn read(config: &Path) -> Option<OverlayState> {
+    let load = || -> Result<OverlayState> {
         let mut bytes = Vec::new();
         let runtime = path(config)?;
         std::fs::File::open(if runtime.exists() {
@@ -236,100 +231,200 @@ fn read(config: &Path) -> Option<Cache> {
             bytes.len() <= 16 * 1024 * 1024,
             "subscription cache too large"
         );
-        let mut cache: Cache = serde_json::from_slice(&bytes)?;
-        if let Some(old) = cache.legacy_ownership.take().filter(|s| !s.url.is_empty()) {
-            cache
-                .subscriptions
-                .entry(LEGACY_SOURCE.into())
-                .or_insert(old);
-        }
-        cache.saved.store(true, Ordering::Relaxed);
-        Ok(cache)
+        let cache: SubscriptionOverlayCache = serde_json::from_slice(&bytes)?;
+        ensure!(
+            cache.version == SubscriptionOverlayCache::VERSION,
+            "unsupported subscription cache version"
+        );
+        Ok(OverlayState::new(cache, true))
     };
     load().ok()
 }
 
-fn effective_text(cache: &Cache) -> Result<String> {
-    // Older caches kept ownership separately from the effective document.
-    let effective = astra_platform::config_migration::core(&cache.effective)?;
-    let mut doc: toml::Table = toml::from_str(&effective)?;
-    let mut changed = false;
-    for (name, source) in &cache.subscriptions {
-        let settings = doc
-            .get_mut("subscriptions")
-            .and_then(|v| v.as_table_mut())
-            .and_then(|s| s.get_mut(name))
-            .and_then(|s| s.as_table_mut())
-            .filter(|s| s.get("url").and_then(|v| v.as_str()) == Some(source.url.as_str()));
-        if let Some(settings) = settings {
-            for (key, tags) in [
-                ("managed_nodes", &source.managed_nodes),
-                ("managed_groups", &source.managed_groups),
-            ] {
-                let value = toml::Value::try_from(tags)?;
-                if settings.get(key) != Some(&value) {
-                    settings.insert(key.into(), value);
-                    changed = true;
+/// Apply subscription groups and optional cached/updated overlay AFTER manual node sources are merged.
+/// Rejects any overlay whose node or group tag collides with any manual node tag.
+pub(crate) fn apply_overlay(
+    config: &mut ProxyConfig,
+    manual_tags: &HashSet<String>,
+    merged_sourced: &mut Vec<(OutboundConfig, String)>,
+    overlay: Option<&SubscriptionOverlayCache>,
+) -> Result<()> {
+    if config.subscriptions.is_empty() {
+        return Ok(());
+    }
+    let sources: Vec<(String, Subscription)> = config
+        .subscriptions
+        .iter()
+        .map(|(name, settings)| (name.clone(), settings.clone()))
+        .collect();
+    for (source_name, sub_settings) in sources {
+        let existing = config
+            .proxy_groups
+            .iter()
+            .find(|(_, g)| g.subscription.as_deref() == Some(source_name.as_str()))
+            .map(|(name, _)| name.clone());
+        let group_name = if let Some(name) = existing {
+            name
+        } else {
+            let stem: String = source_name
+                .chars()
+                .scan(0usize, |len, c| {
+                    *len += c.len_utf8();
+                    (*len <= 42).then_some(c)
+                })
+                .collect();
+            let mut name = stem.clone();
+            let mut index = 1usize;
+            while name == "PROXY"
+                || astra_model::groups::builtin(&name)
+                || manual_tags.contains(&name)
+                || config.proxy_groups.contains_key(&name)
+            {
+                name = format!("{stem}-subscription-{index}");
+                index += 1;
+            }
+            config.proxy_groups.insert(
+                name.clone(),
+                astra_model::groups::Group {
+                    subscription: Some(source_name.clone()),
+                    mode: astra_model::groups::Mode::Select,
+                    include_in_proxy: true,
+                    ..Default::default()
+                },
+            );
+            name
+        };
+
+        let matched = overlay
+            .and_then(|cache| cache.subscriptions.get(&source_name))
+            .filter(|entry| entry.url == sub_settings.url);
+        if let Some(entry) = matched {
+            for outbound in &entry.outbounds {
+                let tag = outbound.tag();
+                ensure!(
+                    !manual_tags.contains(tag),
+                    "subscription `{source_name}` node `{tag}` conflicts with a manual node"
+                );
+            }
+            let label = format!("subscription:{source_name}");
+            let mut available = HashSet::with_capacity(entry.outbounds.len());
+            for outbound in &entry.outbounds {
+                available.insert(outbound.tag());
+                merged_sourced.push((outbound.clone(), label.clone()));
+            }
+            if let Some(sub) = config.subscriptions.get_mut(&source_name) {
+                sub.managed_nodes = entry.managed_nodes.clone();
+                sub.managed_groups = entry.managed_groups.clone();
+            }
+            let members: Vec<String> = entry
+                .managed_nodes
+                .iter()
+                .filter(|tag| available.contains(tag.as_str()))
+                .cloned()
+                .collect();
+            if let Some(group) = config.proxy_groups.get_mut(&group_name) {
+                group.members = members;
+                if group
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selected| !group.members.contains(selected))
+                {
+                    group.selected = None;
                 }
             }
+            if sub_settings.import_groups {
+                for (gname, imported_group) in &entry.groups {
+                    ensure!(
+                        !manual_tags.contains(gname),
+                        "subscription `{source_name}` group `{gname}` conflicts with a manual node"
+                    );
+                    if astra_model::groups::builtin(gname)
+                        || config.proxy_groups.contains_key(gname)
+                    {
+                        continue;
+                    }
+                    config
+                        .proxy_groups
+                        .insert(gname.clone(), imported_group.clone());
+                }
+            }
+        } else if let Some(group) = config.proxy_groups.get_mut(&group_name) {
+            group.members.retain(|tag| manual_tags.contains(tag));
         }
     }
-    if changed {
-        Ok(toml::to_string_pretty(&doc)?)
-    } else {
-        Ok(effective.into_owned())
-    }
+    Ok(())
 }
 
 pub(crate) fn cached_app(config: &Path, original: App) -> App {
+    if original.config.subscriptions.is_empty() {
+        return original;
+    }
     restore_app(config, original, read(config).map(Arc::new))
 }
 
-pub(crate) fn restore_app(config: &Path, original: App, previous: Option<Arc<Cache>>) -> App {
-    let Some(cache) = previous else {
+fn filtered_cache_for(original: &App, previous: &SubscriptionOverlayCache) -> SubscriptionOverlayCache {
+    let subscriptions = previous
+        .subscriptions
+        .iter()
+        .filter(|(name, entry)| {
+            original
+                .config
+                .subscriptions
+                .get(*name)
+                .is_some_and(|settings| settings.url == entry.url)
+        })
+        .map(|(name, entry)| (name.clone(), entry.clone()))
+        .collect();
+    SubscriptionOverlayCache::new(subscriptions)
+}
+
+pub(crate) fn restore_app(
+    config: &Path,
+    original: App,
+    previous: Option<Arc<OverlayState>>,
+) -> App {
+    if original.config.subscriptions.is_empty() {
+        return original;
+    }
+    let Some(previous) = previous else {
         return original;
     };
-    let restore = || -> Result<App> {
-        let exact = cache.base == original.source_text;
-        let cached = effective_text(&cache)?;
-        let effective = if exact {
-            cached
-        } else {
-            let base = astra_platform::config_migration::core(&original.source_text)?;
-            astra_convert::subscription::restore(&base, &cached)?
-        };
-        let routing = (!original.routing_text.is_empty()).then(|| original.routing_text.clone());
-        let mut app = App::from_texts(config, effective.clone(), routing)?;
-        if exact && effective == cache.effective {
-            app.source_text = original.source_text.clone();
-            app.subscription_cache = Some(cache.clone());
-        } else {
-            Cache::new(original.source_text.clone(), effective, &app).attach(&mut app);
-        }
-        Ok(app)
-    };
-    match restore() {
-        Ok(app) => {
-            tracing::info!("validated subscription cache loaded");
-            app
-        }
+    let filtered = filtered_cache_for(&original, &previous.cache);
+    if filtered.subscriptions.is_empty() {
+        return original;
+    }
+    let routing = (!original.routing_text.is_empty()).then(|| original.routing_text.clone());
+    let mut app = match App::from_bundle(
+        config,
+        original.source_text.clone(),
+        NodeOverrides::Snapshots(original.node_file_snapshots()),
+        RoutingOverride::Text(routing),
+        Some(&filtered),
+    ) {
+        Ok(app) => app,
         Err(error) => {
             tracing::warn!(
                 error = %astra_convert::subscription::diagnostics::error(&error),
                 "subscription cache validation failed"
             );
-            original
+            return original;
         }
-    }
+    };
+    app.subscription_cache = Some(if filtered == previous.cache {
+        previous
+    } else {
+        Arc::new(OverlayState::new(filtered, false))
+    });
+    tracing::info!("validated subscription cache loaded");
+    app
 }
 
 pub(crate) async fn prepare_update(
     config: &Path,
     current: Arc<App>,
     source: &str,
-    mut settings: Subscription,
+    settings: Subscription,
 ) -> Result<Option<App>> {
-    use anyhow::Context;
     let config = config.to_owned();
     let source = source.to_owned();
     let runtime = tokio::runtime::Handle::current();
@@ -353,22 +448,98 @@ pub(crate) async fn prepare_update(
             tracing::warn!(subscription = %source, omitted = converted.warnings.len() - 50,
                 "additional subscription conversion warnings omitted");
         }
-        let previous = current
+        let payload: ConvertedOverlayPayload =
+            toml::from_str(&converted.core).context("parse converted subscription overlay")?;
+        ensure!(
+            !payload.outbounds.is_empty(),
+            "subscription contains no supported nodes"
+        );
+        astra_model::config::nodes::NodesConfig {
+            outbounds: payload.outbounds.clone(),
+        }
+        .validate_local()
+        .context("validate subscription nodes")?;
+
+        let managed_nodes: Vec<String> = payload
+            .outbounds
+            .iter()
+            .map(|o| o.tag().to_owned())
+            .collect();
+        let mut groups = BTreeMap::new();
+        let mut managed_groups = Vec::new();
+        if settings.import_groups {
+            for (gname, mut group) in payload.proxy_groups {
+                if current
+                    .config
+                    .proxy_groups
+                    .get(&gname)
+                    .is_some_and(|existing| existing.subscription.is_none())
+                {
+                    continue;
+                }
+                if astra_model::groups::builtin(&gname) {
+                    continue;
+                }
+                if let Some(prev_group) = current
+                    .subscription_cache
+                    .as_ref()
+                    .and_then(|s| s.cache.subscriptions.get(&source))
+                    .and_then(|ov| ov.groups.get(&gname))
+                {
+                    group.disconnect_on_manual = prev_group.disconnect_on_manual;
+                    group.disconnect_on_auto = prev_group.disconnect_on_auto;
+                    group.disconnect_on_failure = prev_group.disconnect_on_failure;
+                    group.disconnect_on_recovery = prev_group.disconnect_on_recovery;
+                    group.disconnect_on_config_change = prev_group.disconnect_on_config_change;
+                    if group.selected.is_none() {
+                        if let Some(sel) = &prev_group.selected {
+                            if group.mode != astra_model::groups::Mode::Relay
+                                && (group.members.contains(sel)
+                                    || (group.include_all && managed_nodes.contains(sel)))
+                            {
+                                group.selected = Some(sel.clone());
+                            }
+                        }
+                    }
+                }
+                managed_groups.push(gname.clone());
+                groups.insert(gname, group);
+            }
+        }
+        let new_overlay = SubscriptionOverlay {
+            url: settings.url.clone(),
+            outbounds: payload.outbounds,
+            groups,
+            managed_nodes,
+            managed_groups,
+        };
+        if current
             .subscription_cache
             .as_ref()
-            .map_or(current.source_text.as_str(), |cache| cache.effective.as_str());
-        let effective = astra_platform::config_migration::core(previous)?;
-        let text = astra_convert::subscription::merge_named(
-            &effective, &converted.core, &mut settings, &source,
-        )
-        .context("merge subscription with local configuration")?;
-        if text == previous {
+            .and_then(|s| s.cache.subscriptions.get(&source))
+            == Some(&new_overlay)
+        {
             return Ok(None);
         }
+
+        let mut next_subscriptions = current
+            .subscription_cache
+            .as_ref()
+            .map(|s| filtered_cache_for(&current, &s.cache).subscriptions)
+            .unwrap_or_default();
+        next_subscriptions.insert(source.clone(), new_overlay);
+        let next_cache = SubscriptionOverlayCache::new(next_subscriptions);
+
         let routing = (!current.routing_text.is_empty()).then(|| current.routing_text.clone());
-        let mut app = App::from_texts(&config, text.clone(), routing)
-            .context("validate merged subscription configuration")?;
-        Cache::new(current.source_text.clone(), text, &app).attach(&mut app);
+        let mut app = App::from_bundle(
+            &config,
+            current.source_text.clone(),
+            NodeOverrides::Snapshots(current.node_file_snapshots()),
+            RoutingOverride::Text(routing),
+            Some(&next_cache),
+        )
+        .context("validate subscription overlay with local configuration")?;
+        app.subscription_cache = Some(Arc::new(OverlayState::new(next_cache, false)));
         Ok(Some(app))
     })
     .await
@@ -459,23 +630,22 @@ pub(crate) async fn refresh_once(config: &Path, original: App) -> Result<String>
 }
 
 pub(crate) async fn save_pending(config: &Path, app: &App) -> Result<bool> {
-    use anyhow::Context;
-    let Some(cache) = app.subscription_cache.as_ref() else {
+    let Some(state) = app.subscription_cache.as_ref() else {
         return Ok(false);
     };
-    if cache.saved.load(Ordering::Relaxed) {
+    if state.saved.load(Ordering::Relaxed) {
         return Ok(false);
     }
     let config = config.to_owned();
-    let cache = cache.clone();
-    tokio::task::spawn_blocking(move || save(&config, &cache))
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || save(&config, &state))
         .await
         .context("subscription cache worker failed")??;
     Ok(true)
 }
 
-fn save(config: &Path, cache: &Cache) -> Result<()> {
-    let data = serde_json::to_vec(cache)?;
+fn save(config: &Path, state: &OverlayState) -> Result<()> {
+    let data = serde_json::to_vec(&state.cache)?;
     ensure!(
         data.len() <= 16 * 1024 * 1024,
         "subscription cache too large"
@@ -486,7 +656,7 @@ fn save(config: &Path, cache: &Cache) -> Result<()> {
         &data,
         astra_platform::storage::WritePolicy::runtime(),
     )?;
-    cache.saved.store(true, Ordering::Relaxed);
+    state.saved.store(true, Ordering::Relaxed);
     Ok(())
 }
 

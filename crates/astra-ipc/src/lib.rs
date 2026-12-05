@@ -10,8 +10,9 @@ pub mod management;
 pub mod progress;
 pub mod session;
 
-pub const API_VERSION: u16 = 5;
+pub const API_VERSION: u16 = 6;
 const MAX_MESSAGE_BYTES: u32 = 8192;
+const MANAGEMENT_MAX_MESSAGE_BYTES: u32 = 8 * 1024 * 1024;
 
 pub async fn send<T: Serialize>(stream: &mut UnixStream, message: &T) -> io::Result<()> {
     send_bounded(stream, message, MAX_MESSAGE_BYTES).await
@@ -22,7 +23,7 @@ pub async fn send_management<T: Serialize>(
     stream: &mut (impl tokio::io::AsyncWrite + Unpin),
     message: &T,
 ) -> io::Result<()> {
-    send_bounded(stream, message, 1024 * 1024).await
+    send_bounded(stream, message, MANAGEMENT_MAX_MESSAGE_BYTES).await
 }
 
 async fn send_bounded<T: Serialize>(
@@ -49,7 +50,7 @@ pub async fn receive<T: DeserializeOwned>(stream: &mut UnixStream) -> io::Result
 pub async fn receive_management<T: DeserializeOwned>(
     stream: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> io::Result<T> {
-    receive_bounded(stream, 1024 * 1024).await
+    receive_bounded(stream, MANAGEMENT_MAX_MESSAGE_BYTES).await
 }
 
 /// Read a management DTO whose first field is a u16 protocol version. Inspect
@@ -58,7 +59,7 @@ pub async fn receive_management_versioned<T: DeserializeOwned>(
     stream: &mut (impl tokio::io::AsyncRead + Unpin),
     expected: u16,
 ) -> io::Result<T> {
-    let frame = receive_frame(stream, 1024 * 1024).await?;
+    let frame = receive_frame(stream, MANAGEMENT_MAX_MESSAGE_BYTES).await?;
     let prefix: [u8; 2] = frame
         .get(..2)
         .and_then(|v| v.try_into().ok())

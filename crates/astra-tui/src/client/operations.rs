@@ -20,6 +20,7 @@ pub struct OperationInput {
     rows: Vec<Row>,
     details: HashMap<String, InstanceDetails>,
     drafts: HashMap<String, drafts::Draft>,
+    node_drafts: HashMap<String, drafts::Draft>,
     routing_drafts: HashMap<String, drafts::Draft>,
     metadata_name: Option<String>,
     log_settings: HashMap<String, logs::Settings>,
@@ -49,6 +50,23 @@ impl OperationInput {
             };
             drafts.insert(key, draft);
         }
+        let mut node_drafts = ui.node_drafts.clone();
+        if let Some(editor) = &ui.node_editor {
+            let path = editor
+                .source_path
+                .clone()
+                .unwrap_or_else(|| ui.default_nodes_path(&editor.name));
+            let (key, path) = ui.node_draft_key(&editor.name, &path);
+            let old = node_drafts.get(&key);
+            let draft = drafts::Draft {
+                path,
+                kind: Kind::Core,
+                editor: editor.clone(),
+                conflict: old.is_some_and(|d| d.conflict),
+                observed_disk: old.and_then(|d| d.observed_disk.clone()),
+            };
+            node_drafts.insert(key, draft);
+        }
         let mut routing_drafts = ui.routing_drafts.clone();
         if let Some(editor) = &ui.rule_editor {
             let (key, path) = ui.routing_draft_key(&editor.name);
@@ -68,6 +86,7 @@ impl OperationInput {
             rows: ui.rows.clone(),
             details: ui.details.clone(),
             drafts,
+            node_drafts,
             routing_drafts,
             metadata_name: ui.active_editor().map(|e| e.name.clone()),
             log_settings: ui.log_settings.clone(),
@@ -128,6 +147,62 @@ impl OperationInput {
                 editor: Editor::new_config(name, disk, Some(target.kind)),
                 observation: None,
                 kind: target.kind,
+                message: String::new(),
+            }
+        }
+    }
+    pub fn prepare_nodes(&self, name: String, doc: NodesDocument) -> DocumentReady {
+        let path = doc.path.clone();
+        let disk = if doc.exists || !doc.text.trim().is_empty() {
+            doc.text.clone()
+        } else {
+            crate::app::Document::nodes_template().to_owned()
+        };
+        let key = format!("nodes:{name}\n{}", path.to_string_lossy());
+        if let Some(saved) = self.node_drafts.get(&key) {
+            let mut saved = saved.clone();
+            saved.path = path.clone();
+            if !saved.editor.is_dirty() && !saved.conflict {
+                saved.editor = Editor::new_nodes(name, disk)
+                    .with_source_path(Some(path))
+                    .with_new_file(!doc.exists)
+                    .with_read_only(!doc.writable);
+                saved.conflict = false;
+                saved.observed_disk = None;
+                return DocumentReady {
+                    editor: saved.editor.clone(),
+                    kind: Kind::Core,
+                    observation: Some((key, saved)),
+                    message: String::new(),
+                };
+            }
+            let disk_changed = (saved.editor.new_file && doc.exists)
+                || (!saved.editor.new_file && saved.editor.original != disk);
+            saved.conflict = disk_changed;
+            saved.observed_disk = disk_changed.then_some(disk);
+            saved.editor.name = name;
+            saved.editor.source_path = Some(path);
+            saved.editor.read_only = !doc.writable;
+            let message = if saved.conflict {
+                t("Node file changed on disk; draft retained. Saving will not overwrite external changes.")
+            } else {
+                t("Restored nodes draft")
+            }
+            .into();
+            DocumentReady {
+                editor: saved.editor.clone(),
+                kind: Kind::Core,
+                observation: Some((key, saved)),
+                message,
+            }
+        } else {
+            DocumentReady {
+                editor: Editor::new_nodes(name, disk)
+                    .with_source_path(Some(path))
+                    .with_new_file(!doc.exists)
+                    .with_read_only(!doc.writable),
+                observation: None,
+                kind: Kind::Core,
                 message: String::new(),
             }
         }
@@ -221,20 +296,24 @@ impl Metadata {
         {
             return;
         }
-        let mut applied = false;
-        if let Some(editor) = ui.editor.as_mut().filter(|e| e.name == self.target.name) {
-            self.apply_editor(editor);
-            applied = true;
+        if let Some(nodes) = self.subscriptions {
+            ui.cached_subscription_nodes
+                .insert(self.target.name.clone(), nodes);
         }
-        if let Some(editor) = ui
-            .rule_editor
-            .as_mut()
-            .filter(|e| e.name == self.target.name)
-        {
-            self.apply_editor(editor);
-            applied = true;
+        if let Some(tags) = self.tags {
+            ui.cached_node_tags.insert(self.target.name.clone(), tags);
         }
-        if applied && self.unavailable {
+        ui.sync_editor_tags();
+        let active = ui.editor.as_ref().is_some_and(|e| e.name == self.target.name)
+            || ui
+                .node_editor
+                .as_ref()
+                .is_some_and(|e| e.name == self.target.name)
+            || ui
+                .rule_editor
+                .as_ref()
+                .is_some_and(|e| e.name == self.target.name);
+        if active && self.unavailable {
             ui.message = "Node suggestions unavailable; manual entry is supported".into();
         }
     }
@@ -288,6 +367,19 @@ pub enum JobResult {
         prepared: DocumentReady,
         binding: Option<RowsSnapshot>,
     },
+    NodesDocument {
+        sources: Vec<NodeSourceInfo>,
+        prepared: DocumentReady,
+    },
+    BundleSaved {
+        name: String,
+        message: String,
+        sources: Vec<NodeSourceInfo>,
+        metadata: Option<Metadata>,
+        updated_config: Option<String>,
+        switch_node_source: Option<PathBuf>,
+        clear_node_path: Option<PathBuf>,
+    },
     RoutingDocument {
         prepared: DocumentReady,
     },
@@ -317,13 +409,14 @@ impl JobResult {
     pub fn message(&self) -> String {
         match self {
             Self::Done { message, .. }
+            | Self::BundleSaved { message, .. }
             | Self::StaleSession { message, .. }
             | Self::Metadata { message, .. }
             | Self::Runtime { message, .. }
             | Self::Failed { message, .. } => message.clone(),
-            Self::Document { prepared, .. } | Self::RoutingDocument { prepared } => {
-                prepared.message.clone()
-            }
+            Self::Document { prepared, .. }
+            | Self::NodesDocument { prepared, .. }
+            | Self::RoutingDocument { prepared } => prepared.message.clone(),
             _ => String::new(),
         }
     }
@@ -365,6 +458,18 @@ pub fn perform(
     if let Action::Logs(name) = action {
         return Box::pin(perform_logs(socket, input, name));
     }
+    if matches!(
+        action,
+        Action::ReadNodes { .. }
+            | Action::SaveNodes { .. }
+            | Action::SaveBundle { .. }
+            | Action::SplitInlineNodes { .. }
+            | Action::AttachNodeFile { .. }
+            | Action::DetachNodeFile { .. }
+            | Action::ImportBundle { .. }
+    ) {
+        return Box::pin(perform_nodes_action(socket, input, action, origin));
+    }
     Box::pin(perform_profile(socket, input, action, origin))
 }
 
@@ -400,6 +505,18 @@ async fn perform_runtime(
         _ => t("Runtime updated; profile unchanged"),
     }
     .into();
+    let should_nudge = matches!(
+        &action,
+        Action::WaitElevation { .. }
+            | Action::Runtime {
+                command: astra_model::runtime::Command::SetMode(_)
+                    | astra_model::runtime::Command::SystemProxy(_)
+                    | astra_model::runtime::Command::Tun(_)
+                    | astra_model::runtime::Command::AllowLan(_)
+                    | astra_model::runtime::Command::Reset,
+                ..
+            }
+    );
     let result = match action {
         Action::WaitElevation { name, ticket } => wait_elevation(socket, name, ticket).await,
         Action::Runtime {
@@ -441,11 +558,16 @@ async fn perform_runtime(
         _ => unreachable!(),
     };
     match result {
-        Ok(snapshot) => JobResult::Runtime {
-            name,
-            snapshot,
-            message,
-        },
+        Ok(snapshot) => {
+            if should_nudge {
+                crate::client::feeds::nudge(&input.notify);
+            }
+            JobResult::Runtime {
+                name,
+                snapshot,
+                message,
+            }
+        }
         Err(error) => failure(format!("{error:#}")),
     }
 }
@@ -521,9 +643,24 @@ async fn profile_failure(
                     message.push_str("\nDraft retained. Overwrite disk or reload from disk.");
                 }
             }
+            Action::SaveNodes { name, path, .. } => {
+                let target_path = path
+                    .clone()
+                    .unwrap_or_else(|| astra_model::config::nodes::nodes_path_for(&input.target(name).path));
+                if let Ok(doc) = nodes_document(socket, name.clone(), Some(target_path)).await {
+                    observed = Some(input.prepare_nodes(name.clone(), doc));
+                    message.push_str("\nDraft retained. Overwrite disk or reload from disk.");
+                }
+            }
             Action::SaveRouting { name, .. } => {
                 if let Ok(text) = routing_document(socket, name.clone()).await {
                     observed = Some(input.prepare_routing(name.clone(), text));
+                    message.push_str("\nDraft retained. Overwrite disk or reload from disk.");
+                }
+            }
+            Action::SplitInlineNodes { name, .. } => {
+                if let Ok(text) = document(socket, name.clone()).await {
+                    observed = Some(input.prepare(name.clone(), text));
                     message.push_str("\nDraft retained. Overwrite disk or reload from disk.");
                 }
             }
@@ -547,6 +684,44 @@ async fn read_profile(
         prepared.message = "Node suggestions unavailable; manual entry is supported".into();
     }
     JobResult::Document { prepared, binding }
+}
+
+async fn read_nodes(
+    socket: &std::path::Path,
+    input: &OperationInput,
+    name: String,
+    sources: Vec<NodeSourceInfo>,
+    doc: NodesDocument,
+) -> JobResult {
+    let mut prepared = input.prepare_nodes(name.clone(), doc);
+    let metadata = metadata(socket, input.target(&name)).await;
+    metadata.apply_editor(&mut prepared.editor);
+    if metadata.unavailable {
+        prepared.message = "Node suggestions unavailable; manual entry is supported".into();
+    }
+    JobResult::NodesDocument { sources, prepared }
+}
+
+async fn bundle_saved_result(
+    socket: &std::path::Path,
+    input: &OperationInput,
+    name: String,
+    message: String,
+    updated_config: Option<String>,
+    switch_node_source: Option<PathBuf>,
+    clear_node_path: Option<PathBuf>,
+) -> JobResult {
+    let sources = node_sources(socket, name.clone()).await.unwrap_or_default();
+    let meta = metadata(socket, input.target(&name)).await;
+    JobResult::BundleSaved {
+        name,
+        message,
+        sources,
+        metadata: Some(meta),
+        updated_config,
+        switch_node_source,
+        clear_node_path,
+    }
 }
 
 async fn read_routing(
@@ -618,6 +793,413 @@ fn command_for_profile(action: &Action) -> Result<v2::Command> {
         },
         other => anyhow::bail!("Unsupported profile action: {other:?}"),
     })
+}
+
+async fn perform_nodes_action(
+    socket: &std::path::Path,
+    input: OperationInput,
+    action: Action,
+    origin: Option<(Prompt, String)>,
+) -> JobResult {
+    progress(format!(
+        "{} · {}",
+        action_description(&action),
+        t("Waiting for manager confirmation")
+    ));
+    match action {
+        Action::ReadNodes { name, path } => {
+            let sources = match node_sources(socket, name.clone()).await {
+                Ok(sources) => sources,
+                Err(error) => {
+                    return profile_failure(
+                        socket,
+                        &input,
+                        Action::ReadNodes { name, path },
+                        origin,
+                        error,
+                    )
+                    .await
+                }
+            };
+            let chosen = path
+                .clone()
+                .filter(|p| sources.iter().any(|s| &s.path == p))
+                .or_else(|| sources.first().map(|s| s.path.clone()))
+                .unwrap_or_else(|| {
+                    astra_model::config::nodes::nodes_path_for(&input.target(&name).path)
+                });
+            match nodes_document(socket, name.clone(), Some(chosen)).await {
+                Ok(doc) => read_nodes(socket, &input, name, sources, doc).await,
+                Err(error) => {
+                    profile_failure(
+                        socket,
+                        &input,
+                        Action::ReadNodes { name, path },
+                        origin,
+                        error,
+                    )
+                    .await
+                }
+            }
+        }
+        Action::SaveNodes {
+            name,
+            path,
+            original,
+            text,
+        } => {
+            let target_path = path.clone().unwrap_or_else(|| {
+                astra_model::config::nodes::nodes_path_for(&input.target(&name).path)
+            });
+            match save_nodes_document(
+                socket,
+                name.clone(),
+                Some(target_path),
+                original.clone(),
+                text.clone(),
+            )
+            .await
+            {
+                Ok(message) => {
+                    bundle_saved_result(socket, &input, name, message, None, None, None).await
+                }
+                Err(error) => {
+                    profile_failure(
+                        socket,
+                        &input,
+                        Action::SaveNodes {
+                            name,
+                            path,
+                            original,
+                            text,
+                        },
+                        origin,
+                        error,
+                    )
+                    .await
+                }
+            }
+        }
+        Action::SaveBundle { name, files } => {
+            match save_bundle(socket, name.clone(), files.clone()).await {
+                Ok(message) => {
+                    bundle_saved_result(socket, &input, name, message, None, None, None).await
+                }
+                Err(error) => {
+                    profile_failure(
+                        socket,
+                        &input,
+                        Action::SaveBundle { name, files },
+                        origin,
+                        error,
+                    )
+                    .await
+                }
+            }
+        }
+        Action::SplitInlineNodes {
+            name,
+            original,
+            text,
+        } => {
+            let target_path = input.target(&name).path;
+            let companion_path = astra_model::config::nodes::nodes_path_for(&target_path);
+            let result: Result<(String, String, PathBuf)> = async {
+                let doc =
+                    nodes_document(socket, name.clone(), Some(companion_path.clone())).await?;
+                let existing =
+                    (doc.exists && !doc.text.trim().is_empty()).then_some(doc.text.as_str());
+                let (config_text, final_nodes_text) =
+                    Editor::split_inline_nodes_texts(&text, existing)?;
+                let nodes_original = doc.exists.then_some(doc.text);
+                let files = vec![
+                    BundleFileWrite {
+                        scope: FileScope::Nodes,
+                        path: Some(companion_path.clone()),
+                        original: nodes_original,
+                        text: final_nodes_text,
+                    },
+                    BundleFileWrite {
+                        scope: FileScope::Config,
+                        path: None,
+                        original: Some(original.clone()),
+                        text: config_text.clone(),
+                    },
+                ];
+                let message = save_bundle(socket, name.clone(), files).await?;
+                Ok((message, config_text, companion_path.clone()))
+            }
+            .await;
+            match result {
+                Ok((message, config_text, clear_path)) => {
+                    bundle_saved_result(
+                        socket,
+                        &input,
+                        name,
+                        message,
+                        Some(config_text),
+                        None,
+                        Some(clear_path),
+                    )
+                    .await
+                }
+                Err(error) => {
+                    profile_failure(
+                        socket,
+                        &input,
+                        Action::SplitInlineNodes {
+                            name,
+                            original,
+                            text,
+                        },
+                        origin,
+                        error,
+                    )
+                    .await
+                }
+            }
+        }
+        Action::AttachNodeFile { name, entry } => {
+            let target_path = input.target(&name).path;
+            let base_dir = target_path
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let result: Result<(String, PathBuf)> = async {
+                let config_original = document(socket, name.clone()).await?;
+                let resolved = astra_model::config::resolve(&base_dir, &entry);
+                crate::app::Document::parse(astra_model::CoreKind::Core, &config_original)?;
+                let mut doc: toml_edit::DocumentMut = config_original.parse()?;
+                let list = match doc.as_table_mut().get_mut("node_files") {
+                    Some(toml_edit::Item::Value(toml_edit::Value::Array(arr))) => arr,
+                    Some(_) => anyhow::bail!("node_files is not an array"),
+                    None => {
+                        doc.as_table_mut().insert(
+                            "node_files",
+                            toml_edit::Item::Value(toml_edit::Value::Array(
+                                toml_edit::Array::new(),
+                            )),
+                        );
+                        doc.as_table_mut()
+                            .get_mut("node_files")
+                            .and_then(toml_edit::Item::as_array_mut)
+                            .unwrap()
+                    }
+                };
+                let already = list.iter().filter_map(|v| v.as_str()).any(|item| {
+                    item == entry || astra_model::config::resolve(&base_dir, item) == resolved
+                });
+                anyhow::ensure!(!already, "Node file is already attached");
+                list.push(entry.as_str());
+                let updated_config = doc.to_string();
+                let exists = match nodes_document(socket, name.clone(), Some(resolved.clone())).await
+                {
+                    Ok(d) => d.exists,
+                    Err(_) => tokio::fs::try_exists(&resolved).await.unwrap_or(false),
+                };
+                let mut files = Vec::new();
+                if !exists {
+                    files.push(BundleFileWrite {
+                        scope: FileScope::Nodes,
+                        path: Some(resolved.clone()),
+                        original: None,
+                        text: crate::app::Document::nodes_template().to_owned(),
+                    });
+                }
+                files.push(BundleFileWrite {
+                    scope: FileScope::Config,
+                    path: None,
+                    original: Some(config_original),
+                    text: updated_config,
+                });
+                let message = save_bundle(socket, name.clone(), files).await?;
+                Ok((message, resolved))
+            }
+            .await;
+            match result {
+                Ok((message, switch_to)) => {
+                    bundle_saved_result(
+                        socket,
+                        &input,
+                        name,
+                        message,
+                        None,
+                        Some(switch_to),
+                        None,
+                    )
+                    .await
+                }
+                Err(error) => {
+                    profile_failure(
+                        socket,
+                        &input,
+                        Action::AttachNodeFile { name, entry },
+                        origin,
+                        error,
+                    )
+                    .await
+                }
+            }
+        }
+        Action::DetachNodeFile { name, path } => {
+            let target_path = input.target(&name).path;
+            let base_dir = target_path
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let result: Result<(String, Option<PathBuf>)> = async {
+                let config_original = document(socket, name.clone()).await?;
+                crate::app::Document::parse(astra_model::CoreKind::Core, &config_original)?;
+                let mut doc: toml_edit::DocumentMut = config_original.parse()?;
+                let mut removed = false;
+                let empty = if let Some(list) = doc
+                    .as_table_mut()
+                    .get_mut("node_files")
+                    .and_then(toml_edit::Item::as_array_mut)
+                {
+                    let mut index = list.len();
+                    while index > 0 {
+                        index -= 1;
+                        let matches = list.get(index).and_then(|v| v.as_str()).is_some_and(|item| {
+                            astra_model::config::resolve(&base_dir, item) == path
+                        });
+                        if matches {
+                            list.remove(index);
+                            removed = true;
+                        }
+                    }
+                    list.is_empty()
+                } else {
+                    false
+                };
+                anyhow::ensure!(removed, "External node file is not attached in node_files");
+                if empty {
+                    doc.as_table_mut().remove("node_files");
+                }
+                let updated_config = doc.to_string();
+                let files = vec![BundleFileWrite {
+                    scope: FileScope::Config,
+                    path: None,
+                    original: Some(config_original),
+                    text: updated_config,
+                }];
+                let message = save_bundle(socket, name.clone(), files).await?;
+                let sources = node_sources(socket, name.clone()).await.unwrap_or_default();
+                Ok((message, sources.first().map(|s| s.path.clone())))
+            }
+            .await;
+            match result {
+                Ok((message, switch_to)) => {
+                    bundle_saved_result(
+                        socket,
+                        &input,
+                        name,
+                        message,
+                        None,
+                        switch_to,
+                        Some(path),
+                    )
+                    .await
+                }
+                Err(error) => {
+                    profile_failure(
+                        socket,
+                        &input,
+                        Action::DetachNodeFile { name, path },
+                        origin,
+                        error,
+                    )
+                    .await
+                }
+            }
+        }
+        Action::ImportBundle {
+            name,
+            core_original,
+            core_toml,
+            nodes_toml,
+            routing_toml,
+        } => {
+            let target_path = input.target(&name).path;
+            let result: Result<String> = async {
+                let config_original = if core_original.is_empty() {
+                    document(socket, name.clone()).await?
+                } else {
+                    core_original.clone()
+                };
+                let mut files = Vec::new();
+                if let Some(nodes_text) = nodes_toml.clone() {
+                    let nodes_path = astra_model::config::nodes::nodes_path_for(&target_path);
+                    let nodes_original =
+                        match nodes_document(socket, name.clone(), Some(nodes_path.clone())).await {
+                            Ok(doc) if doc.exists => Some(doc.text),
+                            _ => None,
+                        };
+                    files.push(BundleFileWrite {
+                        scope: FileScope::Nodes,
+                        path: Some(nodes_path),
+                        original: nodes_original,
+                        text: nodes_text,
+                    });
+                }
+                if let Some(routing_text) = routing_toml.clone() {
+                    let routing_path =
+                        astra_model::config::routing::routing_path_for(&target_path);
+                    let routing_original =
+                        if tokio::fs::try_exists(&routing_path).await.unwrap_or(false) {
+                            routing_document(socket, name.clone()).await.ok()
+                        } else {
+                            None
+                        };
+                    files.push(BundleFileWrite {
+                        scope: FileScope::Routing,
+                        path: Some(routing_path),
+                        original: routing_original,
+                        text: routing_text,
+                    });
+                }
+                files.push(BundleFileWrite {
+                    scope: FileScope::Config,
+                    path: None,
+                    original: Some(config_original),
+                    text: core_toml.clone(),
+                });
+                save_bundle(socket, name.clone(), files).await
+            }
+            .await;
+            match result {
+                Ok(message) => {
+                    bundle_saved_result(
+                        socket,
+                        &input,
+                        name,
+                        message,
+                        Some(core_toml),
+                        None,
+                        None,
+                    )
+                    .await
+                }
+                Err(error) => {
+                    profile_failure(
+                        socket,
+                        &input,
+                        Action::ImportBundle {
+                            name,
+                            core_original,
+                            core_toml,
+                            nodes_toml,
+                            routing_toml,
+                        },
+                        origin,
+                        error,
+                    )
+                    .await
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
 }
 
 async fn perform_profile(
@@ -855,21 +1437,23 @@ pub fn merge_observation(ui: &mut Client, prepared: &DocumentReady) {
     let Some((key, observed)) = &prepared.observation else {
         return;
     };
-    let routing = observed.editor.scope == EditorScope::Routing;
-    let current_editor = if routing {
-        ui.rule_editor.as_ref()
-    } else {
-        ui.editor.as_ref()
+    let scope = observed.editor.scope;
+    let current_editor = match scope {
+        EditorScope::Routing => ui.rule_editor.as_ref(),
+        EditorScope::Nodes => ui.node_editor.as_ref().filter(|e| {
+            e.name == observed.editor.name && e.source_path == observed.editor.source_path
+        }),
+        EditorScope::Config => ui.editor.as_ref(),
     };
     if current_editor
         .is_some_and(|e| e.name == observed.editor.name && e.original != observed.editor.original)
     {
         return;
     }
-    let drafts = if routing {
-        &mut ui.routing_drafts
-    } else {
-        &mut ui.drafts
+    let drafts = match scope {
+        EditorScope::Routing => &mut ui.routing_drafts,
+        EditorScope::Nodes => &mut ui.node_drafts,
+        EditorScope::Config => &mut ui.drafts,
     };
     if let Some(current) = drafts.get_mut(key) {
         if current.editor.original == observed.editor.original {
@@ -985,6 +1569,46 @@ pub fn apply_operation<H: OperationHost>(
             ui.pending_post_save_action = None;
         }
     }
+    if let Action::SaveNodes {
+        name,
+        path,
+        original,
+        text,
+    } = action
+    {
+        let connect = ui.pending_connect.take();
+        if !failed {
+            ui.clear_editor_error();
+            let target_path = path.clone().unwrap_or_else(|| ui.default_nodes_path(name));
+            let (key, _) = ui.node_draft_key(name, &target_path);
+            if let Some(draft) = ui.node_drafts.get_mut(&key) {
+                draft.editor.set_original(text.clone());
+                draft.conflict = false;
+                draft.observed_disk = None;
+            }
+            if let Some(editor) = ui.node_editor.as_mut().filter(|e| {
+                e.name == *name
+                    && e.source_path.as_ref() == Some(&target_path)
+                    && (e.original_for_save() == *original || e.original == *text)
+            }) {
+                editor.set_original(text.clone());
+                editor.banner_error = None;
+            }
+            if connect.as_deref() == Some(name.as_str()) {
+                let running = ui
+                    .rows
+                    .iter()
+                    .any(|r| r.instance.name == *name && r.pid.is_some());
+                ui.pending_post_save_action = Some(if running {
+                    Action::Reload(name.clone())
+                } else {
+                    Action::Start(name.clone())
+                });
+            }
+        } else {
+            ui.pending_post_save_action = None;
+        }
+    }
     if let Action::SaveRouting {
         name,
         original,
@@ -1041,6 +1665,15 @@ pub fn apply_operation<H: OperationHost>(
                 if ui.active_profile.as_deref() == Some(name.as_str()) {
                     ui.active_profile = None;
                 }
+                if ui.node_editor.as_ref().is_some_and(|e| e.name == *name) {
+                    ui.node_editor = None;
+                }
+                if ui.node_sources_instance.as_deref() == Some(name.as_str()) {
+                    ui.node_sources.clear();
+                    ui.node_sources_instance = None;
+                    ui.active_node_source = None;
+                }
+                ui.node_drafts.retain(|_, d| d.editor.name != *name);
                 if ui.rule_editor.as_ref().is_some_and(|e| e.name == *name) {
                     ui.rule_editor = None;
                 }
@@ -1076,9 +1709,92 @@ pub fn apply_operation<H: OperationHost>(
                 }
                 ui.clear_editor_error();
                 ui.editor = Some(prepared.editor);
+                ui.sync_editor_tags();
                 ui.apply_pending_search();
             } else {
                 ui.overlays.ready_editors.insert(name, prepared.editor);
+            }
+        }
+        JobResult::NodesDocument { sources, prepared } => {
+            merge_observation(ui, &prepared);
+            let name = prepared.editor.name.clone();
+            let path = prepared.editor.source_path.clone();
+            if context.same
+                && ui.active_core().is_some_and(|r| r.instance.name == name)
+            {
+                ui.node_sources_instance = Some(name.clone());
+                ui.node_sources = sources;
+                if let Some(path) = &path {
+                    ui.active_node_source = Some(path.clone());
+                }
+            }
+            if context.same
+                && ui.page == crate::client::navigation::NODES
+                && ui.kind == Kind::Core
+                && ui.active_core().is_some_and(|r| r.instance.name == name)
+                && (ui.node_editor.is_none() || !context.background)
+            {
+                ui.node_editor = Some(prepared.editor);
+                ui.sync_editor_tags();
+                ui.apply_pending_search();
+            }
+        }
+        JobResult::BundleSaved {
+            name,
+            sources,
+            metadata,
+            updated_config,
+            switch_node_source,
+            clear_node_path,
+            ..
+        } => {
+            if ui.active_core().is_some_and(|r| r.instance.name == name) {
+                ui.node_sources_instance = Some(name.clone());
+                ui.node_sources = sources;
+            }
+            if let Some(clear_path) = clear_node_path {
+                let (key, _) = ui.node_draft_key(&name, &clear_path);
+                ui.node_drafts.remove(&key);
+                if ui
+                    .node_editor
+                    .as_ref()
+                    .is_some_and(|e| e.name == name && e.source_path.as_ref() == Some(&clear_path))
+                {
+                    ui.node_editor = None;
+                }
+            }
+            if let Some(config_text) = updated_config {
+                let (key, _) = ui.draft_key(&name);
+                if let Some(draft) = ui.drafts.get_mut(&key) {
+                    let _ = draft.editor.import(config_text.clone());
+                    draft.editor.set_original(config_text.clone());
+                    draft.conflict = false;
+                    draft.observed_disk = None;
+                }
+                if let Some(editor) = ui.editor.as_mut().filter(|e| e.name == name) {
+                    let _ = editor.import(config_text.clone());
+                    editor.set_original(config_text);
+                    editor.banner_error = None;
+                }
+                if matches!(action, Action::ImportBundle { .. }) {
+                    if ui.node_editor.as_ref().is_some_and(|e| e.name == name) {
+                        ui.node_editor = None;
+                    }
+                    ui.node_drafts.retain(|_, d| d.editor.name != name);
+                    if ui.rule_editor.as_ref().is_some_and(|e| e.name == name) {
+                        ui.rule_editor = None;
+                    }
+                    ui.routing_drafts.retain(|_, d| d.editor.name != name);
+                }
+            }
+            if let Some(switch_to) = switch_node_source {
+                ui.active_node_source = Some(switch_to);
+                ui.node_editor = None;
+            }
+            if let Some(meta) = metadata {
+                meta.apply(ui);
+            } else {
+                ui.sync_editor_tags();
             }
         }
         JobResult::RoutingDocument { prepared } => {
@@ -1091,6 +1807,7 @@ pub fn apply_operation<H: OperationHost>(
                 && (ui.rule_editor.is_none() || !context.background)
             {
                 ui.rule_editor = Some(prepared.editor);
+                ui.sync_editor_tags();
                 ui.apply_pending_search();
             }
         }
@@ -1129,15 +1846,29 @@ pub fn apply_operation<H: OperationHost>(
             {
                 ui.tui_viewer = None;
             }
-            if has_conflict && matches!(action, Action::Save { .. } | Action::SaveRouting { .. }) {
-                ui.prompt(Prompt::OverwriteConflict {
-                    routing: matches!(action, Action::SaveRouting { .. }),
-                });
+            if has_conflict
+                && matches!(
+                    action,
+                    Action::Save { .. } | Action::SaveNodes { .. } | Action::SaveRouting { .. }
+                )
+            {
+                let (scope, path) = match action {
+                    Action::SaveNodes { path, .. } => (EditorScope::Nodes, path.clone()),
+                    Action::SaveRouting { .. } => (EditorScope::Routing, None),
+                    _ => (EditorScope::Config, None),
+                };
+                ui.prompt(Prompt::OverwriteConflict { scope, path });
             }
             let critical_mutation = matches!(
                 action,
                 Action::Save { .. }
+                    | Action::SaveNodes { .. }
                     | Action::SaveRouting { .. }
+                    | Action::SaveBundle { .. }
+                    | Action::SplitInlineNodes { .. }
+                    | Action::AttachNodeFile { .. }
+                    | Action::DetachNodeFile { .. }
+                    | Action::ImportBundle { .. }
                     | Action::Start(_)
                     | Action::ForceStart(_)
                     | Action::Restart(_)
@@ -1177,9 +1908,16 @@ pub fn action_description(action: &Action) -> String {
         Action::Reload(name) => ("Reload", name.as_str()),
         Action::Validate(name) => ("Validate", name.as_str()),
         Action::Read(name) => ("Edit", name.as_str()),
+        Action::ReadNodes { name, .. } => ("Nodes", name.as_str()),
         Action::ReadRouting(name) => ("Routing rules", name.as_str()),
         Action::Save { name, .. } => ("Save", name.as_str()),
+        Action::SaveNodes { name, .. } => ("Save nodes", name.as_str()),
         Action::SaveRouting { name, .. } => ("Save routing rules", name.as_str()),
+        Action::SaveBundle { name, .. } => ("Save bundle", name.as_str()),
+        Action::SplitInlineNodes { name, .. } => ("Split inline outbounds", name.as_str()),
+        Action::AttachNodeFile { name, .. } => ("Attach external node file", name.as_str()),
+        Action::DetachNodeFile { name, .. } => ("Detach external node file", name.as_str()),
+        Action::ImportBundle { name, .. } => ("Import profile bundle", name.as_str()),
         Action::UpdateSubscriptions(name) => ("Update subscriptions", name.as_str()),
         Action::Remove(name) => ("Remove", name.as_str()),
         Action::SetConfig(name, _) => ("Config path", name.as_str()),

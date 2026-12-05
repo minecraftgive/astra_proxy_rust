@@ -3,6 +3,7 @@ use astra_model::{config, CoreKind};
 use toml_edit::DocumentMut;
 
 pub const DOCUMENT_LIMIT: usize = config::DOCUMENT_LIMIT;
+pub const NODES_DOCUMENT_LIMIT: usize = config::NODES_DOCUMENT_LIMIT;
 
 /// A transactional draft containing the current configuration format.
 pub struct Document {
@@ -41,14 +42,30 @@ impl Document {
     pub fn validate_routing_structure(text: &str) -> Result<()> {
         config::validate_routing_text(text)
     }
+    pub fn parse_nodes(text: &str) -> Result<astra_model::config::nodes::NodesConfig> {
+        ensure!(
+            text.len() <= NODES_DOCUMENT_LIMIT,
+            "nodes configuration exceeds 2 MiB"
+        );
+        toml::from_str(text).context("invalid nodes TOML configuration")
+    }
+    pub fn validate_nodes_structure(text: &str) -> Result<()> {
+        config::nodes::validate_nodes_text(text).map(|_| ()).map_err(anyhow::Error::msg)
+    }
     pub fn template(kind: CoreKind) -> String {
         config::template(kind)
+    }
+    pub fn nodes_template() -> &'static str {
+        config::nodes_template()
     }
     pub fn routing_template() -> String {
         config::routing_template()
     }
     pub fn routing_template_for(core_text: &str) -> String {
         config::routing_template_for(core_text)
+    }
+    pub fn routing_template_for_bundle(core_text: &str, has_external_nodes: bool) -> String {
+        config::routing_template_for_bundle(core_text, has_external_nodes)
     }
 }
 

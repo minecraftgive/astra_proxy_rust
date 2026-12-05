@@ -1,5 +1,8 @@
 use crate::management::v2::SubscriptionNodes;
 use anyhow::{ensure, Result};
+use astra_model::config::{
+    subscription::SubscriptionOverlayCache, NODES_DOCUMENT_LIMIT,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
@@ -11,7 +14,11 @@ pub fn read(path: &Path) -> Result<BTreeMap<String, SubscriptionNodes>> {
 }
 pub fn read_in(root: &Path, path: &Path) -> Result<BTreeMap<String, SubscriptionNodes>> {
     let base = std::fs::read_to_string(path)?;
-    ensure!(base.len() <= 480 * 1024, "Configuration exceeds 480 KiB");
+    ensure!(
+        base.len() <= NODES_DOCUMENT_LIMIT,
+        "Configuration exceeds {} MiB",
+        NODES_DOCUMENT_LIMIT / (1024 * 1024)
+    );
     let doc: toml::Table = toml::from_str(&astra_platform::config_migration::core(&base)?)?;
     let mut result = BTreeMap::new();
     let sources = doc
@@ -37,7 +44,7 @@ pub fn read_in(root: &Path, path: &Path) -> Result<BTreeMap<String, Subscription
         result.insert(name.clone(), SubscriptionNodes { url, tags });
     }
     // Core-owned snapshots are read locally; only names are sent to the editor.
-    let cache = (|| -> Result<serde_json::Value> {
+    let cache = (|| -> Result<SubscriptionOverlayCache> {
         let mut data = Vec::new();
         std::fs::File::open({
             let runtime = astra_platform::storage::runtime_path_in(root, path, "subscriptions")?;
@@ -50,46 +57,27 @@ pub fn read_in(root: &Path, path: &Path) -> Result<BTreeMap<String, Subscription
         .take(16 * 1024 * 1024 + 1)
         .read_to_end(&mut data)?;
         ensure!(data.len() <= 16 * 1024 * 1024, "Cache exceeds size limit");
-        let cache: serde_json::Value = serde_json::from_slice(&data)?;
+        let cache: SubscriptionOverlayCache = serde_json::from_slice(&data)?;
         ensure!(
-            cache.get("base").and_then(|v| v.as_str()) == Some(base.as_str()),
-            "Cache is stale"
+            cache.version == SubscriptionOverlayCache::VERSION,
+            "Unsupported subscription cache version"
         );
         Ok(cache)
     })();
     if let Ok(cache) = cache {
-        let effective: Option<toml::Value> = cache
-            .get("effective")
-            .and_then(|v| v.as_str())
-            .and_then(|s| toml::from_str(s).ok());
-        let available: BTreeSet<_> = effective
-            .as_ref()
-            .and_then(|v| v.get("outbounds"))
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.get("tag")?.as_str())
-            .collect();
         for (name, view) in &mut result {
-            let owned = cache
-                .get("subscriptions")
-                .and_then(|v| v.get(name))
-                .or_else(|| {
-                    (name == "__legacy__")
-                        .then(|| cache.get("ownership"))
-                        .flatten()
-                });
-            if let Some(owned) =
-                owned.filter(|v| v.get("url").and_then(|v| v.as_str()) == Some(view.url.as_str()))
+            if let Some(owned) = cache
+                .subscriptions
+                .get(name)
+                .filter(|entry| entry.url == view.url)
             {
+                let available: BTreeSet<&str> =
+                    owned.outbounds.iter().map(|ob| ob.tag()).collect();
                 view.tags = owned
-                    .get("managed_nodes")
-                    .and_then(|v| v.as_array())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.as_str())
-                    .filter(|tag| available.contains(tag))
-                    .map(str::to_owned)
+                    .managed_nodes
+                    .iter()
+                    .filter(|tag| available.contains(tag.as_str()))
+                    .cloned()
                     .collect();
             }
         }

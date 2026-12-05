@@ -73,32 +73,58 @@ fn matches_expected(actual: &Settings, expected: &Settings) -> bool {
         .iter()
         .all(|&opt| matches_option(actual, expected, opt))
 }
-fn restore_options(
+fn restore_options_batch(
     original: &Settings,
     expected: Option<&Settings>,
     read: impl Fn() -> Result<Settings>,
-    mut write_option: impl FnMut(u32) -> Result<()>,
+    mut write_batch: impl FnMut(&[u32]) -> Result<()>,
 ) -> Result<()> {
+    let actual = read()?;
+    let mut to_restore = Vec::new();
     let mut failures = Vec::new();
     for opt in PROXY_OPTIONS.into_iter().rev() {
-        let result: Result<()> = (|| {
-            let actual = read()?;
-            if matches_option(&actual, original, opt) {
-                return Ok(());
+        if matches_option(&actual, original, opt) {
+            continue;
+        }
+        if !expected.is_none_or(|value| matches_option(&actual, value, opt)) {
+            failures.push(format!("WinINet option {opt}: changed externally"));
+            continue;
+        }
+        to_restore.push(opt);
+    }
+    if !to_restore.is_empty() {
+        match write_batch(&to_restore) {
+            Ok(()) => {
+                let readback = read()?;
+                for &opt in &to_restore {
+                    if !matches_option(&readback, original, opt) {
+                        failures.push(format!("WinINet option {opt}: restoration readback failed"));
+                    }
+                }
             }
-            ensure!(
-                expected.is_none_or(|value| matches_option(&actual, value, opt)),
-                "changed externally"
-            );
-            write_option(opt)?;
-            ensure!(
-                matches_option(&read()?, original, opt),
-                "restoration readback failed"
-            );
-            Ok(())
-        })();
-        if let Err(error) = result {
-            failures.push(format!("WinINet option {opt}: {error:#}"));
+            Err(batch_error) => {
+                if to_restore.len() == 1 {
+                    failures.push(format!("WinINet option {}: {batch_error:#}", to_restore[0]));
+                } else {
+                    let mut wrote = Vec::new();
+                    for &opt in &to_restore {
+                        match write_batch(std::slice::from_ref(&opt)) {
+                            Ok(()) => wrote.push(opt),
+                            Err(error) => failures.push(format!("WinINet option {opt}: {error:#}")),
+                        }
+                    }
+                    if !wrote.is_empty() {
+                        let readback = read()?;
+                        for opt in wrote {
+                            if !matches_option(&readback, original, opt) {
+                                failures.push(format!(
+                                    "WinINet option {opt}: restoration readback failed"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     ensure!(
@@ -107,6 +133,25 @@ fn restore_options(
         failures.join("; ")
     );
     Ok(())
+}
+#[cfg_attr(not(test), allow(dead_code))]
+fn restore_options(
+    original: &Settings,
+    expected: Option<&Settings>,
+    read: impl Fn() -> Result<Settings>,
+    mut write_option: impl FnMut(u32) -> Result<()>,
+) -> Result<()> {
+    let mut succeeded = Vec::new();
+    restore_options_batch(original, expected, read, |opts| {
+        for &opt in opts {
+            if succeeded.contains(&opt) {
+                continue;
+            }
+            write_option(opt)?;
+            succeeded.push(opt);
+        }
+        Ok(())
+    })
 }
 fn monitor(expected: Settings) -> Result<Monitor> {
     let (stop, receiver) = std::sync::mpsc::channel();
@@ -205,29 +250,41 @@ fn wide(value: &Option<String>) -> Result<Option<Vec<u16>>> {
         })
         .transpose()
 }
-fn write(settings: &Settings, only: Option<u32>) -> Result<()> {
+fn write(settings: &Settings, only: Option<&[u32]>) -> Result<()> {
+    let selected_opts = only.unwrap_or(&PROXY_OPTIONS);
+    if selected_opts.is_empty() {
+        return Ok(());
+    }
     let mut strings = [
         wide(&settings.server)?,
         wide(&settings.bypass)?,
         wide(&settings.auto_config_url)?,
     ];
-    let mut options = PROXY_OPTIONS.map(option);
-    options[0].Value.dwValue = settings.flags;
-    for (option, value) in options[1..].iter_mut().zip(&mut strings) {
-        option.Value.pszValue = value
-            .as_mut()
-            .map_or(std::ptr::null_mut(), |v| v.as_mut_ptr());
+    let mut options = Vec::with_capacity(selected_opts.len());
+    for &opt in selected_opts {
+        let mut entry = option(opt);
+        match opt {
+            INTERNET_PER_CONN_FLAGS => entry.Value.dwValue = settings.flags,
+            INTERNET_PER_CONN_PROXY_SERVER => {
+                entry.Value.pszValue = strings[0]
+                    .as_mut()
+                    .map_or(std::ptr::null_mut(), |v| v.as_mut_ptr());
+            }
+            INTERNET_PER_CONN_PROXY_BYPASS => {
+                entry.Value.pszValue = strings[1]
+                    .as_mut()
+                    .map_or(std::ptr::null_mut(), |v| v.as_mut_ptr());
+            }
+            INTERNET_PER_CONN_AUTOCONFIG_URL => {
+                entry.Value.pszValue = strings[2]
+                    .as_mut()
+                    .map_or(std::ptr::null_mut(), |v| v.as_mut_ptr());
+            }
+            _ => anyhow::bail!("unknown WinINet option"),
+        }
+        options.push(entry);
     }
-    let selected = match only {
-        Some(opt) => std::slice::from_mut(
-            options
-                .iter_mut()
-                .find(|v| v.dwOption == opt)
-                .context("unknown WinINet option")?,
-        ),
-        None => &mut options[..],
-    };
-    let mut list = list(selected);
+    let mut list = list(&mut options);
     let ok = unsafe {
         InternetSetOptionW(
             std::ptr::null(),
@@ -425,8 +482,8 @@ impl Guard {
         if let Some(original) = &self.original {
             let read =
                 || query(INTERNET_PER_CONN_FLAGS_UI).or_else(|_| query(INTERNET_PER_CONN_FLAGS));
-            restore_options(original, self.expected.as_ref(), read, |opt| {
-                write(original, Some(opt))
+            restore_options_batch(original, self.expected.as_ref(), read, |opts| {
+                write(original, Some(opts))
             })?;
             if let Some(path) = &self.journal {
                 match std::fs::remove_file(path) {
@@ -542,3 +599,132 @@ pub(super) fn recover_owned(path: &Path) -> Result<()> {
 #[cfg(test)]
 #[path = "../test/platform_windows_system_proxy_ownership_test.rs"]
 mod ownership_tests;
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    fn sample_original() -> Settings {
+        Settings {
+            flags: PROXY_TYPE_DIRECT,
+            server: Some(String::new()),
+            bypass: Some(String::new()),
+            auto_config_url: Some(String::new()),
+        }
+    }
+
+    fn sample_expected() -> Settings {
+        Settings {
+            flags: PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY,
+            server: Some("127.0.0.1:7890".into()),
+            bypass: Some("<local>".into()),
+            auto_config_url: Some(String::new()),
+        }
+    }
+
+    #[test]
+    fn batch_restore_performs_single_read_single_write_and_single_readback() {
+        let original = sample_original();
+        let expected = sample_expected();
+        let actual = RefCell::new(expected.clone());
+        let reads = Cell::new(0usize);
+        let writes = RefCell::new(Vec::<Vec<u32>>::new());
+
+        restore_options_batch(
+            &original,
+            Some(&expected),
+            || {
+                reads.set(reads.get() + 1);
+                Ok(actual.borrow().clone())
+            },
+            |opts| {
+                writes.borrow_mut().push(opts.to_vec());
+                let mut state = actual.borrow_mut();
+                for &opt in opts {
+                    match opt {
+                        INTERNET_PER_CONN_FLAGS => state.flags = original.flags,
+                        INTERNET_PER_CONN_PROXY_SERVER => state.server.clone_from(&original.server),
+                        INTERNET_PER_CONN_PROXY_BYPASS => state.bypass.clone_from(&original.bypass),
+                        INTERNET_PER_CONN_AUTOCONFIG_URL => {
+                            state.auto_config_url.clone_from(&original.auto_config_url)
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(reads.get(), 2);
+        assert_eq!(
+            *writes.borrow(),
+            vec![vec![
+                INTERNET_PER_CONN_PROXY_BYPASS,
+                INTERNET_PER_CONN_PROXY_SERVER,
+                INTERNET_PER_CONN_FLAGS,
+            ]]
+        );
+    }
+
+    #[test]
+    fn batch_restore_skips_write_when_already_matching_original() {
+        let original = sample_original();
+        let expected = sample_expected();
+        let reads = Cell::new(0usize);
+        let writes = Cell::new(0usize);
+
+        restore_options_batch(
+            &original,
+            Some(&expected),
+            || {
+                reads.set(reads.get() + 1);
+                Ok(original.clone())
+            },
+            |_| {
+                writes.set(writes.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(reads.get(), 1);
+        assert_eq!(writes.get(), 0);
+        write(&original, Some(&[])).unwrap();
+    }
+
+    #[test]
+    fn batch_restore_falls_back_per_option_on_batch_error() {
+        let original = sample_original();
+        let expected = sample_expected();
+        let actual = RefCell::new(expected.clone());
+        let writes = RefCell::new(Vec::<Vec<u32>>::new());
+
+        let err = restore_options_batch(
+            &original,
+            Some(&expected),
+            || Ok(actual.borrow().clone()),
+            |opts| {
+                writes.borrow_mut().push(opts.to_vec());
+                if opts.len() > 1 || opts == [INTERNET_PER_CONN_PROXY_BYPASS] {
+                    anyhow::bail!("simulated batch error");
+                }
+                let mut state = actual.borrow_mut();
+                match opts[0] {
+                    INTERNET_PER_CONN_FLAGS => state.flags = original.flags,
+                    INTERNET_PER_CONN_PROXY_SERVER => state.server.clone_from(&original.server),
+                    _ => unreachable!(),
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("simulated batch error"));
+        assert_eq!(actual.borrow().flags, original.flags);
+        assert_eq!(actual.borrow().server, original.server);
+        assert_eq!(actual.borrow().bypass, expected.bypass);
+        assert_eq!(writes.borrow().len(), 4);
+    }
+}

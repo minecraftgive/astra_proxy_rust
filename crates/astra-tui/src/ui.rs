@@ -424,16 +424,25 @@ impl Ui {
     }
 
     pub(super) fn key_editor_focus(&mut self, key: event::KeyEvent) -> Input {
+        use crate::client::editor::EditorScope;
         use crate::client::intents::EditorAction;
-        let routing = self.editor.is_none() && self.editing_routing();
         let Some(editor) = self.active_editor() else {
             return Input::Idle;
         };
+        let scope = editor.scope;
+        let routing = scope == EditorScope::Routing;
+        let nodes = scope == EditorScope::Nodes;
+        let config = scope == EditorScope::Config;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let no_ctrl_alt = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        if ctrl && key.code == KeyCode::Char('t') && self.kind == Kind::Core && editor.browsing() {
+        if ctrl
+            && key.code == KeyCode::Char('t')
+            && self.kind == Kind::Core
+            && editor.browsing()
+            && !nodes
+        {
             if let Some(editor) = &self.editor {
                 let name = editor.name.clone();
                 self.prompt(Prompt::Explain(name));
@@ -454,15 +463,29 @@ impl Ui {
                 _ => {}
             }
         }
-        let action = if !routing && editor.requests_subscription_update(key) {
+        let action = if config && editor.requests_subscription_update(key) {
             Some(EditorAction::UpdateSubscriptions)
+        } else if config
+            && editor.browsing()
+            && editor.requests_split_inline_nodes(key)
+        {
+            Some(EditorAction::SplitInlineNodes)
+        } else if nodes && editor.browsing() && no_ctrl_alt && key.code == KeyCode::Char('[') {
+            Some(EditorAction::PrevNodeSource)
+        } else if nodes && editor.browsing() && no_ctrl_alt && key.code == KeyCode::Char(']') {
+            Some(EditorAction::NextNodeSource)
+        } else if nodes && editor.browsing() && no_ctrl_alt && key.code == KeyCode::Char('A') {
+            Some(EditorAction::AttachNodeFile)
+        } else if nodes && editor.browsing() && no_ctrl_alt && key.code == KeyCode::Char('X') {
+            Some(EditorAction::DetachNodeFile)
         } else if ctrl && key.code == KeyCode::Char('o') {
             Some(EditorAction::Import)
         } else if ctrl && matches!(key.code, KeyCode::Char('i' | 'I')) && editor.browsing() {
             Some(EditorAction::ImportItems {
                 rules: routing
-                    || key.code == KeyCode::Char('I')
-                    || key.modifiers.contains(KeyModifiers::SHIFT),
+                    || (!nodes
+                        && (key.code == KeyCode::Char('I')
+                            || key.modifiers.contains(KeyModifiers::SHIFT))),
             })
         } else if ctrl && matches!(key.code, KeyCode::Char('e' | 'E')) && editor.browsing() {
             Some(EditorAction::ExportItems {
@@ -474,7 +497,7 @@ impl Ui {
             Some(EditorAction::Save)
         } else if ctrl && key.code == KeyCode::Char('f') && editor.browsing() {
             Some(EditorAction::Search)
-        } else if !routing && key.code == KeyCode::Esc && editor.browsing() {
+        } else if config && key.code == KeyCode::Esc && editor.browsing() {
             Some(EditorAction::Suspend)
         } else {
             None
@@ -731,6 +754,7 @@ impl Ui {
                 shell::PROXIES => self.render_live_groups(f, area),
                 shell::CONNECTIONS => self.render_connections(f, area),
                 shell::DNS => self.render_dns(f, area),
+                shell::NODES => self.render_nodes(f, area),
                 shell::RULES => self.render_rules(f, area),
                 _ => self.render_profiles(f, area),
             }

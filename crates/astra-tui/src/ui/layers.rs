@@ -321,7 +321,7 @@ impl Ui {
                 }
             }
             if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
-                && matches!(key.code, KeyCode::Char('1'..='8' | 'q' | '?' | ':'))
+                && matches!(key.code, KeyCode::Char('1'..='9' | 'q' | '?' | ':'))
                 && !self
                     .active_editor()
                     .is_some_and(|e| e.form.vim_z || e.form.vim_g)
@@ -347,7 +347,7 @@ impl Ui {
                 }
             }
             if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
-                && matches!(key.code, KeyCode::Char('1'..='8' | 'q' | '?' | ':'))
+                && matches!(key.code, KeyCode::Char('1'..='9' | 'q' | '?' | ':'))
             {
                 return Handled::Pass;
             }

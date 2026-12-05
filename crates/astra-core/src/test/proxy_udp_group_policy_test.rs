@@ -100,7 +100,7 @@ async fn configured_group_switch_cancels_idle_udp_receive_and_prevents_more_pack
     let app = App::from_texts(
         std::path::Path::new("udp-groups.toml"),
         settings("DIRECT"),
-        Some("default_action='proxy:main'\n".into()),
+        Some("direct_local=false\ndefault_action='proxy:main'\n".into()),
     )
     .unwrap();
     let target = Target {
@@ -123,7 +123,7 @@ async fn configured_group_switch_cancels_idle_udp_receive_and_prevents_more_pack
     let mut next = App::from_texts(
         std::path::Path::new("udp-groups.toml"),
         settings("REJECT"),
-        Some("default_action='proxy:main'\n".into()),
+        Some("direct_local=false\ndefault_action='proxy:main'\n".into()),
     )
     .unwrap();
     {

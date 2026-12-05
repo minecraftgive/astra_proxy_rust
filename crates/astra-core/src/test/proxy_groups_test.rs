@@ -193,7 +193,7 @@ async fn missing_group_adapter_fails_closed_for_tcp_and_udp() {
     let app = App::from_texts(
         std::path::Path::new("group-bindings.toml"),
         text.into(),
-        Some("default_action='proxy:bound'\n".into()),
+        Some("direct_local=false\ndefault_action='proxy:bound'\n".into()),
     )
     .unwrap();
     let action = RouteAction::Proxy("bound".into());

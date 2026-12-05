@@ -96,9 +96,17 @@ async fn bootstrap_from(
     anyhow::bail!("no usable bootstrap address")
 }
 
-fn interface(app: &App) -> Option<std::sync::Arc<str>> {
-    meow_common::outbound_iface::outbound_interface()
-        .or_else(|| app.config.tun.as_ref()?.egress_interface().map(Into::into))
+fn interface(app: &App, target_ip: Option<IpAddr>) -> Option<std::sync::Arc<str>> {
+    if let Some(bound) = meow_common::outbound_iface::outbound_interface() {
+        return Some(bound);
+    }
+    let (fallback, explicit_pin) = app.resolve_outbound_interface(None);
+    match target_ip {
+        Some(ip) => app
+            .direct_interface_for(ip, fallback.as_deref(), explicit_pin)
+            .map(Into::into),
+        None => fallback.map(Into::into),
+    }
 }
 pub(super) async fn exchange(
     app: &App,
@@ -165,7 +173,7 @@ async fn exchange_at(
     }
     let stream: crate::outbound::Stream = match route {
         Some((action, lease)) => app.connect_planned(&dial, action, lease).await?,
-        None => Box::new(crate::egress::connect(&dial, interface(app).as_deref()).await?),
+        None => Box::new(crate::egress::connect(&dial, interface(app, Some(ip)).as_deref()).await?),
     };
     match upstream.scheme.as_str() {
         "udp" | "tcp" => framed(stream, &query).await,

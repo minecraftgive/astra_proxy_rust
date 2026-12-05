@@ -43,21 +43,36 @@ pub(crate) fn output_with_input(
         command.creation_flags(0x08000000);
     }
     let mut child = command.spawn()?;
+    const POLL_DELAYS: [Duration; 4] = [
+        Duration::from_millis(1),
+        Duration::from_millis(2),
+        Duration::from_millis(5),
+        Duration::from_millis(10),
+    ];
     let deadline = Instant::now() + timeout;
+    let mut attempt = 0usize;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            result => {
+            Ok(None) => {
+                let now = Instant::now();
+                if now < deadline {
+                    let delay = POLL_DELAYS[attempt.min(POLL_DELAYS.len() - 1)];
+                    attempt = attempt.saturating_add(1);
+                    std::thread::sleep(delay.min(deadline - now));
+                    continue;
+                }
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(match result {
-                    Err(error) => error,
-                    _ => io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "system command exceeded its deadline",
-                    ),
-                });
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "system command exceeded its deadline",
+                ));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
             }
         }
     };

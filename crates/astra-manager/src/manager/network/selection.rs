@@ -1,17 +1,34 @@
 //! Reconstruct the diagnostic path from the migrated profile and runtime snapshot.
 use anyhow::{Context, Result};
 use astra_model::{
-    config::proxy::ProxyConfig,
+    config::proxy::{InterfaceMode, ProxyConfig},
+    control::ConfigFileSnapshot,
     groups::{self, Mode},
     nettool::{PinnedEgress, SelectionHop},
-    runtime::Snapshot,
+    runtime::{EgressStatus, Snapshot},
 };
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+};
 
+#[cfg(test)]
 pub(super) fn rebuild(
     text: &str,
     requested: &str,
     runtime: Option<&Snapshot>,
+    runtime_egress: Option<&EgressStatus>,
+) -> Result<PinnedEgress> {
+    rebuild_with_nodes(None, text, None, requested, runtime, runtime_egress)
+}
+
+pub(super) fn rebuild_with_nodes(
+    core_path: Option<&Path>,
+    text: &str,
+    node_files: Option<&[ConfigFileSnapshot]>,
+    requested: &str,
+    runtime: Option<&Snapshot>,
+    runtime_egress: Option<&EgressStatus>,
 ) -> Result<PinnedEgress> {
     // TOML decoder diagnostics may quote source lines containing credentials.
     let (effective, _) = astra_platform::config_migration::core_for_host(text)?;
@@ -20,6 +37,13 @@ pub(super) fn rebuild(
             "Diagnostic configuration cannot be parsed; choose a confirmed concrete node"
         )
     })?;
+    config.outbounds =
+        crate::manager::nodes::merge_outbounds_from_sources(core_path, &mut config, node_files)
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Diagnostic node configuration cannot be parsed; choose a confirmed concrete node"
+                )
+            })?;
     // Runtime switches can remove the saved TUN table or create a default TUN
     // table; the source document alone does not describe the active fallback.
     match runtime.map(|snapshot| snapshot.tun) {
@@ -29,6 +53,8 @@ pub(super) fn rebuild(
         }
         None => {}
     }
+    let runtime_present = runtime.is_some();
+    let tun_enabled = config.tun.is_some();
     let tags: HashSet<_> = config
         .outbounds
         .iter()
@@ -150,21 +176,53 @@ pub(super) fn rebuild(
         || chain.iter().any(|hop| source.managed_groups.contains(&hop.group)))
         && !chain.iter().any(|hop| config.proxy_groups[&hop.group].subscription.is_some()),
         "Subscription-managed path has no confirmed effective configuration version; choose a confirmed concrete local node");
-    let binding = chain.iter().find_map(|hop| {
+    let auto_interface = |context: &str| -> Result<Option<(String, String)>> {
+        if let Some(iface) = runtime_egress
+            .and_then(|status| status.interface.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            return Ok(Some((iface.to_owned(), "runtime.egress.interface".into())));
+        }
+        anyhow::ensure!(
+            !runtime_present && !tun_enabled,
+            "The configured {context} interface is automatic and absent from the runtime snapshot; choose an explicitly bound path"
+        );
+        Ok(None)
+    };
+    let group_binding = chain.iter().find_map(|hop| {
         hop.interface
             .as_ref()
-            .map(|name| (name.clone(), format!("group:{}", hop.group)))
+            .map(|raw| (hop.group.as_str(), raw.trim()))
     });
-    let binding = match binding {
-        Some(binding) => Some(binding),
-        None => match &config.tun {
-            Some(tun) => {
-                anyhow::ensure!(!tun.detects_interface(), "The configured default interface is automatic and absent from the runtime snapshot; choose an explicitly bound path");
-                tun.interface
-                    .clone()
-                    .map(|name| (name, "config.tun.interface".into()))
+    let binding = match group_binding {
+        Some((_, raw)) if raw.eq_ignore_ascii_case("auto") => auto_interface("group")?,
+        Some((_, raw)) if raw.eq_ignore_ascii_case("system") => {
+            if tun_enabled {
+                auto_interface("group")?
+            } else {
+                None
             }
-            None => None,
+        }
+        Some((group, raw)) => {
+            let resolved = astra_platform::egress_os::resolve_interface_name(raw)
+                .unwrap_or_else(|_| raw.to_owned());
+            Some((resolved, format!("group:{group}")))
+        }
+        None => match &config.egress.interface {
+            InterfaceMode::Named(raw) => {
+                let resolved = astra_platform::egress_os::resolve_interface_name(raw)
+                    .unwrap_or_else(|_| raw.clone());
+                Some((resolved, "config.egress.interface".into()))
+            }
+            InterfaceMode::Auto => auto_interface("default")?,
+            InterfaceMode::System => {
+                if tun_enabled {
+                    auto_interface("default")?
+                } else {
+                    None
+                }
+            }
         },
     };
     if let Some((interface, _)) = &binding {

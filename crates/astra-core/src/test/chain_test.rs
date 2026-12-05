@@ -77,7 +77,7 @@ fn app(nodes: &str, groups: &str) -> App {
     App::from_texts(
         std::path::Path::new("test-chain.toml"),
         format!("socks5_listen='127.0.0.1:1080'\nconnect_timeout_secs=2\n{nodes}\n{groups}"),
-        Some("default_action='proxy:exit'\n".into()),
+        Some("direct_local=false\ndefault_action='proxy:exit'\n".into()),
     )
     .unwrap()
 }
