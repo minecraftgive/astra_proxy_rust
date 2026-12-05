@@ -494,4 +494,8 @@ pub enum BackendEvent {
         preferences: crate::client::preferences::Preferences,
         error: Option<String>,
     },
+    PreferencesSaveFailed {
+        path: PathBuf,
+        error: String,
+    },
 }

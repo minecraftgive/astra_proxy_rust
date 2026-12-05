@@ -79,28 +79,53 @@ impl PrefField {
     }
 }
 
-#[derive(Default)]
 pub struct State {
     pub focus: FocusPane,
     pub selected_pref: PrefField,
     pub selected_action: usize,
     pub editing_terminal: bool,
     pub terminal_input: TextInput,
+    pub terminal_dirty: bool,
+    pub last_synced_terminal: Option<String>,
     pub internals_scroll: usize,
     pub internals_viewport_height: AtomicUsize,
     pub internals_viewport_width: AtomicUsize,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            focus: FocusPane::Preferences,
+            selected_pref: PrefField::Language,
+            selected_action: 0,
+            editing_terminal: false,
+            terminal_input: TextInput::default(),
+            terminal_dirty: false,
+            last_synced_terminal: None,
+            internals_scroll: 0,
+            internals_viewport_height: AtomicUsize::new(0),
+            internals_viewport_width: AtomicUsize::new(0),
+        }
+    }
+}
+
 impl State {
     pub fn sync_from_preferences(&mut self, prefs: &Preferences) {
-        if !self.editing_terminal {
-            let val = if prefs.terminal.trim().is_empty() {
-                "auto".to_owned()
-            } else {
-                prefs.terminal.clone()
-            };
-            self.terminal_input = TextInput::new(val);
+        let incoming = normalized_terminal_str(&prefs.terminal);
+        let current = normalized_terminal_str(&self.terminal_input.text);
+        let has_local_draft = self.editing_terminal
+            || self.terminal_dirty
+            || (!self.terminal_input.text.is_empty()
+                && self
+                    .last_synced_terminal
+                    .as_ref()
+                    .is_some_and(|s| s != &current));
+        if has_local_draft && incoming != current {
+            return;
         }
+        self.terminal_input = TextInput::new(incoming.clone());
+        self.last_synced_terminal = Some(incoming);
+        self.terminal_dirty = false;
     }
 }
 
@@ -130,6 +155,7 @@ pub fn captures_text_input(app: &AppState) -> bool {
 pub fn paste_text(app: &mut AppState, text: &str) {
     if app.settings.editing_terminal {
         app.settings.terminal_input.insert(text);
+        app.settings.terminal_dirty = true;
     }
 }
 
@@ -149,17 +175,17 @@ pub fn render(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
 pub fn handle_key(app: &mut AppState, key: KeyEvent) -> KeyOutcome {
     if app.settings.editing_terminal {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
-            app.settings.editing_terminal = false;
             save_preferences(app);
             return KeyOutcome::Handled;
         }
         match key.code {
             KeyCode::Enter | KeyCode::Esc => {
-                app.settings.editing_terminal = false;
+                finish_terminal_edit(app);
                 return KeyOutcome::Handled;
             }
             _ => {
                 app.settings.terminal_input.key(key);
+                app.settings.terminal_dirty = true;
                 return KeyOutcome::Handled;
             }
         }
@@ -326,27 +352,31 @@ fn apply_hit_action(app: &mut AppState, action: &HitAction) {
     match action {
         HitAction::FocusPane(pane) => {
             app.settings.focus = *pane;
-            if *pane != FocusPane::Preferences {
-                app.settings.editing_terminal = false;
+            if *pane != FocusPane::Preferences && app.settings.editing_terminal {
+                finish_terminal_edit(app);
             }
         }
         HitAction::SelectPref(field) => {
             app.settings.focus = FocusPane::Preferences;
             app.settings.selected_pref = *field;
-            if *field != PrefField::Terminal {
-                app.settings.editing_terminal = false;
+            if *field != PrefField::Terminal && app.settings.editing_terminal {
+                finish_terminal_edit(app);
             }
         }
         HitAction::SetLang(lang) => {
             app.settings.focus = FocusPane::Preferences;
             app.settings.selected_pref = PrefField::Language;
-            app.settings.editing_terminal = false;
+            if app.settings.editing_terminal {
+                finish_terminal_edit(app);
+            }
             app.set_lang(*lang);
         }
         HitAction::SetThemeMono(mono) => {
             app.settings.focus = FocusPane::Preferences;
             app.settings.selected_pref = PrefField::Theme;
-            app.settings.editing_terminal = false;
+            if app.settings.editing_terminal {
+                finish_terminal_edit(app);
+            }
             if app.theme.is_mono() != *mono {
                 app.toggle_theme();
             }
@@ -354,14 +384,16 @@ fn apply_hit_action(app: &mut AppState, action: &HitAction) {
         HitAction::CycleTerminal(dir) => {
             app.settings.focus = FocusPane::Preferences;
             app.settings.selected_pref = PrefField::Terminal;
-            app.settings.editing_terminal = false;
+            if app.settings.editing_terminal {
+                finish_terminal_edit(app);
+            }
             cycle_terminal(app, *dir);
         }
         HitAction::SetTerminal(id) => {
             app.settings.focus = FocusPane::Preferences;
             app.settings.selected_pref = PrefField::Terminal;
             app.settings.editing_terminal = false;
-            app.settings.terminal_input = TextInput::new(id.clone());
+            set_terminal_draft(app, id.clone());
         }
         HitAction::EditTerminal => {
             enter_terminal_edit(app);
@@ -370,14 +402,15 @@ fn apply_hit_action(app: &mut AppState, action: &HitAction) {
             app.settings.focus = FocusPane::Preferences;
             app.settings.selected_pref = PrefField::Actions;
             app.settings.selected_action = 0;
-            app.settings.editing_terminal = false;
             save_preferences(app);
         }
         HitAction::RefreshSystemInfo => {
             app.settings.focus = FocusPane::Preferences;
             app.settings.selected_pref = PrefField::Actions;
             app.settings.selected_action = 1;
-            app.settings.editing_terminal = false;
+            if app.settings.editing_terminal {
+                finish_terminal_edit(app);
+            }
             app.send(UiCommand::LoadSystemInfo);
         }
     }
@@ -419,6 +452,19 @@ fn activate_pref_field(app: &mut AppState, dir: isize, trigger_primary: bool) {
     }
 }
 
+pub(crate) fn normalized_terminal_str(raw: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if clean.is_empty() {
+        "auto".to_owned()
+    } else {
+        clean
+    }
+}
+
 fn enter_terminal_edit(app: &mut AppState) {
     app.settings.focus = FocusPane::Preferences;
     app.settings.selected_pref = PrefField::Terminal;
@@ -428,14 +474,31 @@ fn enter_terminal_edit(app: &mut AppState) {
     app.settings.editing_terminal = true;
 }
 
-fn save_preferences(app: &mut AppState) {
-    let raw = app.settings.terminal_input.text.trim();
-    let terminal = if raw.is_empty() {
-        "auto".to_owned()
-    } else {
-        raw.to_owned()
+fn finish_terminal_edit(app: &mut AppState) {
+    let norm = normalized_terminal_str(&app.settings.terminal_input.text);
+    app.settings.terminal_input = TextInput::new(norm.clone());
+    app.settings.editing_terminal = false;
+    app.settings.terminal_dirty = match &app.settings.last_synced_terminal {
+        Some(synced) => synced != &norm,
+        None => {
+            app.settings.terminal_dirty
+                || norm != normalized_terminal_str(&app.preferences.terminal)
+        }
     };
-    app.settings.terminal_input = TextInput::new(terminal.clone());
+}
+
+fn set_terminal_draft(app: &mut AppState, id: String) {
+    let norm = normalized_terminal_str(&id);
+    app.settings.terminal_input = TextInput::new(norm.clone());
+    app.settings.terminal_dirty = match &app.settings.last_synced_terminal {
+        Some(synced) => synced != &norm,
+        None => true,
+    };
+}
+
+fn save_preferences(app: &mut AppState) {
+    finish_terminal_edit(app);
+    let terminal = normalized_terminal_str(&app.settings.terminal_input.text);
     app.send(UiCommand::SaveUiPreferences {
         language: app.lang.to_choice(),
         terminal,
@@ -468,31 +531,31 @@ fn cycle_terminal(app: &mut AppState, dir: isize) {
         .unwrap_or(0);
     let len = choices.len() as isize;
     let next_idx = ((idx as isize + dir).rem_euclid(len)) as usize;
-    app.settings.terminal_input = TextInput::new(choices[next_idx].0.clone());
+    set_terminal_draft(app, choices[next_idx].0.clone());
 }
 
 fn current_terminal_value(app: &AppState) -> String {
-    let raw = app.settings.terminal_input.text.trim();
-    if raw.is_empty() {
-        if app.preferences.terminal.trim().is_empty() {
-            "auto".to_owned()
-        } else {
-            app.preferences.terminal.clone()
-        }
+    let clean: String = app
+        .settings
+        .terminal_input
+        .text
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if !clean.is_empty() {
+        clean
+    } else if app.settings.terminal_dirty {
+        "auto".to_owned()
     } else {
-        raw.to_owned()
+        normalized_terminal_str(&app.preferences.terminal)
     }
 }
 
 fn preferences_dirty(app: &AppState) -> bool {
-    let saved_term = if app.preferences.terminal.trim().is_empty() {
-        "auto"
-    } else {
-        app.preferences.terminal.trim()
-    };
+    let saved_term = normalized_terminal_str(&app.preferences.terminal);
     let cur_term = if app.settings.editing_terminal {
-        let raw = app.settings.terminal_input.text.trim();
-        if raw.is_empty() { "auto".to_owned() } else { raw.to_owned() }
+        normalized_terminal_str(&app.settings.terminal_input.text)
     } else {
         current_terminal_value(app)
     };
@@ -534,6 +597,29 @@ fn split_layout(area: Rect) -> SettingsLayout {
             prefs: rows[0],
             internals: rows[1],
         }
+    }
+}
+
+fn clip_rect_to(rect: Rect, bounds: Rect) -> Option<Rect> {
+    let x1 = rect.x.max(bounds.x);
+    let y1 = rect.y.max(bounds.y);
+    let x2 = rect
+        .x
+        .saturating_add(rect.width)
+        .min(bounds.x.saturating_add(bounds.width));
+    let y2 = rect
+        .y
+        .saturating_add(rect.height)
+        .min(bounds.y.saturating_add(bounds.height));
+    (x2 > x1 && y2 > y1).then(|| Rect::new(x1, y1, x2 - x1, y2 - y1))
+}
+
+fn push_clipped_hitbox(hitboxes: &mut Vec<Hitbox>, rect: Rect, bounds: Rect, action: HitAction) {
+    if let Some(clipped) = clip_rect_to(rect, bounds) {
+        hitboxes.push(Hitbox {
+            rect: clipped,
+            action,
+        });
     }
 }
 
@@ -626,10 +712,7 @@ fn render_preferences_pane(
                      hitboxes: &mut Vec<Hitbox>| {
         let w = display_width(&text) as u16;
         if let Some(act) = action {
-            hitboxes.push(Hitbox {
-                rect: Rect::new(*x, y, w, 1),
-                action: act,
-            });
+            push_clipped_hitbox(hitboxes, Rect::new(*x, y, w, 1), inner, act);
         }
         *x = x.saturating_add(w);
         spans.push(Span::styled(text, style));
@@ -645,10 +728,12 @@ fn render_preferences_pane(
             label,
             if active_row { t.accent_style() } else { t.muted_style() },
         )];
-        hitboxes.push(Hitbox {
-            rect: Rect::new(inner.x, row_y, inner.width, 1),
-            action: HitAction::SelectPref(PrefField::Language),
-        });
+        push_clipped_hitbox(
+            hitboxes,
+            Rect::new(inner.x, row_y, inner.width, 1),
+            inner,
+            HitAction::SelectPref(PrefField::Language),
+        );
         for (lang_opt, pill_label) in [
             (Lang::ZhCn, " 简中 "),
             (Lang::ZhTw, " 繁中 "),
@@ -692,10 +777,12 @@ fn render_preferences_pane(
             label,
             if active_row { t.accent_style() } else { t.muted_style() },
         )];
-        hitboxes.push(Hitbox {
-            rect: Rect::new(inner.x, row_y, inner.width, 1),
-            action: HitAction::SelectPref(PrefField::Theme),
-        });
+        push_clipped_hitbox(
+            hitboxes,
+            Rect::new(inner.x, row_y, inner.width, 1),
+            inner,
+            HitAction::SelectPref(PrefField::Theme),
+        );
         for (is_mono, pill_label) in [(false, " Dark "), (true, " Mono ")] {
             push_pill(
                 &mut spans,
@@ -736,10 +823,12 @@ fn render_preferences_pane(
             label,
             if active_row { t.accent_style() } else { t.muted_style() },
         )];
-        hitboxes.push(Hitbox {
-            rect: Rect::new(inner.x, row_y, inner.width, 1),
-            action: HitAction::SelectPref(PrefField::Terminal),
-        });
+        push_clipped_hitbox(
+            hitboxes,
+            Rect::new(inner.x, row_y, inner.width, 1),
+            inner,
+            HitAction::SelectPref(PrefField::Terminal),
+        );
         push_pill(
             &mut spans,
             &mut x,
@@ -848,10 +937,12 @@ fn render_preferences_pane(
             marker,
             if active_row { t.accent_style() } else { t.muted_style() },
         )];
-        hitboxes.push(Hitbox {
-            rect: Rect::new(inner.x, row_y, inner.width, 1),
-            action: HitAction::SelectPref(PrefField::Actions),
-        });
+        push_clipped_hitbox(
+            hitboxes,
+            Rect::new(inner.x, row_y, inner.width, 1),
+            inner,
+            HitAction::SelectPref(PrefField::Actions),
+        );
         let save_active = active_row && app.settings.selected_action == 0;
         let save_txt = if dirty {
             format!(" Ctrl+S {} * ", tr(l, "保存偏好", "Save"))
@@ -1697,5 +1788,121 @@ mod tests {
         assert_eq!(app.settings.terminal_input.text, "wezterm");
         handle_key(&mut app, KeyEvent::from(KeyCode::Char('n')));
         assert_eq!(app.settings.terminal_input.text, "auto");
+    }
+
+    #[test]
+    fn settings_stale_preferences_loaded_preserves_dirty_terminal_draft() {
+        let (mut app, _rx) = make_app();
+        let mut initial = Preferences::default();
+        initial.terminal = "wezterm".into();
+        app.apply_backend_event(crate::v2::action::BackendEvent::PreferencesLoaded {
+            path: PathBuf::from("/tmp/ui-preferences.json"),
+            preferences: initial.clone(),
+            error: None,
+        });
+        assert_eq!(app.settings.terminal_input.text, "wezterm");
+        assert!(!app.settings.terminal_dirty);
+
+        // User edits terminal to "kitty" and commits with Enter.
+        handle_key(&mut app, KeyEvent::from(KeyCode::Char('e')));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        paste_text(&mut app, "kitty");
+        handle_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        assert!(!app.settings.editing_terminal);
+        assert_eq!(app.settings.terminal_input.text, "kitty");
+        assert!(app.settings.terminal_dirty);
+
+        // Stale PreferencesLoaded ("wezterm") must NOT overwrite committed dirty draft "kitty".
+        app.apply_backend_event(crate::v2::action::BackendEvent::PreferencesLoaded {
+            path: PathBuf::from("/tmp/ui-preferences.json"),
+            preferences: initial,
+            error: None,
+        });
+        assert_eq!(app.settings.terminal_input.text, "kitty");
+        assert!(preferences_dirty(&app));
+
+        // PreferencesLoaded matching saved "kitty" clears terminal_dirty cleanly.
+        let mut saved = Preferences::default();
+        saved.terminal = "kitty".into();
+        app.apply_backend_event(crate::v2::action::BackendEvent::PreferencesLoaded {
+            path: PathBuf::from("/tmp/ui-preferences.json"),
+            preferences: saved,
+            error: None,
+        });
+        assert_eq!(app.settings.terminal_input.text, "kitty");
+        assert!(!app.settings.terminal_dirty);
+        assert!(!preferences_dirty(&app));
+    }
+
+    #[test]
+    fn settings_empty_terminal_enter_normalizes_to_auto() {
+        let (mut app, mut rx) = make_app();
+        let mut prefs = Preferences::default();
+        prefs.terminal = "wezterm".into();
+        app.apply_backend_event(crate::v2::action::BackendEvent::PreferencesLoaded {
+            path: PathBuf::from("/tmp/ui-preferences.json"),
+            preferences: prefs,
+            error: None,
+        });
+
+        handle_key(&mut app, KeyEvent::from(KeyCode::Char('e')));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        paste_text(&mut app, "   ");
+        handle_key(&mut app, KeyEvent::from(KeyCode::Enter));
+
+        assert!(!app.settings.editing_terminal);
+        assert_eq!(app.settings.terminal_input.text, "auto");
+        assert_eq!(current_terminal_value(&app), "auto");
+        assert!(preferences_dirty(&app));
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        );
+        match rx.try_recv().unwrap() {
+            UiCommand::SaveUiPreferences { terminal, .. } => assert_eq!(terminal, "auto"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn settings_hitboxes_clip_to_preferences_inner_on_short_viewport() {
+        let (mut app, _rx) = make_app();
+        let area = Rect::new(0, 0, 60, 10);
+        let layout = split_layout(area);
+        let hitboxes = render_with_hitboxes(&app, None, area);
+
+        let prefs_bottom = layout.prefs.y + layout.prefs.height;
+        assert!(layout.internals.y >= prefs_bottom);
+        for hit in &hitboxes {
+            if !matches!(hit.action, HitAction::FocusPane(_)) {
+                assert!(
+                    hit.rect.y > layout.prefs.y && hit.rect.y + hit.rect.height < prefs_bottom,
+                    "preference hitbox {:?} spilled outside prefs inner {:?}",
+                    hit.rect,
+                    layout.prefs
+                );
+            }
+        }
+
+        // Clicking inside Internals pane below clipped Prefs rows must focus Internals.
+        let handled = handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: layout.internals.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            area,
+        );
+        assert!(handled);
+        assert_eq!(app.settings.focus, FocusPane::Internals);
     }
 }

@@ -324,7 +324,7 @@ pub async fn run(
         tokio::task::yield_now().await;
     }
     drop(app);
-    let _ = tokio::time::timeout(Duration::from_millis(200), backend_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), backend_task).await;
     let suspend_res = guard.suspend();
     loop_result?;
     suspend_res

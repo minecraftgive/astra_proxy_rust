@@ -81,6 +81,7 @@ enum InternalMsg {
         gen: u64,
         chunk: LogChunkResult,
     },
+    PrefSaveFinished,
 }
 
 struct ActorState {
@@ -91,6 +92,7 @@ struct ActorState {
     active_diag: Option<ActiveDiagHandle>,
     explain_gen: Arc<AtomicU64>,
     fake_ip_gen: Arc<AtomicU64>,
+    pref_epoch: Arc<AtomicU64>,
     log_source: Option<String>,
     log_session: Option<String>,
     log_cursor: Option<LogCursor>,
@@ -108,6 +110,8 @@ struct ActorState {
     tui_log_task: TaskSlot,
     auto_start_task: TaskSlot,
     sys_info_task: TaskSlot,
+    pref_save_task: Option<JoinHandle<()>>,
+    pending_pref_save: Option<(crate::client::preferences::LanguageChoice, String)>,
     bg_tasks: Vec<JoinHandle<()>>,
 }
 
@@ -121,6 +125,7 @@ impl Default for ActorState {
             active_diag: None,
             explain_gen: Arc::new(AtomicU64::new(0)),
             fake_ip_gen: Arc::new(AtomicU64::new(0)),
+            pref_epoch: Arc::new(AtomicU64::new(0)),
             log_source: None,
             log_session: None,
             log_cursor: None,
@@ -138,6 +143,8 @@ impl Default for ActorState {
             tui_log_task: TaskSlot::default(),
             auto_start_task: TaskSlot::default(),
             sys_info_task: TaskSlot::default(),
+            pref_save_task: None,
+            pending_pref_save: None,
             bg_tasks: Vec::new(),
         }
     }
@@ -264,6 +271,19 @@ pub fn spawn(
                                 }
                             }
                         }
+                        InternalMsg::PrefSaveFinished => {
+                            state.pref_save_task = None;
+                            if let Some((language, terminal)) = state.pending_pref_save.take() {
+                                enqueue_pref_save(
+                                    &context,
+                                    &mut state,
+                                    &event_tx,
+                                    &int_tx,
+                                    language,
+                                    terminal,
+                                );
+                            }
+                        }
                     }
                 }
                 _ = ticker.tick() => {
@@ -273,6 +293,7 @@ pub fn spawn(
                 }
             }
         }
+        drain_pref_save(&context, &mut state, &event_tx).await;
     })
 }
 
@@ -2103,6 +2124,13 @@ fn handle_command(
             let endpoint = endpoint.to_owned();
             let ctx = context.clone();
             let event_tx = event_tx.clone();
+            let started_epoch = state.pref_epoch.load(Ordering::Acquire);
+            let pref_epoch = Arc::clone(&state.pref_epoch);
+            let save_active = state
+                .pref_save_task
+                .as_ref()
+                .is_some_and(|h| !h.is_finished())
+                || state.pending_pref_save.is_some();
             state.sys_info_task.replace(tokio::spawn(async move {
                 let local_res = tokio::task::spawn_blocking(move || {
                     let (pref_path, preferences, pref_error) = load_ui_preferences_sync(&ctx);
@@ -2117,13 +2145,15 @@ fn handle_command(
 
                 let (terminals, local_info, local_err) = match local_res {
                     Ok((pref_path, preferences, pref_error, terminals, local_info)) => {
-                        let _ = event_tx
-                            .send(BackendEvent::PreferencesLoaded {
-                                path: pref_path,
-                                preferences,
-                                error: pref_error,
-                            })
-                            .await;
+                        if !save_active && pref_epoch.load(Ordering::Acquire) == started_epoch {
+                            let _ = event_tx
+                                .send(BackendEvent::PreferencesLoaded {
+                                    path: pref_path,
+                                    preferences,
+                                    error: pref_error,
+                                })
+                                .await;
+                        }
                         (terminals, Some(local_info), None)
                     }
                     Err(err) => (Vec::new(), None, Some(format!("Local info: {err}"))),
@@ -2185,61 +2215,133 @@ fn handle_command(
             }));
         }
         UiCommand::SaveUiPreferences { language, terminal } => {
-            let ctx = context.clone();
-            let event_tx = event_tx.clone();
-            state.bg_tasks.push(tokio::spawn(async move {
-                let res = tokio::task::spawn_blocking(move || {
-                    let (path, mut prefs) =
-                        save_ui_preferences_sync(&ctx.home, language, terminal)?;
-                    let mut ignored_err = None;
-                    populate_startup_enabled(&ctx, &mut prefs, &mut ignored_err);
-                    Ok::<_, anyhow::Error>((path, prefs))
+            state.pref_epoch.fetch_add(1, Ordering::AcqRel);
+            enqueue_pref_save(context, state, event_tx, int_tx, language, terminal);
+        }
+    }
+}
+
+fn pref_file_path(home: &Path) -> PathBuf {
+    crate::client::protocol::session_home(home)
+        .unwrap_or_else(|_| home.to_path_buf())
+        .join(crate::client::preferences::FILE)
+}
+
+async fn save_preferences_once(
+    context: &crate::windows::Context,
+    language: crate::client::preferences::LanguageChoice,
+    terminal: String,
+    event_tx: &mpsc::Sender<BackendEvent>,
+) {
+    let ctx = context.clone();
+    let pref_path = pref_file_path(&context.home);
+    let res = tokio::task::spawn_blocking(move || {
+        let (path, mut prefs) = save_ui_preferences_sync(&ctx.home, language, terminal)?;
+        let mut ignored_err = None;
+        populate_startup_enabled(&ctx, &mut prefs, &mut ignored_err);
+        Ok::<_, anyhow::Error>((path, prefs))
+    })
+    .await;
+    match res {
+        Ok(Ok((path, preferences))) => {
+            let _ = event_tx
+                .send(BackendEvent::PreferencesLoaded {
+                    path,
+                    preferences,
+                    error: None,
                 })
                 .await;
-                match res {
-                    Ok(Ok((path, preferences))) => {
-                        let _ = event_tx
-                            .send(BackendEvent::PreferencesLoaded {
-                                path,
-                                preferences,
-                                error: None,
-                            })
-                            .await;
-                        let _ = event_tx
-                            .send(BackendEvent::Toast {
-                                ok: true,
-                                message: "Preferences saved".into(),
-                            })
-                            .await;
-                    }
-                    Ok(Err(err)) => {
-                        let _ = event_tx
-                            .send(BackendEvent::Toast {
-                                ok: false,
-                                message: format!("Cannot save preferences: {err:#}"),
-                            })
-                            .await;
-                    }
-                    Err(err) => {
-                        let _ = event_tx
-                            .send(BackendEvent::Toast {
-                                ok: false,
-                                message: format!("Save preferences task failed: {err}"),
-                            })
-                            .await;
-                    }
-                }
-            }));
+            let _ = event_tx
+                .send(BackendEvent::Toast {
+                    ok: true,
+                    message: "Preferences saved".into(),
+                })
+                .await;
         }
+        Ok(Err(err)) => {
+            let msg = format!("{err:#}");
+            let _ = event_tx
+                .send(BackendEvent::PreferencesSaveFailed {
+                    path: pref_path,
+                    error: msg.clone(),
+                })
+                .await;
+            let _ = event_tx
+                .send(BackendEvent::Toast {
+                    ok: false,
+                    message: format!("Cannot save preferences: {msg}"),
+                })
+                .await;
+        }
+        Err(err) => {
+            let msg = format!("Save preferences task failed: {err}");
+            let _ = event_tx
+                .send(BackendEvent::PreferencesSaveFailed {
+                    path: pref_path,
+                    error: msg.clone(),
+                })
+                .await;
+            let _ = event_tx
+                .send(BackendEvent::Toast {
+                    ok: false,
+                    message: msg,
+                })
+                .await;
+        }
+    }
+}
+
+fn enqueue_pref_save(
+    context: &crate::windows::Context,
+    state: &mut ActorState,
+    event_tx: &mpsc::Sender<BackendEvent>,
+    int_tx: &mpsc::Sender<InternalMsg>,
+    language: crate::client::preferences::LanguageChoice,
+    terminal: String,
+) {
+    if state
+        .pref_save_task
+        .as_ref()
+        .is_some_and(|h| !h.is_finished())
+    {
+        state.pending_pref_save = Some((language, terminal));
+        return;
+    }
+    let ctx = context.clone();
+    let event_tx = event_tx.clone();
+    let int_tx = int_tx.clone();
+    state.pref_save_task = Some(tokio::spawn(async move {
+        save_preferences_once(&ctx, language, terminal, &event_tx).await;
+        let _ = int_tx.send(InternalMsg::PrefSaveFinished).await;
+    }));
+}
+
+async fn drain_pref_save(
+    context: &crate::windows::Context,
+    state: &mut ActorState,
+    event_tx: &mpsc::Sender<BackendEvent>,
+) {
+    state.refresh_task.abort();
+    state.diag_task.abort();
+    state.log_task.abort();
+    state.tui_log_task.abort();
+    state.auto_start_task.abort();
+    state.sys_info_task.abort();
+    for handle in state.bg_tasks.drain(..) {
+        handle.abort();
+    }
+    if let Some(handle) = state.pref_save_task.take() {
+        let _ = handle.await;
+    }
+    while let Some((language, terminal)) = state.pending_pref_save.take() {
+        save_preferences_once(context, language, terminal, event_tx).await;
     }
 }
 
 fn load_ui_preferences_sync(
     context: &crate::windows::Context,
 ) -> (PathBuf, crate::client::preferences::Preferences, Option<String>) {
-    let pref_path = crate::client::protocol::session_home(&context.home)
-        .unwrap_or_else(|_| context.home.clone())
-        .join(crate::client::preferences::FILE);
+    let pref_path = pref_file_path(&context.home);
     let (mut preferences, mut pref_error) = crate::client::preferences::load(&pref_path);
     populate_startup_enabled(context, &mut preferences, &mut pref_error);
     (pref_path, preferences, pref_error)
@@ -2275,10 +2377,11 @@ pub(crate) fn save_ui_preferences_sync(
     language: crate::client::preferences::LanguageChoice,
     terminal: String,
 ) -> anyhow::Result<(PathBuf, crate::client::preferences::Preferences)> {
-    let pref_path = crate::client::protocol::session_home(home)
-        .unwrap_or_else(|_| home.to_path_buf())
-        .join(crate::client::preferences::FILE);
-    let (mut prefs, _) = crate::client::preferences::load(&pref_path);
+    let pref_path = pref_file_path(home);
+    let (mut prefs, load_err) = crate::client::preferences::load(&pref_path);
+    if let Some(err) = load_err {
+        anyhow::bail!("{err}");
+    }
     prefs.language = language;
     let clean_term: String = terminal
         .trim()
@@ -2760,4 +2863,140 @@ fn decode_lines(bytes: &[u8], partial: &mut Vec<u8>, skip_prefix: &mut bool) -> 
         partial.drain(..start);
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::preferences::LanguageChoice;
+
+    fn temp_home(label: &str) -> PathBuf {
+        let unique = format!(
+            "astra-backend-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        std::env::temp_dir().join(unique)
+    }
+
+    #[test]
+    fn save_ui_preferences_sync_refuses_to_overwrite_corrupt_file() {
+        let home = temp_home("corrupt-sync");
+        let pref_path = pref_file_path(&home);
+        astra_platform::storage::prepare_parent(&pref_path).unwrap();
+        let corrupt_bytes = b"{ not valid json !!!";
+        std::fs::write(&pref_path, corrupt_bytes).unwrap();
+
+        let err = save_ui_preferences_sync(&home, LanguageChoice::English, "wezterm".into())
+            .expect_err("corrupt preferences file must not be overwritten");
+        assert!(!err.to_string().is_empty());
+        assert_eq!(std::fs::read(&pref_path).unwrap(), corrupt_bytes);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn backend_serializes_coalesced_saves_and_flushes_before_shutdown() {
+        let home = temp_home("flush-quit");
+        let pref_path = pref_file_path(&home);
+        let ctx = crate::windows::Context {
+            executable: PathBuf::from("astra-tui"),
+            home: home.clone(),
+            config: home.join("cfg"),
+            bin: home.join("bin"),
+            language: crate::i18n::Language::Simplified,
+        };
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let handle = spawn(home.join("missing.sock"), ctx, None, cmd_rx, event_tx);
+
+        // Queue several rapid saves and immediately close cmd_tx (simulating quit).
+        cmd_tx
+            .send(UiCommand::SaveUiPreferences {
+                language: LanguageChoice::English,
+                terminal: "wt".into(),
+            })
+            .await
+            .unwrap();
+        cmd_tx
+            .send(UiCommand::SaveUiPreferences {
+                language: LanguageChoice::Traditional,
+                terminal: "wezterm".into(),
+            })
+            .await
+            .unwrap();
+        drop(cmd_tx);
+
+        handle.await.expect("backend shutdown cleanly");
+
+        let (loaded, err) = crate::client::preferences::load(&pref_path);
+        assert!(err.is_none(), "unexpected load err: {err:?}");
+        assert_eq!(loaded.language, LanguageChoice::Traditional);
+        assert_eq!(loaded.terminal, "wezterm");
+
+        let mut saw_toast = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            if matches!(ev, BackendEvent::Toast { ok: true, .. }) {
+                saw_toast = true;
+            }
+        }
+        assert!(saw_toast);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn backend_emits_preferences_save_failed_for_corrupt_file() {
+        let home = temp_home("corrupt-backend");
+        let pref_path = pref_file_path(&home);
+        astra_platform::storage::prepare_parent(&pref_path).unwrap();
+        let corrupt_bytes = b"{ broken: [";
+        std::fs::write(&pref_path, corrupt_bytes).unwrap();
+
+        let ctx = crate::windows::Context {
+            executable: PathBuf::from("astra-tui"),
+            home: home.clone(),
+            config: home.join("cfg"),
+            bin: home.join("bin"),
+            language: crate::i18n::Language::Simplified,
+        };
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let handle = spawn(home.join("missing.sock"), ctx, None, cmd_rx, event_tx);
+
+        cmd_tx
+            .send(UiCommand::SaveUiPreferences {
+                language: LanguageChoice::English,
+                terminal: "wezterm".into(),
+            })
+            .await
+            .unwrap();
+        drop(cmd_tx);
+
+        handle.await.expect("backend shutdown cleanly");
+
+        assert_eq!(std::fs::read(&pref_path).unwrap(), corrupt_bytes);
+        let mut saw_failed_event = false;
+        let mut saw_error_toast = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                BackendEvent::PreferencesSaveFailed { path, error } => {
+                    assert_eq!(path, pref_path);
+                    assert!(!error.is_empty());
+                    saw_failed_event = true;
+                }
+                BackendEvent::Toast { ok: false, .. } => {
+                    saw_error_toast = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_failed_event);
+        assert!(saw_error_toast);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

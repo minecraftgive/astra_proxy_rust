@@ -1129,6 +1129,10 @@ impl AppState {
                 self.preferences_error = error;
                 self.settings.sync_from_preferences(&preferences);
             }
+            BackendEvent::PreferencesSaveFailed { path, error } => {
+                self.preferences_path = Some(path);
+                self.preferences_error = Some(error);
+            }
         }
     }
 }
