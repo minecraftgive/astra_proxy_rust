@@ -36,6 +36,21 @@ where
     R: DeserializeOwned + Send + 'static,
 {
     pub fn new(path: PathBuf, hello: fn() -> Q) -> Self {
+        Self::spawn(path, None, std::sync::Arc::new(hello))
+    }
+
+    pub fn new_verified<H>(path: PathBuf, expected_pid: u32, hello: H) -> Self
+    where
+        H: Fn() -> Q + Send + Sync + 'static,
+    {
+        Self::spawn(path, Some(expected_pid), std::sync::Arc::new(hello))
+    }
+
+    fn spawn(
+        path: PathBuf,
+        expected_pid: Option<u32>,
+        hello: std::sync::Arc<dyn Fn() -> Q + Send + Sync>,
+    ) -> Self {
         let (sender, mut receiver) = mpsc::channel::<Call<Q, R>>(32);
         tokio::spawn(async move {
             let mut connection: Option<LocalStream> = None;
@@ -76,6 +91,15 @@ where
                         if let Some(progress) = &progress { progress.send_replace(Some(progress::Progress::new("Connecting", path.display().to_string()))); }
                         let mut stream = tokio::time::timeout(Duration::from_secs(3), astra_platform::platform::connect_trusted(&path)).await
                             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connection timeout"))??;
+                        if let Some(expected_pid) = expected_pid {
+                            let peer_pid = astra_platform::platform::peer_process_id(&stream)?;
+                            if peer_pid != expected_pid {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("IPC peer PID mismatch: expected {expected_pid}, got {peer_pid}"),
+                                ));
+                            }
+                        }
                         crate::send_management(&mut stream, &hello()).await?;
                         let event: Event<R> = tokio::time::timeout(Duration::from_secs(3), crate::receive_management(&mut stream)).await
                             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "session handshake timeout"))??;

@@ -64,8 +64,7 @@ pub fn snapshot(epoch: impl Into<String>) -> InternalSnapshot {
     let sampled_at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis()
-        .to_string();
+        .as_millis() as u64;
     InternalSnapshot {
         epoch: epoch.into(),
         metrics: registry()
@@ -73,9 +72,9 @@ pub fn snapshot(epoch: impl Into<String>) -> InternalSnapshot {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|(name, entry)| Metric {
-                sampled_at_ms: Some(sampled_at_ms.clone()),
+                sampled_at_ms: Some(sampled_at_ms),
                 name: (*name).into(),
-                value: entry.value.load(Ordering::Relaxed).to_string(),
+                value: entry.value.load(Ordering::Relaxed),
                 kind: entry.kind,
                 unit: entry.unit.into(),
                 description: entry.description.into(),

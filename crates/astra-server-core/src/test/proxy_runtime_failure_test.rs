@@ -20,12 +20,11 @@ fn monitor_reports_real_session_and_buffer_permits() {
             .find(|m| m.name == name)
             .unwrap()
             .value
-            .as_str()
     };
-    assert_eq!(value("server.sessions.active"), "1");
-    assert_eq!(value("server.sessions.available"), "9");
-    assert_eq!(value("server.udp.buffer_used"), "4096");
-    assert_eq!(value("server.sessions.accepted"), "1");
+    assert_eq!(value("server.sessions.active"), 1);
+    assert_eq!(value("server.sessions.available"), 9);
+    assert_eq!(value("server.udp.buffer_used"), 4096);
+    assert_eq!(value("server.sessions.accepted"), 1);
     drop(buffer);
     drop(session);
     let sample = internal_snapshot(&app, 1, 0, 3);
@@ -36,7 +35,7 @@ fn monitor_reports_real_session_and_buffer_permits() {
             .find(|m| m.name == "server.sessions.active")
             .unwrap()
             .value,
-        "0"
+        0
     );
     assert_eq!(
         sample
@@ -45,7 +44,7 @@ fn monitor_reports_real_session_and_buffer_permits() {
             .find(|m| m.name == "server.udp.buffer_used")
             .unwrap()
             .value,
-        "0"
+        0
     );
 }
 #[tokio::test]
@@ -60,7 +59,7 @@ async fn monitor_server_command_returns_internal_json_without_changing_status_la
     let task = tokio::spawn(run(config, endpoint.clone(), prepared));
     let reply = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(reply) = astra_ipc::management::server::call(&endpoint, Action::Monitor).await
+            if let Ok(reply) = crate::control_ipc::call(&endpoint, Action::Monitor).await
             {
                 break reply;
             }
@@ -78,12 +77,12 @@ async fn monitor_server_command_returns_internal_json_without_changing_status_la
         .iter()
         .any(|m| m.name == "server.udp.buffer_capacity"));
     assert!(!reply.logs.contains("secret"));
-    let status = astra_ipc::management::server::call(&endpoint, Action::Status)
+    let status = crate::control_ipc::call(&endpoint, Action::Status)
         .await
         .unwrap();
     assert_eq!(status.pid, reply.pid);
     assert!(status.logs.is_empty());
-    astra_ipc::management::server::call(&endpoint, Action::Stop)
+    crate::control_ipc::call(&endpoint, Action::Stop)
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), task)

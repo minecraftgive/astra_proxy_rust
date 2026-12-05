@@ -10,7 +10,7 @@ pub mod management;
 pub mod progress;
 pub mod session;
 
-pub const API_VERSION: u16 = 6;
+pub const API_VERSION: u16 = 7;
 const MAX_MESSAGE_BYTES: u32 = 8192;
 const MANAGEMENT_MAX_MESSAGE_BYTES: u32 = 8 * 1024 * 1024;
 

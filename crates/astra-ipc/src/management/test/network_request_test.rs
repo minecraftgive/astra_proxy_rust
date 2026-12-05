@@ -21,8 +21,8 @@ fn request_converts_from_core_request_and_defaults_optional_fields() {
         "egress": {"kind": "system"},
         "probe": {"kind": "tcp", "host": "example.test", "port": 443},
         "count": 1,
-        "interval_ms": "0",
-        "timeout_ms": "1000"
+        "interval_ms": 0,
+        "timeout_ms": 1000
     });
     let decoded: NetworkDiagnosticsRequest = serde_json::from_value(minimal).unwrap();
     assert!(decoded.resolver.is_none());
@@ -35,7 +35,7 @@ fn public_request_cannot_supply_a_pin_or_forge_interface_resolvers() {
     let request: NetworkDiagnosticsRequest = serde_json::from_value(serde_json::json!({
         "egress":{"kind":"outbound","name":"group"},
         "probe":{"kind":"tcp","host":"example.test","port":443},
-        "count":1,"interval_ms":"0","timeout_ms":"1000",
+        "count":1,"interval_ms":0,"timeout_ms":1000,
         "resolver":"udp://192.0.2.53",
         "pinned":{"version":1,"leaf_tag":"DIRECT"},
         "interface_resolvers":[{"source":"client-controlled"}],
@@ -94,19 +94,12 @@ fn typed_requests_reject_wrong_discriminators_missing_fields_and_numeric_overflo
     for (field, wrong) in [
         ("count", serde_json::json!(-1)),
         ("count", serde_json::json!(4294967296_u64)),
-        ("timeout_ms", serde_json::json!(1000)),
+        ("timeout_ms", serde_json::json!("1000")),
+        ("timeout_ms", serde_json::json!(-1)),
         ("family", serde_json::json!("auto")),
     ] {
         let mut value = values[1].clone();
         value[field] = wrong;
         assert!(serde_json::from_value::<NetworkDiagnosticsRequest>(value).is_err());
-    }
-    for text in ["-1", "1.5", "18446744073709551616", "not-a-number"] {
-        let mut value = values[1].clone();
-        value["timeout_ms"] = text.into();
-        assert!(serde_json::from_value::<NetworkDiagnosticsRequest>(value)
-            .unwrap()
-            .into_core()
-            .is_err());
     }
 }

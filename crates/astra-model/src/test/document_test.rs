@@ -70,23 +70,15 @@ fn empty_platform_options_do_not_warn() {
 }
 
 #[test]
-fn core_kind_serializes_core_and_server_only() {
-    assert_eq!(
-        serde_json::to_string(&crate::CoreKind::Core).unwrap(),
-        "\"core\""
-    );
-    assert_eq!(
-        serde_json::to_string(&crate::CoreKind::Server).unwrap(),
-        "\"server\""
-    );
-    assert!(serde_json::from_str::<crate::CoreKind>("\"proxy\"").is_err());
-    assert!(serde_json::from_str::<crate::CoreKind>("\"rule\"").is_err());
-    assert_eq!(
-        crate::CoreKind::Core.binary(),
-        if cfg!(windows) {
-            "astra-core.exe"
-        } else {
-            "astra-core"
-        }
-    );
+fn is_fake_ip_checks_rfc2544_benchmark_range() {
+    use std::net::IpAddr;
+    assert!(crate::is_fake_ip("198.18.0.0".parse::<IpAddr>().unwrap()));
+    assert!(crate::is_fake_ip("198.18.0.45".parse::<IpAddr>().unwrap()));
+    assert!(crate::is_fake_ip(
+        "198.19.255.255".parse::<IpAddr>().unwrap()
+    ));
+    assert!(!crate::is_fake_ip("198.17.255.255".parse::<IpAddr>().unwrap()));
+    assert!(!crate::is_fake_ip("198.20.0.0".parse::<IpAddr>().unwrap()));
+    assert!(!crate::is_fake_ip("104.18.22.9".parse::<IpAddr>().unwrap()));
+    assert!(!crate::is_fake_ip("::1".parse::<IpAddr>().unwrap()));
 }

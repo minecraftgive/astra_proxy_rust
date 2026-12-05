@@ -112,6 +112,7 @@ fn save_outcome_responses_roundtrip_for_success_and_error_details() {
                 operation_id: "op-save-2".into(),
                 message: "config changed on disk".into(),
             }),
+            remedy: None,
         }),
     };
     let encoded_failure = serde_json::to_value(&failure).unwrap();
@@ -160,8 +161,8 @@ fn removed_draft_wire_variants_fail_to_deserialize() {
 }
 
 #[test]
-fn v7_node_sources_documents_and_bundle_roundtrip() {
-    assert_eq!(VERSION, 7);
+fn v8_node_sources_documents_and_bundle_roundtrip() {
+    assert_eq!(VERSION, 8);
     assert_eq!(MAX_FRAME_BYTES, 8 * 1024 * 1024);
 
     let sources_query = Query::NodeSources {
@@ -331,7 +332,6 @@ fn v7_node_sources_documents_and_bundle_roundtrip() {
                 path: std::path::PathBuf::from("/tmp/proxy.toml"),
                 text: "mode = \"rule\"\n".into(),
                 revision: "rev-1".into(),
-                kind: CoreKind::Core,
             }),
         ),
         (
@@ -402,4 +402,120 @@ fn removed_v5_wire_variants_fail_to_deserialize() {
             "expected removed response to fail: {legacy_response}"
         );
     }
+}
+
+#[test]
+fn v8_remedies_takeover_events_and_commands_roundtrip() {
+    let err = Response::error_with_remedy(
+        "err-1".into(),
+        ErrorCode::Conflict,
+        "port 7890 occupied",
+        Remedy::ReallocatePort {
+            instance: "Home-Daily".into(),
+            listener: "mixed".into(),
+            occupied_port: 7890,
+            suggested_port: 7891,
+            occupant_name: Some("other-app".into()),
+            occupant_pid: Some(2231),
+        },
+    );
+    let encoded_err = serde_json::to_value(&err).unwrap();
+    assert_eq!(
+        encoded_err["result"]["Err"]["remedy"]["kind"],
+        "reallocate_port"
+    );
+    assert_eq!(
+        encoded_err["result"]["Err"]["remedy"]["suggested_port"],
+        7891
+    );
+    let decoded_err: Response = serde_json::from_value(encoded_err).unwrap();
+    assert!(matches!(
+        decoded_err.result,
+        Err(ApiError {
+            remedy: Some(Remedy::ReallocatePort {
+                occupied_port: 7890,
+                suggested_port: 7891,
+                ..
+            }),
+            ..
+        })
+    ));
+
+    let events_q = Query::Events {
+        cursor: 42,
+        wait_ms: 15_000,
+    };
+    let encoded_q = serde_json::to_value(&events_q).unwrap();
+    assert_eq!(encoded_q["data"]["cursor"], 42);
+    assert_eq!(encoded_q["data"]["wait_ms"], 15_000);
+    assert!(matches!(
+        serde_json::from_value::<Query>(encoded_q).unwrap(),
+        Query::Events {
+            cursor: 42,
+            wait_ms: 15_000
+        }
+    ));
+
+    let connect_cmd = Command::Connect {
+        instance: "Home-Daily".into(),
+        takeover: Some(InboundTakeover {
+            system_proxy: true,
+            tun: true,
+            allow_lan: false,
+        }),
+        force: false,
+    };
+    let decoded_connect: Command =
+        serde_json::from_value(serde_json::to_value(&connect_cmd).unwrap()).unwrap();
+    assert!(matches!(
+        decoded_connect,
+        Command::Connect {
+            instance,
+            takeover: Some(InboundTakeover {
+                system_proxy: true,
+                tun: true,
+                allow_lan: false
+            }),
+            force: false
+        } if instance == "Home-Daily"
+    ));
+
+    let add_rule = Command::AddRule {
+        instance: "Home-Daily".into(),
+        rule: RuleSpec {
+            kind: "domain_suffix".into(),
+            value: "example.net".into(),
+            action: "proxy:PROXY".into(),
+        },
+        position: Some(0),
+    };
+    let decoded_rule: Command =
+        serde_json::from_value(serde_json::to_value(&add_rule).unwrap()).unwrap();
+    assert!(matches!(
+        decoded_rule,
+        Command::AddRule { position: Some(0), .. }
+    ));
+
+    let batch = ResponseBody::Events(EventBatch {
+        events: vec![Event {
+            sequence: 7,
+            operation_id: Some("op-7".into()),
+            kind: "profile_state".into(),
+            message: "connected".into(),
+            payload: Some(EventPayload::ProfileState {
+                instance: "Home-Daily".into(),
+                state: "running".into(),
+            }),
+            timestamp_ms: 1_700_000_000_000,
+        }],
+        cursor: 7,
+        resync_required: false,
+    });
+    let encoded_batch = serde_json::to_value(&batch).unwrap();
+    assert_eq!(encoded_batch["data"]["cursor"], 7);
+    assert_eq!(encoded_batch["data"]["events"][0]["sequence"], 7);
+    assert_eq!(
+        encoded_batch["data"]["events"][0]["timestamp_ms"],
+        1_700_000_000_000u64
+    );
 }

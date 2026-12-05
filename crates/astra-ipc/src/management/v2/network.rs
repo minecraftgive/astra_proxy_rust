@@ -45,8 +45,7 @@ impl NetworkState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkResult {
     pub id: String,
-    pub sampled_at_ms: String,
-    /// Core event; integer counters use decimal strings on the management wire.
+    pub sampled_at_ms: u64,
     pub data: serde_json::Value,
 }
 
@@ -54,16 +53,16 @@ pub struct NetworkResult {
 pub struct NetworkReport {
     pub operation_id: String,
     pub schema_version: u16,
-    pub revision: String,
+    pub revision: u64,
     pub state: NetworkState,
     pub message: String,
-    pub started_ms: String,
-    pub finished_ms: Option<String>,
+    pub started_ms: u64,
+    pub finished_ms: Option<u64>,
     pub truncated: bool,
     /// The outcome and operation fingerprint survive expiry of the evidence.
     pub expired: bool,
     pub items: Vec<NetworkResult>,
     /// Resume from this cursor, including when the current page has no items yet.
-    pub cursor: String,
+    pub cursor: u64,
     pub has_more: bool,
 }

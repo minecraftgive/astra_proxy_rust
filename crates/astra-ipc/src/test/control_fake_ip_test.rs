@@ -57,6 +57,7 @@ async fn identity_validates_api_version_and_serves_standard_bincode() {
         &mut stream,
         &Request {
             api_version: crate::API_VERSION + 1,
+            expected_boot_id: None,
             command: Command::Identity,
         },
     )

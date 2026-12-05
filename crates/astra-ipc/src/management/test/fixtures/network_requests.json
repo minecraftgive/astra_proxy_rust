@@ -12,8 +12,8 @@
       "server": "tcp://192.0.2.53:53"
     },
     "count": 1,
-    "interval_ms": "0",
-    "timeout_ms": "1000"
+    "interval_ms": 0,
+    "timeout_ms": 1000
   },
   {
     "resolver": null,
@@ -27,8 +27,8 @@
       "port": 443
     },
     "count": 1,
-    "interval_ms": "0",
-    "timeout_ms": "1000"
+    "interval_ms": 0,
+    "timeout_ms": 1000
   },
   {
     "resolver": null,
@@ -41,8 +41,8 @@
       "host": "192.0.2.1"
     },
     "count": 1,
-    "interval_ms": "0",
-    "timeout_ms": "1000"
+    "interval_ms": 0,
+    "timeout_ms": 1000
   },
   {
     "resolver": null,
@@ -59,8 +59,8 @@
       ]
     },
     "count": 1,
-    "interval_ms": "0",
-    "timeout_ms": "1000"
+    "interval_ms": 0,
+    "timeout_ms": 1000
   },
   {
     "resolver": null,
@@ -74,8 +74,8 @@
       "method": "HEAD"
     },
     "count": 1,
-    "interval_ms": "0",
-    "timeout_ms": "1000"
+    "interval_ms": 0,
+    "timeout_ms": 1000
   },
   {
     "resolver": null,
@@ -88,8 +88,8 @@
       "url": "https://example.test/ip"
     },
     "count": 1,
-    "interval_ms": "0",
-    "timeout_ms": "1000"
+    "interval_ms": 0,
+    "timeout_ms": 1000
   },
   {
     "resolver": null,
@@ -105,7 +105,7 @@
       "probes_per_hop": 3
     },
     "count": 1,
-    "interval_ms": "0",
-    "timeout_ms": "1000"
+    "interval_ms": 0,
+    "timeout_ms": 1000
   }
 ]

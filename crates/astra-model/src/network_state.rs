@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 pub struct Snapshot {
     pub schema_version: u16,
     pub agent_id: String,
-    pub sampled_at_ms: String,
-    pub dns_sampled_at_ms: String,
+    pub sampled_at_ms: u64,
+    pub dns_sampled_at_ms: u64,
     pub interfaces: Vec<Interface>,
     pub dns: Vec<Resolver>,
     pub routes: Vec<Route>,

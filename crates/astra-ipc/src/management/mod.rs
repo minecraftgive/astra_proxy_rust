@@ -5,6 +5,4 @@ pub mod v2;
 pub use client::ManagerClient;
 pub use v2::{InstanceDetails, StoragePaths};
 
-pub mod server;
-
 pub mod subscription_view;

@@ -58,24 +58,16 @@ pub enum RouteAction {
 }
 
 pub mod document;
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum CoreKind {
-    Core,
-    Server,
-}
-impl CoreKind {
-    pub fn binary(self) -> &'static str {
-        match (self, cfg!(windows)) {
-            (Self::Core, true) => "astra-core.exe",
-            (Self::Core, false) => "astra-core",
-            (Self::Server, true) => "astra-server-core.exe",
-            (Self::Server, false) => "astra-server-core",
+
+pub fn is_fake_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
         }
+        std::net::IpAddr::V6(_) => false,
     }
 }
-
-pub mod server;
 
 pub mod control;
 pub mod logging;

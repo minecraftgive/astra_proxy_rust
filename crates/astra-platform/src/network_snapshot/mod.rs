@@ -49,7 +49,7 @@ pub fn server_addresses(resolvers: &[Resolver]) -> Vec<std::net::IpAddr> {
 
 #[derive(Clone)]
 struct DnsSample {
-    sampled_at_ms: String,
+    sampled_at_ms: u64,
     resolvers: Vec<Resolver>,
     issues: Vec<Issue>,
     truncated: bool,
@@ -117,8 +117,8 @@ impl Sampler {
         snapshot
     }
 }
-fn now() -> String {
-    chrono::Utc::now().timestamp_millis().to_string()
+fn now() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 fn issue(component: &str, error: impl std::fmt::Display) -> Issue {
     Issue {

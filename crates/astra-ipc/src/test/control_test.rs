@@ -148,7 +148,7 @@ async fn monitor_reads_internal_counters_without_changing_status() {
     assert!(snapshot
         .metrics
         .iter()
-        .any(|m| m.name == "test.monitor_requests" && m.value == "1"));
+        .any(|m| m.name == "test.monitor_requests" && m.value == 1));
     assert!(snapshot
         .metrics
         .iter()
@@ -220,6 +220,7 @@ async fn status_version_rejection_stop_and_cleanup() {
         &mut stream,
         &Request {
             api_version: 999,
+            expected_boot_id: None,
             command: Command::Stop,
         },
     )
@@ -312,4 +313,233 @@ fn existing_socket_is_never_overwritten() {
     });
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
     std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn v7_boot_id_rejection_pid_verification_watch_telemetry_inspect_and_runtime_commands() {
+    use astra_model::{
+        control::{ConnectionInspection, RouteExplanation},
+        runtime::{Connection, RuntimeTelemetry, RuntimeView, Snapshot},
+        ProcessInfo, RouteAction, RouteRequest, Target,
+    };
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+
+    let path = std::env::temp_dir().join(format!("astra-v7-test-{}.sock", std::process::id()));
+    let upload = Arc::new(AtomicU64::new(1_000));
+    let download = Arc::new(AtomicU64::new(5_000));
+    let up = upload.clone();
+    let down = download.clone();
+
+    let control = Control::bind(Some(path.clone()))
+        .unwrap()
+        .with_telemetry_view(move || {
+            let up = up.fetch_add(1_000, Ordering::SeqCst);
+            let down = down.fetch_add(2_000, Ordering::SeqCst);
+            async move {
+                Ok(RuntimeView {
+                    snapshot: Snapshot {
+                        pid: std::process::id(),
+                        upload: up,
+                        download: down,
+                        connections: vec![Connection {
+                            id: 77,
+                            source: Some("127.0.0.1:50000".into()),
+                            host: "cdn.example.net".into(),
+                            port: 443,
+                            network: "tcp".into(),
+                            inbound: "tun".into(),
+                            outbound: "HK-01".into(),
+                            upload: 120,
+                            download: 450,
+                            elapsed_ms: 800,
+                            process: Some(ProcessInfo {
+                                pid: 9412,
+                                name: "Chrome".into(),
+                                path: "/Applications/Google Chrome.app".into(),
+                            }),
+                        }],
+                        ..Default::default()
+                    },
+                    telemetry: Some(RuntimeTelemetry {
+                        host_boot_id: astra_platform::lifecycle::boot_id().into(),
+                        ..Default::default()
+                    }),
+                })
+            }
+        })
+        .with_inspect_connection(|id| async move {
+            if id != 77 {
+                return Err(format!("unknown connection {id}"));
+            }
+            Ok(ConnectionInspection {
+                pid: std::process::id(),
+                boot_id: astra_platform::lifecycle::boot_id().into(),
+                connection: Connection {
+                    id: 77,
+                    source: Some("127.0.0.1:50000".into()),
+                    host: "cdn.example.net".into(),
+                    port: 443,
+                    network: "tcp".into(),
+                    inbound: "tun".into(),
+                    outbound: "HK-01".into(),
+                    upload: 120,
+                    download: 450,
+                    elapsed_ms: 800,
+                    process: Some(ProcessInfo {
+                        pid: 9412,
+                        name: "Chrome".into(),
+                        path: "/Applications/Google Chrome.app".into(),
+                    }),
+                },
+                fake_ip: Some("198.18.0.45".parse().unwrap()),
+                real_destination: Some("104.18.22.9:443".into()),
+                original_domain: Some("cdn.example.net".into()),
+                rule_number: Some(1),
+                rule_summary: Some("domain_suffix: example.net".into()),
+                condition: Some(("domain_suffix".into(), "example.net".into())),
+                chain: None,
+            })
+        });
+
+    let server = tokio::spawn(async move {
+        control
+            .run_with_runtime(
+                |_| async { Ok(()) },
+                || async { Err("unused".into()) },
+                |req| async move {
+                    Ok(RouteExplanation {
+                        api_version: crate::API_VERSION,
+                        pid: std::process::id(),
+                        revision: 1,
+                        config: PathBuf::from("test.toml"),
+                        request: req,
+                        action: RouteAction::Proxy("PROXY".into()),
+                        path: "rule".into(),
+                        default_action: "direct".into(),
+                        condition: Some(("domain_suffix".into(), "example.net".into())),
+                        rule_number: Some(1),
+                    })
+                },
+                || async { Ok(()) },
+                |command| async move {
+                    match command {
+                        astra_model::runtime::Command::TestGroup(group) => {
+                            crate::progress::counted("Testing", format!("group {group}"), 1, 2);
+                            Ok(Snapshot {
+                                pid: std::process::id(),
+                                ..Default::default()
+                            })
+                        }
+                        astra_model::runtime::Command::TestNode { node, .. } => {
+                            assert_eq!(node, "HK-01");
+                            Ok(Snapshot {
+                                pid: std::process::id(),
+                                ..Default::default()
+                            })
+                        }
+                        astra_model::runtime::Command::SelectFastest { group } => {
+                            assert_eq!(group, "PROXY");
+                            Ok(Snapshot {
+                                pid: std::process::id(),
+                                ..Default::default()
+                            })
+                        }
+                        _ => Ok(Snapshot {
+                            pid: std::process::id(),
+                            ..Default::default()
+                        }),
+                    }
+                },
+            )
+            .await
+            .unwrap();
+    });
+
+    let id = identity(&path).await.unwrap();
+    let pid = id.process.pid;
+    let boot_id = id.boot_id.clone();
+
+    // Wrong boot_id must be rejected immediately before executing command.
+    assert!(request_verified(&path, pid, "wrong-boot", Command::Status)
+        .await
+        .is_err());
+
+    // Wrong PID must be rejected by peer_process_id check.
+    assert!(request_verified(&path, pid + 1, &boot_id, Command::Status)
+        .await
+        .is_err());
+
+    // Valid instance helpers work end-to-end.
+    let mut stream = crate::instance::watch_telemetry(&path, pid, &boot_id, 50)
+        .await
+        .unwrap();
+    let first = stream.next().await.unwrap();
+    assert_eq!(first.upload_bps, 0);
+    assert_eq!(first.view.snapshot.connections.len(), 1);
+    assert_eq!(
+        first.view.snapshot.connections[0]
+            .process
+            .as_ref()
+            .unwrap()
+            .name,
+        "Chrome"
+    );
+    let second = stream.next().await.unwrap();
+    assert!(second.upload_bps > 0);
+    assert!(second.download_bps > 0);
+    assert!(second.process.rss_bytes.is_some());
+    drop(stream);
+
+    let inspected = crate::instance::inspect_connection(&path, pid, &boot_id, 77)
+        .await
+        .unwrap();
+    assert_eq!(inspected.rule_number, Some(1));
+    assert_eq!(
+        inspected.fake_ip,
+        Some("198.18.0.45".parse::<std::net::IpAddr>().unwrap())
+    );
+    assert!(crate::instance::inspect_connection(&path, pid, &boot_id, 999)
+        .await
+        .is_err());
+
+    let explain = crate::instance::explain_route(
+        &path,
+        pid,
+        &boot_id,
+        RouteRequest {
+            destination_ip: None,
+            target: Target {
+                host: "cdn.example.net".into(),
+                port: 443,
+            },
+            network: astra_model::Network::Tcp,
+            inbound: astra_model::Inbound::Tun,
+            process: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(explain.rule_number, Some(1));
+
+    crate::instance::test_node(&path, pid, &boot_id, Some("PROXY".into()), "HK-01".into())
+        .await
+        .unwrap();
+    crate::instance::select_fastest(&path, pid, &boot_id, "PROXY".into())
+        .await
+        .unwrap();
+
+    let (tx, mut rx) = tokio::sync::watch::channel(None);
+    crate::instance::test_group_with_progress(&path, pid, &boot_id, "PROXY".into(), tx)
+        .await
+        .unwrap();
+    let prog = rx.borrow_and_update().clone().unwrap();
+    assert_eq!(prog.phase, "Testing");
+
+    request_verified(&path, pid, &boot_id, Command::Stop)
+        .await
+        .unwrap();
+    server.await.unwrap();
 }

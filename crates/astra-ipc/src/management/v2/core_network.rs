@@ -21,7 +21,7 @@ pub struct NetworkCoreIdentity {
 pub struct NetworkCoreReply {
     pub schema_version: u16,
     pub instance: String,
-    pub sampled_at_ms: String,
+    pub sampled_at_ms: u64,
     pub status: CoreQueryStatus,
     pub message: Option<String>,
     pub identity: Option<NetworkCoreIdentity>,
@@ -35,7 +35,7 @@ pub struct FakeIpMapping {
 pub struct FakeIpLookupReply {
     pub schema_version: u16,
     pub instance: String,
-    pub sampled_at_ms: String,
+    pub sampled_at_ms: u64,
     pub status: CoreQueryStatus,
     pub message: Option<String>,
     pub boot_id: Option<String>,

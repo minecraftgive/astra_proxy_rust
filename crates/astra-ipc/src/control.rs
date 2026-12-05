@@ -2,7 +2,9 @@
 mod fake_ip;
 mod server;
 use astra_platform::platform::LocalListener as UnixListener;
-pub use fake_ip::{fake_ip_lookup, FakeIpLookupError, FakeIpLookupErrorKind};
+pub use fake_ip::{
+    fake_ip_lookup, fake_ip_lookup_verified, FakeIpLookupError, FakeIpLookupErrorKind,
+};
 use serde::Serialize;
 use std::{io, path::PathBuf, time::Instant};
 use tokio::time::{timeout, Duration};
@@ -84,6 +86,23 @@ type FakeLookup = std::sync::Arc<
         > + Send
         + Sync,
 >;
+type TelemetryViewFn = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<astra_model::runtime::RuntimeView, String>>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+type InspectConnectionFn = std::sync::Arc<
+    dyn Fn(
+            u64,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<ConnectionInspection, String>> + Send>,
+        > + Send
+        + Sync,
+>;
 pub struct Control {
     candidate: astra_platform::lifecycle::Candidate,
     listener: Option<UnixListener>,
@@ -97,6 +116,8 @@ pub struct Control {
                 + Sync,
         >,
     >,
+    telemetry_view: Option<TelemetryViewFn>,
+    inspect_connection: Option<InspectConnectionFn>,
 }
 
 impl Control {
@@ -106,6 +127,24 @@ impl Control {
         Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
     {
         self.telemetry = Some(std::sync::Arc::new(move || Box::pin(sample())));
+        self
+    }
+    pub fn with_telemetry_view<F, Fut>(mut self, sample: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<astra_model::runtime::RuntimeView, String>>
+            + Send
+            + 'static,
+    {
+        self.telemetry_view = Some(std::sync::Arc::new(move || Box::pin(sample())));
+        self
+    }
+    pub fn with_inspect_connection<F, Fut>(mut self, inspect: F) -> Self
+    where
+        F: Fn(u64) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<ConnectionInspection, String>> + Send + 'static,
+    {
+        self.inspect_connection = Some(std::sync::Arc::new(move |id| Box::pin(inspect(id))));
         self
     }
     pub fn with_fake_ip_lookup<F, Fut>(mut self, lookup: F) -> Self
@@ -142,6 +181,8 @@ impl Control {
             started: Instant::now(),
             fake_lookup: None,
             telemetry: None,
+            telemetry_view: None,
+            inspect_connection: None,
         })
     }
 
@@ -257,7 +298,8 @@ impl Control {
 }
 
 type ControlPeer = crate::session::Peer<Request, Response>;
-type ControlPeers = std::collections::HashMap<(PathBuf, u8), ControlPeer>;
+type ControlPeerKey = (PathBuf, u8, Option<(u32, String)>);
+type ControlPeers = std::collections::HashMap<ControlPeerKey, ControlPeer>;
 static POOL: std::sync::OnceLock<std::sync::Mutex<ControlPeers>> = std::sync::OnceLock::new();
 fn peer_pool(pool: &std::sync::Mutex<ControlPeers>) -> std::sync::MutexGuard<'_, ControlPeers> {
     match pool.lock() {
@@ -274,15 +316,35 @@ fn peer_pool(pool: &std::sync::Mutex<ControlPeers>) -> std::sync::MutexGuard<'_,
     }
 }
 async fn rpc(path: &std::path::Path, command: Command, seconds: u64) -> io::Result<Response> {
+    rpc_inner(path, None, command, seconds).await
+}
+async fn rpc_verified(
+    path: &std::path::Path,
+    expected_pid: u32,
+    expected_boot_id: &str,
+    command: Command,
+    seconds: u64,
+) -> io::Result<Response> {
+    rpc_inner(path, Some((expected_pid, expected_boot_id)), command, seconds).await
+}
+async fn rpc_inner(
+    path: &std::path::Path,
+    expected: Option<(u32, &str)>,
+    command: Command,
+    seconds: u64,
+) -> io::Result<Response> {
     let lane = match &command {
         Command::FakeIpLookup { .. }
         | Command::RuntimeTelemetry { .. }
+        | Command::WatchTelemetry { .. }
+        | Command::InspectConnection { .. }
         | Command::Monitor
         | Command::Status
         | Command::Runtime(astra_model::runtime::Command::Snapshot) => 0,
         Command::GetConfig | Command::ExplainRoute(_) => 2,
         _ => 1,
     };
+    let key_identity = expected.map(|(pid, boot_id)| (pid, boot_id.to_owned()));
     let peer = {
         let mut pool = peer_pool(POOL.get_or_init(Default::default));
         pool.retain(|_, peer| !peer.is_closed());
@@ -291,27 +353,34 @@ async fn rpc(path: &std::path::Path, command: Command, seconds: u64) -> io::Resu
                 pool.remove(&key);
             }
         }
-        pool.entry((path.to_owned(), lane))
-            .or_insert_with(|| {
-                ControlPeer::new(path.to_owned(), || Request {
+        pool.entry((path.to_owned(), lane, key_identity.clone()))
+            .or_insert_with(|| match key_identity {
+                Some((pid, boot_id)) => ControlPeer::new_verified(path.to_owned(), pid, move || Request {
                     api_version: crate::API_VERSION,
+                    expected_boot_id: Some(boot_id.clone()),
                     command: Command::Session,
-                })
+                }),
+                None => ControlPeer::new(path.to_owned(), || Request {
+                    api_version: crate::API_VERSION,
+                    expected_boot_id: None,
+                    command: Command::Session,
+                }),
             })
             .clone()
     };
-    let stopping = matches!(&command, Command::Stop);
+    let stopping = matches!(&command, Command::Stop | Command::StopIdentified { .. });
     let result = peer
         .request(
             Request {
                 api_version: crate::API_VERSION,
+                expected_boot_id: expected.map(|(_, boot_id)| boot_id.to_owned()),
                 command,
             },
             Duration::from_secs(seconds),
         )
         .await;
     if stopping && result.is_ok() {
-        peer_pool(POOL.get_or_init(Default::default)).retain(|(endpoint, _), _| endpoint != path);
+        peer_pool(POOL.get_or_init(Default::default)).retain(|(endpoint, _, _), _| endpoint != path);
     }
     result
 }
@@ -327,6 +396,7 @@ pub async fn identity(path: &std::path::Path) -> io::Result<Identity> {
             &mut stream,
             &Request {
                 api_version: crate::API_VERSION,
+                expected_boot_id: None,
                 command: Command::Identity,
             },
         )
@@ -344,7 +414,7 @@ pub async fn identity(path: &std::path::Path) -> io::Result<Identity> {
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "core identity timed out"))?
 }
 
-pub async fn request(path: &std::path::Path, command: Command) -> io::Result<Status> {
+fn validate_control_command(command: &Command) -> io::Result<()> {
     if matches!(
         command,
         Command::FakeIpLookup { .. }
@@ -355,23 +425,27 @@ pub async fn request(path: &std::path::Path, command: Command) -> io::Result<Sta
             | Command::Runtime(_)
             | Command::Session
             | Command::WatchRuntime { .. }
+            | Command::WatchTelemetry { .. }
+            | Command::InspectConnection { .. }
     ) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Use the matching management helper for this command",
         ));
     }
-    // Reload and subscription refreshes may involve configuration/resource work
-    // bounded by the management server's 60-second operation deadline. The
-    // refresh command currently acknowledges scheduling rather than waiting for
-    // every download, but use the same deadline so a slow connection/handshake
-    // cannot report a false timeout for an accepted mutation.
-    let seconds = match command {
+    Ok(())
+}
+
+fn status_timeout_secs(command: &Command) -> u64 {
+    match command {
         Command::Reload { .. } => MANAGEMENT_RELOAD_TIMEOUT_SECS,
         Command::UpdateSubscriptions => MANAGEMENT_UPDATE_TIMEOUT_SECS,
         _ => MANAGEMENT_DEFAULT_TIMEOUT_SECS,
-    };
-    match rpc(path, command, seconds).await? {
+    }
+}
+
+fn decode_status_response(response: Response) -> io::Result<Status> {
+    match response {
         Response::Status(status) => {
             if status.api_version != crate::API_VERSION {
                 return Err(io::Error::other("unsupported management version"));
@@ -385,10 +459,29 @@ pub async fn request(path: &std::path::Path, command: Command) -> io::Result<Sta
     }
 }
 
+pub async fn request(path: &std::path::Path, command: Command) -> io::Result<Status> {
+    validate_control_command(&command)?;
+    let seconds = status_timeout_secs(&command);
+    decode_status_response(rpc(path, command, seconds).await?)
+}
+
+pub async fn request_verified(
+    path: &std::path::Path,
+    expected_pid: u32,
+    expected_boot_id: &str,
+    command: Command,
+) -> io::Result<Status> {
+    validate_control_command(&command)?;
+    let seconds = status_timeout_secs(&command);
+    decode_status_response(rpc_verified(path, expected_pid, expected_boot_id, command, seconds).await?)
+}
+
 pub async fn runtime_telemetry(path: &std::path::Path) -> io::Result<serde_json::Value> {
     let identity = identity(path).await?;
-    let response = rpc(
+    let response = rpc_verified(
         path,
+        identity.process.pid,
+        &identity.boot_id,
         Command::RuntimeTelemetry {
             expected_boot_id: identity.boot_id.clone(),
         },
@@ -413,9 +506,59 @@ pub async fn runtime_telemetry(path: &std::path::Path) -> io::Result<serde_json:
     }
     Ok(value)
 }
+pub async fn runtime_telemetry_verified(
+    path: &std::path::Path,
+    expected_pid: u32,
+    expected_boot_id: &str,
+) -> io::Result<astra_model::runtime::RuntimeView> {
+    let response = rpc_verified(
+        path,
+        expected_pid,
+        expected_boot_id,
+        Command::RuntimeTelemetry {
+            expected_boot_id: expected_boot_id.to_owned(),
+        },
+        3,
+    )
+    .await?;
+    let Response::RuntimeTelemetry(result) = response else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unexpected runtime telemetry response",
+        ));
+    };
+    let view: astra_model::runtime::RuntimeView =
+        serde_json::from_str(&result.map_err(io::Error::other)?)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if view.snapshot.pid != expected_pid
+        || view
+            .telemetry
+            .as_ref()
+            .map(|t| t.host_boot_id.as_str())
+            != Some(expected_boot_id)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Runtime telemetry identity changed",
+        ));
+    }
+    Ok(view)
+}
 /// Read process-local instrumentation without changing core state.
 pub async fn monitor(path: &std::path::Path) -> io::Result<astra_model::monitor::InternalSnapshot> {
     match rpc(path, Command::Monitor, 4).await? {
+        Response::Monitor(result) => result.map_err(io::Error::other),
+        _ => Err(io::Error::other(
+            "internal monitoring is unavailable; update the core",
+        )),
+    }
+}
+pub async fn monitor_verified(
+    path: &std::path::Path,
+    expected_pid: u32,
+    expected_boot_id: &str,
+) -> io::Result<astra_model::monitor::InternalSnapshot> {
+    match rpc_verified(path, expected_pid, expected_boot_id, Command::Monitor, 4).await? {
         Response::Monitor(result) => result.map_err(io::Error::other),
         _ => Err(io::Error::other(
             "internal monitoring is unavailable; update the core",
@@ -437,6 +580,34 @@ pub async fn explain_route(
         _ => Err(io::Error::other("unexpected explanation response")),
     }
 }
+pub async fn explain_route_verified(
+    path: &std::path::Path,
+    expected_pid: u32,
+    expected_boot_id: &str,
+    request: astra_model::RouteRequest,
+) -> io::Result<RouteExplanation> {
+    match rpc_verified(
+        path,
+        expected_pid,
+        expected_boot_id,
+        Command::ExplainRoute(request),
+        4,
+    )
+    .await?
+    {
+        Response::Explanation(reply) => {
+            let explanation = reply.map_err(io::Error::other)?;
+            if explanation.pid != expected_pid {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Core PID changed during explain_route",
+                ));
+            }
+            Ok(explanation)
+        }
+        _ => Err(io::Error::other("unexpected explanation response")),
+    }
+}
 pub async fn runtime(
     path: &std::path::Path,
     command: astra_model::runtime::Command,
@@ -449,6 +620,67 @@ pub async fn runtime(
     match rpc(path, Command::Runtime(command), seconds).await? {
         Response::Runtime(reply) => reply.map_err(io::Error::other),
         _ => Err(io::Error::other("unexpected runtime response")),
+    }
+}
+pub async fn runtime_verified(
+    path: &std::path::Path,
+    expected_pid: u32,
+    expected_boot_id: &str,
+    command: astra_model::runtime::Command,
+) -> io::Result<astra_model::runtime::Snapshot> {
+    let seconds = if matches!(command, astra_model::runtime::Command::Snapshot) {
+        4
+    } else {
+        65
+    };
+    match rpc_verified(
+        path,
+        expected_pid,
+        expected_boot_id,
+        Command::Runtime(command),
+        seconds,
+    )
+    .await?
+    {
+        Response::Runtime(reply) => {
+            let snapshot = reply.map_err(io::Error::other)?;
+            if snapshot.pid != expected_pid {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Core PID changed during runtime command",
+                ));
+            }
+            Ok(snapshot)
+        }
+        _ => Err(io::Error::other("unexpected runtime response")),
+    }
+}
+pub async fn inspect_connection(
+    path: &std::path::Path,
+    expected_pid: u32,
+    expected_boot_id: &str,
+    connection_id: u64,
+) -> io::Result<ConnectionInspection> {
+    match rpc_verified(
+        path,
+        expected_pid,
+        expected_boot_id,
+        Command::InspectConnection { connection_id },
+        4,
+    )
+    .await?
+    {
+        Response::ConnectionInspection(reply) => {
+            let inspection = reply.map_err(io::Error::other)?;
+            if inspection.pid != expected_pid || inspection.boot_id != expected_boot_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Core identity changed during connection inspection",
+                ));
+            }
+            Ok(inspection)
+        }
+        _ => Err(io::Error::other("unexpected connection inspection response")),
     }
 }
 pub async fn watch_runtime(
@@ -465,7 +697,38 @@ pub async fn watch_runtime(
         &mut stream,
         &Request {
             api_version: crate::API_VERSION,
+            expected_boot_id: None,
             command: Command::WatchRuntime { interval_ms },
+        },
+    )
+    .await?;
+    Ok(stream)
+}
+pub async fn watch_telemetry(
+    path: &std::path::Path,
+    expected_pid: u32,
+    expected_boot_id: &str,
+    interval_ms: u64,
+) -> io::Result<astra_platform::platform::LocalStream> {
+    let mut stream = timeout(
+        Duration::from_secs(3),
+        astra_platform::platform::connect_trusted(path),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "watch telemetry timeout"))??;
+    let peer_pid = astra_platform::platform::peer_process_id(&stream)?;
+    if peer_pid != expected_pid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("IPC peer PID mismatch: expected {expected_pid}, got {peer_pid}"),
+        ));
+    }
+    crate::send(
+        &mut stream,
+        &Request {
+            api_version: crate::API_VERSION,
+            expected_boot_id: Some(expected_boot_id.to_owned()),
+            command: Command::WatchTelemetry { interval_ms },
         },
     )
     .await?;

@@ -76,12 +76,8 @@ pub(crate) fn companion_path_for(config_path: &std::path::Path, suffix: &str) ->
     config_path.with_file_name(name)
 }
 
-pub fn template(kind: crate::CoreKind) -> String {
-    match kind {
-        crate::CoreKind::Core => "auto_start = false\nsocks5_listen = \"127.0.0.1:1080\"\n",
-        crate::CoreKind::Server => "auto_start = false\n\n[[listeners]]\ntag = \"socks\"\nprotocol = \"socks5\"\nlisten = \"127.0.0.1:1080\"\n[[listeners.users]]\nname = \"user\"\npassword = \"change-me\"\n",
-    }
-    .into()
+pub fn template() -> String {
+    "auto_start = false\nsocks5_listen = \"127.0.0.1:1080\"\n".into()
 }
 
 pub fn routing_template() -> String {
@@ -106,21 +102,12 @@ pub fn routing_template_for_bundle(core_text: &str, has_external_nodes: bool) ->
     }
 }
 
-pub fn validate_core_text(kind: crate::CoreKind, text: &str) -> anyhow::Result<()> {
+pub fn validate_core_text(text: &str) -> anyhow::Result<()> {
     use anyhow::Context;
     anyhow::ensure!(text.len() <= DOCUMENT_LIMIT, "configuration exceeds 1 MiB");
-    match kind {
-        crate::CoreKind::Core => {
-            toml::from_str::<proxy::ProxyConfig>(text)
-                .context("invalid TOML configuration")?
-                .validate_structure()?;
-        }
-        crate::CoreKind::Server => {
-            toml::from_str::<server::Config>(text)
-                .context("invalid TOML configuration")?
-                .validate_structure()?;
-        }
-    }
+    toml::from_str::<proxy::ProxyConfig>(text)
+        .context("invalid TOML configuration")?
+        .validate_structure()?;
     Ok(())
 }
 
@@ -138,10 +125,8 @@ mod tests {
 
     #[test]
     fn templates_parse_and_validate_structure() {
-        for kind in [crate::CoreKind::Core, crate::CoreKind::Server] {
-            validate_core_text(kind, &template(kind)).unwrap();
-        }
-        let core_text = template(crate::CoreKind::Core);
+        let core_text = template();
+        validate_core_text(&core_text).unwrap();
         assert!(!core_text.contains("[[outbounds]]"));
         let nodes_cfg = nodes::validate_nodes_text(nodes_template()).unwrap();
         let routing_text = routing_template_for_bundle(&core_text, !nodes_cfg.outbounds.is_empty());
@@ -169,9 +154,7 @@ mod tests {
             "socks5_listen = \"127.0.0.1:1080\"\n[[outbounds]]\ntag = \"n\"\nkind = \"socks5\"\nserver = \"127.0.0.1:7890\"\n"
         )
         .contains("\"proxy:PROXY\""));
-        assert!(validate_core_text(crate::CoreKind::Core, "[[").is_err());
-        assert!(
-            validate_core_text(crate::CoreKind::Core, &" ".repeat(DOCUMENT_LIMIT + 1),).is_err()
-        );
+        assert!(validate_core_text("[[").is_err());
+        assert!(validate_core_text(&" ".repeat(DOCUMENT_LIMIT + 1)).is_err());
     }
 }

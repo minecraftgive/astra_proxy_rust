@@ -34,6 +34,12 @@ pub enum Command {
     RuntimeTelemetry {
         expected_boot_id: String,
     },
+    WatchTelemetry {
+        interval_ms: u64,
+    },
+    InspectConnection {
+        connection_id: u64,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -46,6 +52,8 @@ pub enum Response {
     Monitor(Result<crate::monitor::InternalSnapshot, String>),
     FakeIpLookup(FakeIpLookupResponse),
     RuntimeTelemetry(Result<String, String>),
+    Telemetry(Result<crate::runtime::TelemetryFrame, String>),
+    ConnectionInspection(Result<ConnectionInspection, String>),
 }
 
 /// A process number alone is never a durable process identity.
@@ -76,6 +84,22 @@ pub struct RouteExplanation {
     pub path: String,
     pub default_action: String,
     pub condition: Option<(String, String)>,
+    #[serde(default)]
+    pub rule_number: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionInspection {
+    pub pid: u32,
+    pub boot_id: String,
+    pub connection: crate::runtime::Connection,
+    pub fake_ip: Option<std::net::IpAddr>,
+    pub real_destination: Option<String>,
+    pub original_domain: Option<String>,
+    pub rule_number: Option<usize>,
+    pub rule_summary: Option<String>,
+    pub condition: Option<(String, String)>,
+    pub chain: Option<crate::runtime::ChainPath>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +123,8 @@ pub struct ConfigSnapshot {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {
     pub api_version: u16,
+    #[serde(default)]
+    pub expected_boot_id: Option<String>,
     pub command: Command,
 }
 

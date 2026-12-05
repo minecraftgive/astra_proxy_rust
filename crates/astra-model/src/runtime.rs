@@ -55,6 +55,13 @@ pub enum Command {
         system_proxy: Option<bool>,
         tun: Option<bool>,
     },
+    TestNode {
+        group: Option<String>,
+        node: String,
+    },
+    SelectFastest {
+        group: String,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -88,6 +95,24 @@ pub struct Connection {
     pub upload: u64,
     pub download: u64,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub process: Option<crate::ProcessInfo>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProcessMetrics {
+    pub cpu_percent: Option<f64>,
+    pub rss_bytes: Option<u64>,
+    pub vms_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TelemetryFrame {
+    pub view: RuntimeView,
+    pub process: ProcessMetrics,
+    pub upload_bps: u64,
+    pub download_bps: u64,
+    pub sampled_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,13 +135,71 @@ pub struct Member {
 #[path = "test/runtime_mode_state_test.rs"]
 mod mode_state_tests;
 
-/// Additive JSON telemetry. Deliberately not part of the bincode runtime Snapshot.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Additive JSON telemetry. Flattens `snapshot` for JSON while supporting binary bincode transport.
+#[derive(Debug, Clone, Default)]
 pub struct RuntimeView {
-    #[serde(flatten)]
     pub snapshot: Snapshot,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry: Option<RuntimeTelemetry>,
+}
+
+impl Serialize for RuntimeView {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Flattened<'a> {
+            #[serde(flatten)]
+            snapshot: &'a Snapshot,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            telemetry: &'a Option<RuntimeTelemetry>,
+        }
+        #[derive(Serialize)]
+        struct Binary<'a> {
+            snapshot: &'a Snapshot,
+            telemetry: &'a Option<RuntimeTelemetry>,
+        }
+        if serializer.is_human_readable() {
+            Flattened {
+                snapshot: &self.snapshot,
+                telemetry: &self.telemetry,
+            }
+            .serialize(serializer)
+        } else {
+            Binary {
+                snapshot: &self.snapshot,
+                telemetry: &self.telemetry,
+            }
+            .serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RuntimeView {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Flattened {
+            #[serde(flatten)]
+            snapshot: Snapshot,
+            #[serde(default)]
+            telemetry: Option<RuntimeTelemetry>,
+        }
+        #[derive(Deserialize)]
+        struct Binary {
+            snapshot: Snapshot,
+            telemetry: Option<RuntimeTelemetry>,
+        }
+        if deserializer.is_human_readable() {
+            let value = Flattened::deserialize(deserializer)?;
+            Ok(Self {
+                snapshot: value.snapshot,
+                telemetry: value.telemetry,
+            })
+        } else {
+            let value = Binary::deserialize(deserializer)?;
+            Ok(Self {
+                snapshot: value.snapshot,
+                telemetry: value.telemetry,
+            })
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

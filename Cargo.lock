@@ -487,6 +487,7 @@ dependencies = [
  "quinn",
  "rand 0.9.5",
  "rcgen",
+ "serde",
  "serde_json",
  "sha2",
  "shadowsocks",

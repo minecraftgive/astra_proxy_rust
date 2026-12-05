@@ -49,17 +49,34 @@ pub async fn fake_ip_lookup(
         ));
     }
     let identity = identity(path).await.map_err(io_error)?;
-    let response = rpc(
+    fake_ip_lookup_verified(path, identity.process.pid, &identity.boot_id, addresses).await
+}
+
+pub async fn fake_ip_lookup_verified(
+    path: &Path,
+    expected_pid: u32,
+    expected_boot_id: &str,
+    addresses: Vec<IpAddr>,
+) -> Result<FakeIpLookupResponse, FakeIpLookupError> {
+    if addresses.len() > MAX_FAKE_IP_LOOKUP {
+        return Err(error(
+            FakeIpLookupErrorKind::InvalidRequest,
+            "Fake-IP lookup accepts at most 64 addresses",
+        ));
+    }
+    let response = rpc_verified(
         path,
+        expected_pid,
+        expected_boot_id,
         Command::FakeIpLookup {
-            expected_boot_id: identity.boot_id.clone(),
+            expected_boot_id: expected_boot_id.to_owned(),
             addresses: addresses.clone(),
         },
         4,
     )
     .await
     .map_err(io_error)?;
-    validate(response, &identity.boot_id, &addresses)
+    validate(response, expected_boot_id, &addresses)
 }
 fn validate(
     response: Response,

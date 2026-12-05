@@ -1,7 +1,6 @@
-//! Direct core and server control IPC helpers replacing manager passthrough RPCs.
+//! Direct core control IPC helpers replacing manager passthrough RPCs.
 use crate::management::v2;
 use anyhow::Result;
-use astra_model::CoreKind;
 use serde::Serialize;
 use std::{
     net::IpAddr,
@@ -20,22 +19,34 @@ pub struct FakeIpMapping {
 pub struct FakeIpLookupReply {
     pub schema_version: u16,
     pub instance: String,
-    pub sampled_at_ms: String,
+    pub sampled_at_ms: u64,
     pub status: &'static str,
     pub message: Option<String>,
     pub boot_id: Option<String>,
     pub mappings: Vec<FakeIpMapping>,
 }
 
-pub fn now_ms_string() -> String {
-    crate::progress::now_ms().to_string()
+pub struct TelemetryStream {
+    stream: astra_platform::platform::LocalStream,
+}
+
+impl TelemetryStream {
+    pub async fn next(&mut self) -> Result<astra_model::runtime::TelemetryFrame> {
+        let frame: std::result::Result<astra_model::runtime::TelemetryFrame, String> =
+            crate::receive_management(&mut self.stream).await?;
+        frame.map_err(anyhow::Error::msg)
+    }
+
+    pub fn into_inner(self) -> astra_platform::platform::LocalStream {
+        self.stream
+    }
 }
 
 pub fn stopped_monitor(name: &str) -> v2::MonitorSnapshot {
     v2::MonitorSnapshot {
         instance: name.into(),
-        sampled_at_ms: now_ms_string(),
-        uptime_secs: "0".into(),
+        sampled_at_ms: crate::progress::now_ms(),
+        uptime_secs: 0,
         ..Default::default()
     }
 }
@@ -68,94 +79,154 @@ fn apply_process_sample(
     match sample {
         Ok(sample) => {
             snapshot.cpu_percent = sample.cpu_percent;
-            snapshot.memory_bytes = Some(sample.memory_bytes.to_string());
-            snapshot.virtual_memory_bytes = sample.virtual_memory_bytes.map(|n| n.to_string());
+            snapshot.memory_bytes = Some(sample.memory_bytes);
+            snapshot.virtual_memory_bytes = sample.virtual_memory_bytes;
         }
         Err(error) => push_monitor_error(snapshot, format!("Process metrics: {error:#}")),
     }
 }
 
+pub async fn watch_telemetry(
+    control_socket: &Path,
+    expected_pid: u32,
+    expected_boot_id: &str,
+    interval_ms: u64,
+) -> Result<TelemetryStream> {
+    let stream = crate::control::watch_telemetry(
+        control_socket,
+        expected_pid,
+        expected_boot_id,
+        interval_ms,
+    )
+    .await?;
+    Ok(TelemetryStream { stream })
+}
+
+pub async fn inspect_connection(
+    control_socket: &Path,
+    expected_pid: u32,
+    expected_boot_id: &str,
+    connection_id: u64,
+) -> Result<astra_model::control::ConnectionInspection> {
+    Ok(crate::control::inspect_connection(
+        control_socket,
+        expected_pid,
+        expected_boot_id,
+        connection_id,
+    )
+    .await?)
+}
+
 pub async fn runtime_view(
     control_socket: &Path,
-    expected_pid: Option<u32>,
-    expected_boot_id: Option<&str>,
+    expected_pid: u32,
+    expected_boot_id: &str,
 ) -> Result<astra_model::runtime::RuntimeView> {
-    let value = crate::control::runtime_telemetry(control_socket).await?;
-    let view: astra_model::runtime::RuntimeView = serde_json::from_value(value)?;
-    if let Some(pid) = expected_pid {
-        anyhow::ensure!(view.snapshot.pid == pid, "Core PID mismatch");
-    }
-    if let Some(boot_id) = expected_boot_id {
-        anyhow::ensure!(
-            view.telemetry
-                .as_ref()
-                .map(|telemetry| telemetry.host_boot_id.as_str())
-                == Some(boot_id),
-            "Core boot ID mismatch"
-        );
-    }
-    Ok(view)
+    Ok(
+        crate::control::runtime_telemetry_verified(control_socket, expected_pid, expected_boot_id)
+            .await?,
+    )
 }
 
 pub async fn runtime_cmd(
     control_socket: &Path,
+    expected_pid: u32,
+    expected_boot_id: &str,
     command: astra_model::runtime::Command,
-    expected_pid: Option<u32>,
-    expected_boot_id: Option<&str>,
 ) -> Result<astra_model::runtime::Snapshot> {
-    if expected_boot_id.is_some() || expected_pid.is_some() {
-        let identity = crate::control::identity(control_socket).await?;
-        if let Some(pid) = expected_pid {
-            anyhow::ensure!(identity.process.pid == pid, "Core PID mismatch");
-        }
-        if let Some(boot_id) = expected_boot_id {
-            anyhow::ensure!(identity.boot_id == boot_id, "Core boot ID mismatch");
-        }
-    }
-    let snapshot = crate::control::runtime(control_socket, command).await?;
-    if let Some(pid) = expected_pid {
-        anyhow::ensure!(snapshot.pid == pid, "Core PID mismatch");
-    }
-    Ok(snapshot)
+    Ok(
+        crate::control::runtime_verified(control_socket, expected_pid, expected_boot_id, command)
+            .await?,
+    )
+}
+
+pub async fn test_node(
+    control_socket: &Path,
+    expected_pid: u32,
+    expected_boot_id: &str,
+    group: Option<String>,
+    node: String,
+) -> Result<astra_model::runtime::Snapshot> {
+    runtime_cmd(
+        control_socket,
+        expected_pid,
+        expected_boot_id,
+        astra_model::runtime::Command::TestNode { group, node },
+    )
+    .await
+}
+
+pub async fn test_group_with_progress(
+    control_socket: &Path,
+    expected_pid: u32,
+    expected_boot_id: &str,
+    group: String,
+    progress: crate::progress::Sender,
+) -> Result<astra_model::runtime::Snapshot> {
+    crate::progress::scope(
+        progress,
+        runtime_cmd(
+            control_socket,
+            expected_pid,
+            expected_boot_id,
+            astra_model::runtime::Command::TestGroup(group),
+        ),
+    )
+    .await
+}
+
+pub async fn select_fastest(
+    control_socket: &Path,
+    expected_pid: u32,
+    expected_boot_id: &str,
+    group: String,
+) -> Result<astra_model::runtime::Snapshot> {
+    runtime_cmd(
+        control_socket,
+        expected_pid,
+        expected_boot_id,
+        astra_model::runtime::Command::SelectFastest { group },
+    )
+    .await
 }
 
 pub async fn explain_route(
     control_socket: &Path,
-    expected_pid: Option<u32>,
-    expected_boot_id: Option<&str>,
+    expected_pid: u32,
+    expected_boot_id: &str,
     request: astra_model::RouteRequest,
 ) -> Result<astra_model::control::RouteExplanation> {
-    if let Some(boot_id) = expected_boot_id {
-        let identity = crate::control::identity(control_socket).await?;
-        anyhow::ensure!(identity.boot_id == boot_id, "Core boot ID mismatch");
-        if let Some(pid) = expected_pid {
-            anyhow::ensure!(identity.process.pid == pid, "Core PID mismatch");
-        }
-    }
-    let explanation = crate::control::explain_route(control_socket, request).await?;
-    if let Some(pid) = expected_pid {
-        anyhow::ensure!(explanation.pid == pid, "Core PID mismatch");
-    }
-    Ok(explanation)
+    Ok(crate::control::explain_route_verified(
+        control_socket,
+        expected_pid,
+        expected_boot_id,
+        request,
+    )
+    .await?)
 }
 
 pub async fn fake_ip_lookup(
     control_socket: &Path,
     instance: &str,
-    expected_boot_id: Option<&str>,
+    expected_pid: u32,
+    expected_boot_id: &str,
     addresses: Vec<String>,
 ) -> Result<FakeIpLookupReply> {
     let parsed: Vec<IpAddr> = addresses
         .iter()
         .map(|s| s.parse())
         .collect::<Result<_, _>>()?;
-    let response = crate::control::fake_ip_lookup(control_socket, parsed).await?;
-    if let Some(boot_id) = expected_boot_id {
-        anyhow::ensure!(
-            response.boot_id == boot_id,
-            "核心在查询期间已重启，请重新查询映射"
-        );
-    }
+    let response = crate::control::fake_ip_lookup_verified(
+        control_socket,
+        expected_pid,
+        expected_boot_id,
+        parsed,
+    )
+    .await?;
+    anyhow::ensure!(
+        response.boot_id == expected_boot_id,
+        "核心在查询期间已重启，请重新查询映射"
+    );
     let mappings = match response.outcome {
         astra_model::control::FakeIpLookupOutcome::Mappings(items) => {
             anyhow::ensure!(
@@ -187,7 +258,7 @@ pub async fn fake_ip_lookup(
     Ok(FakeIpLookupReply {
         schema_version: 1,
         instance: instance.into(),
-        sampled_at_ms: now_ms_string(),
+        sampled_at_ms: crate::progress::now_ms(),
         status: "ok",
         message: None,
         boot_id: Some(response.boot_id),
@@ -197,71 +268,11 @@ pub async fn fake_ip_lookup(
 
 pub async fn monitor_snapshot(
     name: &str,
-    kind: CoreKind,
     pid: Option<u32>,
+    expected_boot_id: Option<&str>,
     control_socket: Option<&Path>,
 ) -> Result<v2::MonitorSnapshot> {
     let mut snapshot = stopped_monitor(name);
-    if kind == CoreKind::Server {
-        let Some(socket) = control_socket else {
-            return Ok(snapshot);
-        };
-        if !astra_platform::platform::endpoint_path(socket).exists() {
-            return Ok(snapshot);
-        }
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            crate::management::server::call(socket, crate::management::server::Action::Status),
-        )
-        .await;
-        let status = match result {
-            Ok(Ok(status)) => status,
-            Ok(Err(error)) => {
-                push_monitor_error(&mut snapshot, format!("Server status: {error:#}"));
-                return Ok(snapshot);
-            }
-            Err(_) => {
-                push_monitor_error(&mut snapshot, "Server status timed out");
-                return Ok(snapshot);
-            }
-        };
-        if let Some(expected) = pid {
-            anyhow::ensure!(
-                expected == status.pid,
-                "Server PID changed during monitor sample"
-            );
-        }
-        snapshot.pid = Some(status.pid);
-        snapshot.sampled_at_ms = now_ms_string();
-        snapshot.uptime_secs = status.uptime_secs.to_string();
-        snapshot.upload_bytes = Some(status.upload.to_string());
-        snapshot.download_bytes = Some(status.download.to_string());
-        snapshot.active_connections = u32::try_from(status.active).ok();
-        snapshot.total_connections = Some(status.accepted.to_string());
-        let (sample, internal) = tokio::join!(
-            sample_process(status.pid),
-            tokio::time::timeout(
-                Duration::from_secs(2),
-                crate::management::server::call(socket, crate::management::server::Action::Monitor,),
-            )
-        );
-        apply_process_sample(&mut snapshot, sample);
-        match internal {
-            Ok(Ok(value)) if value.pid == status.pid => match serde_json::from_str(&value.logs) {
-                Ok(internal) => snapshot.internal = Some(internal),
-                Err(error) => {
-                    push_monitor_error(&mut snapshot, format!("Internal metrics: {error}"))
-                }
-            },
-            Ok(Ok(_)) => anyhow::bail!("Server PID changed during monitor sample"),
-            Ok(Err(error)) => {
-                push_monitor_error(&mut snapshot, format!("Internal metrics: {error:#}"))
-            }
-            Err(_) => push_monitor_error(&mut snapshot, "Internal metrics timed out"),
-        }
-        return Ok(snapshot);
-    }
-
     let Some(pid) = pid else {
         return Ok(snapshot);
     };
@@ -273,42 +284,68 @@ pub async fn monitor_snapshot(
     };
     let (sample, status, runtime, internal) = tokio::join!(
         sample_process(pid),
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            crate::control::request(socket, astra_model::control::Command::Status),
-        ),
-        async {
-            if kind != CoreKind::Core {
-                return Ok(None);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            match expected_boot_id {
+                Some(boot_id) => {
+                    crate::control::request_verified(
+                        socket,
+                        pid,
+                        boot_id,
+                        astra_model::control::Command::Status,
+                    )
+                    .await
+                }
+                None => {
+                    crate::control::request(socket, astra_model::control::Command::Status).await
+                }
             }
-            let result = tokio::time::timeout(
-                Duration::from_secs(2),
-                crate::control::runtime(socket, astra_model::runtime::Command::Snapshot),
-            )
+        }),
+        async {
+            let result = tokio::time::timeout(Duration::from_secs(2), async {
+                match expected_boot_id {
+                    Some(boot_id) => {
+                        crate::control::runtime_verified(
+                            socket,
+                            pid,
+                            boot_id,
+                            astra_model::runtime::Command::Snapshot,
+                        )
+                        .await
+                    }
+                    None => {
+                        crate::control::runtime(socket, astra_model::runtime::Command::Snapshot)
+                            .await
+                    }
+                }
+            })
             .await??;
             anyhow::ensure!(result.pid == pid, "Core PID changed");
-            Ok::<_, anyhow::Error>(Some((result, now_ms_string())))
+            Ok::<_, anyhow::Error>((result, crate::progress::now_ms()))
         },
-        tokio::time::timeout(Duration::from_secs(3), crate::control::monitor(socket)),
+        tokio::time::timeout(Duration::from_secs(3), async {
+            match expected_boot_id {
+                Some(boot_id) => crate::control::monitor_verified(socket, pid, boot_id).await,
+                None => crate::control::monitor(socket).await,
+            }
+        }),
     );
     apply_process_sample(&mut snapshot, sample);
     match status {
         Ok(Ok(status)) if status.pid == pid => {
-            snapshot.uptime_secs = status.uptime_secs.to_string();
+            snapshot.uptime_secs = status.uptime_secs;
         }
         Ok(Ok(_)) => anyhow::bail!("Core PID changed during monitor sample"),
         Ok(Err(error)) => push_monitor_error(&mut snapshot, format!("Core status: {error:#}")),
         Err(_) => push_monitor_error(&mut snapshot, "Core status timed out"),
     }
     match runtime {
-        Ok(Some((runtime, sampled_at_ms))) => {
+        Ok((runtime, sampled_at_ms)) => {
             snapshot.sampled_at_ms = sampled_at_ms;
-            snapshot.upload_bytes = Some(runtime.upload.to_string());
-            snapshot.download_bytes = Some(runtime.download.to_string());
+            snapshot.upload_bytes = Some(runtime.upload);
+            snapshot.download_bytes = Some(runtime.download);
             snapshot.active_connections = u32::try_from(runtime.active).ok();
-            snapshot.total_connections = Some(runtime.total.to_string());
+            snapshot.total_connections = Some(runtime.total);
         }
-        Ok(None) => {}
         Err(error) => push_monitor_error(&mut snapshot, format!("Network metrics: {error:#}")),
     }
     match internal {

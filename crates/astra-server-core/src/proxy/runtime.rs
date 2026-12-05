@@ -4,7 +4,7 @@ use crate::{
     protocol::Inbound,
 };
 use anyhow::{ensure, Context, Result};
-use astra_ipc::management::server::{Action, Reply, Request, VERSION};
+use crate::control_ipc::{Action, Reply, Request, VERSION};
 use astra_platform::supervision::{transient_io, Task};
 use std::{
     collections::VecDeque,
@@ -36,13 +36,12 @@ fn internal_snapshot(
     let sampled_at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis()
-        .to_string();
+        .as_millis() as u64;
     let mut metric = |name: &str, value: u64, kind, unit: &str, description: &str| {
         result.metrics.push(Metric {
-            sampled_at_ms: Some(sampled_at_ms.clone()),
+            sampled_at_ms: Some(sampled_at_ms),
             name: name.into(),
-            value: value.to_string(),
+            value,
             kind,
             unit: unit.into(),
             description: description.into(),

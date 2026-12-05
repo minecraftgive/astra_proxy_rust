@@ -1,4 +1,5 @@
 mod config;
+mod control_ipc;
 mod protocols;
 mod proxy;
 mod transports;
@@ -66,11 +67,9 @@ pub async fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            "--status" => action = Some(astra_ipc::management::server::Action::Status),
-            "--stop" => action = Some(astra_ipc::management::server::Action::Stop),
-            "--reload" => {
-                action = Some(astra_ipc::management::server::Action::Reload { path: None })
-            }
+            "--status" => action = Some(crate::control_ipc::Action::Status),
+            "--stop" => action = Some(crate::control_ipc::Action::Stop),
+            "--reload" => action = Some(crate::control_ipc::Action::Reload { path: None }),
             "--generate-cert" => {
                 let dir = PathBuf::from(
                     args.next()
@@ -111,7 +110,7 @@ pub async fn run() -> Result<()> {
         }
     }
     if let Some(action) = action {
-        let r = astra_ipc::management::server::call(&control, action).await?;
+        let r = crate::control_ipc::call(&control, action).await?;
         println!(
             "pid={} uptime={}s active={} accepted={} rejected={} upload={} download={}\n{}",
             r.pid,

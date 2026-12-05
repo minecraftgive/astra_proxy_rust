@@ -7,6 +7,19 @@ use tokio::{
     task::JoinSet,
 };
 
+#[derive(Clone)]
+struct TelemetryHooks {
+    telemetry: Option<
+        std::sync::Arc<
+            dyn Fn() -> std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Result<String, String>> + Send>,
+                > + Send
+                + Sync,
+        >,
+    >,
+    telemetry_view: Option<TelemetryViewFn>,
+}
+
 struct Work {
     command: Command,
     reply: oneshot::Sender<Response>,
@@ -59,7 +72,9 @@ fn response_error(response: &Response) -> Option<&str> {
         | Response::Explanation(Err(error))
         | Response::Runtime(Err(error))
         | Response::Monitor(Err(error))
-        | Response::RuntimeTelemetry(Err(error)) => Some(error),
+        | Response::RuntimeTelemetry(Err(error))
+        | Response::Telemetry(Err(error))
+        | Response::ConnectionInspection(Err(error)) => Some(error),
         _ => None,
     }
 }
@@ -147,16 +162,40 @@ where
                 let (stream, _) = match result { Ok(value)=>value, Err(error) if astra_platform::supervision::transient_io(&error)=>{tokio::time::sleep(Duration::from_millis(100)).await;continue;}, Err(error)=>return Err(error) };
                 if let Ok(permit) = permits.clone().try_acquire_owned() {
                     let (sender, stopped) = (sender.clone(), stopped.clone());
-                    connections.spawn(async move { let _permit = permit; let _ = serve(stream, sender, stopped).await; });
+                    let hooks = TelemetryHooks {
+                        telemetry: control.telemetry.clone(),
+                        telemetry_view: control.telemetry_view.clone(),
+                    };
+                    connections.spawn(async move { let _permit = permit; let _ = serve(stream, sender, stopped, hooks).await; });
                 }
             }
             Some(work) = commands.recv() => {
                 if work.reply.is_closed() { continue; }
                 let status = || Status { api_version: crate::API_VERSION, pid: std::process::id(), uptime_secs: control.started.elapsed().as_secs(), error: None, applied: applied_snapshot() };
-                let kind = match &work.command { Command::GetConfig => 1, Command::ExplainRoute(_) => 2, Command::Runtime(_) => 3, Command::Monitor => 4, Command::FakeIpLookup { .. } => 5, Command::RuntimeTelemetry { .. } => 6, _ => 0 };
+                let kind = match &work.command {
+                    Command::GetConfig => 1,
+                    Command::ExplainRoute(_) => 2,
+                    Command::Runtime(_) => 3,
+                    Command::Monitor => 4,
+                    Command::FakeIpLookup { .. } => 5,
+                    Command::RuntimeTelemetry { .. } => 6,
+                    Command::InspectConnection { .. } => 7,
+                    Command::WatchTelemetry { .. } => 8,
+                    _ => 0,
+                };
                 let mutation = matches!(&work.command, Command::Reload { .. } | Command::UpdateSubscriptions)
                     || matches!(&work.command, Command::Runtime(command) if !matches!(command, astra_model::runtime::Command::Snapshot));
-                let fast = matches!(&work.command, Command::RuntimeTelemetry { .. } | Command::FakeIpLookup { .. } | Command::Monitor | Command::Status | Command::Stop | Command::SetLogLevel(_) | Command::Runtime(astra_model::runtime::Command::Snapshot));
+                let fast = matches!(
+                    &work.command,
+                    Command::RuntimeTelemetry { .. }
+                        | Command::FakeIpLookup { .. }
+                        | Command::InspectConnection { .. }
+                        | Command::Monitor
+                        | Command::Status
+                        | Command::Stop
+                        | Command::SetLogLevel(_)
+                        | Command::Runtime(astra_model::runtime::Command::Snapshot)
+                );
                 if jobs.len() >= if fast {64} else {16} { let _ = work.reply.send(failure(kind, "Core is busy; retry shortly".into(), status())); continue; }
                 let baseline = status();
                 let future: Pin<Box<dyn Future<Output=Response> + Send + '_>> = match work.command {
@@ -189,6 +228,17 @@ where
                                 }
                             } else { FakeIpLookupOutcome::Failed("Fake-IP lookup is not supported by this core".into()) };
                             Response::FakeIpLookup(FakeIpLookupResponse { version: 1, boot_id, outcome })
+                        })
+                    }
+                    Command::InspectConnection { connection_id } => {
+                        let inspect = control.inspect_connection.clone();
+                        Box::pin(async move {
+                            let result = if let Some(inspect) = inspect {
+                                inspect(connection_id).await
+                            } else {
+                                Err("Connection inspection is not supported by this core".into())
+                            };
+                            Response::ConnectionInspection(result)
                         })
                     }
                     Command::Monitor => {
@@ -226,6 +276,8 @@ fn failure(kind: u8, error: String, mut status: Status) -> Response {
         3 => Response::Runtime(Err(error)),
         4 => Response::Monitor(Err(error)),
         6 => Response::RuntimeTelemetry(Err(error)),
+        7 => Response::ConnectionInspection(Err(error)),
+        8 => Response::Telemetry(Err(error)),
         5 => Response::FakeIpLookup(FakeIpLookupResponse {
             version: 1,
             boot_id: astra_platform::lifecycle::boot_id().into(),
@@ -237,10 +289,21 @@ fn failure(kind: u8, error: String, mut status: Status) -> Response {
         }
     }
 }
+fn verify_boot_id(expected_boot_id: Option<&str>) -> io::Result<()> {
+    if let Some(expected) = expected_boot_id {
+        if expected != astra_platform::lifecycle::boot_id() {
+            return Err(io::Error::other(
+                "core boot identity changed; request rejected",
+            ));
+        }
+    }
+    Ok(())
+}
 async fn serve(
     mut stream: astra_platform::platform::LocalStream,
     sender: mpsc::Sender<Work>,
     stopped: mpsc::Sender<()>,
+    telemetry_hooks: TelemetryHooks,
 ) -> io::Result<()> {
     use tokio::io::AsyncReadExt;
     let first: Request = timeout(Duration::from_secs(3), crate::receive(&mut stream))
@@ -249,6 +312,7 @@ async fn serve(
     if first.api_version != crate::API_VERSION {
         return Err(io::Error::other("unsupported management version"));
     }
+    verify_boot_id(first.expected_boot_id.as_deref())?;
     let session = matches!(first.command, Command::Session);
     let mut next = Some(first);
     if session {
@@ -262,6 +326,83 @@ async fn serve(
         };
         if request.api_version != crate::API_VERSION {
             return Err(io::Error::other("unsupported management version"));
+        }
+        verify_boot_id(request.expected_boot_id.as_deref())?;
+        if let Command::WatchTelemetry { interval_ms } = request.command {
+            let mut tick =
+                tokio::time::interval(Duration::from_millis(interval_ms.clamp(100, 5000)));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let sampler = Arc::new(std::sync::Mutex::new(
+                astra_platform::monitor::Sampler::default(),
+            ));
+            let mut prev_counters: Option<(Instant, u64, u64)> = None;
+            loop {
+                tokio::select! { _ = tick.tick() => {}, _ = stream.read_u8() => return Ok(()) }
+                let view_result = if let Some(sample) = &telemetry_hooks.telemetry_view {
+                    sample().await
+                } else if let Some(sample) = &telemetry_hooks.telemetry {
+                    match sample().await {
+                        Ok(json) => {
+                            serde_json::from_str::<astra_model::runtime::RuntimeView>(&json)
+                                .map_err(|error| error.to_string())
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    Err("Runtime telemetry is not supported by this core".into())
+                };
+                let reply = match view_result {
+                    Ok(view) => {
+                        let sampler_ref = sampler.clone();
+                        let pid = std::process::id();
+                        let process = tokio::task::spawn_blocking(move || {
+                            sampler_ref
+                                .lock()
+                                .ok()
+                                .and_then(|mut s| s.sample(pid).ok())
+                                .map(|sample| astra_model::runtime::ProcessMetrics {
+                                    cpu_percent: sample.cpu_percent,
+                                    rss_bytes: Some(sample.memory_bytes),
+                                    vms_bytes: sample.virtual_memory_bytes,
+                                })
+                                .unwrap_or_default()
+                        })
+                        .await
+                        .unwrap_or_default();
+                        let now = Instant::now();
+                        let (upload_bps, download_bps) =
+                            if let Some((prev_at, prev_up, prev_down)) = prev_counters {
+                                let elapsed = now.duration_since(prev_at).as_secs_f64();
+                                if elapsed > 0.0 {
+                                    (
+                                        ((view.snapshot.upload.saturating_sub(prev_up) as f64)
+                                            / elapsed)
+                                            .round()
+                                            .max(0.0) as u64,
+                                        ((view.snapshot.download.saturating_sub(prev_down) as f64)
+                                            / elapsed)
+                                            .round()
+                                            .max(0.0) as u64,
+                                    )
+                                } else {
+                                    (0, 0)
+                                }
+                            } else {
+                                (0, 0)
+                            };
+                        prev_counters = Some((now, view.snapshot.upload, view.snapshot.download));
+                        Response::Telemetry(Ok(astra_model::runtime::TelemetryFrame {
+                            view,
+                            process,
+                            upload_bps,
+                            download_bps,
+                            sampled_at_ms: crate::progress::now_ms(),
+                        }))
+                    }
+                    Err(error) => Response::Telemetry(Err(error)),
+                };
+                write_response(&mut stream, reply, session).await?;
+            }
         }
         if let Command::WatchRuntime { interval_ms } = request.command {
             let mut tick =
@@ -307,12 +448,21 @@ async fn serve(
             .map_err(io::Error::other)?;
         let reply = loop {
             tokio::select! {
-                reply = &mut response => break reply.map_err(io::Error::other)?,
+                biased;
                 changed = updates.changed(), if session => {
                     if changed.is_ok() {
                         let event = updates.borrow_and_update().clone();
                         if let Some(event) = event { send(&mut stream, &Event::<Response>::Progress(event)).await?; }
-                    } else { break response.await.map_err(io::Error::other)?; }
+                    } else {
+                        break response.await.map_err(io::Error::other)?;
+                    }
+                }
+                reply = &mut response => {
+                    if session && updates.has_changed().unwrap_or(false) {
+                        let event = updates.borrow_and_update().clone();
+                        if let Some(event) = event { send(&mut stream, &Event::<Response>::Progress(event)).await?; }
+                    }
+                    break reply.map_err(io::Error::other)?;
                 }
             }
         };
@@ -362,6 +512,8 @@ async fn write_response(
         Response::Runtime(value) => send(stream, &value).await,
         Response::RuntimeTelemetry(value) => send(stream, &value).await,
         Response::Monitor(value) => send(stream, &value).await,
+        Response::Telemetry(value) => send(stream, &value).await,
+        Response::ConnectionInspection(value) => send(stream, &value).await,
     }
 }
 
