@@ -80,7 +80,7 @@
    - 本地模式：校验 `state_dir != config_dir` 且互不嵌套；先探测 `Query::Instances`；若未就绪则运行 `recover_stale_manager_endpoint` 清理僵尸端点，以当前可执行文件派生 `--manager --state-dir ... --config-dir ... --bin-dir ...`（日志文件 `manager.log` `0o600`），轮询 `Instances` 至多 120 次（前 20 次间隔 10ms，后 100 次间隔 50ms，共 ~5.2s），最后校验 `Query::StoragePaths` 与预期一致。
    - `--silent` 模式（`startup_instances::run_silent`）：筛选 `stopped && auto_start && !config_unavailable` 实例，每次启动前重新查询 `Instances` 并发送 `Command::StartSilent`（禁止交互提权）。
 2. **超时矩阵**：
-   - **Management 服务端**（`crates/astra-manager/src/service.rs#L164-L178`）：读 `Request` 5s、写 `Response` 5s。
+   - **Management 服务端**（`crates/astra-manager/src/service.rs#L164-L178`）：读 `Request` 5s、写 `Response` 35s。
    - **Management 客户端**（`crates/astra-ipc/src/management/client.rs#L17-L36`）：`ManagerClient::request_v2` 总超时 **2400s**（兼容慢诊断/重载），**单次尝试，绝不在超时/断连后自动重放**。
    - **Core Control 客户端**（`crates/astra-ipc/src/control.rs`、`crates/astra-ipc/src/session.rs`）：建连 3s；`Session` 握手等 `Event::Ready(7)` 3s；默认命令 3s；`Snapshot` / `Monitor` / `GetConfig` / `ExplainRoute` / `FakeIpLookup` / `InspectConnection` 4s；`Reload` / `UpdateSubscriptions` / 变更类 `Runtime` 65s（匹配核心 `OPERATION_DEADLINE = 60s`）。取消或超时的 `Peer` 立即丢弃连接，绝不重放。
    - **Feeds 轮询与退避**（`crates/astra-tui/src/client/feeds.rs`）：`Feed::instances_with_events` 在首次 `Query::Instances` 后转入 `Query::Events { cursor, wait_ms: 25_000 }` 长轮询；失败后按 `50ms -> ... -> 2000ms` 指数退避，本地变更后通过 `Feed::nudge()` 立即唤醒重同步。
@@ -211,7 +211,7 @@
 ### 4.1 协议范围、Session 流与连接池 Lane
 
 Core Control IPC（`crates/astra-ipc/src/control.rs`、`crates/astra-model/src/control.rs`）嵌入在每个 `astra-core` 进程内（`bincode`，`API_VERSION = 7`）：
-- **请求信封**：`control::Request { api_version: 7, command: control::Command }`；`control::identity` 校验 `Identity { version: 1, boot_id, process: ProcessIdentity { pid, started }, applied: Option<Applied { path, digest }> }` 且 `identity.process.pid == peer_process_id`。
+- **请求信封**：`control::Request { api_version: 7, expected_boot_id: Option<String>, command: control::Command }`；`control::identity` 校验 `Identity { version: 1, boot_id, process: ProcessIdentity { pid, started }, applied: Option<Applied { path, digest }> }` 且 `identity.process.pid == peer_process_id`；带 `expected_boot_id` 时若 Core 已重启且 `boot_id` 不匹配则拒绝请求。
 - **命令集合**（`astra_model::control::Command`）：`Status`、`Stop`、`Reload { path }`、`SetLogLevel(LogLevel)`、`GetConfig`、`ExplainRoute(RouteRequest)`、`UpdateSubscriptions`、`Runtime(runtime::Command)`、`Session`、`WatchRuntime { interval_ms }`、`WatchTelemetry { interval_ms }`、`InspectConnection { connection_id }`、`Identity`、`CommitService { boot_id }`、`StopIdentified { boot_id, force }`、`Monitor`、`FakeIpLookup { expected_boot_id, addresses }`、`RuntimeTelemetry { expected_boot_id }`。
 - **`runtime::Command`**：`Snapshot`、`SetMode(Mode)`、`Select { group, member }`、`TestGroup(String)`、`TestNode { group, node }`、`SelectFastest { group }`、`Disconnect(Option<u64>)`、`SystemProxy(bool)`、`Tun(bool)`、`Reset`、`AllowLan(bool)`、`SetChain { group, members: Option<Vec<String>> }`、`SetModes { system_proxy, tun }`。
 - **持久化连接池（`control::POOL`）**：最多缓存 128 个 `session::Peer<Request, Response>`，按 `(PathBuf, lane)` 隔离：

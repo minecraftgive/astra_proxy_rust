@@ -129,7 +129,7 @@ async fn monitor_records_cache_failure_timeout_cancellation_fake_ip_and_saturati
             .iter()
             .find(|metric| metric.name == name)
             .unwrap();
-        assert!(metric.value.parse::<u64>().unwrap() > 0, "{name}");
+        assert!(metric.value > 0, "{name}");
         assert_eq!(metric.kind, astra_model::observe::Kind::Counter);
         assert_eq!(metric.unit, "count");
     }
