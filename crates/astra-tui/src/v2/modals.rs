@@ -356,7 +356,104 @@ fn palette_entries(app: &AppState) -> Vec<PaletteEntry> {
                     },
                 },
             });
+            entries.push(PaletteEntry {
+                label: tr(l, "导入节点 (追加到节点文件)...", "Import nodes (append)...").into(),
+                keywords: "import nodes outbounds share links".into(),
+                action: PaletteAction::OpenPrompt {
+                    title: tr(l, "导入节点", "Import Nodes").into(),
+                    hint: tr(l, "输入节点文件路径或分享链接", "Enter node file path or share links").into(),
+                    initial: String::new(),
+                    target: PromptTarget::ImportNodes {
+                        instance: inst.clone(),
+                        path: None,
+                        replace: false,
+                    },
+                },
+            });
+            entries.push(PaletteEntry {
+                label: format!("{} ({inst})", tr(l, "加载路由配置 (.routing.toml)", "Load routing config")),
+                keywords: "load routing rules toml".into(),
+                action: PaletteAction::Command(UiCommand::LoadRoutingDoc {
+                    instance: inst.clone(),
+                }),
+            });
+            entries.push(PaletteEntry {
+                label: format!("{} ({inst})", tr(l, "加载节点配置 (.nodes.toml)", "Load nodes config")),
+                keywords: "load nodes toml".into(),
+                action: PaletteAction::Command(UiCommand::LoadNodesDoc {
+                    instance: inst.clone(),
+                    path: None,
+                }),
+            });
+            for level in [
+                astra_model::logging::LogLevel::Info,
+                astra_model::logging::LogLevel::Debug,
+                astra_model::logging::LogLevel::Trace,
+                astra_model::logging::LogLevel::Warn,
+                astra_model::logging::LogLevel::Error,
+            ] {
+                entries.push(PaletteEntry {
+                    label: format!(
+                        "{}: {}",
+                        tr(l, "设置日志级别", "Set log level"),
+                        level.as_str()
+                    ),
+                    keywords: format!("log level {}", level.as_str()),
+                    action: PaletteAction::Command(UiCommand::SetLogLevel {
+                        instance: inst.clone(),
+                        level,
+                    }),
+                });
+            }
         }
+        entries.push(PaletteEntry {
+            label: format!("{} ({inst})", tr(l, "加载核心配置 (core.toml)", "Load core config")),
+            keywords: "load core config toml".into(),
+            action: PaletteAction::Command(UiCommand::LoadCoreDoc {
+                instance: inst.clone(),
+            }),
+        });
+        entries.push(PaletteEntry {
+            label: format!("{} ({inst})...", tr(l, "克隆配置文件", "Clone config")),
+            keywords: "clone copy config path".into(),
+            action: PaletteAction::OpenPrompt {
+                title: tr(l, "克隆配置文件", "Clone Configuration").into(),
+                hint: tr(l, "输入目标文件路径", "Enter destination file path").into(),
+                initial: String::new(),
+                target: PromptTarget::CloneConfig {
+                    instance: inst.clone(),
+                },
+            },
+        });
+        entries.push(PaletteEntry {
+            label: format!("{} ({inst})...", tr(l, "更改配置路径", "Set config path")),
+            keywords: "set config path".into(),
+            action: PaletteAction::OpenPrompt {
+                title: tr(l, "更改配置路径", "Set Config Path").into(),
+                hint: tr(l, "输入新的配置文件路径", "Enter new configuration path").into(),
+                initial: String::new(),
+                target: PromptTarget::SetConfigPath {
+                    instance: inst.clone(),
+                },
+            },
+        });
+        entries.push(PaletteEntry {
+            label: format!("{} ({inst})", tr(l, "移除实例", "Remove instance")),
+            keywords: "remove delete instance profile".into(),
+            action: PaletteAction::OpenConfirm {
+                title: format!("{} ({inst})?", tr(l, "确认移除实例", "Remove instance")),
+                body: tr(
+                    l,
+                    "将从管理器中注销此实例（配置文件保留在磁盘上）。",
+                    "This unregisters the instance from the manager (files remain on disk).",
+                )
+                .into(),
+                cmd: UiCommand::RemoveInstance {
+                    instance: inst.clone(),
+                },
+                danger: true,
+            },
+        });
         entries.push(PaletteEntry {
             label: format!("{} ({inst})", tr(l, "采集运行指标", "Fetch monitor metrics")),
             keywords: "monitor cpu memory metrics".into(),
@@ -412,6 +509,11 @@ fn palette_entries(app: &AppState) -> Vec<PaletteEntry> {
                 kind: CoreKind::Server,
             },
         },
+    });
+    entries.push(PaletteEntry {
+        label: tr(l, "切换 TUI 内部日志", "Toggle TUI activity log").into(),
+        keywords: "tui log internal".into(),
+        action: PaletteAction::Command(UiCommand::ToggleTuiLog(!app.tui_log_enabled)),
     });
     entries.push(PaletteEntry {
         label: tr(l, "查询本机网络状态", "Query OS network state").into(),
@@ -560,6 +662,66 @@ fn render_help(app: &AppState, frame: &mut Frame<'_>, area: Rect, scroll: usize)
         lines.push(Line::from(vec![
             Span::styled(format!("  {k:<11} "), t.info_style()),
             Span::raw(*desc),
+        ]));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        tr(l, "各工作区核心键位总览", "All Workspaces Keybindings"),
+        t.accent_style(),
+    ));
+    for (ws, keys) in [
+        (
+            tr(l, "1 控制", "1 Control"),
+            tr(
+                l,
+                "x 启停 · r/R 重载重启 · Enter 选节点 · u/p 测速 · i 出口IP · S 订阅 · / 筛选 · c 链重置",
+                "x Start/Stop · r/R Reload/Restart · Enter Select · u/p Probe · i ExitIP · S Subs · / Filter · c Chain",
+            ),
+        ),
+        (
+            tr(l, "2 流量", "2 Traffic"),
+            tr(
+                l,
+                "v/Tab 连接/DNS · / 筛选 · Space 冻结 · o 排序 · Enter 详情 · f Fake-IP · d/D 断开",
+                "v/Tab Conns/DNS · / Filter · Space Freeze · o Sort · Enter Inspect · f Fake-IP · d/D Close",
+            ),
+        ),
+        (
+            tr(l, "3 路由", "3 Routing"),
+            tr(
+                l,
+                "v 规则/诊断 · x 测试/运行 · a/e/d 增改删 · K/J 移动 · Space 直连 · o 默认 · Ctrl+S 保存 · E 源码 · c 取消",
+                "v Rules/Diag · x Run · a/e/d Add/Edit/Del · K/J Move · Space Direct · o Default · Ctrl+S Save · E Editor · c Cancel",
+            ),
+        ),
+        (
+            tr(l, "4 配置", "4 Profiles"),
+            tr(
+                l,
+                "Enter/x 启停 · r/R 重载重启 · v 校验 · S 订阅 · n/N/a 新建添加 · i/I 导入 · c/p 克隆路径 · D 删除 · d/e/E 编辑 · X 拆分",
+                "Enter/x Start/Stop · r/R Reload/Restart · v Validate · S Subs · n/N/a New/Add · i/I Import · c/p Clone/Path · D Del · d/e/E Edit · X Split",
+            ),
+        ),
+        (
+            tr(l, "5 日志", "5 Logs"),
+            tr(
+                l,
+                "T TUI日志 · [/] 会话 · L 级别 · Space 跟随暂停 · / 过滤 · ↑/↓/g/G 滚动 · y 复制 · C 清屏",
+                "T TUI log · [/] Session · L Level · Space Follow · / Filter · ↑/↓/g/G Scroll · y Copy · C Clear",
+            ),
+        ),
+        (
+            tr(l, "编辑器", "Editor"),
+            tr(
+                l,
+                "Ctrl+S 校验保存 · Ctrl+E 外部 $EDITOR · Esc 关闭 (二次确认放弃未保存修改)",
+                "Ctrl+S Validate & Save · Ctrl+E $EDITOR · Esc Close",
+            ),
+        ),
+    ] {
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {ws:<11} "), t.info_style()),
+            Span::raw(keys),
         ]));
     }
     lines.push(Line::raw(""));
@@ -1410,6 +1572,44 @@ fn parse_host_port(input: &str, default_port: u16) -> Result<(String, u16), Stri
 }
 
 pub fn handle_mouse(app: &mut AppState, mouse: MouseEvent, area: Rect) -> bool {
+    if matches!(
+        mouse.kind,
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+    ) {
+        let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
+        match app.modal.as_mut() {
+            Some(ModalState::Help { scroll }) => {
+                *scroll = if up {
+                    scroll.saturating_sub(2)
+                } else {
+                    scroll.saturating_add(2)
+                };
+                return true;
+            }
+            Some(ModalState::Palette { selected, .. }) => {
+                *selected = if up {
+                    selected.saturating_sub(1)
+                } else {
+                    selected.saturating_add(1)
+                };
+                return true;
+            }
+            Some(ModalState::TextEditor(ed)) => {
+                if up {
+                    ed.cursor_line = ed.cursor_line.saturating_sub(2);
+                } else {
+                    ed.cursor_line = ed
+                        .cursor_line
+                        .saturating_add(2)
+                        .min(ed.lines.len().saturating_sub(1));
+                }
+                ed.clamp_col();
+                ed.ensure_visible(20, 64);
+                return true;
+            }
+            _ => {}
+        }
+    }
     let MouseEventKind::Down(MouseButton::Left) = mouse.kind else {
         return false;
     };
