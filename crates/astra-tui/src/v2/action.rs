@@ -92,7 +92,7 @@ impl WorkspaceTab {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DocKind {
     Core,
     Routing,
@@ -108,6 +108,8 @@ pub enum KeyOutcome {
         path: PathBuf,
         instance: String,
         kind: DocKind,
+        draft_text: Option<String>,
+        original: Option<String>,
     },
 }
 
@@ -225,6 +227,7 @@ pub enum UiCommand {
     },
     Disconnect {
         instance: String,
+        boot_id: Option<String>,
         id: Option<u64>,
     },
     ExplainRoute {
@@ -355,6 +358,9 @@ pub enum BackendEvent {
         rows: Vec<crate::client::protocol::Row>,
         details: HashMap<String, InstanceDetails>,
     },
+    ManagerOffline {
+        error: String,
+    },
     RuntimeUpdated {
         instance: String,
         view: Box<RuntimeView>,
@@ -370,7 +376,19 @@ pub enum BackendEvent {
     NetworkStateUpdated(Box<NetworkStateSnapshot>),
     ExitProbeFinished(ExitProbeResult),
     RouteExplained(Box<RouteExplanation>),
+    RouteExplainedScoped {
+        instance: String,
+        boot_id: Option<String>,
+        seq: u64,
+        explanation: Box<RouteExplanation>,
+    },
     FakeIpResolved(Box<crate::client::core_link::FakeIpLookupReply>),
+    FakeIpResolvedScoped {
+        instance: String,
+        boot_id: Option<String>,
+        seq: u64,
+        reply: Box<crate::client::core_link::FakeIpLookupReply>,
+    },
     CoreDocLoaded {
         instance: String,
         doc: Result<LoadedDoc, String>,
@@ -406,6 +424,10 @@ pub enum BackendEvent {
         label: String,
     },
     DiagReportUpdated(Box<NetworkReport>),
+    DiagFailed {
+        operation_id: String,
+        message: String,
+    },
     GroupDiagnosticsFinished {
         instance: String,
         report: Box<GroupDiagnosticsReport>,

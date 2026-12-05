@@ -52,6 +52,7 @@ impl ConnSort {
 #[derive(Clone, Debug, Default)]
 pub struct FrozenTraffic {
     pub instance: Option<String>,
+    pub boot_id: Option<String>,
     pub active: usize,
     pub total: u64,
     pub truncated: bool,
@@ -68,6 +69,7 @@ pub struct FrozenTraffic {
 pub struct State {
     pub sub_tab: usize,
     pub selected_conn: usize,
+    pub selected_conn_key: Option<(String, Option<String>, u64)>,
     pub selected_dns: usize,
     pub filter_focused: bool,
     pub sort: ConnSort,
@@ -84,6 +86,7 @@ impl fmt::Debug for State {
         f.debug_struct("State")
             .field("sub_tab", &self.sub_tab)
             .field("selected_conn", &self.selected_conn)
+            .field("selected_conn_key", &self.selected_conn_key)
             .field("selected_dns", &self.selected_dns)
             .field("filter_focused", &self.filter_focused)
             .field("sort", &self.sort)
@@ -138,6 +141,24 @@ pub fn captures_text_input(app: &AppState) -> bool {
     app.traffic.filter_focused
 }
 
+pub fn paste_text(app: &mut AppState, text: &str) {
+    if !app.traffic.filter_focused {
+        return;
+    }
+    let prev = active_filter(&app.traffic).text.clone();
+    active_filter_mut(&mut app.traffic).insert(text);
+    if active_filter(&app.traffic).text != prev {
+        if is_dns_tab(&app.traffic) {
+            app.traffic.selected_dns = 0;
+            app.traffic.dns_scroll = 0;
+        } else {
+            app.traffic.selected_conn = 0;
+            app.traffic.selected_conn_key = None;
+            app.traffic.conn_scroll = 0;
+        }
+    }
+}
+
 pub fn shortcuts(app: &AppState) -> &'static [(&'static str, &'static str)] {
     if app.traffic.filter_focused {
         return match app.lang {
@@ -183,6 +204,58 @@ fn active_frozen(app: &AppState) -> Option<&FrozenTraffic> {
         .frozen
         .as_ref()
         .filter(|f| f.instance == app.active_instance)
+}
+
+fn current_conn_scope(app: &AppState, view: &ConnView<'_>) -> Option<(String, Option<String>)> {
+    if view.is_frozen {
+        let f = active_frozen(app)?;
+        let inst = f.instance.clone()?;
+        return Some((inst, f.boot_id.clone()));
+    }
+    let inst = app.active_instance.clone()?;
+    let boot = app.active_boot_id().map(str::to_owned);
+    Some((inst, boot))
+}
+
+fn resolve_conn_idx(app: &AppState, view: &ConnView<'_>) -> usize {
+    if view.rows.is_empty() {
+        return 0;
+    }
+    if let Some((ref key_inst, ref key_boot, key_id)) = app.traffic.selected_conn_key {
+        if current_conn_scope(app, view).is_some_and(|(ci, cb)| ci == *key_inst && cb == *key_boot) {
+            if let Some(pos) = view.rows.iter().position(|c| c.id == key_id) {
+                return pos;
+            }
+        }
+    }
+    app.traffic
+        .selected_conn
+        .min(view.rows.len().saturating_sub(1))
+}
+
+fn pin_selected_conn(app: &mut AppState) {
+    let resolved = {
+        let view = build_conn_view(app);
+        if view.rows.is_empty() {
+            None
+        } else {
+            let idx = app
+                .traffic
+                .selected_conn
+                .min(view.rows.len().saturating_sub(1));
+            let key_id = view.rows[idx].id;
+            let scope = current_conn_scope(app, &view);
+            Some((idx, key_id, scope))
+        }
+    };
+    let Some((idx, key_id, scope)) = resolved else {
+        app.traffic.selected_conn = 0;
+        return;
+    };
+    app.traffic.selected_conn = idx;
+    if let Some((inst, boot)) = scope {
+        app.traffic.selected_conn_key = Some((inst, boot, key_id));
+    }
 }
 
 fn has_traffic_source(app: &AppState) -> bool {
@@ -713,10 +786,7 @@ fn compute_layout(app: &AppState, area: Rect) -> LayoutZones {
             if inner.height >= 1 {
                 let action_y = inner.y.saturating_add(inner.height.saturating_sub(1));
                 let is_ip = if !is_dns_tab(&app.traffic) {
-                    let sel = app
-                        .traffic
-                        .selected_conn
-                        .min(conn_view.rows.len().saturating_sub(1));
+                    let sel = resolve_conn_idx(app, &conn_view);
                     conn_view
                         .rows
                         .get(sel)
@@ -863,10 +933,7 @@ pub fn render(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
     } else {
         render_connections_table(app, frame, table_panel, &conn_view);
         if let Some(dp) = drawer_panel {
-            let sel = app
-                .traffic
-                .selected_conn
-                .min(conn_view.rows.len().saturating_sub(1));
+            let sel = resolve_conn_idx(app, &conn_view);
             render_connection_drawer(
                 app,
                 frame,
@@ -1522,10 +1589,7 @@ fn render_connections_table(
 
     let compact = inner.width < 72;
     let data_rows = inner.height.saturating_sub(1) as usize;
-    let sel = app
-        .traffic
-        .selected_conn
-        .min(view.rows.len().saturating_sub(1));
+    let sel = resolve_conn_idx(app, &view);
     let scroll = adjust_scroll(app.traffic.conn_scroll, sel, view.rows.len(), data_rows);
 
     let header = if compact {
@@ -2190,6 +2254,7 @@ fn toggle_freeze(app: &mut AppState) {
     let tel = app.telemetry();
     app.traffic.frozen = Some(FrozenTraffic {
         instance: app.active_instance.clone(),
+        boot_id: app.active_boot_id().map(str::to_owned),
         active: snap.map_or(0, |s| s.active),
         total: snap.map_or(0, |s| s.total),
         truncated: snap.is_some_and(|s| s.truncated),
@@ -2223,10 +2288,7 @@ fn trigger_fake_ip_lookup(app: &mut AppState) {
     if !is_dns_tab(&app.traffic) {
         let conn_host_ip = {
             let view = build_conn_view(app);
-            let sel = app
-                .traffic
-                .selected_conn
-                .min(view.rows.len().saturating_sub(1));
+            let sel = resolve_conn_idx(app, &view);
             view.rows.get(sel).and_then(|c| parse_host_ip(&c.host))
         };
         if let Some(ip) = conn_host_ip {
@@ -2271,30 +2333,74 @@ fn disconnect_selected(app: &mut AppState) {
     let Some(instance) = require_core_instance(app) else {
         return;
     };
-    let conn_id = {
+    let cur_boot = app.active_boot_id().map(str::to_owned);
+    enum LookupOutcome {
+        Target(u64),
+        Empty,
+        Stale,
+    }
+    let outcome = {
         let view = build_conn_view(app);
-        if view.rows.is_empty() {
-            None
+        if view.is_frozen
+            && active_frozen(app)
+                .is_some_and(|f| f.instance.as_deref() != Some(instance.as_str()) || f.boot_id != cur_boot)
+        {
+            LookupOutcome::Stale
+        } else if view.rows.is_empty() {
+            if app.traffic.selected_conn_key.is_some() {
+                LookupOutcome::Stale
+            } else {
+                LookupOutcome::Empty
+            }
+        } else if let Some((ref key_inst, ref key_boot, key_id)) = app.traffic.selected_conn_key {
+            if key_inst == &instance
+                && *key_boot == cur_boot
+                && view.rows.iter().any(|c| c.id == key_id)
+            {
+                LookupOutcome::Target(key_id)
+            } else {
+                LookupOutcome::Stale
+            }
         } else {
             let sel = app
                 .traffic
                 .selected_conn
                 .min(view.rows.len().saturating_sub(1));
-            view.rows.get(sel).map(|c| c.id)
+            LookupOutcome::Target(view.rows[sel].id)
         }
     };
-    if let Some(id) = conn_id {
-        app.send(UiCommand::Disconnect { instance, id: Some(id) });
-    } else {
-        app.set_toast(
-            false,
-            tr3(
-                app.lang,
-                "没有选中的活动连接",
-                "沒有選取的活動連線",
-                "No active connection selected",
-            ),
-        );
+    match outcome {
+        LookupOutcome::Target(id) => {
+            app.traffic.selected_conn_key = Some((instance.clone(), cur_boot.clone(), id));
+            app.send(UiCommand::Disconnect {
+                instance,
+                boot_id: cur_boot,
+                id: Some(id),
+            });
+        }
+        LookupOutcome::Stale => {
+            app.traffic.selected_conn_key = None;
+            app.set_toast(
+                false,
+                tr3(
+                    app.lang,
+                    "选中连接已关闭或核心已重启，请重新选择后再断开",
+                    "選取的連線已關閉或核心已重啟，請重新選取後再斷開",
+                    "Selected connection closed or core restarted; re-select before disconnecting",
+                ),
+            );
+        }
+        LookupOutcome::Empty => {
+            app.set_toast(
+                false,
+                tr3(
+                    app.lang,
+                    "没有选中的活动连接",
+                    "沒有選取的活動連線",
+                    "No active connection selected",
+                ),
+            );
+        }
     }
 }
 
@@ -2302,6 +2408,7 @@ fn confirm_disconnect_all(app: &mut AppState) {
     let Some(instance) = require_core_instance(app) else {
         return;
     };
+    let boot_id = app.active_boot_id().map(str::to_owned);
     let active_count = build_conn_view(app).active;
     let l = app.lang;
     let body = match l {
@@ -2312,7 +2419,11 @@ fn confirm_disconnect_all(app: &mut AppState) {
     app.open_confirm(
         tr3(l, "断开全部连接", "斷開全部連線", "Disconnect All"),
         body,
-        ConfirmAction::Command(UiCommand::Disconnect { instance, id: None }),
+        ConfirmAction::Command(UiCommand::Disconnect {
+            instance,
+            boot_id,
+            id: None,
+        }),
         true,
     );
 }
@@ -2336,9 +2447,14 @@ fn move_selection(app: &mut AppState, delta: isize) {
         let next = (cur + delta).clamp(0, max_idx as isize) as usize;
         app.traffic.selected_dns = next;
     } else {
-        let cur = app.traffic.selected_conn.min(max_idx) as isize;
-        let next = (cur + delta).clamp(0, max_idx as isize) as usize;
+        let cur_idx = {
+            let view = build_conn_view(app);
+            resolve_conn_idx(app, &view)
+        }
+        .min(max_idx) as isize;
+        let next = (cur_idx + delta).clamp(0, max_idx as isize) as usize;
         app.traffic.selected_conn = next;
+        pin_selected_conn(app);
     }
 }
 
@@ -2355,6 +2471,7 @@ fn jump_selection(app: &mut AppState, to_end: bool) {
         if !to_end {
             app.traffic.conn_scroll = 0;
         }
+        pin_selected_conn(app);
     }
 }
 
@@ -2383,6 +2500,7 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> KeyOutcome {
                         app.traffic.dns_scroll = 0;
                     } else {
                         app.traffic.selected_conn = 0;
+                        app.traffic.selected_conn_key = None;
                         app.traffic.conn_scroll = 0;
                     }
                 }
@@ -2454,6 +2572,9 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> KeyOutcome {
             KeyOutcome::Handled
         }
         KeyCode::Enter => {
+            if !is_dns_tab(&app.traffic) && !app.traffic.inspector_open {
+                pin_selected_conn(app);
+            }
             app.traffic.inspector_open = !app.traffic.inspector_open;
             KeyOutcome::Handled
         }
@@ -2519,6 +2640,7 @@ pub fn handle_mouse(app: &mut AppState, mouse: MouseEvent, area: Rect) -> bool {
             if zones.sort_rect.is_some_and(|r| rect_contains(r, col, row)) {
                 app.traffic.sort = app.traffic.sort.next();
                 app.traffic.selected_conn = 0;
+                app.traffic.selected_conn_key = None;
                 app.traffic.conn_scroll = 0;
                 return true;
             }
@@ -2575,12 +2697,16 @@ pub fn handle_mouse(app: &mut AppState, mouse: MouseEvent, area: Rect) -> bool {
                 } else {
                     let len = build_conn_view(app).rows.len();
                     if len > 0 {
-                        let sel = app.traffic.selected_conn.min(len.saturating_sub(1));
+                        let sel = {
+                            let view = build_conn_view(app);
+                            resolve_conn_idx(app, &view)
+                        };
                         let scroll = adjust_scroll(app.traffic.conn_scroll, sel, len, view_rows);
                         let target = scroll + rel_row;
                         if target < len {
                             app.traffic.selected_conn = target;
                             app.traffic.conn_scroll = scroll;
+                            pin_selected_conn(app);
                             return true;
                         }
                     }
@@ -2613,8 +2739,8 @@ mod tests {
     use std::{collections::HashMap, net::Ipv4Addr, path::PathBuf};
     use tokio::sync::mpsc;
 
-    fn make_app() -> (AppState, mpsc::UnboundedReceiver<UiCommand>) {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+    fn make_app() -> (AppState, mpsc::Receiver<UiCommand>) {
+        let (tx, mut rx) = mpsc::channel(256);
         let context = crate::windows::Context {
             executable: PathBuf::from("astra-tui"),
             home: PathBuf::from("state"),

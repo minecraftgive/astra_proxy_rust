@@ -33,8 +33,8 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-fn test_app() -> (AppState, mpsc::UnboundedReceiver<UiCommand>) {
-    let (tx, rx) = mpsc::unbounded_channel();
+fn test_app() -> (AppState, mpsc::Receiver<UiCommand>) {
+    let (tx, rx) = mpsc::channel(256);
     let context = crate::windows::Context {
         executable: PathBuf::from("astra-tui"),
         home: PathBuf::from("state"),
@@ -51,7 +51,7 @@ fn test_app() -> (AppState, mpsc::UnboundedReceiver<UiCommand>) {
     (app, rx)
 }
 
-fn populated_app() -> (AppState, mpsc::UnboundedReceiver<UiCommand>) {
+fn populated_app() -> (AppState, mpsc::Receiver<UiCommand>) {
     let (mut app, rx) = test_app();
     app.apply_backend_event(BackendEvent::InstancesUpdated {
         rows: vec![
@@ -701,14 +701,45 @@ fn modals_text_editor_validates_and_saves() {
         writable: true,
     });
 
-    // Save valid TOML via Ctrl+S.
+    // Save valid TOML via Ctrl+S: editor remains open in saving state until SaveCompleted.
     let outcome = shell::handle_key(
         &mut app,
         KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
     );
     assert_eq!(outcome, KeyOutcome::Handled);
-    assert!(app.modal.is_none());
+    assert!(matches!(
+        app.modal,
+        Some(ModalState::TextEditor(ref ed)) if ed.saving
+    ));
     assert!(matches!(rx.try_recv(), Ok(UiCommand::SaveConfig { .. })));
+
+    // Simulate failed backend save: modal remains open with unsaved edits and validation_error.
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    app.apply_backend_event(BackendEvent::SaveCompleted {
+        instance: "core".into(),
+        kind: DocKind::Core,
+        ok: false,
+        message: "disk read-only".into(),
+    });
+    assert!(matches!(
+        app.modal,
+        Some(ModalState::TextEditor(ref ed))
+            if !ed.saving && ed.validation_error.as_deref() == Some("disk read-only")
+    ));
+
+    // Re-save and simulate SaveCompleted { ok: true }: editor closes cleanly.
+    shell::handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+    );
+    assert!(matches!(rx.try_recv(), Ok(UiCommand::SaveConfig { .. })));
+    app.apply_backend_event(BackendEvent::SaveCompleted {
+        instance: "core".into(),
+        kind: DocKind::Core,
+        ok: true,
+        message: "Saved".into(),
+    });
+    assert!(app.modal.is_none());
 
     // Open stale session confirm modal and confirm.
     app.apply_backend_event(BackendEvent::StaleSessionPrompt {
@@ -727,7 +758,7 @@ fn modals_text_editor_validates_and_saves() {
 #[test]
 fn launch_view_routes_diagnostics_dns_and_nodes() {
     let make = |view: crate::windows::View| {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(256);
         let context = crate::windows::Context {
             executable: PathBuf::from("astra-tui"),
             home: PathBuf::from("state"),
@@ -920,4 +951,470 @@ fn command_palette_mouse_scroll_clamps_and_click_uses_scroll_offset() {
         app.modal,
         Some(ModalState::Confirm { danger: true, .. })
     ));
+}
+
+#[test]
+fn bracketed_paste_is_isolated_to_active_text_inputs() {
+    let (mut app, mut rx) = populated_app();
+    while rx.try_recv().is_ok() {}
+
+    // 1. Pasting 'yes' into Confirm modal must NOT trigger 'y' confirmation or quit.
+    app.open_confirm(
+        "Danger",
+        "Confirm?",
+        super::modals::ConfirmAction::Command(UiCommand::ShutdownAll),
+        true,
+    );
+    assert_eq!(shell::handle_paste(&mut app, "y\nq"), KeyOutcome::Ignored);
+    assert!(matches!(app.modal, Some(ModalState::Confirm { .. })));
+    assert!(rx.try_recv().is_err());
+    app.modal = None;
+
+    // 2. Pasting 'qstl12345' in Control when filter is NOT active must be ignored.
+    app.switch_tab(WorkspaceTab::Control);
+    assert_eq!(shell::handle_paste(&mut app, "qstl2345"), KeyOutcome::Ignored);
+    assert!(!app.should_quit);
+    assert_eq!(app.tab, WorkspaceTab::Control);
+    assert!(rx.try_recv().is_err());
+
+    // 3. Pasting into active filter box inserts literally without triggering shortcuts.
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    assert_eq!(shell::handle_paste(&mut app, "hk-01\r\n"), KeyOutcome::Handled);
+    assert_eq!(app.control.filter.text, "hk-01");
+    assert!(!app.should_quit);
+
+    // 4. Multiline paste in TextEditor inserts multiple lines safely.
+    app.open_text_editor(LoadedDoc {
+        instance: "core".into(),
+        kind: DocKind::Core,
+        path: PathBuf::from("core.toml"),
+        text: "a = 1\n".into(),
+        original: "a = 1\n".into(),
+        revision: "r1".into(),
+        writable: true,
+    });
+    assert_eq!(
+        shell::handle_paste(&mut app, "b = 2\nc = 3"),
+        KeyOutcome::Handled
+    );
+    let ModalState::TextEditor(ed) = app.modal.as_ref().unwrap() else {
+        panic!("expected editor");
+    };
+    assert!(ed.dirty);
+    assert_eq!(ed.lines[0], "b = 2");
+    assert_eq!(ed.lines[1], "c = 3a = 1");
+}
+
+#[test]
+fn wrong_profile_routing_docs_are_discarded_and_save_is_guarded() {
+    let (mut app, mut rx) = populated_app();
+    while rx.try_recv().is_ok() {}
+    assert_eq!(app.active_instance_name(), Some("core"));
+
+    // Async doc from a non-active instance is discarded (core's doc stays intact).
+    app.apply_backend_event(BackendEvent::RoutingDocLoaded {
+        instance: "other".into(),
+        doc: Ok(LoadedDoc {
+            instance: "other".into(),
+            kind: DocKind::Routing,
+            path: PathBuf::from("other.routing.toml"),
+            text: "default_action = \"block\"\n".into(),
+            original: "default_action = \"block\"\n".into(),
+            revision: "rev-other".into(),
+            writable: true,
+        }),
+    });
+    assert_eq!(
+        app.routing_doc.as_ref().map(|d| d.instance.as_str()),
+        Some("core")
+    );
+
+    // Load matching doc for "core", then inject mismatch + verify Ctrl+S refuses to save.
+    app.switch_tab(WorkspaceTab::Routing);
+    while rx.try_recv().is_ok() {}
+    app.routing_doc = Some(LoadedDoc {
+        instance: "other".into(),
+        kind: DocKind::Routing,
+        path: PathBuf::from("other.routing.toml"),
+        text: "default_action = \"block\"\n".into(),
+        original: "default_action = \"block\"\n".into(),
+        revision: "rev-other".into(),
+        writable: true,
+    });
+    shell::handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+    );
+    while let Ok(cmd) = rx.try_recv() {
+        assert!(!matches!(cmd, UiCommand::SaveRouting { .. }));
+    }
+    assert!(app.toast.as_ref().is_some_and(|t| !t.ok));
+
+    // Switching instance via select_instance clears stale routing/docs/runtime cleanly.
+    app.last_route_explanation = Some(RouteExplanation {
+        api_version: 1,
+        pid: 1,
+        revision: 1,
+        config: PathBuf::from("core.routing.toml"),
+        request: RouteRequest {
+            destination_ip: None,
+            target: Target {
+                host: "example.com".into(),
+                port: 443,
+            },
+            network: Network::Tcp,
+            inbound: Inbound::Socks5,
+            process: None,
+        },
+        condition: None,
+        action: RouteAction::Direct,
+        default_action: "direct".into(),
+        path: "direct".into(),
+    });
+    app.select_instance("edge");
+    assert!(app.routing_doc.is_none());
+    assert!(app.last_route_explanation.is_none());
+    assert!(app.runtime.is_none());
+}
+
+#[test]
+fn traffic_disconnect_tracks_instance_boot_id_and_conn_id() {
+    let (mut app, mut rx) = populated_app();
+    while rx.try_recv().is_ok() {}
+    app.switch_tab(WorkspaceTab::Traffic);
+
+    // Move selection down to row 1 (conn id 102, 10 KB, since BytesDesc puts 256 KB id 101 first).
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    assert_eq!(app.traffic.selected_conn_key.as_ref().map(|k| k.2), Some(102));
+
+    // Swap upload/download so 102 moves to row 0 or disappears, or change boot_id -> stale refusal.
+    if let Some(rv) = app.runtime.as_mut() {
+        rv.snapshot.connections.retain(|c| c.id == 101);
+    }
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(rx.try_recv().is_err());
+    assert!(app.toast.as_ref().is_some_and(|t| !t.ok));
+
+    // Select 101 explicitly, then change host_boot_id (restart) while reusing conn id 101.
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    assert_eq!(app.traffic.selected_conn_key.as_ref().map(|k| k.2), Some(101));
+    let mut restarted = RuntimeView::default();
+    restarted.snapshot = Snapshot {
+        pid: 9999,
+        connections: vec![Connection {
+            id: 101,
+            host: "reused.example".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: "socks5".into(),
+            outbound: "DIRECT".into(),
+            upload: 10,
+            download: 10,
+            elapsed_ms: 10,
+            source: None,
+        }],
+        ..Default::default()
+    };
+    let mut tel = RuntimeTelemetry::default();
+    tel.host_boot_id = "boot-new".into();
+    restarted.telemetry = Some(tel);
+    app.apply_backend_event(BackendEvent::RuntimeUpdated {
+        instance: "core".into(),
+        view: Box::new(restarted),
+    });
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(rx.try_recv().is_err());
+    assert!(app.toast.as_ref().is_some_and(|t| !t.ok));
+
+    // After re-selecting on new boot, disconnect sends matching boot_id & id 101.
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UiCommand::Disconnect {
+            instance,
+            boot_id: Some(ref b),
+            id: Some(101),
+        }) if instance == "core" && b == "boot-new"
+    ));
+}
+
+#[test]
+fn logs_clear_at_5000_cap_and_startup_switch_work() {
+    let (mut app, mut rx) = test_app();
+    app.switch_tab(WorkspaceTab::Logs);
+    assert!(rx.try_recv().is_err());
+
+    // Initial InstancesUpdated while on WorkspaceTab::Logs automatically triggers tailing.
+    app.apply_backend_event(BackendEvent::InstancesUpdated {
+        rows: vec![Row {
+            instance: Instance {
+                name: "core".into(),
+                kind: CoreKind::Core,
+                config: PathBuf::from("core.toml"),
+            },
+            pid: Some(10),
+            state: "Running".into(),
+            uptime: 1,
+            changed: false,
+        }],
+        details: HashMap::new(),
+    });
+    let mut start_cmds = Vec::new();
+    while let Ok(c) = rx.try_recv() {
+        start_cmds.push(c);
+    }
+    assert!(start_cmds
+        .iter()
+        .any(|c| matches!(c, UiCommand::LoadLogSessions { source } if source == "core")));
+    assert!(start_cmds
+        .iter()
+        .any(|c| matches!(c, UiCommand::TailLogs { source, reset: true, .. } if source == "core")));
+
+    // Fill 5000 lines to cap buffer, clear via 'C', then push 2 new lines.
+    let batch: Vec<String> = (0..5000).map(|i| format!("[INFO] line-{i}")).collect();
+    app.apply_backend_event(BackendEvent::LogsAppended {
+        source: "core".into(),
+        lines: batch,
+        reset: true,
+    });
+    assert_eq!(app.log_lines.len(), 5000);
+    assert_eq!(app.log_total_seq, 5000);
+
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT));
+    assert_eq!(app.logs.cleared_after_seq, 5000);
+
+    app.apply_backend_event(BackendEvent::LogsAppended {
+        source: "core".into(),
+        lines: vec!["[INFO] line-5000".into(), "[INFO] line-5001".into()],
+        reset: false,
+    });
+    assert_eq!(app.log_lines.len(), 5000);
+    assert_eq!(app.log_total_seq, 5002);
+
+    // Render Logs workspace and confirm the 2 post-clear lines are rendered while old ones are hidden.
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    terminal.draw(|f| super::render_app(&app, f)).unwrap();
+    let text = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>();
+    assert!(text.contains("line-5000"));
+    assert!(text.contains("line-5001"));
+    assert!(!text.contains("line-4999"));
+}
+
+#[test]
+fn diagnostics_pagination_retry_fail_and_manager_offline_behave_cleanly() {
+    let (mut app, _) = populated_app();
+    app.apply_backend_event(BackendEvent::DiagStarted {
+        operation_id: "op-page".into(),
+        label: "Ping".into(),
+    });
+    assert_eq!(app.active_diag_op.as_deref(), Some("op-page"));
+
+    // Even when state is Complete, active_diag_op stays open while has_more == true!
+    app.apply_backend_event(BackendEvent::DiagReportUpdated(Box::new(NetworkReport {
+        operation_id: "op-page".into(),
+        schema_version: 1,
+        revision: "1".into(),
+        state: astra_ipc::management::v2::NetworkState::Complete,
+        message: "page 1".into(),
+        started_ms: "1".into(),
+        finished_ms: Some("2".into()),
+        truncated: false,
+        expired: false,
+        items: vec![],
+        cursor: "1".into(),
+        has_more: true,
+    })));
+    assert_eq!(app.active_diag_op.as_deref(), Some("op-page"));
+
+    // Final page clears active_diag_op cleanly.
+    app.apply_backend_event(BackendEvent::DiagReportUpdated(Box::new(NetworkReport {
+        operation_id: "op-page".into(),
+        schema_version: 1,
+        revision: "1".into(),
+        state: astra_ipc::management::v2::NetworkState::Complete,
+        message: "done".into(),
+        started_ms: "1".into(),
+        finished_ms: Some("2".into()),
+        truncated: false,
+        expired: false,
+        items: vec![],
+        cursor: "1".into(),
+        has_more: false,
+    })));
+    assert!(app.active_diag_op.is_none());
+
+    // DiagFailed clears stuck active_diag_op and toasts error.
+    app.apply_backend_event(BackendEvent::DiagStarted {
+        operation_id: "op-fail".into(),
+        label: "Tcp".into(),
+    });
+    app.apply_backend_event(BackendEvent::DiagFailed {
+        operation_id: "op-fail".into(),
+        message: "ipc timed out".into(),
+    });
+    assert!(app.active_diag_op.is_none());
+    assert!(app
+        .toast
+        .as_ref()
+        .is_some_and(|t| !t.ok && t.message.contains("ipc timed out")));
+
+    // ManagerOffline retains instance rows while surfacing disconnected health.
+    app.apply_backend_event(BackendEvent::ManagerOffline {
+        error: "pipe broken".into(),
+    });
+    assert!(!app.manager_online);
+    assert!(!app.core_online);
+    assert_eq!(app.instances.len(), 2);
+}
+
+#[test]
+fn elevation_cancel_on_dismiss_quit_and_modal_queue_protect_editor() {
+    let (mut app, mut rx) = populated_app();
+    while rx.try_recv().is_ok() {}
+
+    // Dirty TextEditor is protected from backend ElevationOfferReady / StaleSessionPrompt clobbering.
+    app.open_text_editor(LoadedDoc {
+        instance: "core".into(),
+        kind: DocKind::Core,
+        path: PathBuf::from("core.toml"),
+        text: "a = 1\n".into(),
+        original: "a = 1\n".into(),
+        revision: "r1".into(),
+        writable: true,
+    });
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    app.apply_backend_event(BackendEvent::ElevationOfferReady(super::action::ElevationOffer {
+        instance: "core".into(),
+        socket: PathBuf::from("elev.sock"),
+        ticket: "tk-99".into(),
+        binary: PathBuf::from("astra-core"),
+        sudo: PathBuf::from("sudo"),
+    }));
+    assert!(matches!(app.modal, Some(ModalState::TextEditor(_))));
+    assert_eq!(app.queued_modals.len(), 1);
+
+    // Dismissing editor twice (dirty) drains queued UnixElevation modal.
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(app.modal, Some(ModalState::UnixElevation(_))));
+
+    // Clicking outside UnixElevation cancels the elevation ticket cleanly.
+    let area = ratatui::layout::Rect::new(0, 0, 100, 30);
+    assert!(shell::handle_mouse(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+    ));
+    assert!(app.modal.is_none());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UiCommand::CancelElevation { ref ticket, .. }) if ticket == "tk-99"
+    ));
+
+    // Quitting via 'q' while UnixElevation is open also cancels its ticket.
+    app.apply_backend_event(BackendEvent::ElevationOfferReady(super::action::ElevationOffer {
+        instance: "core".into(),
+        socket: PathBuf::from("elev.sock"),
+        ticket: "tk-100".into(),
+        binary: PathBuf::from("astra-core"),
+        sudo: PathBuf::from("sudo"),
+    }));
+    assert_eq!(
+        shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+        KeyOutcome::Quit
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UiCommand::CancelElevation { ref ticket, .. }) if ticket == "tk-100"
+    ));
+}
+
+#[test]
+fn scoped_route_and_fake_ip_drop_stale_and_cjk_editor_scrolls() {
+    let (mut app, _) = populated_app();
+    if let Some(tel) = app.runtime.as_mut().and_then(|rv| rv.telemetry.as_mut()) {
+        tel.host_boot_id = "b1".into();
+    }
+    // Scope mismatch (wrong instance / wrong boot / older seq) dropped; baseline remains intact.
+    app.apply_backend_event(BackendEvent::RouteExplainedScoped {
+        instance: "other".into(),
+        boot_id: None,
+        seq: 1,
+        explanation: Box::new(RouteExplanation {
+            api_version: 1,
+            pid: 1,
+            revision: 1,
+            config: PathBuf::from("other.routing.toml"),
+            request: RouteRequest {
+                destination_ip: None,
+                target: Target {
+                    host: "wrong.example".into(),
+                    port: 443,
+                },
+                network: Network::Tcp,
+                inbound: Inbound::Socks5,
+                process: None,
+            },
+            condition: None,
+            action: RouteAction::Block,
+            default_action: "block".into(),
+            path: "block".into(),
+        }),
+    });
+    assert_eq!(
+        app.last_route_explanation
+            .as_ref()
+            .map(|e| e.request.target.host.as_str()),
+        Some("example.com")
+    );
+
+    app.apply_backend_event(BackendEvent::FakeIpResolvedScoped {
+        instance: "core".into(),
+        boot_id: Some("old-boot".into()),
+        seq: 2,
+        reply: Box::new(FakeIpLookupReply {
+            schema_version: 1,
+            instance: "core".into(),
+            sampled_at_ms: "1".into(),
+            status: "ok",
+            message: None,
+            boot_id: Some("old-boot".into()),
+            mappings: vec![],
+        }),
+    });
+    assert_eq!(
+        app.last_fake_ip.as_ref().and_then(|r| r.boot_id.as_deref()),
+        Some("b1")
+    );
+
+    // CJK horizontal scrolling in TextEditor uses display width and rendered view_size.
+    app.open_text_editor(LoadedDoc {
+        instance: "core".into(),
+        kind: DocKind::Core,
+        path: PathBuf::from("core.toml"),
+        text: "name = \"中文字段超出窄编辑器视口宽度的测试文本行\"\n".into(),
+        original: String::new(),
+        revision: "r1".into(),
+        writable: true,
+    });
+    let mut terminal = Terminal::new(TestBackend::new(48, 12)).unwrap();
+    terminal.draw(|f| super::render_app(&app, f)).unwrap();
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    terminal.draw(|f| super::render_app(&app, f)).unwrap();
+    let ModalState::TextEditor(ed) = app.modal.as_ref().unwrap() else {
+        panic!("expected editor");
+    };
+    assert!(ed.scroll_x > 0);
 }

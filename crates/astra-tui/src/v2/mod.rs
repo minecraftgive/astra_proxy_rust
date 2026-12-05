@@ -21,7 +21,7 @@ use anyhow::Result;
 use crossterm::{
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+        Event, EventStream, KeyEventKind,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -43,18 +43,62 @@ struct TerminalGuard {
     mouse: bool,
 }
 
-impl TerminalGuard {
-    fn enter(mouse: bool) -> Result<Self> {
-        enable_raw_mode()?;
+fn rollback_terminal(raw: bool, alt: bool, paste: bool, mouse_enabled: bool) {
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, crossterm::cursor::Show);
+    if mouse_enabled {
+        let _ = execute!(stdout, DisableMouseCapture);
+    }
+    if paste {
+        let _ = execute!(stdout, DisableBracketedPaste);
+    }
+    if alt {
+        let _ = execute!(stdout, LeaveAlternateScreen);
+    }
+    if raw {
+        let _ = disable_raw_mode();
+    }
+}
+
+fn configure_terminal(mouse: bool) -> Result<()> {
+    enable_raw_mode()?;
+    let mut alt = false;
+    let mut paste = false;
+    let mut mouse_enabled = false;
+    let res: Result<()> = (|| {
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+        execute!(stdout, EnterAlternateScreen)?;
+        alt = true;
+        execute!(stdout, EnableBracketedPaste)?;
+        paste = true;
         if mouse {
             execute!(stdout, EnableMouseCapture)?;
+            mouse_enabled = true;
         }
-        let backend = CrosstermBackend::new(stdout);
-        let mut terminal = Terminal::new(backend)?;
-        terminal.hide_cursor()?;
-        terminal.clear()?;
+        Ok(())
+    })();
+    if let Err(err) = res {
+        rollback_terminal(true, alt, paste, mouse_enabled);
+        return Err(err);
+    }
+    Ok(())
+}
+
+impl TerminalGuard {
+    fn enter(mouse: bool) -> Result<Self> {
+        configure_terminal(mouse)?;
+        let backend = CrosstermBackend::new(io::stdout());
+        let mut terminal = match Terminal::new(backend) {
+            Ok(t) => t,
+            Err(err) => {
+                rollback_terminal(true, true, true, mouse);
+                return Err(err.into());
+            }
+        };
+        if let Err(err) = terminal.hide_cursor().and_then(|_| terminal.clear()) {
+            rollback_terminal(true, true, true, mouse);
+            return Err(err.into());
+        }
         Ok(Self {
             terminal,
             active: true,
@@ -66,7 +110,6 @@ impl TerminalGuard {
         if !self.active {
             return Ok(());
         }
-        self.active = false;
         let _ = self.terminal.show_cursor();
         let mut stdout = io::stdout();
         if self.mouse {
@@ -74,6 +117,7 @@ impl TerminalGuard {
         }
         let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen);
         disable_raw_mode()?;
+        self.active = false;
         Ok(())
     }
 
@@ -81,14 +125,11 @@ impl TerminalGuard {
         if self.active {
             return Ok(());
         }
-        enable_raw_mode()?;
-        let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
-        if self.mouse {
-            execute!(stdout, EnableMouseCapture)?;
+        configure_terminal(self.mouse)?;
+        if let Err(err) = self.terminal.hide_cursor().and_then(|_| self.terminal.clear()) {
+            rollback_terminal(true, true, true, self.mouse);
+            return Err(err.into());
         }
-        self.terminal.hide_cursor()?;
-        self.terminal.clear()?;
         self.active = true;
         Ok(())
     }
@@ -122,6 +163,14 @@ pub fn render_app(app: &AppState, frame: &mut Frame<'_>) {
     shell::render(app, frame);
 }
 
+struct PendingExternalEditor {
+    path: PathBuf,
+    instance: String,
+    kind: DocKind,
+    draft_text: Option<String>,
+    original: Option<String>,
+}
+
 pub async fn run(
     endpoint: PathBuf,
     context: crate::windows::Context,
@@ -129,11 +178,11 @@ pub async fn run(
 ) -> Result<()> {
     install_panic_hook();
 
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let (cmd_tx, cmd_rx) = mpsc::channel(crate::v2::state::CMD_CHANNEL_CAP);
+    let (event_tx, mut event_rx) = mpsc::channel(crate::v2::state::EVENT_CHANNEL_CAP);
 
     let mut app = AppState::new(endpoint.clone(), context.clone(), launch.clone(), cmd_tx);
-    let _backend_task = backend::spawn(
+    let backend_task = backend::spawn(
         endpoint,
         context.clone(),
         launch.instance.clone(),
@@ -149,18 +198,24 @@ pub async fn run(
     let mut events = Some(EventStream::new());
     let mut ui_tick = tokio::time::interval(UI_TICK_INTERVAL);
     ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let shutdown = astra_platform::platform::shutdown_signal();
+    tokio::pin!(shutdown);
 
     guard.terminal.draw(|frame| render_app(&app, frame))?;
 
-    loop {
+    let loop_result: Result<()> = loop {
         if app.should_quit {
-            break;
+            break Ok(());
         }
 
         let mut dirty = false;
-        let mut pending_editor: Option<(PathBuf, String, DocKind)> = None;
+        let mut pending_editor: Option<PendingExternalEditor> = None;
 
         tokio::select! {
+            _ = &mut shutdown => {
+                app.should_quit = true;
+                break Ok(());
+            }
             maybe_ev = async {
                 match events.as_mut() {
                     Some(stream) => stream.next().await,
@@ -175,9 +230,9 @@ pub async fn run(
                         pending_editor = handle_terminal_event(&mut app, ev, area);
                     }
                     Some(Err(err)) => {
-                        return Err(err.into());
+                        break Err(err.into());
                     }
-                    None => break,
+                    None => break Ok(()),
                 }
             }
             maybe_be = event_rx.recv() => {
@@ -200,37 +255,55 @@ pub async fn run(
             }
         }
 
-        if let Some((path, instance, kind)) = pending_editor {
+        if let Some(editor_req) = pending_editor {
             events.take();
-            handle_external_editor(&mut guard, &mut app, path, instance, kind).await;
+            if let Err(err) = handle_external_editor(&mut guard, &mut app, editor_req).await {
+                break Err(err);
+            }
             events = Some(EventStream::new());
             dirty = true;
         }
 
         if let Some(offer) = app.pending_elevation_handoff.take() {
             events.take();
-            handle_unix_elevation(&mut guard, &mut app, offer).await;
+            if let Err(err) = handle_unix_elevation(&mut guard, &mut app, offer).await {
+                break Err(err);
+            }
             events = Some(EventStream::new());
             dirty = true;
         }
 
         if app.should_quit {
-            break;
+            break Ok(());
         }
 
         if dirty {
             guard.terminal.draw(|frame| render_app(&app, frame))?;
         }
-    }
+    };
 
-    Ok(())
+    let had_elevation = matches!(app.modal, Some(modals::ModalState::UnixElevation(_)))
+        || app.pending_elevation_handoff.is_some()
+        || app.queued_modals.iter().any(|q| {
+            matches!(q, crate::v2::state::QueuedModal::ElevationOffer(_))
+        });
+    app.cancel_pending_elevation();
+    if had_elevation {
+        // Give the backend actor a brief moment to accept CancelElevation before closing cmd_tx.
+        tokio::task::yield_now().await;
+    }
+    drop(app);
+    let _ = tokio::time::timeout(Duration::from_millis(200), backend_task).await;
+    let suspend_res = guard.suspend();
+    loop_result?;
+    suspend_res
 }
 
 fn handle_terminal_event(
     app: &mut AppState,
     ev: Event,
     area: ratatui::layout::Rect,
-) -> Option<(PathBuf, String, DocKind)> {
+) -> Option<PendingExternalEditor> {
     match ev {
         Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
             match shell::handle_key(app, key) {
@@ -242,7 +315,15 @@ fn handle_terminal_event(
                     path,
                     instance,
                     kind,
-                } => Some((path, instance, kind)),
+                    draft_text,
+                    original,
+                } => Some(PendingExternalEditor {
+                    path,
+                    instance,
+                    kind,
+                    draft_text,
+                    original,
+                }),
                 KeyOutcome::Handled | KeyOutcome::Ignored => None,
             }
         }
@@ -251,28 +332,7 @@ fn handle_terminal_event(
             None
         }
         Event::Paste(text) => {
-            for ch in text.chars() {
-                let code = match ch {
-                    '\n' | '\r' => {
-                        if matches!(app.modal, Some(modals::ModalState::TextEditor(_))) {
-                            KeyCode::Enter
-                        } else {
-                            continue;
-                        }
-                    }
-                    c if !c.is_control() => KeyCode::Char(c),
-                    _ => continue,
-                };
-                let outcome = shell::handle_key(app, KeyEvent::new(code, KeyModifiers::NONE));
-                if let KeyOutcome::OpenExternalEditor {
-                    path,
-                    instance,
-                    kind,
-                } = outcome
-                {
-                    return Some((path, instance, kind));
-                }
-            }
+            shell::handle_paste(app, &text);
             None
         }
         Event::Resize(_, _) => None,
@@ -283,62 +343,84 @@ fn handle_terminal_event(
 async fn handle_external_editor(
     guard: &mut TerminalGuard,
     app: &mut AppState,
-    path: PathBuf,
-    instance: String,
-    kind: DocKind,
-) {
+    req: PendingExternalEditor,
+) -> Result<()> {
+    let PendingExternalEditor {
+        path,
+        instance,
+        kind,
+        draft_text,
+        original,
+    } = req;
+
     let scope = match &kind {
         DocKind::Core => crate::app::EditorScope::Config,
         DocKind::Routing => crate::app::EditorScope::Routing,
         DocKind::Nodes(_) => crate::app::EditorScope::Nodes,
     };
 
-    let doc_match = match &kind {
-        DocKind::Routing => app
-            .routing_doc
-            .as_ref()
-            .filter(|d| d.instance == instance)
-            .map(|d| (d.original.clone(), d.text.clone())),
-        DocKind::Core | DocKind::Nodes(_) => app
-            .loaded_doc
-            .as_ref()
-            .filter(|d| d.instance == instance && d.kind == kind)
-            .map(|d| (d.original.clone(), d.text.clone())),
+    let (original, current_text) = if let Some(text) = draft_text {
+        let orig = original.unwrap_or_else(|| text.clone());
+        (orig, text)
+    } else {
+        let doc_match = match &kind {
+            DocKind::Routing => app
+                .routing_doc
+                .as_ref()
+                .filter(|d| d.instance == instance)
+                .map(|d| (d.original.clone(), d.text.clone())),
+            DocKind::Core | DocKind::Nodes(_) => app
+                .loaded_doc
+                .as_ref()
+                .filter(|d| d.instance == instance && d.kind == kind)
+                .map(|d| (d.original.clone(), d.text.clone())),
+        };
+        match doc_match {
+            Some(pair) => pair,
+            None => match tokio::fs::read_to_string(&path).await {
+                Ok(txt) => (txt.clone(), txt),
+                Err(err) => {
+                    app.set_toast(false, format!("Cannot read file for editor: {err}"));
+                    return Ok(());
+                }
+            },
+        }
     };
 
-    let (original, current_text) = match doc_match {
-        Some(pair) => pair,
-        None => match tokio::fs::read_to_string(&path).await {
-            Ok(txt) => (txt.clone(), txt),
-            Err(err) => {
-                app.set_toast(false, format!("Cannot read file for editor: {err}"));
-                return;
-            }
-        },
-    };
-
-    let draft = match Draft::create_scoped(&app.context.home, instance.clone(), scope, current_text)
+    let home = app.context.home.clone();
+    let inst_for_draft = instance.clone();
+    let text_for_draft = current_text.clone();
+    let draft = match tokio::task::spawn_blocking(move || {
+        Draft::create_scoped(&home, inst_for_draft, scope, text_for_draft)
+    })
+    .await
     {
-        Ok(d) => d,
-        Err(err) => {
+        Ok(Ok(d)) => d,
+        Ok(Err(err)) => {
             app.set_toast(false, format!("{err:#}"));
-            return;
+            return Ok(());
+        }
+        Err(err) => {
+            app.set_toast(false, format!("Draft task failed: {err}"));
+            return Ok(());
         }
     };
 
     let cmd = match external_editor::command() {
         Ok(c) => c,
         Err(err) => {
-            let _ = std::fs::remove_file(&draft.path);
+            let p = draft.path.clone();
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&p)).await;
             app.set_toast(false, format!("{err:#}"));
-            return;
+            return Ok(());
         }
     };
 
     if let Err(err) = guard.suspend() {
-        let _ = std::fs::remove_file(&draft.path);
+        let p = draft.path.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&p)).await;
         app.set_toast(false, format!("Suspend terminal failed: {err:#}"));
-        return;
+        return Ok(());
     }
 
     let draft_for_launch = draft.clone();
@@ -348,23 +430,32 @@ async fn handle_external_editor(
     })
     .await;
 
-    let _ = guard.resume();
+    guard.resume()?;
 
     let edited = match launch_res {
-        Ok(Ok(())) => draft.read(),
+        Ok(Ok(())) => {
+            let draft_for_read = draft.clone();
+            match tokio::task::spawn_blocking(move || draft_for_read.read()).await {
+                Ok(res) => res,
+                Err(err) => Err(err.into()),
+            }
+        }
         Ok(Err(err)) => Err(err),
         Err(err) => Err(err.into()),
     };
-    let _ = std::fs::remove_file(&draft.path);
 
     match edited {
         Ok(new_text) => {
             if new_text == original {
+                let p = draft.path.clone();
+                let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&p)).await;
                 app.set_toast(
                     true,
                     crate::v2::i18n::tr(app.lang, "未修改配置", "No changes made"),
                 );
             } else {
+                // Retain the temp draft on disk until SaveCompleted { ok: true }.
+                app.register_external_draft(instance.clone(), kind.clone(), draft.path.clone());
                 match kind {
                     DocKind::Core => app.send(UiCommand::SaveConfig {
                         instance,
@@ -386,23 +477,27 @@ async fn handle_external_editor(
             }
         }
         Err(err) => {
-            app.set_toast(false, format!("{err:#}"));
+            app.set_toast(
+                false,
+                format!("{err:#} (draft kept: {})", draft.path.display()),
+            );
         }
     }
+    Ok(())
 }
 
 async fn handle_unix_elevation(
     guard: &mut TerminalGuard,
     app: &mut AppState,
     offer: ElevationOffer,
-) {
+) -> Result<()> {
     if let Err(err) = guard.suspend() {
         app.set_toast(false, format!("Suspend terminal failed: {err:#}"));
         app.send(UiCommand::CancelElevation {
             instance: offer.instance,
             ticket: offer.ticket,
         });
-        return;
+        return Ok(());
     }
 
     let sudo = offer.sudo.clone();
@@ -419,7 +514,13 @@ async fn handle_unix_elevation(
     })
     .await;
 
-    let _ = guard.resume();
+    if let Err(err) = guard.resume() {
+        app.send(UiCommand::CancelElevation {
+            instance: offer.instance,
+            ticket: offer.ticket,
+        });
+        return Err(err);
+    }
 
     match status {
         Ok(Ok(exit)) if exit.success() => {
@@ -450,4 +551,5 @@ async fn handle_unix_elevation(
             app.set_toast(false, format!("Elevation task failed: {err}"));
         }
     }
+    Ok(())
 }

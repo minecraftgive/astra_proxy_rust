@@ -250,39 +250,22 @@ fn select_instance_pos(app: &mut AppState, filtered: &[usize], pos: usize) {
     let name = row.instance.name;
     let kind = row.instance.kind;
     let changed_instance = app.active_instance.as_deref() != Some(name.as_str());
-    app.active_instance = Some(name.clone());
-
     if changed_instance {
-        app.profiles.selected_source = 0;
-        app.profiles.selected_node = 0;
-        app.profiles.source_scroll = 0;
-        if kind != CoreKind::Core {
-            app.profiles.doc_target = DocTarget::Core;
-        }
-        if app.loaded_doc.as_ref().is_some_and(|d| d.instance != name) {
-            app.loaded_doc = None;
-        }
-        if app.routing_doc.as_ref().is_some_and(|d| d.instance != name) {
-            app.routing_doc = None;
-            app.routing_doc_error = None;
-        }
-        app.node_sources.clear();
-        app.node_tags.clear();
-        app.subscription_nodes.clear();
-    }
-
-    app.send(UiCommand::SelectInstance(name.clone()));
-    app.send(UiCommand::LoadCoreDoc {
-        instance: name.clone(),
-    });
-    if kind == CoreKind::Core {
-        app.send(UiCommand::LoadNodeSources {
+        app.select_instance(name);
+    } else {
+        app.send(UiCommand::SelectInstance(name.clone()));
+        app.send(UiCommand::LoadCoreDoc {
             instance: name.clone(),
         });
-        app.send(UiCommand::LoadNodeTags {
-            instance: name.clone(),
-        });
-        app.send(UiCommand::LoadSubscriptionNodes { instance: name });
+        if kind == CoreKind::Core {
+            app.send(UiCommand::LoadNodeSources {
+                instance: name.clone(),
+            });
+            app.send(UiCommand::LoadNodeTags {
+                instance: name.clone(),
+            });
+            app.send(UiCommand::LoadSubscriptionNodes { instance: name });
+        }
     }
 }
 
@@ -466,12 +449,16 @@ fn open_external_editor(app: &mut AppState) -> KeyOutcome {
                     path: doc.path,
                     instance: doc.instance,
                     kind: doc.kind,
+                    draft_text: Some(doc.text),
+                    original: Some(doc.original),
                 };
             }
             KeyOutcome::OpenExternalEditor {
                 path: row.instance.config,
                 instance: inst,
                 kind: DocKind::Core,
+                draft_text: None,
+                original: None,
             }
         }
         DocTarget::Routing => {
@@ -485,6 +472,8 @@ fn open_external_editor(app: &mut AppState) -> KeyOutcome {
                     path: doc.path,
                     instance: doc.instance,
                     kind: doc.kind,
+                    draft_text: Some(doc.text),
+                    original: Some(doc.original),
                 };
             }
             app.send(UiCommand::LoadRoutingDoc { instance: inst });
@@ -516,6 +505,8 @@ fn open_external_editor(app: &mut AppState) -> KeyOutcome {
                     path: doc.path,
                     instance: doc.instance,
                     kind: doc.kind,
+                    draft_text: Some(doc.text),
+                    original: Some(doc.original),
                 };
             }
             if let Some(node_path) = path {
@@ -523,6 +514,8 @@ fn open_external_editor(app: &mut AppState) -> KeyOutcome {
                     path: node_path.clone(),
                     instance: inst,
                     kind: DocKind::Nodes(Some(node_path)),
+                    draft_text: None,
+                    original: None,
                 };
             }
             app.send(UiCommand::LoadNodesDoc {
@@ -887,6 +880,22 @@ fn handle_filter_key(app: &mut AppState, key: KeyEvent) -> KeyOutcome {
             app.profiles.list_scroll = 0;
             KeyOutcome::Handled
         }
+    }
+}
+
+pub fn paste_text(app: &mut AppState, text: &str) {
+    if let Some(inline) = &mut app.profiles.inline_add {
+        inline.error = None;
+        match inline.step {
+            AddStep::Path => inline.path.insert(text),
+            AddStep::Name => inline.name.insert(text),
+        }
+        return;
+    }
+    if app.profiles.filter_focused {
+        app.profiles.filter.insert(text);
+        app.profiles.selected_instance = 0;
+        app.profiles.list_scroll = 0;
     }
 }
 
@@ -2193,8 +2202,8 @@ mod tests {
     use std::collections::{BTreeMap, HashMap};
     use tokio::sync::mpsc;
 
-    fn make_app() -> (AppState, mpsc::UnboundedReceiver<UiCommand>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    fn make_app() -> (AppState, mpsc::Receiver<UiCommand>) {
+        let (tx, rx) = mpsc::channel(256);
         let context = crate::windows::Context {
             executable: PathBuf::from("astra-tui"),
             home: PathBuf::from("state"),
@@ -2538,6 +2547,8 @@ mod tests {
                 path: PathBuf::from("config/core-hk.toml"),
                 instance: "core-hk".into(),
                 kind: DocKind::Core,
+                draft_text: Some("log_level = \"info\"\n".into()),
+                original: Some("log_level = \"info\"\n".into()),
             }
         );
     }

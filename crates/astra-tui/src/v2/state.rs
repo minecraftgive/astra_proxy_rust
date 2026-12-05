@@ -3,8 +3,8 @@ use crate::client::core_link::FakeIpLookupReply;
 use crate::client::protocol::{InstanceDetails, Row};
 use crate::v2::{
     action::{
-        BackendEvent, ElevationOffer, ExitProbeResult, LoadedDoc, LogSessionEntry, UiCommand,
-        WorkspaceTab,
+        BackendEvent, DocKind, ElevationOffer, ExitProbeResult, LoadedDoc, LogSessionEntry,
+        UiCommand, WorkspaceTab,
     },
     i18n::{tr, Lang},
     modals::{ConfirmAction, ModalState, PromptTarget, TextEditorModal},
@@ -30,6 +30,22 @@ use tokio::sync::mpsc;
 const THROUGHPUT_HISTORY_CAP: usize = 120;
 const LOG_BUFFER_CAP: usize = 5000;
 const TOAST_TTL_TICKS: u64 = 20;
+pub const CMD_CHANNEL_CAP: usize = 256;
+pub const EVENT_CHANNEL_CAP: usize = 512;
+
+#[derive(Clone, Debug)]
+pub enum QueuedModal {
+    StaleSessionPrompt {
+        instance: String,
+        message: String,
+    },
+    ElevationRequired {
+        instance: String,
+        message: String,
+        expected_pid: Option<u32>,
+    },
+    ElevationOffer(ElevationOffer),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToastState {
@@ -44,8 +60,10 @@ pub struct AppState {
     pub tab: WorkspaceTab,
     pub lang: Lang,
     pub theme: Theme,
-    pub cmd_tx: mpsc::UnboundedSender<UiCommand>,
+    pub cmd_tx: mpsc::Sender<UiCommand>,
 
+    pub manager_online: bool,
+    pub manager_error: Option<String>,
     pub instances: Vec<Row>,
     pub instance_details: HashMap<String, InstanceDetails>,
     pub active_instance: Option<String>,
@@ -68,6 +86,8 @@ pub struct AppState {
     pub last_exit_probe: Option<ExitProbeResult>,
     pub last_route_explanation: Option<RouteExplanation>,
     pub last_fake_ip: Option<FakeIpLookupReply>,
+    pub explain_epoch: u64,
+    pub fake_ip_epoch: u64,
     pub last_group_diagnostics: Option<GroupDiagnosticsReport>,
     pub monitor_snapshot: Option<MonitorSnapshot>,
     pub network_state: Option<NetworkStateSnapshot>,
@@ -87,14 +107,18 @@ pub struct AppState {
     pub log_source: Option<String>,
     pub log_sessions: Vec<LogSessionEntry>,
     pub log_lines: VecDeque<String>,
+    pub log_total_seq: u64,
     pub log_level: LogLevel,
     pub tui_log_lines: Vec<String>,
+    pub tui_log_total_seq: u64,
     pub tui_log_enabled: bool,
 
     pub toast: Option<ToastState>,
     pub busy_label: Option<String>,
     pub tick: u64,
     pub modal: Option<ModalState>,
+    pub queued_modals: VecDeque<QueuedModal>,
+    pub external_drafts: HashMap<(String, DocKind), PathBuf>,
     pub last_prompt_value: Option<(WorkspaceTab, String, String)>,
     pub pending_elevation_handoff: Option<ElevationOffer>,
     pub should_quit: bool,
@@ -113,7 +137,7 @@ impl AppState {
         endpoint: PathBuf,
         context: crate::windows::Context,
         launch: crate::windows::Launch,
-        cmd_tx: mpsc::UnboundedSender<UiCommand>,
+        cmd_tx: mpsc::Sender<UiCommand>,
     ) -> Self {
         let lang = Lang::from_app(context.language);
         let tab = launch
@@ -140,6 +164,8 @@ impl AppState {
             lang,
             theme: Theme::from_env(),
             cmd_tx,
+            manager_online: true,
+            manager_error: None,
             instances: Vec::new(),
             instance_details: HashMap::new(),
             active_instance: launch.instance,
@@ -160,6 +186,8 @@ impl AppState {
             last_exit_probe: None,
             last_route_explanation: None,
             last_fake_ip: None,
+            explain_epoch: 0,
+            fake_ip_epoch: 0,
             last_group_diagnostics: None,
             monitor_snapshot: None,
             network_state: None,
@@ -180,13 +208,17 @@ impl AppState {
             },
             log_sessions: Vec::new(),
             log_lines: VecDeque::with_capacity(LOG_BUFFER_CAP),
+            log_total_seq: 0,
             log_level: LogLevel::Info,
             tui_log_lines: Vec::new(),
+            tui_log_total_seq: 0,
             tui_log_enabled,
             toast: None,
             busy_label: None,
             tick: 0,
             modal: None,
+            queued_modals: VecDeque::new(),
+            external_drafts: HashMap::new(),
             last_prompt_value: None,
             pending_elevation_handoff: None,
             should_quit: false,
@@ -200,12 +232,113 @@ impl AppState {
     }
 
     pub fn send(&self, cmd: UiCommand) {
-        let _ = self.cmd_tx.send(cmd);
+        let _ = self.cmd_tx.try_send(cmd);
+    }
+
+    pub fn active_boot_id(&self) -> Option<&str> {
+        self.runtime
+            .as_ref()
+            .and_then(|rv| rv.telemetry.as_ref())
+            .map(|t| t.host_boot_id.as_str())
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                self.active_details()
+                    .and_then(|d| d.boot_id.as_deref())
+                    .filter(|id| !id.is_empty())
+            })
+    }
+
+    fn clear_instance_scoped_state(&mut self) {
+        self.runtime = None;
+        self.core_online = false;
+        self.core_error = None;
+        self.reset_rate_tracking();
+        self.up_history.clear();
+        self.down_history.clear();
+        self.last_exit_probe = None;
+        self.last_route_explanation = None;
+        self.last_fake_ip = None;
+        self.last_group_diagnostics = None;
+        self.monitor_snapshot = None;
+        self.routing_doc = None;
+        self.routing_doc_error = None;
+        self.routing_doc_seq = self.routing_doc_seq.saturating_add(1);
+        self.loaded_doc = None;
+        self.loaded_doc_seq = self.loaded_doc_seq.saturating_add(1);
+        self.node_sources.clear();
+        self.node_tags.clear();
+        self.subscription_nodes.clear();
+
+        if let Some(d) = self.active_details() {
+            self.log_level = d.log_level;
+        }
+
+        // Reset instance-local selections and caches across workspaces.
+        self.control.selected_group = 0;
+        self.control.selected_member = 0;
+        self.control.group_scroll = 0;
+        self.control.member_scroll = 0;
+        self.control.filter = crate::kit::TextInput::default();
+        self.control.filter_active = false;
+        self.control.chain_note_group = None;
+
+        self.traffic.selected_conn_key = None;
+        self.traffic.selected_conn = 0;
+        self.traffic.selected_dns = 0;
+        self.traffic.conn_scroll = 0;
+        self.traffic.dns_scroll = 0;
+
+        self.routing.selected_rule = 0;
+        self.routing.rules_scroll = 0;
+        self.routing.rule_form = None;
+        self.routing.default_action_input = None;
+
+        self.profiles.selected_source = 0;
+        self.profiles.selected_node = 0;
+        self.profiles.source_scroll = 0;
+        if self.active_kind() != Some(CoreKind::Core) {
+            self.profiles.doc_target = ws_profiles::DocTarget::Core;
+        }
+
+        if !self.tui_log_enabled {
+            self.log_source = None;
+            self.log_sessions.clear();
+            self.log_lines.clear();
+            self.log_total_seq = 0;
+            self.logs.scroll = 0;
+            self.logs.selected_line = None;
+            self.logs.cleared_after_seq = 0;
+            self.logs.selected_session = None;
+            self.logs.follow = true;
+            self.logs.paused = false;
+        }
+    }
+
+    pub fn select_instance(&mut self, name: impl Into<String>) {
+        let name = name.into();
+        let changed = self.active_instance.as_deref() != Some(name.as_str());
+        if changed {
+            self.active_instance = Some(name.clone());
+            self.clear_instance_scoped_state();
+        }
+        if let Some(pos) = self
+            .instances
+            .iter()
+            .position(|r| r.instance.name == name.as_str())
+        {
+            self.control.selected_instance = pos;
+        }
+        self.send(UiCommand::SelectInstance(name));
+        self.load_tab_resources(changed);
     }
 
     pub fn switch_tab(&mut self, tab: WorkspaceTab) {
         self.tab = tab;
-        match tab {
+        self.load_tab_resources(false);
+    }
+
+    fn load_tab_resources(&mut self, force_instance_switch: bool) {
+        match self.tab {
             WorkspaceTab::Traffic => {
                 if self.network_state.is_none() {
                     self.send(UiCommand::QueryNetworkState);
@@ -216,13 +349,17 @@ impl AppState {
                     if self.network_state.is_none() {
                         self.send(UiCommand::QueryNetworkState);
                     }
-                    if self.node_tags.is_empty() && self.active_kind() == Some(CoreKind::Core) {
+                    if (self.node_tags.is_empty() || force_instance_switch)
+                        && self.active_kind() == Some(CoreKind::Core)
+                    {
                         if let Some(instance) = self.active_instance_name().map(str::to_owned) {
                             self.send(UiCommand::LoadNodeTags { instance });
                         }
                     }
                 }
-                if self.routing_doc.is_none() && self.active_kind() == Some(CoreKind::Core) {
+                if (self.routing_doc.is_none() || force_instance_switch)
+                    && self.active_kind() == Some(CoreKind::Core)
+                {
                     if let Some(instance) = self.active_instance_name().map(str::to_owned) {
                         self.send(UiCommand::LoadRoutingDoc { instance });
                     }
@@ -230,16 +367,27 @@ impl AppState {
             }
             WorkspaceTab::Profiles => {
                 if let Some(instance) = self.active_instance_name().map(str::to_owned) {
-                    if self.loaded_doc.as_ref().is_none_or(|d| d.instance != instance) {
+                    if force_instance_switch
+                        || self.loaded_doc.as_ref().is_none_or(|d| d.instance != instance)
+                    {
                         self.send(UiCommand::LoadCoreDoc {
                             instance: instance.clone(),
                         });
                     }
                     if self.active_kind() == Some(CoreKind::Core) {
-                        self.send(UiCommand::LoadNodeSources {
-                            instance: instance.clone(),
-                        });
-                        self.send(UiCommand::LoadNodeTags { instance });
+                        if force_instance_switch || self.node_sources.is_empty() {
+                            self.send(UiCommand::LoadNodeSources {
+                                instance: instance.clone(),
+                            });
+                        }
+                        if force_instance_switch || self.node_tags.is_empty() {
+                            self.send(UiCommand::LoadNodeTags {
+                                instance: instance.clone(),
+                            });
+                        }
+                        if force_instance_switch || self.subscription_nodes.is_empty() {
+                            self.send(UiCommand::LoadSubscriptionNodes { instance });
+                        }
                     }
                 }
             }
@@ -252,8 +400,12 @@ impl AppState {
                 if let Some(source) = source {
                     if self.log_source.as_deref() != Some(source.as_str())
                         || self.log_sessions.is_empty()
+                        || (force_instance_switch && !self.tui_log_enabled)
                     {
                         self.log_source = Some(source.clone());
+                        self.log_lines.clear();
+                        self.log_total_seq = 0;
+                        self.logs.cleared_after_seq = 0;
                         self.send(UiCommand::LoadLogSessions {
                             source: source.clone(),
                         });
@@ -372,6 +524,138 @@ impl AppState {
         self.modal = Some(ModalState::TextEditor(TextEditorModal::from_doc(doc)));
     }
 
+    pub fn register_external_draft(&mut self, instance: String, kind: DocKind, path: PathBuf) {
+        self.external_drafts.insert((instance, kind), path);
+    }
+
+    pub fn queue_or_open_modal(&mut self, item: QueuedModal) {
+        if self.modal.is_some() {
+            let duplicate = self.queued_modals.iter().any(|existing| match (existing, &item) {
+                (
+                    QueuedModal::StaleSessionPrompt { instance: a, .. },
+                    QueuedModal::StaleSessionPrompt { instance: b, .. },
+                ) => a == b,
+                (
+                    QueuedModal::ElevationRequired { instance: a, .. },
+                    QueuedModal::ElevationRequired { instance: b, .. },
+                ) => a == b,
+                (
+                    QueuedModal::ElevationOffer(a),
+                    QueuedModal::ElevationOffer(b),
+                ) => a.ticket == b.ticket && a.instance == b.instance,
+                _ => false,
+            });
+            if !duplicate {
+                self.queued_modals.push_back(item);
+                if matches!(self.modal, Some(ModalState::TextEditor(_))) {
+                    self.set_toast(
+                        true,
+                        tr(
+                            self.lang,
+                            "后台弹窗已排队，将在关闭编辑器后显示",
+                            "Prompt queued; will appear after closing editor",
+                        ),
+                    );
+                }
+            }
+            return;
+        }
+        self.present_queued_modal(item);
+    }
+
+    pub fn drain_queued_modal(&mut self) {
+        if self.modal.is_some() {
+            return;
+        }
+        if let Some(item) = self.queued_modals.pop_front() {
+            self.present_queued_modal(item);
+        }
+    }
+
+    fn present_queued_modal(&mut self, item: QueuedModal) {
+        match item {
+            QueuedModal::StaleSessionPrompt { instance, message } => {
+                self.open_confirm(
+                    format!("{} ({instance})", tr(self.lang, "发现残留会话", "Stale Session")),
+                    format!(
+                        "{message}\n\n{}",
+                        tr(
+                            self.lang,
+                            "是否清理旧会话元数据并强制启动？",
+                            "Discard stale session metadata and force start?"
+                        )
+                    ),
+                    ConfirmAction::Command(UiCommand::ForceStartInstance { instance }),
+                    true,
+                );
+            }
+            QueuedModal::ElevationRequired {
+                instance,
+                message,
+                expected_pid,
+            } => {
+                let can_unix_elevate = self
+                    .instance_details
+                    .get(&instance)
+                    .is_some_and(|d| d.elevation_supported);
+                if can_unix_elevate {
+                    self.open_confirm(
+                        format!(
+                            "{} ({instance})",
+                            tr(self.lang, "需要 TUN 提权", "TUN Elevation Required")
+                        ),
+                        format!(
+                            "{message}\n\n{}",
+                            tr(
+                                self.lang,
+                                "是否准备 sudo 提权握手并启用 TUN？",
+                                "Prepare sudo elevation hand-off to enable TUN?"
+                            )
+                        ),
+                        ConfirmAction::Command(UiCommand::PrepareElevation {
+                            instance,
+                            expected_pid,
+                        }),
+                        false,
+                    );
+                } else {
+                    self.set_toast(false, message);
+                }
+            }
+            QueuedModal::ElevationOffer(offer) => {
+                self.modal = Some(ModalState::UnixElevation(offer));
+            }
+        }
+    }
+
+    pub fn cancel_pending_elevation(&mut self) {
+        if let Some(ModalState::UnixElevation(offer)) = self.modal.take() {
+            self.send(UiCommand::CancelElevation {
+                instance: offer.instance,
+                ticket: offer.ticket,
+            });
+        }
+        if let Some(offer) = self.pending_elevation_handoff.take() {
+            self.send(UiCommand::CancelElevation {
+                instance: offer.instance,
+                ticket: offer.ticket,
+            });
+        }
+        let mut remaining = VecDeque::new();
+        while let Some(item) = self.queued_modals.pop_front() {
+            match item {
+                QueuedModal::ElevationOffer(offer) => {
+                    self.send(UiCommand::CancelElevation {
+                        instance: offer.instance,
+                        ticket: offer.ticket,
+                    });
+                }
+                other => remaining.push_back(other),
+            }
+        }
+        self.queued_modals = remaining;
+    }
+
     pub fn take_prompt_value(&mut self, tab: WorkspaceTab, key: &str) -> Option<String> {
         let matches = self
             .last_prompt_value
@@ -427,6 +711,8 @@ impl AppState {
     pub fn apply_backend_event(&mut self, event: BackendEvent) {
         match event {
             BackendEvent::InstancesUpdated { rows, details } => {
+                self.manager_online = true;
+                self.manager_error = None;
                 self.instances = rows;
                 self.instance_details = details;
                 let still_exists = self
@@ -434,26 +720,48 @@ impl AppState {
                     .as_deref()
                     .is_some_and(|name| self.instances.iter().any(|r| r.instance.name == name));
                 if !still_exists {
-                    self.active_instance = self
+                    let chosen = self
                         .instances
                         .iter()
                         .find(|r| r.instance.kind == CoreKind::Core && r.pid.is_some())
                         .or_else(|| self.instances.iter().find(|r| r.pid.is_some()))
                         .or_else(|| self.instances.first())
                         .map(|r| r.instance.name.clone());
-                    self.reset_rate_tracking();
-                    self.runtime = None;
-                    if let Some(inst) = self.active_instance.clone() {
-                        self.send(UiCommand::SelectInstance(inst));
+                    if let Some(inst) = chosen {
+                        self.select_instance(inst);
+                    } else {
+                        self.active_instance = None;
+                        self.clear_instance_scoped_state();
                     }
                 }
                 if let Some(d) = self.active_details() {
                     self.log_level = d.log_level;
                 }
             }
+            BackendEvent::ManagerOffline { error } => {
+                self.manager_online = false;
+                self.manager_error = Some(error);
+                self.core_online = false;
+                self.reset_rate_tracking();
+            }
             BackendEvent::RuntimeUpdated { instance, view } => {
                 if self.active_instance.as_deref() != Some(instance.as_str()) {
                     return;
+                }
+                let old_boot = self
+                    .runtime
+                    .as_ref()
+                    .and_then(|rv| rv.telemetry.as_ref())
+                    .map(|t| t.host_boot_id.as_str());
+                let new_boot = view.telemetry.as_ref().map(|t| t.host_boot_id.as_str());
+                if let (Some(old_b), Some(new_b)) = (old_boot, new_boot) {
+                    if old_b != new_b {
+                        self.last_route_explanation = None;
+                        self.last_fake_ip = None;
+                        self.last_exit_probe = None;
+                        self.explain_epoch = self.explain_epoch.saturating_add(1);
+                        self.fake_ip_epoch = self.fake_ip_epoch.saturating_add(1);
+                    }
                 }
                 let now = Instant::now();
                 let dt = self
@@ -519,22 +827,73 @@ impl AppState {
                 self.network_state = Some(*snapshot);
             }
             BackendEvent::ExitProbeFinished(probe) => {
-                self.last_exit_probe = Some(probe);
+                if self.active_instance.as_deref() == Some(probe.instance.as_str()) {
+                    self.last_exit_probe = Some(probe);
+                }
             }
             BackendEvent::RouteExplained(exp) => {
                 self.last_route_explanation = Some(*exp);
             }
+            BackendEvent::RouteExplainedScoped {
+                instance,
+                boot_id,
+                seq,
+                explanation,
+            } => {
+                if self.active_instance.as_deref() != Some(instance.as_str()) {
+                    return;
+                }
+                if let (Some(cur), Some(incoming)) = (self.active_boot_id(), boot_id.as_deref()) {
+                    if cur != incoming {
+                        return;
+                    }
+                }
+                if seq < self.explain_epoch {
+                    return;
+                }
+                self.explain_epoch = seq;
+                self.last_route_explanation = Some(*explanation);
+            }
             BackendEvent::FakeIpResolved(reply) => {
+                if self.active_instance.as_deref() == Some(reply.instance.as_str()) {
+                    self.last_fake_ip = Some(*reply);
+                }
+            }
+            BackendEvent::FakeIpResolvedScoped {
+                instance,
+                boot_id,
+                seq,
+                reply,
+            } => {
+                if self.active_instance.as_deref() != Some(instance.as_str()) {
+                    return;
+                }
+                let incoming_boot = boot_id.as_deref().or(reply.boot_id.as_deref());
+                if let (Some(cur), Some(inc)) = (self.active_boot_id(), incoming_boot) {
+                    if cur != inc {
+                        return;
+                    }
+                }
+                if seq < self.fake_ip_epoch {
+                    return;
+                }
+                self.fake_ip_epoch = seq;
                 self.last_fake_ip = Some(*reply);
             }
-            BackendEvent::CoreDocLoaded { instance: _, doc } => {
+            BackendEvent::CoreDocLoaded { instance, doc } => {
+                if self.active_instance.as_deref() != Some(instance.as_str()) {
+                    return;
+                }
                 self.loaded_doc_seq = self.loaded_doc_seq.saturating_add(1);
                 match doc {
                     Ok(d) => self.loaded_doc = Some(d),
                     Err(e) => self.set_toast(false, e),
                 }
             }
-            BackendEvent::RoutingDocLoaded { instance: _, doc } => {
+            BackendEvent::RoutingDocLoaded { instance, doc } => {
+                if self.active_instance.as_deref() != Some(instance.as_str()) {
+                    return;
+                }
                 self.routing_doc_seq = self.routing_doc_seq.saturating_add(1);
                 match doc {
                     Ok(d) => {
@@ -547,33 +906,73 @@ impl AppState {
                     }
                 }
             }
-            BackendEvent::NodeSourcesLoaded {
-                instance: _,
-                sources,
-            } => match sources {
-                Ok(list) => self.node_sources = list,
-                Err(e) => self.set_toast(false, e),
-            },
-            BackendEvent::NodesDocLoaded { instance: _, doc } => {
+            BackendEvent::NodeSourcesLoaded { instance, sources } => {
+                if self.active_instance.as_deref() != Some(instance.as_str()) {
+                    return;
+                }
+                match sources {
+                    Ok(list) => self.node_sources = list,
+                    Err(e) => self.set_toast(false, e),
+                }
+            }
+            BackendEvent::NodesDocLoaded { instance, doc } => {
+                if self.active_instance.as_deref() != Some(instance.as_str()) {
+                    return;
+                }
                 self.loaded_doc_seq = self.loaded_doc_seq.saturating_add(1);
                 match doc {
                     Ok(d) => self.loaded_doc = Some(d),
                     Err(e) => self.set_toast(false, e),
                 }
             }
-            BackendEvent::NodeTagsLoaded { instance: _, tags } => {
-                self.node_tags = tags;
+            BackendEvent::NodeTagsLoaded { instance, tags } => {
+                if self.active_instance.as_deref() == Some(instance.as_str()) {
+                    self.node_tags = tags;
+                }
             }
-            BackendEvent::SubscriptionNodesLoaded { instance: _, nodes } => {
-                self.subscription_nodes = nodes;
+            BackendEvent::SubscriptionNodesLoaded { instance, nodes } => {
+                if self.active_instance.as_deref() == Some(instance.as_str()) {
+                    self.subscription_nodes = nodes;
+                }
             }
             BackendEvent::SaveCompleted {
-                instance: _,
-                kind: _,
+                instance,
+                kind,
                 ok,
                 message,
             } => {
-                self.set_toast(ok, message);
+                if ok {
+                    if let Some(draft_path) = self.external_drafts.remove(&(instance.clone(), kind.clone())) {
+                        remove_draft_file_async(draft_path);
+                    }
+                }
+                let editor_matches = matches!(
+                    &self.modal,
+                    Some(ModalState::TextEditor(ed))
+                        if ed.saving && ed.instance == instance && doc_kinds_match(&ed.kind, &kind)
+                );
+                if editor_matches {
+                    if ok {
+                        self.modal = None;
+                        self.set_toast(true, message);
+                        self.drain_queued_modal();
+                    } else if let Some(ModalState::TextEditor(ed)) = &mut self.modal {
+                        ed.saving = false;
+                        ed.validation_error = Some(message.clone());
+                        self.set_toast(false, message);
+                    }
+                } else if !ok {
+                    if let Some(draft_path) = self.external_drafts.get(&(instance, kind)) {
+                        self.set_toast(
+                            false,
+                            format!("{message} (draft kept: {})", draft_path.display()),
+                        );
+                    } else {
+                        self.set_toast(false, message);
+                    }
+                } else {
+                    self.set_toast(true, message);
+                }
             }
             BackendEvent::DiagStarted {
                 operation_id,
@@ -584,21 +983,47 @@ impl AppState {
                 self.set_toast(true, label);
             }
             BackendEvent::DiagReportUpdated(report) => {
-                let terminal = report.state.terminal();
-                if self.active_diag_op.as_deref() == Some(report.operation_id.as_str()) && terminal
+                let terminal_done = report.state.terminal() && !report.has_more;
+                if self.active_diag_op.as_deref() == Some(report.operation_id.as_str())
+                    && terminal_done
                 {
                     self.active_diag_op = None;
                 }
-                self.diag_report = Some(*report);
+                // Preserve authoritative terminal report if a stale non-terminal page arrives later.
+                let already_terminal = self.diag_report.as_ref().is_some_and(|prev| {
+                    prev.operation_id == report.operation_id
+                        && prev.state.terminal()
+                        && !prev.has_more
+                        && !terminal_done
+                });
+                if !already_terminal {
+                    self.diag_report = Some(*report);
+                }
             }
-            BackendEvent::GroupDiagnosticsFinished {
-                instance: _,
-                report,
+            BackendEvent::DiagFailed {
+                operation_id,
+                message,
             } => {
-                self.last_group_diagnostics = Some(*report);
+                if self.active_diag_op.as_deref() == Some(operation_id.as_str()) {
+                    self.active_diag_op = None;
+                }
+                self.set_toast(false, message);
+            }
+            BackendEvent::GroupDiagnosticsFinished { instance, report } => {
+                if self.active_instance.as_deref() == Some(instance.as_str()) {
+                    self.last_group_diagnostics = Some(*report);
+                }
             }
             BackendEvent::LogLevelUpdated { instance, level } => {
-                if self.active_instance.as_deref() == Some(instance.as_str()) {
+                if let Some(d) = self.instance_details.get_mut(&instance) {
+                    d.log_level = level;
+                }
+                let matches_source = self
+                    .log_source
+                    .as_deref()
+                    .filter(|s| *s != "@tui")
+                    == Some(instance.as_str());
+                if matches_source || self.active_instance.as_deref() == Some(instance.as_str()) {
                     self.log_level = level;
                 }
             }
@@ -621,65 +1046,44 @@ impl AppState {
                     self.log_source = Some(source);
                     if reset {
                         self.log_lines.clear();
+                        self.log_total_seq = 0;
+                        self.logs.cleared_after_seq = 0;
                     }
                     for line in lines {
                         if self.log_lines.len() >= LOG_BUFFER_CAP {
                             self.log_lines.pop_front();
                         }
                         self.log_lines.push_back(line);
+                        self.log_total_seq = self.log_total_seq.saturating_add(1);
                     }
                 }
             }
             BackendEvent::TuiLogUpdated { lines } => {
-                self.tui_log_lines = lines;
+                for line in lines {
+                    if self.tui_log_lines.len() >= LOG_BUFFER_CAP {
+                        let excess = self.tui_log_lines.len() + 1 - LOG_BUFFER_CAP;
+                        self.tui_log_lines.drain(..excess);
+                    }
+                    self.tui_log_lines.push(line);
+                    self.tui_log_total_seq = self.tui_log_total_seq.saturating_add(1);
+                }
             }
             BackendEvent::StaleSessionPrompt { instance, message } => {
-                self.open_confirm(
-                    format!("{} ({instance})", tr(self.lang, "发现残留会话", "Stale Session")),
-                    format!(
-                        "{message}\n\n{}",
-                        tr(
-                            self.lang,
-                            "是否清理旧会话元数据并强制启动？",
-                            "Discard stale session metadata and force start?"
-                        )
-                    ),
-                    ConfirmAction::Command(UiCommand::ForceStartInstance { instance }),
-                    true,
-                );
+                self.queue_or_open_modal(QueuedModal::StaleSessionPrompt { instance, message });
             }
             BackendEvent::ElevationRequired {
                 instance,
                 message,
                 expected_pid,
             } => {
-                let can_unix_elevate = self
-                    .instance_details
-                    .get(&instance)
-                    .is_some_and(|d| d.elevation_supported);
-                if can_unix_elevate {
-                    self.open_confirm(
-                        format!("{} ({instance})", tr(self.lang, "需要 TUN 提权", "TUN Elevation Required")),
-                        format!(
-                            "{message}\n\n{}",
-                            tr(
-                                self.lang,
-                                "是否准备 sudo 提权握手并启用 TUN？",
-                                "Prepare sudo elevation hand-off to enable TUN?"
-                            )
-                        ),
-                        ConfirmAction::Command(UiCommand::PrepareElevation {
-                            instance,
-                            expected_pid,
-                        }),
-                        false,
-                    );
-                } else {
-                    self.set_toast(false, message);
-                }
+                self.queue_or_open_modal(QueuedModal::ElevationRequired {
+                    instance,
+                    message,
+                    expected_pid,
+                });
             }
             BackendEvent::ElevationOfferReady(offer) => {
-                self.modal = Some(ModalState::UnixElevation(offer));
+                self.queue_or_open_modal(QueuedModal::ElevationOffer(offer));
             }
             BackendEvent::ConfigRegenerated {
                 instance: _,
@@ -694,5 +1098,25 @@ impl AppState {
                 self.set_toast(ok, message);
             }
         }
+    }
+}
+
+fn doc_kinds_match(a: &DocKind, b: &DocKind) -> bool {
+    match (a, b) {
+        (DocKind::Core, DocKind::Core) | (DocKind::Routing, DocKind::Routing) => true,
+        (DocKind::Nodes(pa), DocKind::Nodes(pb)) => {
+            pa.is_none() || pb.is_none() || pa == pb
+        }
+        _ => false,
+    }
+}
+
+fn remove_draft_file_async(path: PathBuf) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || {
+            let _ = std::fs::remove_file(&path);
+        });
+    } else {
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -558,6 +558,50 @@ pub fn shortcuts(app: &AppState) -> &'static [(&'static str, &'static str)] {
     }
 }
 
+pub fn paste_text(app: &mut AppState, text: &str) {
+    if !captures_text_input(app) {
+        return;
+    }
+    match app.routing.sub_view {
+        SubView::Rules => {
+            if let Some(form) = &mut app.routing.rule_form {
+                match form.step {
+                    RuleFormStep::Value => {
+                        form.value.insert(text);
+                        form.error = None;
+                    }
+                    RuleFormStep::Action => {
+                        form.action.insert(text);
+                        form.error = None;
+                    }
+                    RuleFormStep::Kind => {}
+                }
+                return;
+            }
+            if let Some((input, err)) = &mut app.routing.default_action_input {
+                input.insert(text);
+                *err = None;
+                return;
+            }
+            if app.routing.filter_focused {
+                app.routing.filter.insert(text);
+                app.routing.selected_rule = 0;
+                return;
+            }
+            match app.routing.rules_focus {
+                RulesFocus::SimTarget => app.routing.sim_target.0.insert(text),
+                RulesFocus::SimProcess => app.routing.sim_process.insert(text),
+                _ => {}
+            }
+        }
+        SubView::Diagnostics => {
+            if app.routing.diag_focus == DiagFocus::Target {
+                app.routing.diag_target.0.insert(text);
+            }
+        }
+    }
+}
+
 pub fn render(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -1632,7 +1676,7 @@ fn render_rules_editor_card(
     let l = app.lang;
 
     let (dirty, total_count, parse_err) = {
-        let cache = app.routing.editor_cache.lock().unwrap();
+        let cache = app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner());
         (cache.dirty, cache.rules.len(), cache.parse_error.clone())
     };
     let visible = visible_rules_snapshot(app);
@@ -1829,7 +1873,7 @@ fn build_rules_header_line(
     let t = &app.theme;
     let l = app.lang;
     let (direct_local, default_action, dirty) = {
-        let cache = app.routing.editor_cache.lock().unwrap();
+        let cache = app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner());
         (
             cache.direct_local,
             cache.default_action.clone(),
@@ -2025,7 +2069,7 @@ fn build_rules_header_line(
 
 fn inline_overlay_rows(app: &AppState, width: u16) -> u16 {
     let has_parse_err = {
-        let cache = app.routing.editor_cache.lock().unwrap();
+        let cache = app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.parse_error.is_some()
     };
     if has_parse_err {
@@ -2051,7 +2095,7 @@ fn build_inline_overlay_lines(
     let t = &app.theme;
     let l = app.lang;
     let parse_err = {
-        let cache = app.routing.editor_cache.lock().unwrap();
+        let cache = app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.parse_error.clone()
     };
     if let Some(err) = parse_err {
@@ -2382,7 +2426,7 @@ fn build_rule_form_lines(
             }
             RuleFormStep::Value => {
                 let rule_sets_hint = {
-                    let cache = app.routing.editor_cache.lock().unwrap();
+                    let cache = app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner());
                     if selected_kind == "rule_set" && !cache.rule_sets.is_empty() {
                         format!(
                             " {}: {} · ",
@@ -2768,7 +2812,7 @@ fn handle_default_action_key(app: &mut AppState, key: KeyEvent) -> KeyOutcome {
             match parse_action(&trimmed) {
                 Ok(_) => {
                     let res = {
-                        let mut cache = app.routing.editor_cache.lock().unwrap();
+                        let mut cache = app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(doc) = cache.doc.as_mut() {
                             set_table_string(doc.as_table_mut(), "default_action", &trimmed);
                             refresh_cache_summary(&mut cache);
@@ -3099,6 +3143,17 @@ fn save_routing_doc(app: &mut AppState) {
         );
         return;
     };
+    if app.active_instance.as_deref() != Some(loaded.instance.as_str()) {
+        app.set_toast(
+            false,
+            tr(
+                app.lang,
+                "路由配置与当前选中实例不匹配，请先刷新加载",
+                "Routing document belongs to another instance; reload before saving",
+            ),
+        );
+        return;
+    }
     if !loaded.writable {
         app.set_toast(
             false,
@@ -3107,7 +3162,7 @@ fn save_routing_doc(app: &mut AppState) {
         return;
     }
     let doc_result: Result<String, String> = {
-        let cache = app.routing.editor_cache.lock().unwrap();
+        let cache = app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(err) = &cache.parse_error {
             Err(err.clone())
         } else if let Some(doc) = &cache.doc {
@@ -3143,7 +3198,7 @@ fn open_raw_routing_editor(app: &mut AppState) {
         return;
     };
     let dirty_text = {
-        let cache = app.routing.editor_cache.lock().unwrap();
+        let cache = app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.dirty {
             cache.doc.as_ref().map(ToString::to_string)
         } else {
@@ -3161,7 +3216,7 @@ fn open_add_rule_form(app: &mut AppState) {
         return;
     }
     let default_act = {
-        let cache = app.routing.editor_cache.lock().unwrap();
+        let cache = app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.default_action.is_empty() {
             "proxy:PROXY".to_owned()
         } else {
@@ -3217,7 +3272,7 @@ fn open_default_action_editor(app: &mut AppState) {
         return;
     }
     let cur = {
-        let cache = app.routing.editor_cache.lock().unwrap();
+        let cache = app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.default_action.is_empty() {
             "direct".to_owned()
         } else {
@@ -3234,7 +3289,7 @@ fn toggle_direct_local(app: &mut AppState) {
         return;
     }
     let res = {
-        let mut cache = app.routing.editor_cache.lock().unwrap();
+        let mut cache = app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(doc) = cache.doc.as_mut() {
             let next = apply_toggle_direct_local(doc);
             refresh_cache_summary(&mut cache);
@@ -3258,7 +3313,7 @@ fn delete_selected_rule(app: &mut AppState) {
         return;
     };
     let res = {
-        let mut cache = app.routing.editor_cache.lock().unwrap();
+        let mut cache = app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(doc) = cache.doc.as_mut() {
             match apply_delete_rule(doc, real_idx) {
                 Ok(()) => {
@@ -3302,7 +3357,7 @@ fn move_selected_rule(app: &mut AppState, delta: isize) {
     }
     let cur = app.routing.selected_rule;
     let total = {
-        let cache = app.routing.editor_cache.lock().unwrap();
+        let cache = app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.rules.len()
     };
     if total < 2 || cur >= total {
@@ -3320,7 +3375,7 @@ fn move_selected_rule(app: &mut AppState, delta: isize) {
         cur + 1
     };
     let res = {
-        let mut cache = app.routing.editor_cache.lock().unwrap();
+        let mut cache = app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(doc) = cache.doc.as_mut() {
             match apply_move_rule(doc, cur, target) {
                 Ok(()) => {
@@ -3348,7 +3403,7 @@ fn commit_rule_form(
     action: &str,
 ) -> Result<usize, String> {
     let target_real_idx = {
-        let mut cache = app.routing.editor_cache.lock().unwrap();
+        let mut cache = app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner());
         let Some(doc) = cache.doc.as_mut() else {
             return Err(tr(
                 app.lang,
@@ -3377,7 +3432,7 @@ fn commit_rule_form(
 
 fn ensure_editable_doc(app: &mut AppState) -> bool {
     let (has_doc, err) = {
-        let cache = app.routing.editor_cache.lock().unwrap();
+        let cache = app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner());
         (cache.doc.is_some(), cache.parse_error.clone())
     };
     if let Some(e) = err {
@@ -3408,12 +3463,12 @@ fn ensure_editable_doc(app: &mut AppState) -> bool {
 }
 
 fn has_parsed_doc(app: &AppState) -> bool {
-    app.routing.editor_cache.lock().unwrap().doc.is_some()
+    app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner()).doc.is_some()
 }
 
 fn visible_rules_snapshot(app: &AppState) -> Vec<(usize, ParsedRule)> {
     let q = app.routing.filter.text.trim().to_ascii_lowercase();
-    let cache = app.routing.editor_cache.lock().unwrap();
+    let cache = app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .rules
         .iter()
@@ -3433,8 +3488,16 @@ fn visible_rules_snapshot(app: &AppState) -> Vec<(usize, ParsedRule)> {
 }
 
 fn sync_routing_doc(app: &AppState) {
-    let mut cache = app.routing.editor_cache.lock().unwrap();
-    match &app.routing_doc {
+    let mut cache = app
+        .routing
+        .editor_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let doc_for_active = app
+        .routing_doc
+        .as_ref()
+        .filter(|d| app.active_instance.as_deref() == Some(d.instance.as_str()));
+    match doc_for_active {
         None => {
             if cache.synced_seq != app.routing_doc_seq
                 || cache.doc.is_some()
@@ -4266,7 +4329,7 @@ fn render_diag_results_card(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
     }
 
     let items_snapshot = {
-        app.routing.diag_cache.lock().unwrap().items.clone()
+        app.routing.diag_cache.lock().unwrap_or_else(|e| e.into_inner()).items.clone()
     };
 
     if app.active_diag_op.is_none() && app.diag_report.is_none() && items_snapshot.is_empty() {
@@ -5211,7 +5274,7 @@ fn cancel_active_diag(app: &mut AppState) {
 }
 
 fn sync_diag_cache(app: &AppState) {
-    let mut cache = app.routing.diag_cache.lock().unwrap();
+    let mut cache = app.routing.diag_cache.lock().unwrap_or_else(|e| e.into_inner());
     match &app.diag_report {
         None => {
             if app.active_diag_op.as_deref() != cache.operation_id.as_deref()
@@ -5271,8 +5334,8 @@ mod tests {
     use std::{collections::HashMap, path::PathBuf};
     use tokio::sync::mpsc;
 
-    fn test_app() -> (AppState, mpsc::UnboundedReceiver<UiCommand>) {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+    fn test_app() -> (AppState, mpsc::Receiver<UiCommand>) {
+        let (tx, mut rx) = mpsc::channel(256);
         let context = crate::windows::Context {
             executable: PathBuf::from("astra-tui"),
             home: PathBuf::from("state"),
@@ -5457,7 +5520,7 @@ payload = ["ads.example.com"]
     fn malformed_toml_never_panics_and_reports_inline_error() {
         let (mut app, mut rx) = test_app();
         load_sample_doc(&mut app, "default_action = [\n[[rules]]\nbroken ===");
-        let err = app.routing.editor_cache.lock().unwrap().parse_error.clone();
+        let err = app.routing.editor_cache.lock().unwrap_or_else(|e| e.into_inner()).parse_error.clone();
         assert!(err.is_some());
 
         // Attempting rule operations or save must not panic and must not send invalid SaveRouting
@@ -5681,7 +5744,7 @@ payload = ["ads.example.com"]
         };
         app.apply_backend_event(BackendEvent::DiagReportUpdated(Box::new(page1)));
         sync_diag_cache(&app);
-        assert_eq!(app.routing.diag_cache.lock().unwrap().items.len(), 1);
+        assert_eq!(app.routing.diag_cache.lock().unwrap_or_else(|e| e.into_inner()).items.len(), 1);
 
         // Cancel via 'c'
         handle_key(&mut app, key(KeyCode::Char('c')));
@@ -5708,7 +5771,7 @@ payload = ["ads.example.com"]
         };
         app.apply_backend_event(BackendEvent::DiagReportUpdated(Box::new(page2)));
         sync_diag_cache(&app);
-        assert_eq!(app.routing.diag_cache.lock().unwrap().items.len(), 1);
+        assert_eq!(app.routing.diag_cache.lock().unwrap_or_else(|e| e.into_inner()).items.len(), 1);
     }
 
     #[test]

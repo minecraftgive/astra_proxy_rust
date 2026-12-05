@@ -32,7 +32,7 @@ pub struct State {
     pub paused: bool,
     pub filter: TextInput,
     pub selected_line: Option<usize>,
-    pub clear_offset: usize,
+    pub cleared_after_seq: u64,
     pub selected_session: Option<String>,
     pub viewport_height: AtomicUsize,
 }
@@ -46,7 +46,7 @@ impl std::fmt::Debug for State {
             .field("paused", &self.paused)
             .field("filter", &self.filter.text)
             .field("selected_line", &self.selected_line)
-            .field("clear_offset", &self.clear_offset)
+            .field("cleared_after_seq", &self.cleared_after_seq)
             .field("selected_session", &self.selected_session)
             .field("viewport_height", &self.viewport_height)
             .finish()
@@ -62,7 +62,7 @@ impl Default for State {
             paused: false,
             filter: TextInput::default(),
             selected_line: None,
-            clear_offset: 0,
+            cleared_after_seq: 0,
             selected_session: None,
             viewport_height: AtomicUsize::new(20),
         }
@@ -112,6 +112,15 @@ pub fn captures_text_input(app: &AppState) -> bool {
     app.logs.search_focused
 }
 
+pub fn paste_text(app: &mut AppState, text: &str) {
+    if !app.logs.search_focused {
+        return;
+    }
+    app.logs.filter.insert(text);
+    app.logs.scroll = 0;
+    app.logs.selected_line = None;
+}
+
 pub fn shortcuts(app: &AppState) -> &'static [(&'static str, &'static str)] {
     match app.lang {
         crate::v2::i18n::Lang::En => SHORTCUTS_EN,
@@ -135,24 +144,30 @@ fn set_follow(app: &mut AppState, follow: bool) {
     app.logs.paused = !follow;
 }
 
-fn raw_source_lines(app: &AppState) -> Vec<&str> {
+fn raw_source_lines_with_seq(app: &AppState) -> (u64, Vec<&str>) {
     if app.tui_log_enabled {
         if app.log_source.as_deref() == Some("@tui") && !app.log_lines.is_empty() {
-            return app.log_lines.iter().map(String::as_str).collect();
+            let seq = app.log_total_seq.max(app.log_lines.len() as u64);
+            return (seq, app.log_lines.iter().map(String::as_str).collect());
         }
         if !app.tui_log_lines.is_empty() {
-            return app.tui_log_lines.iter().map(String::as_str).collect();
+            let seq = app.tui_log_total_seq.max(app.tui_log_lines.len() as u64);
+            return (seq, app.tui_log_lines.iter().map(String::as_str).collect());
         }
     }
-    app.log_lines.iter().map(String::as_str).collect()
+    let seq = app.log_total_seq.max(app.log_lines.len() as u64);
+    (seq, app.log_lines.iter().map(String::as_str).collect())
 }
 
-fn effective_clear_offset(app: &AppState, raw_len: usize) -> usize {
-    if app.logs.clear_offset <= raw_len {
-        app.logs.clear_offset
-    } else {
-        0
+fn effective_clear_offset(app: &AppState, total_seq: u64, raw_len: usize) -> usize {
+    if app.logs.cleared_after_seq == 0 {
+        return 0;
     }
+    let first_seq = total_seq.saturating_sub(raw_len as u64);
+    app.logs
+        .cleared_after_seq
+        .saturating_sub(first_seq)
+        .min(raw_len as u64) as usize
 }
 
 fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
@@ -172,9 +187,9 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
 }
 
 fn visible_lines(app: &AppState) -> (usize, usize, Vec<&str>) {
-    let raw = raw_source_lines(app);
+    let (total_seq, raw) = raw_source_lines_with_seq(app);
     let raw_len = raw.len();
-    let clear_off = effective_clear_offset(app, raw_len);
+    let clear_off = effective_clear_offset(app, total_seq, raw_len);
     let query = app.logs.filter.text.trim();
     let filtered: Vec<&str> = raw
         .into_iter()
@@ -395,7 +410,7 @@ fn toggle_tui_source(app: &mut AppState) {
     let next = !app.tui_log_enabled;
     app.tui_log_enabled = next;
     app.logs.selected_session = None;
-    app.logs.clear_offset = 0;
+    app.logs.cleared_after_seq = 0;
     app.logs.scroll = 0;
     app.logs.selected_line = None;
     set_follow(app, true);
@@ -437,7 +452,7 @@ fn cycle_session(app: &mut AppState, delta: isize) {
     let entry = app.log_sessions[next_idx].clone();
     let session_id = (!entry.current).then(|| entry.id.clone());
     app.logs.selected_session = session_id.clone();
-    app.logs.clear_offset = 0;
+    app.logs.cleared_after_seq = 0;
     app.logs.scroll = 0;
     app.logs.selected_line = None;
     set_follow(app, entry.current);
@@ -473,7 +488,13 @@ fn cycle_log_level(app: &mut AppState) {
         );
         return;
     }
-    let Some(instance) = app.active_instance_name().map(str::to_owned) else {
+    let instance = app
+        .log_source
+        .as_deref()
+        .filter(|s| *s != "@tui")
+        .map(str::to_owned)
+        .or_else(|| app.active_instance_name().map(str::to_owned));
+    let Some(instance) = instance else {
         app.set_toast(
             false,
             tr(app.lang, "当前无活动实例", "No active instance"),
@@ -617,8 +638,8 @@ fn copy_selected_line(app: &mut AppState) {
 }
 
 fn clear_visible_logs(app: &mut AppState) {
-    let raw_len = raw_source_lines(app).len();
-    app.logs.clear_offset = raw_len;
+    let (total_seq, _) = raw_source_lines_with_seq(app);
+    app.logs.cleared_after_seq = total_seq;
     app.logs.scroll = 0;
     app.logs.selected_line = None;
     set_follow(app, true);
@@ -1203,8 +1224,8 @@ mod tests {
     use std::path::PathBuf;
     use tokio::sync::mpsc;
 
-    fn make_app() -> (AppState, mpsc::UnboundedReceiver<UiCommand>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    fn make_app() -> (AppState, mpsc::Receiver<UiCommand>) {
+        let (tx, rx) = mpsc::channel(256);
         let context = crate::windows::Context {
             executable: PathBuf::from("astra-tui"),
             home: PathBuf::from("state"),

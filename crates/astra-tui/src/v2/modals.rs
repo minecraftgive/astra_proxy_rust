@@ -15,7 +15,8 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap},
     Frame,
 };
-use std::{net::IpAddr, path::PathBuf};
+use std::{cell::Cell, net::IpAddr, path::PathBuf};
+use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Debug)]
 pub enum ConfirmAction {
@@ -72,8 +73,10 @@ pub struct TextEditorModal {
     pub scroll_x: usize,
     pub writable: bool,
     pub dirty: bool,
+    pub saving: bool,
     pub validation_error: Option<String>,
     pub confirm_discard: bool,
+    pub view_size: Cell<(usize, usize)>,
 }
 
 impl TextEditorModal {
@@ -94,8 +97,10 @@ impl TextEditorModal {
             scroll_x: 0,
             writable: doc.writable,
             dirty: false,
+            saving: false,
             validation_error: None,
             confirm_discard: false,
+            view_size: Cell::new((20, 64)),
         }
     }
 
@@ -119,6 +124,64 @@ impl TextEditorModal {
             .map_or(line.len(), |(idx, _)| idx)
     }
 
+    pub fn paste_text(&mut self, raw: &str) {
+        if !self.writable || self.saving {
+            return;
+        }
+        let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        let parts: Vec<&str> = normalized.split('\n').collect();
+        if parts.is_empty() {
+            return;
+        }
+
+        let clean_segment = |seg: &str| -> String {
+            let mut out = String::new();
+            for ch in seg.chars() {
+                if ch == '\t' {
+                    out.push_str("  ");
+                } else if !ch.is_control() {
+                    out.push(ch);
+                }
+            }
+            out
+        };
+
+        let first = clean_segment(parts[0]);
+        if parts.len() == 1 {
+            if first.is_empty() {
+                return;
+            }
+            let line = &mut self.lines[self.cursor_line];
+            let byte = Self::char_to_byte(line, self.cursor_col);
+            line.insert_str(byte, &first);
+            self.cursor_col += first.chars().count();
+        } else {
+            let line = &mut self.lines[self.cursor_line];
+            let byte = Self::char_to_byte(line, self.cursor_col);
+            let tail = line.split_off(byte);
+            line.push_str(&first);
+
+            let last_idx = parts.len() - 1;
+            let mut cur_line = self.cursor_line;
+            for middle in &parts[1..last_idx] {
+                cur_line += 1;
+                self.lines.insert(cur_line, clean_segment(middle));
+            }
+            let last_clean = clean_segment(parts[last_idx]);
+            let end_col = last_clean.chars().count();
+            cur_line += 1;
+            self.lines.insert(cur_line, format!("{last_clean}{tail}"));
+            self.cursor_line = cur_line;
+            self.cursor_col = end_col;
+        }
+
+        self.dirty = true;
+        self.confirm_discard = false;
+        self.validation_error = None;
+        let (vh, vw) = self.view_size.get();
+        self.ensure_visible(vh, vw);
+    }
+
     fn ensure_visible(&mut self, view_height: usize, view_width: usize) {
         let h = view_height.max(1);
         let w = view_width.max(1);
@@ -129,8 +192,26 @@ impl TextEditorModal {
         }
         if self.cursor_col < self.scroll_x {
             self.scroll_x = self.cursor_col;
-        } else if self.cursor_col >= self.scroll_x + w {
-            self.scroll_x = self.cursor_col + 1 - w;
+        }
+        if let Some(line) = self.lines.get(self.cursor_line) {
+            let cursor_char_w = line
+                .chars()
+                .nth(self.cursor_col)
+                .and_then(UnicodeWidthChar::width)
+                .unwrap_or(1)
+                .max(1);
+            loop {
+                let before_cols: usize = line
+                    .chars()
+                    .skip(self.scroll_x)
+                    .take(self.cursor_col.saturating_sub(self.scroll_x))
+                    .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
+                    .sum();
+                if before_cols.saturating_add(cursor_char_w) <= w || self.scroll_x >= self.cursor_col {
+                    break;
+                }
+                self.scroll_x += 1;
+            }
         }
     }
 }
@@ -302,6 +383,7 @@ fn palette_entries(app: &AppState) -> Vec<PaletteEntry> {
                 keywords: "disconnect close connections".into(),
                 action: PaletteAction::Command(UiCommand::Disconnect {
                     instance: inst.clone(),
+                    boot_id: app.active_boot_id().map(str::to_owned),
                     id: None,
                 }),
             });
@@ -714,8 +796,8 @@ fn render_help(app: &AppState, frame: &mut Frame<'_>, area: Rect, scroll: usize)
             tr(l, "编辑器", "Editor"),
             tr(
                 l,
-                "Ctrl+S 校验保存 · Ctrl+E 外部 $EDITOR · Esc 关闭 (二次确认放弃未保存修改)",
-                "Ctrl+S Validate & Save · Ctrl+E $EDITOR · Esc Close",
+                "配置页 e 内置/E 外部 · 路由页 e 改规则/E 源码 · Ctrl+S 保存 · Ctrl+E $EDITOR · Esc 关闭",
+                "Profiles e Built-in/E $EDITOR · Routing e Rule/E Raw · Ctrl+S Save · Esc Close",
             ),
         ),
     ] {
@@ -988,13 +1070,24 @@ fn render_text_editor(app: &AppState, frame: &mut Frame<'_>, area: Rect, ed: &Te
     let gutter_w = 5usize;
     let content_w = (body.width as usize).saturating_sub(gutter_w).max(1);
     let view_h = body.height as usize;
+    ed.view_size.set((view_h, content_w));
 
     let mut rendered_lines = Vec::with_capacity(view_h);
     for row in 0..view_h {
         let line_idx = ed.scroll_y + row;
         if let Some(line) = ed.lines.get(line_idx) {
             let num = format!("{:>4} ", line_idx + 1);
-            let slice: String = line.chars().skip(ed.scroll_x).take(content_w).collect();
+            let mut slice = String::new();
+            let mut used_cols = 0usize;
+            for ch in line.chars().skip(ed.scroll_x) {
+                let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+                if used_cols.saturating_add(cw) > content_w && !(slice.is_empty() && cw > content_w)
+                {
+                    break;
+                }
+                slice.push(ch);
+                used_cols = used_cols.saturating_add(cw);
+            }
             if line_idx == ed.cursor_line {
                 let rel_col = ed.cursor_col.saturating_sub(ed.scroll_x);
                 let before: String = slice.chars().take(rel_col).collect();
@@ -1021,7 +1114,12 @@ fn render_text_editor(app: &AppState, frame: &mut Frame<'_>, area: Rect, ed: &Te
     }
     frame.render_widget(Paragraph::new(rendered_lines), body);
 
-    let footer = if let Some(err) = &ed.validation_error {
+    let footer = if ed.saving {
+        Line::styled(
+            tr(l, "正在保存并验证配置...", "Saving and validating configuration..."),
+            t.accent_style(),
+        )
+    } else if let Some(err) = &ed.validation_error {
         Line::styled(truncate_display(err, chunks[1].width as usize), t.danger_style())
     } else if ed.confirm_discard {
         Line::styled(
@@ -1197,6 +1295,16 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> KeyOutcome {
                 });
                 keep_modal = false;
             }
+            KeyCode::Char('q') => {
+                app.send(UiCommand::CancelElevation {
+                    instance: offer.instance.clone(),
+                    ticket: offer.ticket.clone(),
+                });
+                app.cancel_pending_elevation();
+                app.should_quit = true;
+                keep_modal = false;
+                outcome = KeyOutcome::Quit;
+            }
             KeyCode::Char('c') => {
                 let cmd = format!(
                     "{} {} --unix-elevated {} {}",
@@ -1220,6 +1328,39 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> KeyOutcome {
 
     if keep_modal && app.modal.is_none() {
         app.modal = Some(modal);
+    } else if !keep_modal && app.modal.is_none() {
+        app.drain_queued_modal();
+    }
+    outcome
+}
+
+pub fn handle_paste(app: &mut AppState, text: &str) -> KeyOutcome {
+    let Some(mut modal) = app.modal.take() else {
+        return KeyOutcome::Ignored;
+    };
+    let outcome = match &mut modal {
+        ModalState::Palette { input, selected } => {
+            input.insert(text);
+            *selected = 0;
+            KeyOutcome::Handled
+        }
+        ModalState::InputPrompt { input, error, .. } => {
+            input.insert(text);
+            *error = None;
+            KeyOutcome::Handled
+        }
+        ModalState::TextEditor(ed) => {
+            if ed.writable && !ed.saving {
+                ed.paste_text(text);
+            }
+            KeyOutcome::Handled
+        }
+        ModalState::Help { .. }
+        | ModalState::Confirm { .. }
+        | ModalState::UnixElevation(_) => KeyOutcome::Ignored,
+    };
+    if app.modal.is_none() {
+        app.modal = Some(modal);
     }
     outcome
 }
@@ -1230,6 +1371,9 @@ fn handle_editor_key(
     key: KeyEvent,
     keep_modal: &mut bool,
 ) -> KeyOutcome {
+    if ed.saving {
+        return KeyOutcome::Handled;
+    }
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
             KeyCode::Char('s') => {
@@ -1256,6 +1400,9 @@ fn handle_editor_key(
                     ed.validation_error = Some(err);
                     return KeyOutcome::Handled;
                 }
+                ed.saving = true;
+                ed.validation_error = None;
+                ed.confirm_discard = false;
                 match &ed.kind {
                     DocKind::Core => app.send(UiCommand::SaveConfig {
                         instance: ed.instance.clone(),
@@ -1274,15 +1421,18 @@ fn handle_editor_key(
                         text,
                     }),
                 }
-                *keep_modal = false;
                 return KeyOutcome::Handled;
             }
             KeyCode::Char('e') => {
+                let draft_text = ed.text();
+                let original = ed.original.clone();
                 *keep_modal = false;
                 return KeyOutcome::OpenExternalEditor {
                     path: ed.path.clone(),
                     instance: ed.instance.clone(),
                     kind: ed.kind.clone(),
+                    draft_text: Some(draft_text),
+                    original: Some(original),
                 };
             }
             _ => return KeyOutcome::Handled,
@@ -1397,7 +1547,8 @@ fn handle_editor_key(
         }
         _ => {}
     }
-    ed.ensure_visible(20, 64);
+    let (vh, vw) = ed.view_size.get();
+    ed.ensure_visible(vh, vw);
     KeyOutcome::Handled
 }
 
@@ -1611,7 +1762,8 @@ pub fn handle_mouse(app: &mut AppState, mouse: MouseEvent, area: Rect) -> bool {
                         .min(ed.lines.len().saturating_sub(1));
                 }
                 ed.clamp_col();
-                ed.ensure_visible(20, 64);
+                let (vh, vw) = ed.view_size.get();
+                ed.ensure_visible(vh, vw);
                 return true;
             }
             _ => {}
@@ -1628,6 +1780,7 @@ pub fn handle_mouse(app: &mut AppState, mouse: MouseEvent, area: Rect) -> bool {
             let popup = centered_rect(area, 72, 78, 44, 12);
             if !rect_contains(popup, mouse.column, mouse.row) {
                 app.modal = None;
+                app.drain_queued_modal();
             }
             true
         }
@@ -1635,6 +1788,7 @@ pub fn handle_mouse(app: &mut AppState, mouse: MouseEvent, area: Rect) -> bool {
             let popup = centered_rect(area, 70, 70, 44, 10);
             if !rect_contains(popup, mouse.column, mouse.row) {
                 app.modal = None;
+                app.drain_queued_modal();
                 return true;
             }
             let list_y = popup.y.saturating_add(3);
@@ -1649,6 +1803,7 @@ pub fn handle_mouse(app: &mut AppState, mouse: MouseEvent, area: Rect) -> bool {
                 if let Some(entry) = filtered.get(start + row) {
                     app.modal = None;
                     execute_palette_action(app, entry.action.clone());
+                    app.drain_queued_modal();
                 }
             }
             true
@@ -1656,7 +1811,11 @@ pub fn handle_mouse(app: &mut AppState, mouse: MouseEvent, area: Rect) -> bool {
         ModalState::Confirm { on_confirm, .. } => {
             let popup = centered_rect(area, 58, 36, 42, 9);
             if !rect_contains(popup, mouse.column, mouse.row) {
+                if let ConfirmAction::CancelElevation { instance, ticket } = on_confirm {
+                    app.send(UiCommand::CancelElevation { instance, ticket });
+                }
                 app.modal = None;
+                app.drain_queued_modal();
                 return true;
             }
             let btn_row = popup.y.saturating_add(popup.height).saturating_sub(2);
@@ -1665,8 +1824,13 @@ pub fn handle_mouse(app: &mut AppState, mouse: MouseEvent, area: Rect) -> bool {
                 if rel_x < 14 {
                     app.modal = None;
                     execute_confirm(app, on_confirm);
+                    app.drain_queued_modal();
                 } else if rel_x < 28 {
+                    if let ConfirmAction::CancelElevation { instance, ticket } = on_confirm {
+                        app.send(UiCommand::CancelElevation { instance, ticket });
+                    }
                     app.modal = None;
+                    app.drain_queued_modal();
                 }
             }
             true
@@ -1675,14 +1839,20 @@ pub fn handle_mouse(app: &mut AppState, mouse: MouseEvent, area: Rect) -> bool {
             let popup = centered_rect(area, 64, 34, 44, 8);
             if !rect_contains(popup, mouse.column, mouse.row) {
                 app.modal = None;
+                app.drain_queued_modal();
             }
             true
         }
         ModalState::TextEditor(_) => true,
-        ModalState::UnixElevation(_) => {
+        ModalState::UnixElevation(offer) => {
             let popup = centered_rect(area, 74, 42, 46, 10);
             if !rect_contains(popup, mouse.column, mouse.row) {
+                app.send(UiCommand::CancelElevation {
+                    instance: offer.instance,
+                    ticket: offer.ticket,
+                });
                 app.modal = None;
+                app.drain_queued_modal();
             }
             true
         }

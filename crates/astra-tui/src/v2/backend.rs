@@ -3,54 +3,157 @@ use crate::client::{core_link, logs::LogCursor, network_diagnostics, protocol};
 use crate::v2::action::{
     BackendEvent, DocKind, ExitProbeResult, LoadedDoc, LogSessionEntry, UiCommand,
 };
-use astra_ipc::management::v2::{self, ResponseBody, StartOutcome};
+use astra_ipc::management::v2::{self, NetworkReport, NetworkState, ResponseBody, StartOutcome};
 use astra_model::{runtime::Command as RuntimeCmd, CoreKind};
 use astra_platform::{log_sessions, platform, tui_log};
 use std::{
+    collections::HashMap,
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
 
 const REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+const DIAG_POLL_INTERVAL: Duration = Duration::from_millis(350);
+const MAX_DIAG_POLL_RETRIES: u32 = 6;
+const INT_CHANNEL_CAP: usize = 256;
 const LOG_INITIAL_WINDOW: u64 = 256 * 1024;
 const LOG_CHUNK_BYTES: usize = 64 * 1024;
 
+#[derive(Default)]
+struct TaskSlot(Option<JoinHandle<()>>);
+
+impl TaskSlot {
+    fn replace(&mut self, handle: JoinHandle<()>) {
+        if let Some(prev) = self.0.replace(handle) {
+            prev.abort();
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.0.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
+    fn abort(&mut self) {
+        if let Some(prev) = self.0.take() {
+            prev.abort();
+        }
+    }
+}
+
+impl Drop for TaskSlot {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+#[derive(Clone)]
+struct ActiveDiagHandle {
+    operation_id: String,
+    cancel_flag: Arc<AtomicBool>,
+    submit_watch: watch::Receiver<Option<Result<(), String>>>,
+}
+
 enum InternalMsg {
     TriggerRefresh,
-    UpdateRows(Vec<protocol::Row>),
-    TrackDiagOp {
-        operation_id: String,
+    RefreshSucceeded {
+        rows: Vec<protocol::Row>,
+        details: HashMap<String, protocol::InstanceDetails>,
+    },
+    RefreshFinished,
+    LogPollDone {
+        gen: u64,
+        source: String,
+        session: Option<String>,
+        chunk: LogChunkResult,
+    },
+    TuiLogPollDone {
+        gen: u64,
+        chunk: LogChunkResult,
     },
 }
 
-#[derive(Default)]
 struct ActorState {
     active_instance: Option<String>,
     rows: Vec<protocol::Row>,
-    active_diag_op: Option<String>,
-    diag_cursor: Option<String>,
+    auto_start_done: bool,
+    refresh_queued: bool,
+    active_diag: Option<ActiveDiagHandle>,
+    explain_gen: Arc<AtomicU64>,
+    fake_ip_gen: Arc<AtomicU64>,
     log_source: Option<String>,
     log_session: Option<String>,
     log_cursor: Option<LogCursor>,
     log_partial: Vec<u8>,
     log_skip_prefix: bool,
+    log_gen: u64,
     tui_log_enabled: bool,
     tui_cursor: Option<LogCursor>,
     tui_partial: Vec<u8>,
     tui_skip_prefix: bool,
-    last_core_error: Option<(String, String)>,
+    tui_gen: u64,
+    refresh_task: TaskSlot,
+    diag_task: TaskSlot,
+    log_task: TaskSlot,
+    tui_log_task: TaskSlot,
+    auto_start_task: TaskSlot,
+    bg_tasks: Vec<JoinHandle<()>>,
+}
+
+impl Default for ActorState {
+    fn default() -> Self {
+        Self {
+            active_instance: None,
+            rows: Vec::new(),
+            auto_start_done: false,
+            refresh_queued: false,
+            active_diag: None,
+            explain_gen: Arc::new(AtomicU64::new(0)),
+            fake_ip_gen: Arc::new(AtomicU64::new(0)),
+            log_source: None,
+            log_session: None,
+            log_cursor: None,
+            log_partial: Vec::new(),
+            log_skip_prefix: false,
+            log_gen: 0,
+            tui_log_enabled: false,
+            tui_cursor: None,
+            tui_partial: Vec::new(),
+            tui_skip_prefix: false,
+            tui_gen: 0,
+            refresh_task: TaskSlot::default(),
+            diag_task: TaskSlot::default(),
+            log_task: TaskSlot::default(),
+            tui_log_task: TaskSlot::default(),
+            auto_start_task: TaskSlot::default(),
+            bg_tasks: Vec::new(),
+        }
+    }
+}
+
+impl Drop for ActorState {
+    fn drop(&mut self) {
+        for handle in self.bg_tasks.drain(..) {
+            handle.abort();
+        }
+    }
 }
 
 pub fn spawn(
     endpoint: PathBuf,
     context: crate::windows::Context,
     initial_instance: Option<String>,
-    mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
-    event_tx: mpsc::UnboundedSender<BackendEvent>,
+    mut cmd_rx: mpsc::Receiver<UiCommand>,
+    event_tx: mpsc::Sender<BackendEvent>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         tui_log::begin_session(&context.home);
@@ -59,28 +162,17 @@ pub fn spawn(
             log.write("tui", "Astra TUI v2 started");
         }
 
-        let (int_tx, mut int_rx) = mpsc::unbounded_channel::<InternalMsg>();
-        let mut state = ActorState {
-            active_instance: initial_instance,
-            ..Default::default()
-        };
+        let (int_tx, mut int_rx) = mpsc::channel::<InternalMsg>(INT_CHANNEL_CAP);
+        let mut state = ActorState::default();
+        state.active_instance = initial_instance;
 
-        let mut refresh_in_flight: Option<JoinHandle<()>> = None;
         let mut ticker = tokio::time::interval(REFRESH_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        // Kick an immediate initial refresh.
-        trigger_refresh(
-            &endpoint,
-            &context.home,
-            &state,
-            &event_tx,
-            &int_tx,
-            &mut refresh_in_flight,
-            true,
-        );
+        trigger_refresh(&endpoint, &mut state, &event_tx, &int_tx, true);
 
         loop {
+            state.bg_tasks.retain(|h| !h.is_finished());
             tokio::select! {
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break; };
@@ -92,44 +184,89 @@ pub fn spawn(
                         &event_tx,
                         &int_tx,
                         &activity_log,
-                        &mut refresh_in_flight,
                     );
                 }
                 msg = int_rx.recv() => {
                     let Some(msg) = msg else { break; };
                     match msg {
                         InternalMsg::TriggerRefresh => {
-                            trigger_refresh(
-                                &endpoint,
-                                &context.home,
-                                &state,
-                                &event_tx,
-                                &int_tx,
-                                &mut refresh_in_flight,
-                                true,
-                            );
+                            trigger_refresh(&endpoint, &mut state, &event_tx, &int_tx, true);
                         }
-                        InternalMsg::UpdateRows(rows) => {
-                            state.rows = rows;
+                        InternalMsg::RefreshSucceeded { rows, details } => {
+                            state.rows = rows.clone();
+                            if !state.auto_start_done {
+                                state.auto_start_done = true;
+                                if !crate::client::startup_instances::candidates(&rows, &details).is_empty() {
+                                    let ep = endpoint.clone();
+                                    let etx = event_tx.clone();
+                                    let itx = int_tx.clone();
+                                    let log = activity_log.clone();
+                                    state.auto_start_task.replace(tokio::spawn(async move {
+                                        run_interactive_auto_start(ep, etx, itx, log, rows, details).await;
+                                    }));
+                                }
+                            }
                         }
-                        InternalMsg::TrackDiagOp { operation_id } => {
-                            state.active_diag_op = Some(operation_id);
-                            state.diag_cursor = None;
+                        InternalMsg::RefreshFinished => {
+                            if state.refresh_queued {
+                                state.refresh_queued = false;
+                                trigger_refresh(&endpoint, &mut state, &event_tx, &int_tx, true);
+                            }
+                        }
+                        InternalMsg::LogPollDone { gen, source, session, chunk } => {
+                            if gen != state.log_gen || state.log_source.as_deref() != Some(source.as_str()) || state.log_session != session {
+                                continue;
+                            }
+                            if let LogChunkResult::Data {
+                                bytes,
+                                cursor: next_cursor,
+                                reset,
+                                skip_prefix,
+                            } = chunk
+                            {
+                                if reset {
+                                    state.log_partial.clear();
+                                    state.log_skip_prefix = skip_prefix;
+                                }
+                                state.log_cursor = Some(next_cursor);
+                                let lines = decode_lines(&bytes, &mut state.log_partial, &mut state.log_skip_prefix);
+                                if reset || !lines.is_empty() {
+                                    let _ = event_tx.try_send(BackendEvent::LogsAppended {
+                                        source,
+                                        lines,
+                                        reset,
+                                    });
+                                }
+                            }
+                        }
+                        InternalMsg::TuiLogPollDone { gen, chunk } => {
+                            if gen != state.tui_gen || !state.tui_log_enabled {
+                                continue;
+                            }
+                            if let LogChunkResult::Data {
+                                bytes,
+                                cursor: next_cursor,
+                                reset,
+                                skip_prefix,
+                            } = chunk
+                            {
+                                if reset {
+                                    state.tui_partial.clear();
+                                    state.tui_skip_prefix = skip_prefix;
+                                }
+                                state.tui_cursor = Some(next_cursor);
+                                let lines = decode_lines(&bytes, &mut state.tui_partial, &mut state.tui_skip_prefix);
+                                if !lines.is_empty() {
+                                    let _ = event_tx.try_send(BackendEvent::TuiLogUpdated { lines });
+                                }
+                            }
                         }
                     }
                 }
                 _ = ticker.tick() => {
-                    // Refresh instances & active runtime telemetry without piling up requests.
-                    trigger_refresh(
-                        &endpoint,
-                        &context.home,
-                        &state,
-                        &event_tx,
-                        &int_tx,
-                        &mut refresh_in_flight,
-                        false,
-                    );
-                    poll_diag_and_logs(&endpoint, &context.home, &mut state, &event_tx).await;
+                    trigger_refresh(&endpoint, &mut state, &event_tx, &int_tx, false);
+                    spawn_log_poll(&context.home, &mut state, &int_tx, false);
+                    spawn_tui_log_poll(&context.home, &mut state, &int_tx, false);
                 }
             }
         }
@@ -138,27 +275,44 @@ pub fn spawn(
 
 fn trigger_refresh(
     endpoint: &Path,
-    _home: &Path,
-    state: &ActorState,
-    event_tx: &mpsc::UnboundedSender<BackendEvent>,
-    int_tx: &mpsc::UnboundedSender<InternalMsg>,
-    in_flight: &mut Option<JoinHandle<()>>,
+    state: &mut ActorState,
+    event_tx: &mpsc::Sender<BackendEvent>,
+    int_tx: &mpsc::Sender<InternalMsg>,
     force: bool,
 ) {
-    if !force && in_flight.as_ref().is_some_and(|h| !h.is_finished()) {
+    if state.refresh_task.is_busy() {
+        if force {
+            state.refresh_queued = true;
+        }
         return;
     }
+    state.refresh_queued = false;
     let endpoint = endpoint.to_owned();
     let preferred = state.active_instance.clone();
     let event_tx = event_tx.clone();
     let int_tx = int_tx.clone();
-    let handle = tokio::spawn(async move {
-        let Ok(snap) = protocol::instances(&endpoint).await else {
-            return;
+    state.refresh_task.replace(tokio::spawn(async move {
+        let snap = match protocol::instances(&endpoint).await {
+            Ok(snap) => snap,
+            Err(err) => {
+                let _ = event_tx
+                    .send(BackendEvent::ManagerOffline {
+                        error: format!("{err:#}"),
+                    })
+                    .await;
+                let _ = int_tx.try_send(InternalMsg::RefreshFinished);
+                return;
+            }
         };
         let details = snap.details.unwrap_or_default();
         let rows = snap.rows;
-        let _ = int_tx.send(InternalMsg::UpdateRows(rows.clone()));
+        let _ = int_tx
+            .send(InternalMsg::RefreshSucceeded {
+                rows: rows.clone(),
+                details: details.clone(),
+            })
+            .await;
+
         let target = preferred
             .filter(|name| rows.iter().any(|r| &r.instance.name == name))
             .or_else(|| {
@@ -169,187 +323,247 @@ fn trigger_refresh(
                     .map(|r| r.instance.name.clone())
             });
 
-        let _ = event_tx.send(BackendEvent::InstancesUpdated {
-            rows: rows.clone(),
-            details: details.clone(),
-        });
+        let _ = event_tx
+            .send(BackendEvent::InstancesUpdated {
+                rows: rows.clone(),
+                details: details.clone(),
+            })
+            .await;
 
-        let Some(name) = target else {
-            return;
-        };
-        let Some(row) = rows.iter().find(|r| r.instance.name == name) else {
-            return;
-        };
-        let detail = details.get(&name);
-        if row.pid.is_none() {
-            let _ = event_tx.send(BackendEvent::CoreOffline {
-                instance: name,
-                reason: None,
-            });
-            return;
-        }
-        if row.instance.kind == CoreKind::Core {
-            if let Some(sock) = detail.and_then(|d| d.control_socket.as_deref()) {
-                let boot_id = detail.and_then(|d| d.boot_id.as_deref());
-                match core_link::runtime_view(sock, row.pid, boot_id).await {
-                    Ok(view) => {
-                        let _ = event_tx.send(BackendEvent::RuntimeUpdated {
+        if let Some(name) = target {
+            if let Some(row) = rows.iter().find(|r| r.instance.name == name) {
+                let detail = details.get(&name);
+                if row.pid.is_none() {
+                    let _ = event_tx
+                        .send(BackendEvent::CoreOffline {
                             instance: name,
-                            view: Box::new(view),
-                        });
+                            reason: None,
+                        })
+                        .await;
+                } else if row.instance.kind == CoreKind::Core {
+                    if let Some(sock) = detail.and_then(|d| d.control_socket.as_deref()) {
+                        let boot_id = detail.and_then(|d| d.boot_id.as_deref());
+                        match core_link::runtime_view(sock, row.pid, boot_id).await {
+                            Ok(view) => {
+                                let _ = event_tx
+                                    .send(BackendEvent::RuntimeUpdated {
+                                        instance: name,
+                                        view: Box::new(view),
+                                    })
+                                    .await;
+                            }
+                            Err(err) => {
+                                let _ = event_tx
+                                    .send(BackendEvent::CoreOffline {
+                                        instance: name,
+                                        reason: Some(format!("{err:#}")),
+                                    })
+                                    .await;
+                            }
+                        }
                     }
-                    Err(err) => {
-                        let _ = event_tx.send(BackendEvent::CoreOffline {
-                            instance: name,
-                            reason: Some(format!("{err:#}")),
-                        });
+                } else if row.instance.kind == CoreKind::Server {
+                    if let Ok(mon) = core_link::monitor_snapshot(
+                        &name,
+                        row.instance.kind,
+                        row.pid,
+                        detail.and_then(|d| d.control_socket.as_deref()),
+                    )
+                    .await
+                    {
+                        let _ = event_tx
+                            .send(BackendEvent::MonitorUpdated {
+                                instance: name,
+                                snapshot: Box::new(mon),
+                            })
+                            .await;
                     }
                 }
             }
-        } else if row.instance.kind == CoreKind::Server {
-            if let Ok(mon) = core_link::monitor_snapshot(
-                &name,
-                row.instance.kind,
-                row.pid,
-                detail.and_then(|d| d.control_socket.as_deref()),
-            )
-            .await
-            {
-                let _ = event_tx.send(BackendEvent::MonitorUpdated {
-                    instance: name,
-                    snapshot: Box::new(mon),
-                });
-            }
         }
-    });
-    *in_flight = Some(handle);
+        let _ = int_tx.try_send(InternalMsg::RefreshFinished);
+    }));
 }
 
-async fn poll_diag_and_logs(
-    endpoint: &Path,
+fn spawn_log_poll(
     home: &Path,
     state: &mut ActorState,
-    event_tx: &mpsc::UnboundedSender<BackendEvent>,
+    int_tx: &mpsc::Sender<InternalMsg>,
+    force: bool,
 ) {
-    // Poll active network diagnostics job if running.
-    if let Some(op_id) = state.active_diag_op.clone() {
-        let client = network_diagnostics::Client::new(endpoint);
-        let cursor = state.diag_cursor.clone();
-        match client.report(&op_id, cursor).await {
-            Ok(report) => {
-                state.diag_cursor = Some(report.cursor.clone());
-                let terminal = report.state.terminal();
-                let _ = event_tx.send(BackendEvent::DiagReportUpdated(Box::new(report)));
-                if terminal {
-                    state.active_diag_op = None;
-                    state.diag_cursor = None;
-                }
-            }
-            Err(_) => {
-                state.active_diag_op = None;
-            }
-        }
+    let Some(source) = state.log_source.clone() else {
+        return;
+    };
+    if !force && state.log_task.is_busy() {
+        return;
     }
-
-    // Tail active log source.
-    if let Some(source) = state.log_source.clone() {
-        let resolved = resolve_log_source(&source, &state.rows);
-        let home_owned = home.to_owned();
-        let session = state.log_session.clone();
-        let cursor = state.log_cursor.clone();
+    let resolved = resolve_log_source(&source, &state.rows);
+    let home_owned = home.to_owned();
+    let session = state.log_session.clone();
+    let cursor = state.log_cursor.clone();
+    let gen = state.log_gen;
+    let int_tx = int_tx.clone();
+    state.log_task.replace(tokio::spawn(async move {
+        let session_for_read = session.clone();
         if let Ok(Ok(chunk)) = tokio::task::spawn_blocking(move || {
-            read_log_chunk(&home_owned, &resolved, session.as_deref(), cursor.as_ref())
+            read_log_chunk(&home_owned, &resolved, session_for_read.as_deref(), cursor.as_ref())
         })
         .await
         {
-            if let LogChunkResult::Data {
-                bytes,
-                cursor: next_cursor,
-                reset,
-                skip_prefix,
-            } = chunk
-            {
-                if reset {
-                    state.log_partial.clear();
-                    state.log_skip_prefix = skip_prefix;
-                }
-                state.log_cursor = Some(next_cursor);
-                let lines = decode_lines(&bytes, &mut state.log_partial, &mut state.log_skip_prefix);
-                if reset || !lines.is_empty() {
-                    let _ = event_tx.send(BackendEvent::LogsAppended {
-                        source,
-                        lines,
-                        reset,
-                    });
-                }
-            }
+            let _ = int_tx
+                .send(InternalMsg::LogPollDone {
+                    gen,
+                    source,
+                    session,
+                    chunk,
+                })
+                .await;
         }
-    }
+    }));
+}
 
-    // Tail TUI activity log if enabled.
-    if state.tui_log_enabled {
-        let home_owned = home.to_owned();
-        let cursor = state.tui_cursor.clone();
-        if let Ok(Ok(LogChunkResult::Data {
-            bytes,
-            cursor: next_cursor,
-            reset,
-            skip_prefix,
-        })) = tokio::task::spawn_blocking(move || {
+fn spawn_tui_log_poll(
+    home: &Path,
+    state: &mut ActorState,
+    int_tx: &mpsc::Sender<InternalMsg>,
+    force: bool,
+) {
+    if !state.tui_log_enabled {
+        return;
+    }
+    if !force && state.tui_log_task.is_busy() {
+        return;
+    }
+    let home_owned = home.to_owned();
+    let cursor = state.tui_cursor.clone();
+    let gen = state.tui_gen;
+    let int_tx = int_tx.clone();
+    state.tui_log_task.replace(tokio::spawn(async move {
+        if let Ok(Ok(chunk)) = tokio::task::spawn_blocking(move || {
             read_log_chunk(&home_owned, "tui", None, cursor.as_ref())
         })
         .await
         {
-            if reset {
-                state.tui_partial.clear();
-                state.tui_skip_prefix = skip_prefix;
+            let _ = int_tx
+                .send(InternalMsg::TuiLogPollDone { gen, chunk })
+                .await;
+        }
+    }));
+}
+
+async fn run_interactive_auto_start(
+    endpoint: PathBuf,
+    event_tx: mpsc::Sender<BackendEvent>,
+    int_tx: mpsc::Sender<InternalMsg>,
+    activity_log: Option<Arc<tui_log::Log>>,
+    initial_rows: Vec<protocol::Row>,
+    initial_details: HashMap<String, protocol::InstanceDetails>,
+) {
+    let mut queue = crate::client::startup_instances::candidates(&initial_rows, &initial_details);
+    while let Some(name) = queue.pop_front() {
+        let Ok(current) = protocol::instances(&endpoint).await else {
+            break;
+        };
+        let details = current.details.unwrap_or_default();
+        let still_selected = current.rows.iter().any(|row| {
+            row.instance.name == name
+                && crate::client::startup_instances::selected(row, &details)
+        });
+        if !still_selected {
+            continue;
+        }
+        if let Some(log) = &activity_log {
+            log.write("auto-start", &format!("Auto-starting {name}"));
+        }
+        match protocol::execute(
+            &endpoint,
+            v2::Command::Start {
+                instance: name.clone(),
+            },
+        )
+        .await
+        {
+            Ok(ResponseBody::StartOutcome(StartOutcome::Started { message })) => {
+                let _ = event_tx
+                    .send(BackendEvent::Toast { ok: true, message })
+                    .await;
+                let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
             }
-            state.tui_cursor = Some(next_cursor);
-            let lines = decode_lines(&bytes, &mut state.tui_partial, &mut state.tui_skip_prefix);
-            if !lines.is_empty() {
-                let _ = event_tx.send(BackendEvent::TuiLogUpdated { lines });
+            Ok(ResponseBody::StartOutcome(StartOutcome::ConfigRegenerated(doc))) => {
+                let _ = event_tx
+                    .send(BackendEvent::ConfigRegenerated {
+                        instance: name.clone(),
+                        message: format!("{name}: configuration regenerated"),
+                    })
+                    .await;
+                let _ = event_tx
+                    .send(BackendEvent::CoreDocLoaded {
+                        instance: name,
+                        doc: Ok(LoadedDoc {
+                            instance: doc.instance,
+                            kind: DocKind::Core,
+                            path: doc.path,
+                            original: doc.text.clone(),
+                            text: doc.text,
+                            revision: doc.revision,
+                            writable: true,
+                        }),
+                    })
+                    .await;
+                let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
+            }
+            Ok(ResponseBody::StartOutcome(StartOutcome::StaleSession { message })) => {
+                let _ = event_tx
+                    .send(BackendEvent::StaleSessionPrompt {
+                        instance: name,
+                        message,
+                    })
+                    .await;
+            }
+            Ok(_) => {
+                let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if needs_elevation(&msg) {
+                    let _ = event_tx
+                        .send(BackendEvent::ElevationRequired {
+                            instance: name,
+                            message: msg,
+                            expected_pid: None,
+                        })
+                        .await;
+                } else {
+                    let _ = event_tx
+                        .send(BackendEvent::Toast {
+                            ok: false,
+                            message: msg,
+                        })
+                        .await;
+                }
             }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_command(
     cmd: UiCommand,
     endpoint: &Path,
     context: &crate::windows::Context,
     state: &mut ActorState,
-    event_tx: &mpsc::UnboundedSender<BackendEvent>,
-    int_tx: &mpsc::UnboundedSender<InternalMsg>,
+    event_tx: &mpsc::Sender<BackendEvent>,
+    int_tx: &mpsc::Sender<InternalMsg>,
     activity_log: &Option<Arc<tui_log::Log>>,
-    refresh_in_flight: &mut Option<JoinHandle<()>>,
 ) {
-    // Keep actor's snapshot of rows/details reasonably fresh for socket lookups.
-    let _ = &state.last_core_error;
-
     match cmd {
         UiCommand::Refresh => {
-            trigger_refresh(
-                endpoint,
-                &context.home,
-                state,
-                event_tx,
-                int_tx,
-                refresh_in_flight,
-                true,
-            );
+            trigger_refresh(endpoint, state, event_tx, int_tx, true);
         }
         UiCommand::SelectInstance(inst) => {
-            state.active_instance = Some(inst.clone());
-            trigger_refresh(
-                endpoint,
-                &context.home,
-                state,
-                event_tx,
-                int_tx,
-                refresh_in_flight,
-                true,
-            );
+            state.active_instance = Some(inst);
+            state.explain_gen.fetch_add(1, Ordering::AcqRel);
+            state.fake_ip_gen.fetch_add(1, Ordering::AcqRel);
+            trigger_refresh(endpoint, state, event_tx, int_tx, true);
         }
         UiCommand::CreateInstance { name, kind } => {
             spawn_manager_op(
@@ -502,10 +716,12 @@ fn handle_command(
             let event_tx = event_tx.clone();
             let int_tx = int_tx.clone();
             tokio::spawn(async move {
-                let _ = event_tx.send(BackendEvent::Busy(Some(format!(
-                    "TUN -> {}",
-                    if enabled { "ON" } else { "OFF" }
-                ))));
+                let _ = event_tx
+                    .send(BackendEvent::Busy(Some(format!(
+                        "TUN -> {}",
+                        if enabled { "ON" } else { "OFF" }
+                    ))))
+                    .await;
                 let res = async {
                     let (pid, sock, boot_id) = core_link::resolve_socket(&endpoint, &instance).await?;
                     if enabled {
@@ -543,27 +759,33 @@ fn handle_command(
                     }
                 }
                 .await;
-                let _ = event_tx.send(BackendEvent::Busy(None));
+                let _ = event_tx.send(BackendEvent::Busy(None)).await;
                 match res {
                     Ok(None) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: true,
-                            message: format!("TUN {}", if enabled { "enabled" } else { "disabled" }),
-                        });
-                        let _ = int_tx.send(InternalMsg::TriggerRefresh);
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: true,
+                                message: format!("TUN {}", if enabled { "enabled" } else { "disabled" }),
+                            })
+                            .await;
+                        let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
                     }
                     Ok(Some((message, expected_pid))) => {
-                        let _ = event_tx.send(BackendEvent::ElevationRequired {
-                            instance,
-                            message,
-                            expected_pid,
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::ElevationRequired {
+                                instance,
+                                message,
+                                expected_pid,
+                            })
+                            .await;
                     }
                     Err(err) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: false,
+                                message: format!("{err:#}"),
+                            })
+                            .await;
                     }
                 }
             });
@@ -622,41 +844,49 @@ fn handle_command(
                 format!("Updated relay chain for {group}"),
             );
         }
-        UiCommand::Disconnect { instance, id } => {
-            let label = match id {
-                Some(cid) => format!("Closed connection #{cid}"),
-                None => "Closed all connections".into(),
-            };
-            spawn_runtime_cmd(
-                endpoint,
-                event_tx,
-                int_tx,
-                instance,
-                RuntimeCmd::Disconnect(id),
-                label,
-            );
+        UiCommand::Disconnect {
+            instance,
+            boot_id,
+            id,
+        } => {
+            spawn_disconnect(endpoint, event_tx, int_tx, instance, boot_id, id);
         }
         UiCommand::ExplainRoute { instance, request } => {
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
-            tokio::spawn(async move {
+            let seq = state.explain_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            let gen_ref = state.explain_gen.clone();
+            state.bg_tasks.push(tokio::spawn(async move {
                 let res = async {
                     let (pid, sock, boot_id) = core_link::resolve_socket(&endpoint, &instance).await?;
-                    core_link::explain_route(&sock, pid, boot_id.as_deref(), request).await
+                    let exp = core_link::explain_route(&sock, pid, boot_id.as_deref(), request).await?;
+                    Ok::<_, anyhow::Error>((boot_id, exp))
                 }
                 .await;
+                if gen_ref.load(Ordering::Acquire) != seq {
+                    return;
+                }
                 match res {
-                    Ok(exp) => {
-                        let _ = event_tx.send(BackendEvent::RouteExplained(Box::new(exp)));
+                    Ok((boot_id, exp)) => {
+                        let _ = event_tx
+                            .send(BackendEvent::RouteExplainedScoped {
+                                instance,
+                                boot_id,
+                                seq,
+                                explanation: Box::new(exp),
+                            })
+                            .await;
                     }
                     Err(err) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: false,
+                                message: format!("{err:#}"),
+                            })
+                            .await;
                     }
                 }
-            });
+            }));
         }
         UiCommand::FakeIpLookup {
             instance,
@@ -664,31 +894,48 @@ fn handle_command(
         } => {
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
-            tokio::spawn(async move {
+            let seq = state.fake_ip_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            let gen_ref = state.fake_ip_gen.clone();
+            state.bg_tasks.push(tokio::spawn(async move {
                 let addr_strs: Vec<String> = addresses.iter().map(ToString::to_string).collect();
                 let res = async {
                     let (_pid, sock, boot_id) = core_link::resolve_socket(&endpoint, &instance).await?;
-                    core_link::fake_ip_lookup(&sock, &instance, boot_id.as_deref(), addr_strs).await
+                    let reply =
+                        core_link::fake_ip_lookup(&sock, &instance, boot_id.as_deref(), addr_strs)
+                            .await?;
+                    Ok::<_, anyhow::Error>((boot_id, reply))
                 }
                 .await;
+                if gen_ref.load(Ordering::Acquire) != seq {
+                    return;
+                }
                 match res {
-                    Ok(reply) => {
-                        let _ = event_tx.send(BackendEvent::FakeIpResolved(Box::new(reply)));
+                    Ok((boot_id, reply)) => {
+                        let _ = event_tx
+                            .send(BackendEvent::FakeIpResolvedScoped {
+                                instance,
+                                boot_id,
+                                seq,
+                                reply: Box::new(reply),
+                            })
+                            .await;
                     }
                     Err(err) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: false,
+                                message: format!("{err:#}"),
+                            })
+                            .await;
                     }
                 }
-            });
+            }));
         }
         UiCommand::SetLogLevel { instance, level } => {
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
             let int_tx = int_tx.clone();
-            tokio::spawn(async move {
+            state.bg_tasks.push(tokio::spawn(async move {
                 match protocol::execute(
                     &endpoint,
                     v2::Command::SetLogLevel {
@@ -701,21 +948,27 @@ fn handle_command(
                     Ok(body) => {
                         let msg = protocol::done_message(body)
                             .unwrap_or_else(|_| format!("Log level -> {}", level.as_str()));
-                        let _ = event_tx.send(BackendEvent::LogLevelUpdated { instance, level });
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: true,
-                            message: msg,
-                        });
-                        let _ = int_tx.send(InternalMsg::TriggerRefresh);
+                        let _ = event_tx
+                            .send(BackendEvent::LogLevelUpdated { instance, level })
+                            .await;
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: true,
+                                message: msg,
+                            })
+                            .await;
+                        let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
                     }
                     Err(err) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: false,
+                                message: format!("{err:#}"),
+                            })
+                            .await;
                     }
                 }
-            });
+            }));
         }
         UiCommand::UpdateSubscriptions { instance } => {
             spawn_manager_op(
@@ -734,8 +987,10 @@ fn handle_command(
         } => {
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
-            tokio::spawn(async move {
-                let _ = event_tx.send(BackendEvent::Busy(Some(format!("Probing {outbound}..."))));
+            state.bg_tasks.push(tokio::spawn(async move {
+                let _ = event_tx
+                    .send(BackendEvent::Busy(Some(format!("Probing {outbound}..."))))
+                    .await;
                 let res = protocol::exit_probe(
                     &endpoint,
                     instance.clone(),
@@ -744,38 +999,44 @@ fn handle_command(
                     Some(Duration::from_secs(60)),
                 )
                 .await;
-                let _ = event_tx.send(BackendEvent::Busy(None));
+                let _ = event_tx.send(BackendEvent::Busy(None)).await;
                 match res {
                     Ok(probe) => {
-                        let _ = event_tx.send(BackendEvent::ExitProbeFinished(ExitProbeResult {
-                            instance,
-                            outbound: probe.outbound,
-                            connect_ms: probe.connect_ms,
-                            elapsed_ms: probe.elapsed_ms,
-                            ip: probe.ip.map(|addr| addr.to_string()),
-                            error: probe.error,
-                        }));
+                        let _ = event_tx
+                            .send(BackendEvent::ExitProbeFinished(ExitProbeResult {
+                                instance,
+                                outbound: probe.outbound,
+                                connect_ms: probe.connect_ms,
+                                elapsed_ms: probe.elapsed_ms,
+                                ip: probe.ip.map(|addr| addr.to_string()),
+                                error: probe.error,
+                            }))
+                            .await;
                     }
                     Err(err) => {
-                        let _ = event_tx.send(BackendEvent::ExitProbeFinished(ExitProbeResult {
-                            instance,
-                            outbound,
-                            connect_ms: None,
-                            elapsed_ms: 0,
-                            ip: None,
-                            error: Some(format!("{err:#}")),
-                        }));
+                        let _ = event_tx
+                            .send(BackendEvent::ExitProbeFinished(ExitProbeResult {
+                                instance,
+                                outbound,
+                                connect_ms: None,
+                                elapsed_ms: 0,
+                                ip: None,
+                                error: Some(format!("{err:#}")),
+                            }))
+                            .await;
                     }
                 }
-            });
+            }));
         }
         UiCommand::GroupDiagnostics { instance, targets } => {
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
-            tokio::spawn(async move {
-                let _ = event_tx.send(BackendEvent::Busy(Some(format!(
-                    "Running diagnostics ({instance})..."
-                ))));
+            state.bg_tasks.push(tokio::spawn(async move {
+                let _ = event_tx
+                    .send(BackendEvent::Busy(Some(format!(
+                        "Running diagnostics ({instance})..."
+                    ))))
+                    .await;
                 let res = protocol::execute(
                     &endpoint,
                     v2::Command::Diagnostics {
@@ -784,143 +1045,232 @@ fn handle_command(
                     },
                 )
                 .await;
-                let _ = event_tx.send(BackendEvent::Busy(None));
+                let _ = event_tx.send(BackendEvent::Busy(None)).await;
                 match res {
                     Ok(ResponseBody::Diagnostics(val)) => {
                         match serde_json::from_value::<astra_model::diagnostics::Report>(val) {
                             Ok(report) => {
                                 let count = report.probes.len();
-                                let _ = event_tx.send(BackendEvent::GroupDiagnosticsFinished {
-                                    instance,
-                                    report: Box::new(report),
-                                });
-                                let _ = event_tx.send(BackendEvent::Toast {
-                                    ok: true,
-                                    message: format!("Diagnostics complete ({count} probes)"),
-                                });
+                                let _ = event_tx
+                                    .send(BackendEvent::GroupDiagnosticsFinished {
+                                        instance,
+                                        report: Box::new(report),
+                                    })
+                                    .await;
+                                let _ = event_tx
+                                    .send(BackendEvent::Toast {
+                                        ok: true,
+                                        message: format!("Diagnostics complete ({count} probes)"),
+                                    })
+                                    .await;
                             }
                             Err(err) => {
-                                let _ = event_tx.send(BackendEvent::Toast {
-                                    ok: false,
-                                    message: format!("Decode diagnostics: {err}"),
-                                });
+                                let _ = event_tx
+                                    .send(BackendEvent::Toast {
+                                        ok: false,
+                                        message: format!("Decode diagnostics: {err}"),
+                                    })
+                                    .await;
                             }
                         }
                     }
                     Ok(other) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: false,
-                            message: format!("Unexpected diagnostics reply: {other:?}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: false,
+                                message: format!("Unexpected diagnostics reply: {other:?}"),
+                            })
+                            .await;
                     }
                     Err(err) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: false,
+                                message: format!("{err:#}"),
+                            })
+                            .await;
                     }
                 }
-            });
+            }));
         }
         UiCommand::NetworkDiagnostics { instance, request } => {
-            let endpoint = endpoint.to_owned();
-            let event_tx = event_tx.clone();
-            let int_tx = int_tx.clone();
             let label = format!("{}", request.probe);
-            tokio::spawn(async move {
-                let op_id = protocol::id();
-                let client = network_diagnostics::Client::new(&endpoint);
-                match client.submit(op_id.clone(), instance, request).await {
-                    Ok(task) => {
-                        let _ = int_tx.send(InternalMsg::TrackDiagOp {
-                            operation_id: task.id.clone(),
-                        });
-                        let _ = event_tx.send(BackendEvent::DiagStarted {
-                            operation_id: task.id,
-                            label,
-                        });
-                    }
-                    Err(err) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
-                    }
-                }
-            });
+            start_diag_job(
+                endpoint,
+                state,
+                event_tx,
+                label,
+                DiagSubmitKind::Single { instance, request },
+            );
         }
         UiCommand::NetworkDiagnosticsBatch { instance, request } => {
-            let endpoint = endpoint.to_owned();
-            let event_tx = event_tx.clone();
-            let int_tx = int_tx.clone();
-            tokio::spawn(async move {
-                let op_id = protocol::id();
-                let client = network_diagnostics::Client::new(&endpoint);
-                let count = request.projects.len();
-                match client.submit_batch(op_id.clone(), instance, request).await {
-                    Ok(task) => {
-                        let _ = int_tx.send(InternalMsg::TrackDiagOp {
-                            operation_id: task.id.clone(),
-                        });
-                        let _ = event_tx.send(BackendEvent::DiagStarted {
-                            operation_id: task.id,
-                            label: format!("Batch diagnostics ({count})"),
-                        });
-                    }
-                    Err(err) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
-                    }
-                }
-            });
+            let count = request.projects.len();
+            start_diag_job(
+                endpoint,
+                state,
+                event_tx,
+                format!("Batch diagnostics ({count})"),
+                DiagSubmitKind::Batch { instance, request },
+            );
         }
         UiCommand::CancelTask { operation_id } => {
+            let maybe_active = state
+                .active_diag
+                .as_ref()
+                .filter(|h| h.operation_id == operation_id)
+                .cloned();
+            if let Some(active) = &maybe_active {
+                active.cancel_flag.store(true, Ordering::Release);
+            }
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
-            tokio::spawn(async move {
+            state.bg_tasks.push(tokio::spawn(async move {
+                if let Some(active) = maybe_active {
+                    let mut rx = active.submit_watch;
+                    let cancelled_before_submit_error = match rx.wait_for(|v| v.is_some()).await {
+                        Ok(val) => matches!(&*val, Some(Err(_))),
+                        Err(_) => false,
+                    };
+                    if cancelled_before_submit_error {
+                        return;
+                    }
+                }
                 let client = network_diagnostics::Client::new(&endpoint);
                 let cancel_id = protocol::id();
                 match client.cancel(&operation_id, cancel_id).await {
-                    Ok(report) => {
-                        let _ = event_tx.send(BackendEvent::DiagReportUpdated(Box::new(report)));
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: true,
-                            message: "Diagnostic task cancelled".into(),
-                        });
+                    Ok(first_page) => {
+                        let mut cursor = first_page.cursor.clone();
+                        let mut has_more = first_page.has_more;
+                        let mut final_state = first_page.state;
+                        let mut final_message = first_page.message.clone();
+                        let _ = event_tx
+                            .send(BackendEvent::DiagReportUpdated(Box::new(first_page)))
+                            .await;
+                        let mut retries: u32 = 0;
+                        while has_more {
+                            match client.report(&operation_id, Some(cursor.clone())).await {
+                                Ok(page) => {
+                                    retries = 0;
+                                    cursor = page.cursor.clone();
+                                    has_more = page.has_more;
+                                    final_state = page.state;
+                                    final_message = page.message.clone();
+                                    let _ = event_tx
+                                        .send(BackendEvent::DiagReportUpdated(Box::new(page)))
+                                        .await;
+                                }
+                                Err(err) => {
+                                    retries += 1;
+                                    if retries >= MAX_DIAG_POLL_RETRIES {
+                                        let _ = event_tx
+                                            .send(BackendEvent::DiagFailed {
+                                                operation_id: operation_id.clone(),
+                                                message: format!(
+                                                    "Diagnostic report failed after cancel: {err:#}"
+                                                ),
+                                            })
+                                            .await;
+                                        return;
+                                    }
+                                    tokio::time::sleep(DIAG_POLL_INTERVAL).await;
+                                }
+                            }
+                        }
+                        let (ok, toast_msg) = match final_state {
+                            NetworkState::Cancelled | NetworkState::Interrupted => {
+                                (true, "Diagnostic task cancelled".to_owned())
+                            }
+                            NetworkState::Complete => (
+                                true,
+                                if final_message.is_empty() {
+                                    "Diagnostic task completed".to_owned()
+                                } else {
+                                    final_message
+                                },
+                            ),
+                            _ => (
+                                false,
+                                if final_message.is_empty() {
+                                    format!("Diagnostic finished: {final_state:?}")
+                                } else {
+                                    final_message
+                                },
+                            ),
+                        };
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok,
+                                message: toast_msg,
+                            })
+                            .await;
                     }
                     Err(err) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
+                        if let Ok(page) = client.report(&operation_id, None).await {
+                            if page.state.terminal() {
+                                let mut cursor = page.cursor.clone();
+                                let mut has_more = page.has_more;
+                                let st = page.state;
+                                let _ = event_tx
+                                    .send(BackendEvent::DiagReportUpdated(Box::new(page)))
+                                    .await;
+                                while has_more {
+                                    match client.report(&operation_id, Some(cursor.clone())).await {
+                                        Ok(next) => {
+                                            cursor = next.cursor.clone();
+                                            has_more = next.has_more;
+                                            let _ = event_tx
+                                                .send(BackendEvent::DiagReportUpdated(Box::new(next)))
+                                                .await;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                let _ = event_tx
+                                    .send(BackendEvent::Toast {
+                                        ok: st == NetworkState::Complete
+                                            || st == NetworkState::Cancelled,
+                                        message: format!("Diagnostic already terminated ({st:?})"),
+                                    })
+                                    .await;
+                                return;
+                            }
+                        }
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: false,
+                                message: format!("{err:#}"),
+                            })
+                            .await;
                     }
                 }
-            });
+            }));
         }
         UiCommand::QueryNetworkState => {
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
-            tokio::spawn(async move {
+            state.bg_tasks.push(tokio::spawn(async move {
                 match protocol::query(&endpoint, v2::Query::NetworkState).await {
                     Ok(ResponseBody::NetworkState(snapshot)) => {
-                        let _ = event_tx.send(BackendEvent::NetworkStateUpdated(Box::new(snapshot)));
+                        let _ = event_tx
+                            .send(BackendEvent::NetworkStateUpdated(Box::new(snapshot)))
+                            .await;
                     }
                     Ok(_) => {}
                     Err(err) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: false,
+                                message: format!("{err:#}"),
+                            })
+                            .await;
                     }
                 }
-            });
+            }));
         }
         UiCommand::FetchMonitor { instance } => {
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
-            tokio::spawn(async move {
+            state.bg_tasks.push(tokio::spawn(async move {
                 let res = async {
                     let snap = protocol::instances(&endpoint).await?;
                     let row = snap
@@ -940,24 +1290,28 @@ fn handle_command(
                 .await;
                 match res {
                     Ok(mon) => {
-                        let _ = event_tx.send(BackendEvent::MonitorUpdated {
-                            instance,
-                            snapshot: Box::new(mon),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::MonitorUpdated {
+                                instance,
+                                snapshot: Box::new(mon),
+                            })
+                            .await;
                     }
                     Err(err) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: false,
+                                message: format!("{err:#}"),
+                            })
+                            .await;
                     }
                 }
-            });
+            }));
         }
         UiCommand::LoadCoreDoc { instance } => {
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
-            tokio::spawn(async move {
+            state.bg_tasks.push(tokio::spawn(async move {
                 let res = match protocol::query(
                     &endpoint,
                     v2::Query::Document {
@@ -978,13 +1332,15 @@ fn handle_command(
                     Ok(other) => Err(format!("Unexpected document reply: {other:?}")),
                     Err(err) => Err(format!("{err:#}")),
                 };
-                let _ = event_tx.send(BackendEvent::CoreDocLoaded { instance, doc: res });
-            });
+                let _ = event_tx
+                    .send(BackendEvent::CoreDocLoaded { instance, doc: res })
+                    .await;
+            }));
         }
         UiCommand::LoadRoutingDoc { instance } => {
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
-            tokio::spawn(async move {
+            state.bg_tasks.push(tokio::spawn(async move {
                 let res = match protocol::query(
                     &endpoint,
                     v2::Query::RoutingDocument {
@@ -1005,26 +1361,30 @@ fn handle_command(
                     Ok(other) => Err(format!("Unexpected routing reply: {other:?}")),
                     Err(err) => Err(format!("{err:#}")),
                 };
-                let _ = event_tx.send(BackendEvent::RoutingDocLoaded { instance, doc: res });
-            });
+                let _ = event_tx
+                    .send(BackendEvent::RoutingDocLoaded { instance, doc: res })
+                    .await;
+            }));
         }
         UiCommand::LoadNodeSources { instance } => {
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
-            tokio::spawn(async move {
+            state.bg_tasks.push(tokio::spawn(async move {
                 let res = protocol::node_sources(&endpoint, instance.clone())
                     .await
                     .map_err(|e| format!("{e:#}"));
-                let _ = event_tx.send(BackendEvent::NodeSourcesLoaded {
-                    instance,
-                    sources: res,
-                });
-            });
+                let _ = event_tx
+                    .send(BackendEvent::NodeSourcesLoaded {
+                        instance,
+                        sources: res,
+                    })
+                    .await;
+            }));
         }
         UiCommand::LoadNodesDoc { instance, path } => {
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
-            tokio::spawn(async move {
+            state.bg_tasks.push(tokio::spawn(async move {
                 let res = match protocol::nodes_document(&endpoint, instance.clone(), path.clone())
                     .await
                 {
@@ -1039,26 +1399,32 @@ fn handle_command(
                     }),
                     Err(err) => Err(format!("{err:#}")),
                 };
-                let _ = event_tx.send(BackendEvent::NodesDocLoaded { instance, doc: res });
-            });
+                let _ = event_tx
+                    .send(BackendEvent::NodesDocLoaded { instance, doc: res })
+                    .await;
+            }));
         }
         UiCommand::LoadNodeTags { instance } => {
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
-            tokio::spawn(async move {
+            state.bg_tasks.push(tokio::spawn(async move {
                 if let Ok(tags) = protocol::node_tags(&endpoint, instance.clone()).await {
-                    let _ = event_tx.send(BackendEvent::NodeTagsLoaded { instance, tags });
+                    let _ = event_tx
+                        .send(BackendEvent::NodeTagsLoaded { instance, tags })
+                        .await;
                 }
-            });
+            }));
         }
         UiCommand::LoadSubscriptionNodes { instance } => {
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
-            tokio::spawn(async move {
+            state.bg_tasks.push(tokio::spawn(async move {
                 if let Ok(nodes) = protocol::subscription_nodes(&endpoint, instance.clone()).await {
-                    let _ = event_tx.send(BackendEvent::SubscriptionNodesLoaded { instance, nodes });
+                    let _ = event_tx
+                        .send(BackendEvent::SubscriptionNodesLoaded { instance, nodes })
+                        .await;
                 }
-            });
+            }));
         }
         UiCommand::SaveConfig {
             instance,
@@ -1068,18 +1434,22 @@ fn handle_command(
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
             let int_tx = int_tx.clone();
-            tokio::spawn(async move {
-                let _ = event_tx.send(BackendEvent::Busy(Some(format!("Saving {instance}..."))));
+            state.bg_tasks.push(tokio::spawn(async move {
+                let _ = event_tx
+                    .send(BackendEvent::Busy(Some(format!("Saving {instance}..."))))
+                    .await;
                 let res = protocol::save_document(&endpoint, instance.clone(), original, text).await;
-                let _ = event_tx.send(BackendEvent::Busy(None));
+                let _ = event_tx.send(BackendEvent::Busy(None)).await;
                 match res {
                     Ok(message) => {
-                        let _ = event_tx.send(BackendEvent::SaveCompleted {
-                            instance: instance.clone(),
-                            kind: DocKind::Core,
-                            ok: true,
-                            message,
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::SaveCompleted {
+                                instance: instance.clone(),
+                                kind: DocKind::Core,
+                                ok: true,
+                                message,
+                            })
+                            .await;
                         if let Ok(ResponseBody::Document(doc)) = protocol::query(
                             &endpoint,
                             v2::Query::Document {
@@ -1088,31 +1458,35 @@ fn handle_command(
                         )
                         .await
                         {
-                            let _ = event_tx.send(BackendEvent::CoreDocLoaded {
-                                instance,
-                                doc: Ok(LoadedDoc {
-                                    instance: doc.instance,
-                                    kind: DocKind::Core,
-                                    path: doc.path,
-                                    original: doc.text.clone(),
-                                    text: doc.text,
-                                    revision: doc.revision,
-                                    writable: true,
-                                }),
-                            });
+                            let _ = event_tx
+                                .send(BackendEvent::CoreDocLoaded {
+                                    instance,
+                                    doc: Ok(LoadedDoc {
+                                        instance: doc.instance,
+                                        kind: DocKind::Core,
+                                        path: doc.path,
+                                        original: doc.text.clone(),
+                                        text: doc.text,
+                                        revision: doc.revision,
+                                        writable: true,
+                                    }),
+                                })
+                                .await;
                         }
-                        let _ = int_tx.send(InternalMsg::TriggerRefresh);
+                        let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
                     }
                     Err(err) => {
-                        let _ = event_tx.send(BackendEvent::SaveCompleted {
-                            instance,
-                            kind: DocKind::Core,
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::SaveCompleted {
+                                instance,
+                                kind: DocKind::Core,
+                                ok: false,
+                                message: format!("{err:#}"),
+                            })
+                            .await;
                     }
                 }
-            });
+            }));
         }
         UiCommand::SaveRouting {
             instance,
@@ -1122,22 +1496,26 @@ fn handle_command(
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
             let int_tx = int_tx.clone();
-            tokio::spawn(async move {
-                let _ = event_tx.send(BackendEvent::Busy(Some(format!(
-                    "Saving routing ({instance})..."
-                ))));
+            state.bg_tasks.push(tokio::spawn(async move {
+                let _ = event_tx
+                    .send(BackendEvent::Busy(Some(format!(
+                        "Saving routing ({instance})..."
+                    ))))
+                    .await;
                 let res =
                     protocol::save_routing_document(&endpoint, instance.clone(), original, text)
                         .await;
-                let _ = event_tx.send(BackendEvent::Busy(None));
+                let _ = event_tx.send(BackendEvent::Busy(None)).await;
                 match res {
                     Ok(message) => {
-                        let _ = event_tx.send(BackendEvent::SaveCompleted {
-                            instance: instance.clone(),
-                            kind: DocKind::Routing,
-                            ok: true,
-                            message,
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::SaveCompleted {
+                                instance: instance.clone(),
+                                kind: DocKind::Routing,
+                                ok: true,
+                                message,
+                            })
+                            .await;
                         if let Ok(ResponseBody::Document(doc)) = protocol::query(
                             &endpoint,
                             v2::Query::RoutingDocument {
@@ -1146,31 +1524,35 @@ fn handle_command(
                         )
                         .await
                         {
-                            let _ = event_tx.send(BackendEvent::RoutingDocLoaded {
-                                instance: instance.clone(),
-                                doc: Ok(LoadedDoc {
-                                    instance,
-                                    kind: DocKind::Routing,
-                                    path: doc.path,
-                                    original: doc.text.clone(),
-                                    text: doc.text,
-                                    revision: doc.revision,
-                                    writable: true,
-                                }),
-                            });
+                            let _ = event_tx
+                                .send(BackendEvent::RoutingDocLoaded {
+                                    instance: instance.clone(),
+                                    doc: Ok(LoadedDoc {
+                                        instance,
+                                        kind: DocKind::Routing,
+                                        path: doc.path,
+                                        original: doc.text.clone(),
+                                        text: doc.text,
+                                        revision: doc.revision,
+                                        writable: true,
+                                    }),
+                                })
+                                .await;
                         }
-                        let _ = int_tx.send(InternalMsg::TriggerRefresh);
+                        let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
                     }
                     Err(err) => {
-                        let _ = event_tx.send(BackendEvent::SaveCompleted {
-                            instance,
-                            kind: DocKind::Routing,
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::SaveCompleted {
+                                instance,
+                                kind: DocKind::Routing,
+                                ok: false,
+                                message: format!("{err:#}"),
+                            })
+                            .await;
                     }
                 }
-            });
+            }));
         }
         UiCommand::SaveNodes {
             instance,
@@ -1181,10 +1563,12 @@ fn handle_command(
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
             let int_tx = int_tx.clone();
-            tokio::spawn(async move {
-                let _ = event_tx.send(BackendEvent::Busy(Some(format!(
-                    "Saving nodes ({instance})..."
-                ))));
+            state.bg_tasks.push(tokio::spawn(async move {
+                let _ = event_tx
+                    .send(BackendEvent::Busy(Some(format!(
+                        "Saving nodes ({instance})..."
+                    ))))
+                    .await;
                 let res = protocol::save_nodes_document(
                     &endpoint,
                     instance.clone(),
@@ -1193,84 +1577,100 @@ fn handle_command(
                     text,
                 )
                 .await;
-                let _ = event_tx.send(BackendEvent::Busy(None));
+                let _ = event_tx.send(BackendEvent::Busy(None)).await;
                 match res {
                     Ok(message) => {
-                        let _ = event_tx.send(BackendEvent::SaveCompleted {
-                            instance: instance.clone(),
-                            kind: DocKind::Nodes(path.clone()),
-                            ok: true,
-                            message,
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::SaveCompleted {
+                                instance: instance.clone(),
+                                kind: DocKind::Nodes(path.clone()),
+                                ok: true,
+                                message,
+                            })
+                            .await;
                         if let Ok(doc) =
                             protocol::nodes_document(&endpoint, instance.clone(), path).await
                         {
-                            let _ = event_tx.send(BackendEvent::NodesDocLoaded {
-                                instance: instance.clone(),
-                                doc: Ok(LoadedDoc {
+                            let _ = event_tx
+                                .send(BackendEvent::NodesDocLoaded {
                                     instance: instance.clone(),
-                                    kind: DocKind::Nodes(Some(doc.path.clone())),
-                                    path: doc.path,
-                                    original: doc.text.clone(),
-                                    text: doc.text,
-                                    revision: doc.revision,
-                                    writable: doc.writable,
-                                }),
-                            });
+                                    doc: Ok(LoadedDoc {
+                                        instance: instance.clone(),
+                                        kind: DocKind::Nodes(Some(doc.path.clone())),
+                                        path: doc.path,
+                                        original: doc.text.clone(),
+                                        text: doc.text,
+                                        revision: doc.revision,
+                                        writable: doc.writable,
+                                    }),
+                                })
+                                .await;
                         }
                         if let Ok(tags) = protocol::node_tags(&endpoint, instance.clone()).await {
-                            let _ = event_tx.send(BackendEvent::NodeTagsLoaded { instance, tags });
+                            let _ = event_tx
+                                .send(BackendEvent::NodeTagsLoaded { instance, tags })
+                                .await;
                         }
-                        let _ = int_tx.send(InternalMsg::TriggerRefresh);
+                        let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
                     }
                     Err(err) => {
-                        let _ = event_tx.send(BackendEvent::SaveCompleted {
-                            instance,
-                            kind: DocKind::Nodes(path),
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::SaveCompleted {
+                                instance,
+                                kind: DocKind::Nodes(path),
+                                ok: false,
+                                message: format!("{err:#}"),
+                            })
+                            .await;
                     }
                 }
-            });
+            }));
         }
         UiCommand::SaveBundle { instance, files } => {
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
             let int_tx = int_tx.clone();
-            tokio::spawn(async move {
-                let _ = event_tx.send(BackendEvent::Busy(Some(format!(
-                    "Saving bundle ({instance})..."
-                ))));
+            state.bg_tasks.push(tokio::spawn(async move {
+                let _ = event_tx
+                    .send(BackendEvent::Busy(Some(format!(
+                        "Saving bundle ({instance})..."
+                    ))))
+                    .await;
                 let res = protocol::save_bundle(&endpoint, instance.clone(), files).await;
-                let _ = event_tx.send(BackendEvent::Busy(None));
+                let _ = event_tx.send(BackendEvent::Busy(None)).await;
                 match res {
                     Ok(message) => {
-                        let _ = event_tx.send(BackendEvent::SaveCompleted {
-                            instance,
-                            kind: DocKind::Core,
-                            ok: true,
-                            message,
-                        });
-                        let _ = int_tx.send(InternalMsg::TriggerRefresh);
+                        let _ = event_tx
+                            .send(BackendEvent::SaveCompleted {
+                                instance,
+                                kind: DocKind::Core,
+                                ok: true,
+                                message,
+                            })
+                            .await;
+                        let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
                     }
                     Err(err) => {
-                        let _ = event_tx.send(BackendEvent::SaveCompleted {
-                            instance,
-                            kind: DocKind::Core,
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::SaveCompleted {
+                                instance,
+                                kind: DocKind::Core,
+                                ok: false,
+                                message: format!("{err:#}"),
+                            })
+                            .await;
                     }
                 }
-            });
+            }));
         }
         UiCommand::ImportConfig { instance, input } => {
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
             let int_tx = int_tx.clone();
-            tokio::spawn(async move {
-                let _ = event_tx.send(BackendEvent::Busy(Some("Importing configuration...".into())));
+            state.bg_tasks.push(tokio::spawn(async move {
+                let _ = event_tx
+                    .send(BackendEvent::Busy(Some("Importing configuration...".into())))
+                    .await;
                 let res = async {
                     let snap = protocol::instances(&endpoint).await?;
                     let row = snap
@@ -1353,7 +1753,7 @@ fn handle_command(
                     Ok::<_, anyhow::Error>((msg, imported.warnings))
                 }
                 .await;
-                let _ = event_tx.send(BackendEvent::Busy(None));
+                let _ = event_tx.send(BackendEvent::Busy(None)).await;
                 match res {
                     Ok((msg, warnings)) => {
                         let suffix = if warnings.is_empty() {
@@ -1361,20 +1761,24 @@ fn handle_command(
                         } else {
                             format!(" ({} warnings)", warnings.len())
                         };
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: true,
-                            message: format!("{msg}{suffix}"),
-                        });
-                        let _ = int_tx.send(InternalMsg::TriggerRefresh);
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: true,
+                                message: format!("{msg}{suffix}"),
+                            })
+                            .await;
+                        let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
                     }
                     Err(err) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: false,
+                                message: format!("{err:#}"),
+                            })
+                            .await;
                     }
                 }
-            });
+            }));
         }
         UiCommand::ImportNodes {
             instance,
@@ -1385,8 +1789,10 @@ fn handle_command(
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
             let int_tx = int_tx.clone();
-            tokio::spawn(async move {
-                let _ = event_tx.send(BackendEvent::Busy(Some("Importing nodes...".into())));
+            state.bg_tasks.push(tokio::spawn(async move {
+                let _ = event_tx
+                    .send(BackendEvent::Busy(Some("Importing nodes...".into())))
+                    .await;
                 let res = async {
                     let current_doc =
                         protocol::nodes_document(&endpoint, instance.clone(), path.clone()).await?;
@@ -1413,33 +1819,41 @@ fn handle_command(
                     .await
                 }
                 .await;
-                let _ = event_tx.send(BackendEvent::Busy(None));
+                let _ = event_tx.send(BackendEvent::Busy(None)).await;
                 match res {
                     Ok(msg) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: true,
-                            message: msg,
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: true,
+                                message: msg,
+                            })
+                            .await;
                         if let Ok(tags) = protocol::node_tags(&endpoint, instance.clone()).await {
-                            let _ = event_tx.send(BackendEvent::NodeTagsLoaded { instance, tags });
+                            let _ = event_tx
+                                .send(BackendEvent::NodeTagsLoaded { instance, tags })
+                                .await;
                         }
-                        let _ = int_tx.send(InternalMsg::TriggerRefresh);
+                        let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
                     }
                     Err(err) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: false,
+                                message: format!("{err:#}"),
+                            })
+                            .await;
                     }
                 }
-            });
+            }));
         }
         UiCommand::SplitInlineNodes { instance } => {
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
             let int_tx = int_tx.clone();
-            tokio::spawn(async move {
-                let _ = event_tx.send(BackendEvent::Busy(Some("Extracting inline nodes...".into())));
+            state.bg_tasks.push(tokio::spawn(async move {
+                let _ = event_tx
+                    .send(BackendEvent::Busy(Some("Extracting inline nodes...".into())))
+                    .await;
                 let res = async {
                     let doc = match protocol::query(
                         &endpoint,
@@ -1473,26 +1887,30 @@ fn handle_command(
                     protocol::save_bundle(&endpoint, instance, files).await
                 }
                 .await;
-                let _ = event_tx.send(BackendEvent::Busy(None));
+                let _ = event_tx.send(BackendEvent::Busy(None)).await;
                 match res {
                     Ok(message) => {
-                        let _ = event_tx.send(BackendEvent::Toast { ok: true, message });
-                        let _ = int_tx.send(InternalMsg::TriggerRefresh);
+                        let _ = event_tx
+                            .send(BackendEvent::Toast { ok: true, message })
+                            .await;
+                        let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
                     }
                     Err(err) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: false,
+                                message: format!("{err:#}"),
+                            })
+                            .await;
                     }
                 }
-            });
+            }));
         }
         UiCommand::LoadLogSessions { source } => {
             let resolved = resolve_log_source(&source, &state.rows);
             let home_owned = context.home.clone();
             let event_tx = event_tx.clone();
-            tokio::spawn(async move {
+            state.bg_tasks.push(tokio::spawn(async move {
                 let sessions = tokio::task::spawn_blocking(move || {
                     crate::client::logs::list_sessions(&home_owned, &resolved)
                         .into_iter()
@@ -1506,31 +1924,44 @@ fn handle_command(
                 })
                 .await
                 .unwrap_or_default();
-                let _ = event_tx.send(BackendEvent::LogSessionsLoaded { source, sessions });
-            });
+                let _ = event_tx
+                    .send(BackendEvent::LogSessionsLoaded { source, sessions })
+                    .await;
+            }));
         }
         UiCommand::TailLogs {
             source,
             session_id,
             reset,
         } => {
-            if reset || state.log_source.as_deref() != Some(source.as_str()) || state.log_session != session_id {
+            if reset
+                || state.log_source.as_deref() != Some(source.as_str())
+                || state.log_session != session_id
+            {
+                state.log_gen = state.log_gen.wrapping_add(1);
                 state.log_source = Some(source);
                 state.log_session = session_id;
                 state.log_cursor = None;
                 state.log_partial.clear();
                 state.log_skip_prefix = false;
+                spawn_log_poll(&context.home, state, int_tx, true);
             }
         }
         UiCommand::ToggleTuiLog(enabled) => {
             state.tui_log_enabled = enabled;
             if enabled {
+                state.tui_gen = state.tui_gen.wrapping_add(1);
                 state.tui_cursor = None;
                 state.tui_partial.clear();
                 state.tui_skip_prefix = false;
+                state.log_gen = state.log_gen.wrapping_add(1);
                 state.log_source = Some("@tui".into());
                 state.log_session = None;
                 state.log_cursor = None;
+                state.log_partial.clear();
+                state.log_skip_prefix = false;
+                spawn_log_poll(&context.home, state, int_tx, true);
+                spawn_tui_log_poll(&context.home, state, int_tx, true);
             }
         }
         UiCommand::PrepareElevation {
@@ -1541,35 +1972,43 @@ fn handle_command(
             {
                 let endpoint = endpoint.to_owned();
                 let event_tx = event_tx.clone();
-                tokio::spawn(async move {
-                    let _ = event_tx.send(BackendEvent::Busy(Some("Preparing TUN elevation...".into())));
-                    let res = protocol::prepare_elevation(&endpoint, instance.clone(), expected_pid).await;
-                    let _ = event_tx.send(BackendEvent::Busy(None));
+                state.bg_tasks.push(tokio::spawn(async move {
+                    let _ = event_tx
+                        .send(BackendEvent::Busy(Some("Preparing TUN elevation...".into())))
+                        .await;
+                    let res =
+                        protocol::prepare_elevation(&endpoint, instance.clone(), expected_pid)
+                            .await;
+                    let _ = event_tx.send(BackendEvent::Busy(None)).await;
                     match res {
                         Ok(offer) => {
-                            let _ = event_tx.send(BackendEvent::ElevationOfferReady(
-                                crate::v2::action::ElevationOffer {
-                                    instance,
-                                    socket: offer.socket,
-                                    ticket: offer.ticket,
-                                    binary: offer.binary,
-                                    sudo: offer.sudo,
-                                },
-                            ));
+                            let _ = event_tx
+                                .send(BackendEvent::ElevationOfferReady(
+                                    crate::v2::action::ElevationOffer {
+                                        instance,
+                                        socket: offer.socket,
+                                        ticket: offer.ticket,
+                                        binary: offer.binary,
+                                        sudo: offer.sudo,
+                                    },
+                                ))
+                                .await;
                         }
                         Err(err) => {
-                            let _ = event_tx.send(BackendEvent::Toast {
-                                ok: false,
-                                message: format!("{err:#}"),
-                            });
+                            let _ = event_tx
+                                .send(BackendEvent::Toast {
+                                    ok: false,
+                                    message: format!("{err:#}"),
+                                })
+                                .await;
                         }
                     }
-                });
+                }));
             }
             #[cfg(not(unix))]
             {
                 let _ = (instance, expected_pid);
-                let _ = event_tx.send(BackendEvent::Toast {
+                let _ = event_tx.try_send(BackendEvent::Toast {
                     ok: false,
                     message: "Unix elevation hand-off is not applicable on this platform".into(),
                 });
@@ -1579,75 +2018,213 @@ fn handle_command(
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
             let int_tx = int_tx.clone();
-            tokio::spawn(async move {
-                let _ = event_tx.send(BackendEvent::Busy(Some("Waiting for elevated core...".into())));
+            state.bg_tasks.push(tokio::spawn(async move {
+                let _ = event_tx
+                    .send(BackendEvent::Busy(Some(
+                        "Waiting for elevated core...".into(),
+                    )))
+                    .await;
                 let res = protocol::wait_elevation(&endpoint, instance, ticket).await;
-                let _ = event_tx.send(BackendEvent::Busy(None));
+                let _ = event_tx.send(BackendEvent::Busy(None)).await;
                 match res {
                     Ok(_) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: true,
-                            message: "TUN enabled by elevated core".into(),
-                        });
-                        let _ = int_tx.send(InternalMsg::TriggerRefresh);
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: true,
+                                message: "TUN enabled by elevated core".into(),
+                            })
+                            .await;
+                        let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
                     }
                     Err(err) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: false,
+                                message: format!("{err:#}"),
+                            })
+                            .await;
                     }
                 }
-            });
+            }));
         }
         UiCommand::CancelElevation { instance, ticket } => {
             let endpoint = endpoint.to_owned();
             let event_tx = event_tx.clone();
             tokio::spawn(async move {
                 if let Err(err) = protocol::cancel_elevation(&endpoint, instance, ticket).await {
-                    let _ = event_tx.send(BackendEvent::Toast {
-                        ok: false,
-                        message: format!("{err:#}"),
-                    });
+                    let _ = event_tx
+                        .send(BackendEvent::Toast {
+                            ok: false,
+                            message: format!("{err:#}"),
+                        })
+                        .await;
                 }
             });
         }
         UiCommand::CopyToClipboard { label, text } => {
             let event_tx = event_tx.clone();
-            tokio::spawn(async move {
+            state.bg_tasks.push(tokio::spawn(async move {
                 let res = tokio::task::spawn_blocking(move || {
                     astra_platform::client_os::clipboard::copy(&text)
                 })
                 .await;
                 match res {
                     Ok(Ok(())) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: true,
-                            message: format!("Copied {label}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: true,
+                                message: format!("Copied {label}"),
+                            })
+                            .await;
                     }
                     Ok(Err(err)) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: false,
-                            message: format!("{err:#}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: false,
+                                message: format!("{err:#}"),
+                            })
+                            .await;
                     }
                     Err(err) => {
-                        let _ = event_tx.send(BackendEvent::Toast {
-                            ok: false,
-                            message: format!("{err}"),
-                        });
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: false,
+                                message: format!("{err}"),
+                            })
+                            .await;
                     }
                 }
-            });
+            }));
+        }
+    }
+}
+
+enum DiagSubmitKind {
+    Single {
+        instance: String,
+        request: astra_ipc::management::v2::NetworkDiagnosticsRequest,
+    },
+    Batch {
+        instance: String,
+        request: astra_ipc::management::v2::NetworkBatchRequest,
+    },
+}
+
+fn start_diag_job(
+    endpoint: &Path,
+    state: &mut ActorState,
+    event_tx: &mpsc::Sender<BackendEvent>,
+    label: String,
+    submit_kind: DiagSubmitKind,
+) {
+    let op_id = protocol::id();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let (submit_tx, submit_watch) = watch::channel(None::<Result<(), String>>);
+    state.active_diag = Some(ActiveDiagHandle {
+        operation_id: op_id.clone(),
+        cancel_flag: cancel_flag.clone(),
+        submit_watch,
+    });
+    let _ = event_tx.try_send(BackendEvent::DiagStarted {
+        operation_id: op_id.clone(),
+        label,
+    });
+
+    let endpoint = endpoint.to_owned();
+    let event_tx = event_tx.clone();
+    state.diag_task.replace(tokio::spawn(async move {
+        let client = network_diagnostics::Client::new(&endpoint);
+        let submit_res = match submit_kind {
+            DiagSubmitKind::Single { instance, request } => {
+                client.submit(op_id.clone(), instance, request).await
+            }
+            DiagSubmitKind::Batch { instance, request } => {
+                client.submit_batch(op_id.clone(), instance, request).await
+            }
+        };
+        match submit_res {
+            Ok(_) => {
+                let _ = submit_tx.send(Some(Ok(())));
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                let _ = submit_tx.send(Some(Err(msg.clone())));
+                let _ = event_tx
+                    .send(BackendEvent::DiagFailed {
+                        operation_id: op_id,
+                        message: msg,
+                    })
+                    .await;
+                return;
+            }
+        }
+
+        let mut cursor: Option<String> = None;
+        let mut retries: u32 = 0;
+        loop {
+            if cancel_flag.load(Ordering::Acquire) {
+                break;
+            }
+            match drain_report_pages(&client, &op_id, &mut cursor, &event_tx, &cancel_flag).await {
+                Ok(true) => break,
+                Ok(false) => {
+                    retries = 0;
+                    tokio::time::sleep(DIAG_POLL_INTERVAL).await;
+                }
+                Err(err) => {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    retries += 1;
+                    if retries >= MAX_DIAG_POLL_RETRIES {
+                        let _ = event_tx
+                            .send(BackendEvent::DiagFailed {
+                                operation_id: op_id,
+                                message: format!(
+                                    "Diagnostic report failed after {retries} retries: {err:#}"
+                                ),
+                            })
+                            .await;
+                        break;
+                    }
+                    tokio::time::sleep(DIAG_POLL_INTERVAL).await;
+                }
+            }
+        }
+    }));
+}
+
+async fn drain_report_pages(
+    client: &network_diagnostics::Client,
+    op_id: &str,
+    cursor: &mut Option<String>,
+    event_tx: &mpsc::Sender<BackendEvent>,
+    cancel_flag: &AtomicBool,
+) -> anyhow::Result<bool> {
+    loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let report: NetworkReport = client.report(op_id, cursor.clone()).await?;
+        *cursor = Some(report.cursor.clone());
+        let done = report.state.terminal() && !report.has_more;
+        let has_more = report.has_more;
+        let _ = event_tx
+            .send(BackendEvent::DiagReportUpdated(Box::new(report)))
+            .await;
+        if done {
+            return Ok(true);
+        }
+        if !has_more {
+            return Ok(false);
         }
     }
 }
 
 fn spawn_manager_op(
     endpoint: &Path,
-    event_tx: &mpsc::UnboundedSender<BackendEvent>,
-    int_tx: &mpsc::UnboundedSender<InternalMsg>,
+    event_tx: &mpsc::Sender<BackendEvent>,
+    int_tx: &mpsc::Sender<InternalMsg>,
     activity_log: &Option<Arc<tui_log::Log>>,
     busy: String,
     command: v2::Command,
@@ -1660,23 +2237,27 @@ fn spawn_manager_op(
         if let Some(log) = &activity_log {
             log.write("op", &busy);
         }
-        let _ = event_tx.send(BackendEvent::Busy(Some(busy)));
+        let _ = event_tx.send(BackendEvent::Busy(Some(busy))).await;
         let res = protocol::execute(&endpoint, command).await;
-        let _ = event_tx.send(BackendEvent::Busy(None));
+        let _ = event_tx.send(BackendEvent::Busy(None)).await;
         match res {
             Ok(body) => {
                 let msg = protocol::done_message(body).unwrap_or_else(|_| "Done".into());
-                let _ = event_tx.send(BackendEvent::Toast {
-                    ok: true,
-                    message: msg,
-                });
-                let _ = int_tx.send(InternalMsg::TriggerRefresh);
+                let _ = event_tx
+                    .send(BackendEvent::Toast {
+                        ok: true,
+                        message: msg,
+                    })
+                    .await;
+                let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
             }
             Err(err) => {
-                let _ = event_tx.send(BackendEvent::Toast {
-                    ok: false,
-                    message: format!("{err:#}"),
-                });
+                let _ = event_tx
+                    .send(BackendEvent::Toast {
+                        ok: false,
+                        message: format!("{err:#}"),
+                    })
+                    .await;
             }
         }
     });
@@ -1684,8 +2265,8 @@ fn spawn_manager_op(
 
 fn spawn_start(
     endpoint: &Path,
-    event_tx: &mpsc::UnboundedSender<BackendEvent>,
-    int_tx: &mpsc::UnboundedSender<InternalMsg>,
+    event_tx: &mpsc::Sender<BackendEvent>,
+    int_tx: &mpsc::Sender<InternalMsg>,
     activity_log: &Option<Arc<tui_log::Log>>,
     instance: String,
     force: bool,
@@ -1703,7 +2284,7 @@ fn spawn_start(
         if let Some(log) = &activity_log {
             log.write("start", &label);
         }
-        let _ = event_tx.send(BackendEvent::Busy(Some(label)));
+        let _ = event_tx.send(BackendEvent::Busy(Some(label))).await;
         let command = if force {
             v2::Command::ForceStart {
                 instance: instance.clone(),
@@ -1714,46 +2295,58 @@ fn spawn_start(
             }
         };
         let res = protocol::execute(&endpoint, command).await;
-        let _ = event_tx.send(BackendEvent::Busy(None));
+        let _ = event_tx.send(BackendEvent::Busy(None)).await;
         match res {
             Ok(ResponseBody::StartOutcome(outcome)) => match outcome {
                 StartOutcome::Started { message } => {
-                    let _ = event_tx.send(BackendEvent::Toast { ok: true, message });
-                    let _ = int_tx.send(InternalMsg::TriggerRefresh);
+                    let _ = event_tx
+                        .send(BackendEvent::Toast { ok: true, message })
+                        .await;
+                    let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
                 }
                 StartOutcome::ConfigRegenerated(doc) => {
-                    let _ = event_tx.send(BackendEvent::ConfigRegenerated {
-                        instance: instance.clone(),
-                        message: format!("{instance}: configuration regenerated"),
-                    });
-                    let _ = event_tx.send(BackendEvent::CoreDocLoaded {
-                        instance,
-                        doc: Ok(LoadedDoc {
-                            instance: doc.instance,
-                            kind: DocKind::Core,
-                            path: doc.path,
-                            original: doc.text.clone(),
-                            text: doc.text,
-                            revision: doc.revision,
-                            writable: true,
-                        }),
-                    });
-                    let _ = int_tx.send(InternalMsg::TriggerRefresh);
+                    let _ = event_tx
+                        .send(BackendEvent::ConfigRegenerated {
+                            instance: instance.clone(),
+                            message: format!("{instance}: configuration regenerated"),
+                        })
+                        .await;
+                    let _ = event_tx
+                        .send(BackendEvent::CoreDocLoaded {
+                            instance,
+                            doc: Ok(LoadedDoc {
+                                instance: doc.instance,
+                                kind: DocKind::Core,
+                                path: doc.path,
+                                original: doc.text.clone(),
+                                text: doc.text,
+                                revision: doc.revision,
+                                writable: true,
+                            }),
+                        })
+                        .await;
+                    let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
                 }
                 StartOutcome::StaleSession { message } => {
-                    let _ = event_tx.send(BackendEvent::StaleSessionPrompt { instance, message });
+                    let _ = event_tx
+                        .send(BackendEvent::StaleSessionPrompt { instance, message })
+                        .await;
                 }
             },
             Ok(other) => {
                 let message = protocol::done_message(other).unwrap_or_else(|_| "Started".into());
-                let _ = event_tx.send(BackendEvent::Toast { ok: true, message });
-                let _ = int_tx.send(InternalMsg::TriggerRefresh);
+                let _ = event_tx
+                    .send(BackendEvent::Toast { ok: true, message })
+                    .await;
+                let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
             }
             Err(err) => {
-                let _ = event_tx.send(BackendEvent::Toast {
-                    ok: false,
-                    message: format!("{err:#}"),
-                });
+                let _ = event_tx
+                    .send(BackendEvent::Toast {
+                        ok: false,
+                        message: format!("{err:#}"),
+                    })
+                    .await;
             }
         }
     });
@@ -1761,8 +2354,8 @@ fn spawn_start(
 
 fn spawn_runtime_cmd(
     endpoint: &Path,
-    event_tx: &mpsc::UnboundedSender<BackendEvent>,
-    int_tx: &mpsc::UnboundedSender<InternalMsg>,
+    event_tx: &mpsc::Sender<BackendEvent>,
+    int_tx: &mpsc::Sender<InternalMsg>,
     instance: String,
     command: RuntimeCmd,
     ok_message: String,
@@ -1778,17 +2371,72 @@ fn spawn_runtime_cmd(
         .await;
         match res {
             Ok(_) => {
-                let _ = event_tx.send(BackendEvent::Toast {
-                    ok: true,
-                    message: ok_message,
-                });
-                let _ = int_tx.send(InternalMsg::TriggerRefresh);
+                let _ = event_tx
+                    .send(BackendEvent::Toast {
+                        ok: true,
+                        message: ok_message,
+                    })
+                    .await;
+                let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
             }
             Err(err) => {
-                let _ = event_tx.send(BackendEvent::Toast {
-                    ok: false,
-                    message: format!("{err:#}"),
-                });
+                let _ = event_tx
+                    .send(BackendEvent::Toast {
+                        ok: false,
+                        message: format!("{err:#}"),
+                    })
+                    .await;
+            }
+        }
+    });
+}
+
+fn spawn_disconnect(
+    endpoint: &Path,
+    event_tx: &mpsc::Sender<BackendEvent>,
+    int_tx: &mpsc::Sender<InternalMsg>,
+    instance: String,
+    expected_boot_id: Option<String>,
+    id: Option<u64>,
+) {
+    let endpoint = endpoint.to_owned();
+    let event_tx = event_tx.clone();
+    let int_tx = int_tx.clone();
+    let ok_message = match id {
+        Some(cid) => format!("Closed connection #{cid}"),
+        None => "Closed all connections".into(),
+    };
+    tokio::spawn(async move {
+        let res = async {
+            let (pid, sock, actual_boot_id) =
+                core_link::resolve_socket(&endpoint, &instance).await?;
+            if let Some(expected) = expected_boot_id.as_deref() {
+                anyhow::ensure!(
+                    actual_boot_id.as_deref() == Some(expected),
+                    "Core restarted (boot ID changed); select connection again"
+                );
+            }
+            core_link::runtime_cmd(&sock, RuntimeCmd::Disconnect(id), pid, actual_boot_id.as_deref())
+                .await
+        }
+        .await;
+        match res {
+            Ok(_) => {
+                let _ = event_tx
+                    .send(BackendEvent::Toast {
+                        ok: true,
+                        message: ok_message,
+                    })
+                    .await;
+                let _ = int_tx.try_send(InternalMsg::TriggerRefresh);
+            }
+            Err(err) => {
+                let _ = event_tx
+                    .send(BackendEvent::Toast {
+                        ok: false,
+                        message: format!("{err:#}"),
+                    })
+                    .await;
             }
         }
     });

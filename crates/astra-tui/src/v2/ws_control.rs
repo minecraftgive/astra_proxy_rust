@@ -106,6 +106,18 @@ pub fn captures_text_input(app: &AppState) -> bool {
     app.control.filter_active
 }
 
+pub fn paste_text(app: &mut AppState, text: &str) {
+    if !app.control.filter_active {
+        return;
+    }
+    let prev = app.control.filter.text.clone();
+    app.control.filter.insert(text);
+    if app.control.filter.text != prev {
+        app.control.selected_member = 0;
+        app.control.member_scroll = 0;
+    }
+}
+
 pub fn shortcuts(app: &AppState) -> &'static [(&'static str, &'static str)] {
     let is_en = app.lang == Lang::En;
     if app.control.filter_active {
@@ -203,36 +215,12 @@ fn show_chain_banner(app: &AppState, group: &Group) -> bool {
 }
 
 fn activate_instance(app: &mut AppState, idx: usize) {
-    let Some(row) = app.instances.get(idx) else {
+    let Some(name) = app.instances.get(idx).map(|r| r.instance.name.clone()) else {
         return;
     };
-    let name = row.instance.name.clone();
     app.control.selected_instance = idx;
     if app.active_instance.as_deref() != Some(name.as_str()) {
-        app.active_instance = Some(name.clone());
-        app.runtime = None;
-        app.core_online = false;
-        app.core_error = None;
-        app.last_exit_probe = None;
-        app.up_history.clear();
-        app.down_history.clear();
-        app.prev_upload_bytes = None;
-        app.prev_download_bytes = None;
-        app.up_bps = 0;
-        app.down_bps = 0;
-        app.prev_proxy_upload_bytes = None;
-        app.prev_proxy_download_bytes = None;
-        app.proxy_up_bps = 0;
-        app.proxy_down_bps = 0;
-        app.last_sample_instant = None;
-        app.control.selected_group = 0;
-        app.control.selected_member = 0;
-        app.control.group_scroll = 0;
-        app.control.member_scroll = 0;
-        app.control.filter = TextInput::default();
-        app.control.filter_active = false;
-        app.control.chain_note_group = None;
-        app.send(UiCommand::SelectInstance(name));
+        app.select_instance(name);
     }
 }
 
@@ -3030,8 +3018,8 @@ mod tests {
     };
     use tokio::sync::mpsc;
 
-    fn make_app() -> (AppState, mpsc::UnboundedReceiver<UiCommand>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    fn make_app() -> (AppState, mpsc::Receiver<UiCommand>) {
+        let (tx, rx) = mpsc::channel(256);
         let context = crate::windows::Context {
             executable: PathBuf::from("astra-tui"),
             home: PathBuf::from("state"),
@@ -3324,7 +3312,7 @@ mod tests {
         }
     }
 
-    fn drain_rx(rx: &mut mpsc::UnboundedReceiver<UiCommand>) {
+    fn drain_rx(rx: &mut mpsc::Receiver<UiCommand>) {
         while rx.try_recv().is_ok() {}
     }
 

@@ -188,16 +188,17 @@ fn build_header(app: &AppState, area: Rect) -> (Line<'static>, Line<'static>, Ve
     push_header_span(" ".into(), t.bg_style(), None, &mut x1, area.y, max_x1, &mut row1_spans, &mut hitboxes);
 
     let inst_name = app.active_instance_name().unwrap_or("-");
-    let inst_dot = if app.is_running() { "●" } else { "○" };
+    let (inst_dot, inst_style) = if !app.manager_online {
+        ("!", t.warning_style())
+    } else if app.is_running() {
+        ("●", t.badge_running())
+    } else {
+        ("○", t.badge_stopped())
+    };
     let inst_label = format!(
         " {inst_dot} {} ",
         truncate_display(inst_name, 16)
     );
-    let inst_style = if app.is_running() {
-        t.badge_running()
-    } else {
-        t.badge_stopped()
-    };
     push_header_span(inst_label, inst_style, Some(HeaderTarget::CycleInstance), &mut x1, area.y, max_x1, &mut row1_spans, &mut hitboxes);
 
     let snap = app.snapshot();
@@ -346,6 +347,17 @@ fn render_footer(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
         Span::styled(format!(" {icon} {}", toast.message), style)
     } else if let Some(busy) = &app.busy_label {
         Span::styled(format!(" {} {busy}", app.spinner_char()), t.accent_style())
+    } else if !app.manager_online {
+        let detail = app.manager_error.as_deref().unwrap_or("");
+        let label = if detail.is_empty() {
+            format!(" ! {}", tr(l, "管理器已断开", "Manager disconnected"))
+        } else {
+            format!(
+                " ! {}: {detail}",
+                tr(l, "管理器已断开", "Manager disconnected")
+            )
+        };
+        Span::styled(label, t.warning_style())
     } else if let Some(err) = &app.core_error {
         Span::styled(format!(" ! {err}"), t.warning_style())
     } else if app.is_running() {
@@ -393,6 +405,7 @@ fn render_footer(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
 
 pub fn handle_key(app: &mut AppState, key: KeyEvent) -> KeyOutcome {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        app.cancel_pending_elevation();
         app.should_quit = true;
         return KeyOutcome::Quit;
     }
@@ -443,6 +456,7 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> KeyOutcome {
                 return KeyOutcome::Handled;
             }
             KeyCode::Char('q') => {
+                app.cancel_pending_elevation();
                 app.should_quit = true;
                 return KeyOutcome::Quit;
             }
@@ -451,6 +465,26 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> KeyOutcome {
     }
 
     active_ws_handle_key(app, key)
+}
+
+pub fn handle_paste(app: &mut AppState, text: &str) -> KeyOutcome {
+    if text.is_empty() {
+        return KeyOutcome::Ignored;
+    }
+    if app.modal.is_some() {
+        return modals::handle_paste(app, text);
+    }
+    if !active_ws_captures_text_input(app) {
+        return KeyOutcome::Ignored;
+    }
+    match app.tab {
+        WorkspaceTab::Control => ws_control::paste_text(app, text),
+        WorkspaceTab::Traffic => ws_traffic::paste_text(app, text),
+        WorkspaceTab::Routing => ws_routing::paste_text(app, text),
+        WorkspaceTab::Profiles => ws_profiles::paste_text(app, text),
+        WorkspaceTab::Logs => ws_logs::paste_text(app, text),
+    }
+    KeyOutcome::Handled
 }
 
 pub fn handle_mouse(app: &mut AppState, mouse: MouseEvent, area: Rect) -> bool {
@@ -503,8 +537,7 @@ fn handle_header_click(app: &mut AppState, target: HeaderTarget) {
                     .unwrap_or(0);
                 let next = (cur + 1) % app.instances.len();
                 let next_name = app.instances[next].instance.name.clone();
-                app.active_instance = Some(next_name.clone());
-                app.send(UiCommand::SelectInstance(next_name));
+                app.select_instance(next_name);
             } else {
                 app.switch_tab(WorkspaceTab::Profiles);
             }

@@ -69,7 +69,7 @@ Displays toast notifications (`✓` / `!`), active background operation spinner,
 
 ### Global Keys
 
-> Global hotkeys are automatically bypassed whenever an inline filter/input or modal overlay is capturing text input.
+> Single-key global hotkeys (`1`–`5`, `m`, `s`, `t`, `l`, `:`, `?`, `q`) are bypassed whenever an inline filter/input or modal overlay is capturing text input. `Ctrl+C` always quits safely from any state.
 
 | Key | Action |
 | :--- | :--- |
@@ -85,7 +85,8 @@ Displays toast notifications (`✓` / `!`), active background operation spinner,
 ### Modals & Built-in Editor
 
 - **Command Palette (`:` / `Ctrl+P`)**: Type to filter commands, `↑`/`↓` to navigate, `Enter` or mouse click to execute, `Esc` to close.
-- **Built-in TOML Editor (`e` in Profiles/Routing)**:
+- **Built-in TOML Editor (`e` in Profiles, `E` in Routing)**:
+  - Note: in **3 Routing**, `e` opens the inline rule editor form and `E` opens raw `.routing.toml` in the built-in editor; in **4 Profiles**, `e` opens the built-in editor and `E` opens external `$EDITOR`.
   - Arrow keys, `Home`, `End`, `PgUp`, `PgDn` to navigate; `Tab` inserts 2 spaces.
   - `Ctrl+S` validates TOML syntax (`core.toml` / `.routing.toml` / `.nodes.toml`) and saves to the manager.
   - `Ctrl+E` hands off the current draft to your external `$EDITOR`.
