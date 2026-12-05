@@ -4,6 +4,7 @@ mod entry;
 pub use app::i18n;
 pub mod kit;
 #[cfg(test)]
+#[allow(dead_code)]
 #[path = "test/lib_manager_test.rs"]
 mod manager;
 use client::protocol;

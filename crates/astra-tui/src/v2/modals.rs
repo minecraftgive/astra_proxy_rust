@@ -1577,6 +1577,12 @@ pub fn handle_mouse(app: &mut AppState, mouse: MouseEvent, area: Rect) -> bool {
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
     ) {
         let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
+        let palette_max_idx = if let Some(ModalState::Palette { input, .. }) = &app.modal {
+            let entries = palette_entries(app);
+            filter_palette(&entries, &input.text).len().saturating_sub(1)
+        } else {
+            0
+        };
         match app.modal.as_mut() {
             Some(ModalState::Help { scroll }) => {
                 *scroll = if up {
@@ -1587,10 +1593,11 @@ pub fn handle_mouse(app: &mut AppState, mouse: MouseEvent, area: Rect) -> bool {
                 return true;
             }
             Some(ModalState::Palette { selected, .. }) => {
+                let cur = (*selected).min(palette_max_idx);
                 *selected = if up {
-                    selected.saturating_sub(1)
+                    cur.saturating_sub(1)
                 } else {
-                    selected.saturating_add(1)
+                    cur.saturating_add(1).min(palette_max_idx)
                 };
                 return true;
             }
@@ -1624,7 +1631,7 @@ pub fn handle_mouse(app: &mut AppState, mouse: MouseEvent, area: Rect) -> bool {
             }
             true
         }
-        ModalState::Palette { input, .. } => {
+        ModalState::Palette { input, selected } => {
             let popup = centered_rect(area, 70, 70, 44, 10);
             if !rect_contains(popup, mouse.column, mouse.row) {
                 app.modal = None;
@@ -1634,9 +1641,12 @@ pub fn handle_mouse(app: &mut AppState, mouse: MouseEvent, area: Rect) -> bool {
             let list_bottom = popup.y.saturating_add(popup.height).saturating_sub(1);
             if mouse.row >= list_y && mouse.row < list_bottom {
                 let row = (mouse.row - list_y) as usize;
+                let view_rows = list_bottom.saturating_sub(list_y) as usize;
                 let entries = palette_entries(app);
                 let filtered = filter_palette(&entries, &input.text);
-                if let Some(entry) = filtered.get(row) {
+                let sel = selected.min(filtered.len().saturating_sub(1));
+                let start = sel.saturating_sub(view_rows.saturating_sub(1));
+                if let Some(entry) = filtered.get(start + row) {
                     app.modal = None;
                     execute_palette_action(app, entry.action.clone());
                 }

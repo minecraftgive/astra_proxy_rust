@@ -121,6 +121,18 @@ impl AppState {
             .map(WorkspaceTab::from_launch_view)
             .unwrap_or(WorkspaceTab::Control);
         let tui_log_enabled = launch.view == Some(crate::windows::View::TuiLog);
+        let mut traffic = ws_traffic::State::default();
+        if launch.view == Some(crate::windows::View::Dns) {
+            traffic.sub_tab = 1;
+        }
+        let mut routing = ws_routing::State::default();
+        if launch.view == Some(crate::windows::View::Diagnostics) {
+            routing.sub_view = ws_routing::SubView::Diagnostics;
+        }
+        let mut profiles = ws_profiles::State::default();
+        if launch.view == Some(crate::windows::View::Nodes) {
+            profiles.doc_target = ws_profiles::DocTarget::Nodes;
+        }
         Self {
             endpoint,
             context,
@@ -180,9 +192,9 @@ impl AppState {
             should_quit: false,
             mouse_enabled: true,
             control: ws_control::State::default(),
-            traffic: ws_traffic::State::default(),
-            routing: ws_routing::State::default(),
-            profiles: ws_profiles::State::default(),
+            traffic,
+            routing,
+            profiles,
             logs: ws_logs::State::default(),
         }
     }
@@ -200,6 +212,16 @@ impl AppState {
                 }
             }
             WorkspaceTab::Routing => {
+                if self.routing.sub_view == ws_routing::SubView::Diagnostics {
+                    if self.network_state.is_none() {
+                        self.send(UiCommand::QueryNetworkState);
+                    }
+                    if self.node_tags.is_empty() && self.active_kind() == Some(CoreKind::Core) {
+                        if let Some(instance) = self.active_instance_name().map(str::to_owned) {
+                            self.send(UiCommand::LoadNodeTags { instance });
+                        }
+                    }
+                }
                 if self.routing_doc.is_none() && self.active_kind() == Some(CoreKind::Core) {
                     if let Some(instance) = self.active_instance_name().map(str::to_owned) {
                         self.send(UiCommand::LoadRoutingDoc { instance });

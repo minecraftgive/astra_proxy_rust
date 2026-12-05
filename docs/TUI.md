@@ -54,8 +54,8 @@ cargo run --bin astra-server-tui
 | Tab | Workspace | Focus |
 | :--- | :--- | :--- |
 | `1` | **Control** (`控制`) | Active instance overview, proxy policy groups, node selection, and latency probing. |
-| `2` | **Traffic** (`流量`) | Live connections, throughput history, DNS records, Fake-IP lookup, and network diagnostics. |
-| `3` | **Routing** (`路由`) | Routing rules table, rule-sets, `ExplainRoute` simulator, and `.routing.toml` editing. |
+| `2` | **Traffic** (`流量`) | Live connections, throughput history, connection inspector, DNS records, and Fake-IP lookup. |
+| `3` | **Routing** (`路由`) | Routing rules table, rule-sets, `ExplainRoute` simulator, `.routing.toml` editing, and network diagnostics. |
 | `4` | **Profiles** (`配置`) | Master-detail profile manager, node sources, subscriptions, YAML/share-link import, and TOML/`$EDITOR` editing. |
 | `5` | **Logs** (`日志`) | Real-time log tailing, session switcher, TUI internal logs, level control, and keyword highlighting. |
 
@@ -98,7 +98,7 @@ Displays toast notifications (`✓` / `!`), active background operation spinner,
 | Key / Mouse | Action |
 | :--- | :--- |
 | `Tab` / `BackTab` | Cycle focus between Instances, Proxy Groups, and Nodes |
-| `↑` / `↓` / `j` / `k` / `h` / `l` / `g` / `G` | Navigate instances, groups, or nodes |
+| `↑` / `↓` / `←` / `→` / `h` / `j` / `k` / `g` / `G` | Navigate instances, groups, or nodes (`→` enters groups/nodes; `l` toggles global Allow LAN) |
 | `Enter` / `Space` | Select highlighted node in policy group (or open Profiles when empty / start stopped Core) |
 | `u` / `p` | Test latency for selected proxy group |
 | `i` | Probe Exit IP & TCP handshake for selected node/group |

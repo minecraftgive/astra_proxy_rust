@@ -723,3 +723,201 @@ fn modals_text_editor_validates_and_saves() {
         Ok(UiCommand::ForceStartInstance { .. })
     ));
 }
+
+#[test]
+fn launch_view_routes_diagnostics_dns_and_nodes() {
+    let make = |view: crate::windows::View| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let context = crate::windows::Context {
+            executable: PathBuf::from("astra-tui"),
+            home: PathBuf::from("state"),
+            config: PathBuf::from("config"),
+            bin: PathBuf::from("bin"),
+            language: crate::i18n::Language::English,
+        };
+        let mut launch = crate::windows::Launch::default();
+        launch.view = Some(view);
+        launch.instance = Some("core".into());
+        (
+            AppState::new(PathBuf::from("management.sock"), context, launch, tx),
+            rx,
+        )
+    };
+
+    let (mut diag_app, mut diag_rx) = make(crate::windows::View::Diagnostics);
+    assert_eq!(diag_app.tab, WorkspaceTab::Routing);
+    assert_eq!(
+        diag_app.routing.sub_view,
+        super::ws_routing::SubView::Diagnostics
+    );
+    // Simulate active Core instance + initial switch_tab triggered at startup.
+    diag_app.instances.push(Row {
+        instance: Instance {
+            name: "core".into(),
+            kind: CoreKind::Core,
+            config: PathBuf::from("core.toml"),
+        },
+        pid: Some(1),
+        state: "Running".into(),
+        uptime: 1,
+        changed: false,
+    });
+    diag_app.switch_tab(WorkspaceTab::Routing);
+    let mut cmds = Vec::new();
+    while let Ok(cmd) = diag_rx.try_recv() {
+        cmds.push(cmd);
+    }
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, UiCommand::QueryNetworkState)));
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, UiCommand::LoadNodeTags { .. })));
+
+    let (dns_app, _) = make(crate::windows::View::Dns);
+    assert_eq!(dns_app.tab, WorkspaceTab::Traffic);
+    assert_eq!(dns_app.traffic.sub_tab, 1);
+
+    let (nodes_app, _) = make(crate::windows::View::Nodes);
+    assert_eq!(nodes_app.tab, WorkspaceTab::Profiles);
+    assert_eq!(
+        nodes_app.profiles.doc_target,
+        super::ws_profiles::DocTarget::Nodes
+    );
+
+    let (tui_log_app, _) = make(crate::windows::View::TuiLog);
+    assert_eq!(tui_log_app.tab, WorkspaceTab::Logs);
+    assert!(tui_log_app.tui_log_enabled);
+}
+
+#[test]
+fn ctrl_c_quits_even_when_input_or_modal_focused() {
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+    // Control filter active
+    let (mut app, _) = populated_app();
+    app.switch_tab(WorkspaceTab::Control);
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    assert!(app.control.filter_active);
+    assert_eq!(shell::handle_key(&mut app, ctrl_c), KeyOutcome::Quit);
+    assert!(app.should_quit);
+
+    // Traffic filter active
+    let (mut app, _) = populated_app();
+    app.switch_tab(WorkspaceTab::Traffic);
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    assert!(app.traffic.filter_focused);
+    assert_eq!(shell::handle_key(&mut app, ctrl_c), KeyOutcome::Quit);
+    assert!(app.should_quit);
+
+    // Routing filter active
+    let (mut app, _) = populated_app();
+    app.switch_tab(WorkspaceTab::Routing);
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    assert!(app.routing.filter_focused);
+    assert_eq!(shell::handle_key(&mut app, ctrl_c), KeyOutcome::Quit);
+    assert!(app.should_quit);
+
+    // Profiles filter active
+    let (mut app, _) = populated_app();
+    app.switch_tab(WorkspaceTab::Profiles);
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    assert!(app.profiles.filter_focused);
+    assert_eq!(shell::handle_key(&mut app, ctrl_c), KeyOutcome::Quit);
+    assert!(app.should_quit);
+
+    // Logs filter active
+    let (mut app, _) = populated_app();
+    app.switch_tab(WorkspaceTab::Logs);
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    assert!(app.logs.search_focused);
+    assert_eq!(shell::handle_key(&mut app, ctrl_c), KeyOutcome::Quit);
+    assert!(app.should_quit);
+
+    // Open InputPrompt modal
+    let (mut app, _) = populated_app();
+    app.open_input_prompt(
+        "Test",
+        "Hint",
+        "",
+        super::modals::PromptTarget::CreateInstance {
+            kind: CoreKind::Core,
+        },
+    );
+    assert!(app.modal.is_some());
+    assert_eq!(shell::handle_key(&mut app, ctrl_c), KeyOutcome::Quit);
+    assert!(app.should_quit);
+}
+
+#[test]
+fn command_palette_mouse_scroll_clamps_and_click_uses_scroll_offset() {
+    let (mut app, _) = populated_app();
+    let area = ratatui::layout::Rect::new(0, 0, 80, 14);
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+    assert!(matches!(app.modal, Some(ModalState::Palette { .. })));
+
+    // Scroll down past the end of the list repeatedly; selection must clamp.
+    for _ in 0..200 {
+        assert!(shell::handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 30,
+                row: 7,
+                modifiers: KeyModifiers::NONE,
+            },
+            area,
+        ));
+    }
+    let selected_at_bottom = match &app.modal {
+        Some(ModalState::Palette { selected, .. }) => *selected,
+        _ => panic!("expected palette modal"),
+    };
+    assert!(selected_at_bottom < 100);
+
+    // One ScrollUp must step directly from the clamped last item.
+    shell::handle_mouse(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 30,
+            row: 7,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+    );
+    let selected_after_up = match &app.modal {
+        Some(ModalState::Palette { selected, .. }) => *selected,
+        _ => panic!("expected palette modal"),
+    };
+    assert_eq!(selected_after_up + 1, selected_at_bottom);
+
+    // Scroll back down to the very bottom item (ShutdownAll) and click the bottom list row.
+    shell::handle_mouse(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 30,
+            row: 7,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+    );
+    let popup = super::modals::centered_rect(area, 70, 70, 44, 10);
+    let last_list_row = popup.y + popup.height - 2;
+    assert!(shell::handle_mouse(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: popup.x + 4,
+            row: last_list_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+    ));
+    // Bottom entry is ShutdownAll, which opens a danger Confirm modal.
+    assert!(matches!(
+        app.modal,
+        Some(ModalState::Confirm { danger: true, .. })
+    ));
+}

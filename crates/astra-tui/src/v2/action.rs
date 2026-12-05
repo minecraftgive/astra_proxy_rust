@@ -75,9 +75,9 @@ impl WorkspaceTab {
         match view {
             View::Dashboard | View::Proxies => Self::Control,
             View::Connections | View::Dns => Self::Traffic,
-            View::Rules => Self::Routing,
+            View::Rules | View::Diagnostics => Self::Routing,
             View::Nodes | View::Profiles | View::Settings => Self::Profiles,
-            View::Logs | View::TuiLog | View::Diagnostics => Self::Logs,
+            View::Logs | View::TuiLog => Self::Logs,
         }
     }
 

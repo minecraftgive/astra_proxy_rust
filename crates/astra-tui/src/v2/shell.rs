@@ -392,6 +392,11 @@ fn render_footer(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
 }
 
 pub fn handle_key(app: &mut AppState, key: KeyEvent) -> KeyOutcome {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        app.should_quit = true;
+        return KeyOutcome::Quit;
+    }
+
     if app.modal.is_some() {
         return modals::handle_key(app, key);
     }
@@ -403,10 +408,6 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> KeyOutcome {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
         app.open_palette();
         return KeyOutcome::Handled;
-    }
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-        app.should_quit = true;
-        return KeyOutcome::Quit;
     }
 
     if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
