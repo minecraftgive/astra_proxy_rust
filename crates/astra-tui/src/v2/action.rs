@@ -2,7 +2,7 @@
 use crate::v2::i18n::{tr, Lang};
 use astra_ipc::management::v2::{
     BundleFileWrite, InstanceDetails, MonitorSnapshot, NetworkBatchRequest,
-    NetworkDiagnosticsRequest, NetworkReport, NodeSourceInfo,
+    NetworkDiagnosticsRequest, NetworkReport, NodeSourceInfo, ProgramInfo, StoragePaths,
 };
 use astra_model::{
     control::RouteExplanation,
@@ -26,15 +26,17 @@ pub enum WorkspaceTab {
     Routing,
     Profiles,
     Logs,
+    Settings,
 }
 
 impl WorkspaceTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Control,
         Self::Traffic,
         Self::Routing,
         Self::Profiles,
         Self::Logs,
+        Self::Settings,
     ];
 
     pub fn index(self) -> usize {
@@ -44,6 +46,7 @@ impl WorkspaceTab {
             Self::Routing => 2,
             Self::Profiles => 3,
             Self::Logs => 4,
+            Self::Settings => 5,
         }
     }
 
@@ -58,6 +61,7 @@ impl WorkspaceTab {
             '3' => Some(Self::Routing),
             '4' => Some(Self::Profiles),
             '5' => Some(Self::Logs),
+            '6' => Some(Self::Settings),
             _ => None,
         }
     }
@@ -76,7 +80,8 @@ impl WorkspaceTab {
             View::Dashboard | View::Proxies => Self::Control,
             View::Connections | View::Dns => Self::Traffic,
             View::Rules | View::Diagnostics => Self::Routing,
-            View::Nodes | View::Profiles | View::Settings => Self::Profiles,
+            View::Nodes | View::Profiles => Self::Profiles,
+            View::Settings => Self::Settings,
             View::Logs | View::TuiLog => Self::Logs,
         }
     }
@@ -88,8 +93,18 @@ impl WorkspaceTab {
             Self::Routing => tr(lang, "路由", "Routing"),
             Self::Profiles => tr(lang, "配置", "Profiles"),
             Self::Logs => tr(lang, "日志", "Logs"),
+            Self::Settings => tr(lang, "设置", "Settings"),
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SystemInfoSnapshot {
+    pub storage_paths: Option<StoragePaths>,
+    pub manager_info: Option<ProgramInfo>,
+    pub local_info: Option<ProgramInfo>,
+    pub terminals: Vec<crate::client::terminals::Candidate>,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -350,6 +365,12 @@ pub enum UiCommand {
         label: String,
         text: String,
     },
+
+    LoadSystemInfo,
+    SaveUiPreferences {
+        language: crate::client::preferences::LanguageChoice,
+        terminal: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -466,5 +487,11 @@ pub enum BackendEvent {
     Toast {
         ok: bool,
         message: String,
+    },
+    SystemInfoLoaded(Box<SystemInfoSnapshot>),
+    PreferencesLoaded {
+        path: PathBuf,
+        preferences: crate::client::preferences::Preferences,
+        error: Option<String>,
     },
 }

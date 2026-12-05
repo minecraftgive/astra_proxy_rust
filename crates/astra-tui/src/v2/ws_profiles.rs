@@ -1441,14 +1441,14 @@ fn render_left_pane(app: &AppState, frame: &mut Frame<'_>, plan: &LayoutPlan) {
         let msg = if app.instances.is_empty() {
             tr(
                 l,
-                "暂无配置档。\n按 n 新建 Core · N 新建 Server · a 添加现有配置。",
-                "No profiles yet.\nPress n (Core), N (Server), or a (Add config).",
+                "暂无配置档 · n 新建 Core · N 新建 Server · a 添加",
+                "No profiles · n Core · N Server · a Add",
             )
         } else {
             tr(
                 l,
-                "无匹配配置档（按 Esc 清空筛选）。",
-                "No matching profiles (Esc to clear filter).",
+                "无匹配配置档 (Esc 清空)",
+                "No matching profiles (Esc clear)",
             )
         };
         frame.render_widget(
@@ -1477,7 +1477,7 @@ fn render_left_pane(app: &AppState, frame: &mut Frame<'_>, plan: &LayoutPlan) {
         let dot = if running { "●" } else { "○" };
         let kind_tag = match row.instance.kind {
             CoreKind::Core => "Core",
-            CoreKind::Server => "Srv",
+            CoreKind::Server => "Server",
         };
         let mod_mark = if row.changed { "*" } else { "" };
         let err_mark = if details.is_some_and(|d| d.config_unavailable) {
@@ -1485,32 +1485,34 @@ fn render_left_pane(app: &AppState, frame: &mut Frame<'_>, plan: &LayoutPlan) {
         } else {
             ""
         };
-        let right_meta = if let Some(pid) = row.pid {
-            format!("#{pid} {}", format_duration(row.uptime))
+        let uptime_str = running.then(|| format_duration(row.uptime));
+        let kind_suffix = format!(" · {kind_tag}{mod_mark}{err_mark}");
+        let full_suffix = if let Some(up) = &uptime_str {
+            format!("{kind_suffix} · {up}")
         } else {
-            tr(l, "已停止", "stopped").to_owned()
+            kind_suffix.clone()
         };
 
-        let meta_w = display_width(&right_meta);
-        let fixed_left = 2 + 2 + kind_tag.len() + mod_mark.len() + err_mark.len() + 2;
-        let show_meta = width > fixed_left + meta_w + 4;
-        let name_budget = if show_meta {
-            width.saturating_sub(fixed_left + meta_w)
+        let name_full_w = display_width(&row.instance.name);
+        let prefix_w = 3; // " ● "
+        let show_kind = width >= prefix_w + name_full_w.min(10) + display_width(&kind_suffix) + 1;
+        let show_uptime = uptime_str.is_some()
+            && width >= prefix_w + name_full_w.min(12) + display_width(&full_suffix) + 1;
+
+        let active_suffix = if show_uptime {
+            full_suffix
+        } else if show_kind {
+            kind_suffix
         } else {
-            width.saturating_sub(fixed_left)
-        }
-        .max(4);
+            format!("{mod_mark}{err_mark}")
+        };
+        let name_budget = width
+            .saturating_sub(prefix_w + display_width(&active_suffix) + 1)
+            .max(4);
         let name_str = truncate_display(&row.instance.name, name_budget);
 
         if selected {
-            let mut full = format!(" {dot} {name_str} [{kind_tag}]{mod_mark}{err_mark}");
-            if show_meta {
-                let cur_w = display_width(&full);
-                let pad = width.saturating_sub(cur_w + meta_w + 1);
-                full.push_str(&" ".repeat(pad));
-                full.push_str(&right_meta);
-                full.push(' ');
-            }
+            let full = format!(" {dot} {name_str}{active_suffix}");
             lines.push(Line::styled(pad_display(&full, width), t.selection_style()));
         } else {
             let dot_style = if running {
@@ -1521,21 +1523,20 @@ fn render_left_pane(app: &AppState, frame: &mut Frame<'_>, plan: &LayoutPlan) {
             let mut spans = vec![
                 Span::styled(format!(" {dot} "), dot_style),
                 Span::styled(name_str, t.text_style()),
-                Span::styled(format!(" [{kind_tag}]"), t.muted_style()),
             ];
+            if show_kind {
+                spans.push(Span::styled(format!(" · {kind_tag}"), t.muted_style()));
+            }
             if !mod_mark.is_empty() {
                 spans.push(Span::styled(mod_mark, t.warning_style()));
             }
             if !err_mark.is_empty() {
                 spans.push(Span::styled(err_mark, t.danger_style()));
             }
-            if show_meta {
-                let used: usize = spans.iter().map(|s| display_width(s.content.as_ref())).sum();
-                let pad = width.saturating_sub(used + meta_w + 1);
-                if pad > 0 {
-                    spans.push(Span::raw(" ".repeat(pad)));
+            if show_uptime {
+                if let Some(up) = uptime_str {
+                    spans.push(Span::styled(format!(" · {up}"), t.muted_style()));
                 }
-                spans.push(Span::styled(format!("{right_meta} "), t.muted_style()));
             }
             lines.push(Line::from(spans));
         }
@@ -1569,8 +1570,8 @@ fn render_right_pane(app: &AppState, frame: &mut Frame<'_>, plan: &LayoutPlan) {
         frame.render_widget(
             Paragraph::new(tr(
                 l,
-                "从左侧选择配置档，或按 n/N 新建、a 添加、i 导入。",
-                "Select a profile on the left, or press n/N to create, a to add, i to import.",
+                "选择配置档 · n/N 新建 · a 添加 · i 导入",
+                "Select a profile · n/N create · a add · i import",
             ))
             .style(t.muted_style())
             .wrap(Wrap { trim: true }),
@@ -1583,11 +1584,11 @@ fn render_right_pane(app: &AppState, frame: &mut Frame<'_>, plan: &LayoutPlan) {
     let width = plan.inspector_rect.width as usize;
     let is_core = row.instance.kind == CoreKind::Core;
 
-    // Row 0: Status + Kind + PID + Uptime + Flags
+    // Row 0: Status + Kind + Uptime + Flags
     let mut header_spans = vec![
         if row.pid.is_some() {
             Span::styled(
-                format!(" ● {} ", tr(l, "运行中", "Running")),
+                format!(" ● {} ", tr(l, "实时", "LIVE")),
                 t.badge_running(),
             )
         } else {
@@ -1605,9 +1606,9 @@ fn render_right_pane(app: &AppState, frame: &mut Frame<'_>, plan: &LayoutPlan) {
             t.accent_style(),
         ),
     ];
-    if let Some(pid) = row.pid {
+    if row.pid.is_some() {
         header_spans.push(Span::styled(
-            format!(" · PID {pid} · {}", format_duration(row.uptime)),
+            format!(" · {}", format_duration(row.uptime)),
             t.text_style(),
         ));
     }
@@ -1738,7 +1739,7 @@ fn active_doc_summary(app: &AppState, instance: &str, target: DocTarget) -> Stri
                     .unwrap_or("core.toml");
                 format!("{name} ({}B · e/E)", d.text.len())
             }
-            _ => tr(l, "按 d 切换 · e 编辑 · E 外部", "d cycle · e edit · E $EDITOR").into(),
+            _ => tr(l, "d 切换 · e 编辑 · E 外部", "d cycle · e edit · E ext").into(),
         },
         DocTarget::Routing => match &app.routing_doc {
             Some(d) if d.instance == instance => {
@@ -1751,7 +1752,7 @@ fn active_doc_summary(app: &AppState, instance: &str, target: DocTarget) -> Stri
             }
             _ => match &app.routing_doc_error {
                 Some(err) => err.clone(),
-                None => tr(l, "按 e 加载并编辑路由", "Press e to load/edit routing").into(),
+                None => tr(l, "e 编辑路由", "e edit routing").into(),
             },
         },
         DocTarget::Nodes => match &app.loaded_doc {
@@ -1764,7 +1765,7 @@ fn active_doc_summary(app: &AppState, instance: &str, target: DocTarget) -> Stri
                 let ro = if d.writable { "" } else { " [RO]" };
                 format!("{name}{ro} ({}B · e/E)", d.text.len())
             }
-            _ => tr(l, "按 e 加载节点文档", "Press e to load nodes doc").into(),
+            _ => tr(l, "e 编辑节点", "e edit nodes").into(),
         },
     }
 }
@@ -1844,9 +1845,9 @@ fn build_detail_lines(
             ]));
         } else if let Some(err) = &app.core_error {
             lines.push(Line::from(vec![
-                Span::styled(tr(l, "状态提示: ", "Status: "), t.muted_style()),
+                Span::styled("! ", t.danger_style()),
                 Span::styled(
-                    truncate_display(err, width.saturating_sub(10)),
+                    truncate_display(err, width.saturating_sub(4)),
                     t.danger_style(),
                 ),
             ]));
@@ -1876,11 +1877,7 @@ fn build_detail_lines(
         }
     } else {
         lines.push(Line::styled(
-            tr(
-                l,
-                "尚未收到实例详细信息；按 v 校验配置。",
-                "Waiting for instance details; press v to validate config.",
-            ),
+            tr(l, "等待实例详情 · v 校验", "Loading details · v validate"),
             t.muted_style(),
         ));
     }
@@ -1894,9 +1891,9 @@ fn render_node_sources(app: &AppState, frame: &mut Frame<'_>, rect: Rect, start:
     let focused = app.profiles.focus == FocusPane::Sources;
     let header_style = if focused { t.accent_style() } else { t.title_style(false) };
     let focus_hint = if focused {
-        tr(l, " [已聚焦 · ↑/↓ 选择 · Enter 打开]", " [Focused · ↑/↓ · Enter]")
+        " [↑/↓ · Enter]"
     } else {
-        tr(l, " [Tab 聚焦]", " [Tab focus]")
+        " [Tab]"
     };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
@@ -1922,11 +1919,7 @@ fn render_node_sources(app: &AppState, frame: &mut Frame<'_>, rect: Rect, start:
     if app.node_sources.is_empty() {
         frame.render_widget(
             Paragraph::new(Line::styled(
-                tr(
-                    l,
-                    "  无外部/伴随节点源（可按 X 拆分内联节点，或按 I 导入节点）",
-                    "  No node sources (press X to split inline outbounds, or I to import)",
-                ),
+                tr(l, "  暂无节点源 · X 拆分 · I 导入", "  No node sources · X split · I import"),
                 t.muted_style(),
             )),
             list_rect,
@@ -2058,11 +2051,7 @@ fn render_subscriptions_and_tags(app: &AppState, frame: &mut Frame<'_>, rect: Re
         lines.push(Line::styled(truncate_display(&line, width), t.muted_style()));
     } else if lines.is_empty() {
         lines.push(Line::styled(
-            tr(
-                l,
-                "暂无订阅节点数据 · 按 S 更新订阅或 i 导入分享链接/YAML",
-                "No subscription nodes · Press S to update subs or i to import YAML/links",
-            ),
+            tr(l, "暂无订阅节点 · S 更新 · i 导入", "No subscription nodes · S update · i import"),
             t.muted_style(),
         ));
     }

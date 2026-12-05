@@ -4,12 +4,12 @@ use crate::client::protocol::{InstanceDetails, Row};
 use crate::v2::{
     action::{
         BackendEvent, DocKind, ElevationOffer, ExitProbeResult, LoadedDoc, LogSessionEntry,
-        UiCommand, WorkspaceTab,
+        SystemInfoSnapshot, UiCommand, WorkspaceTab,
     },
     i18n::{tr, Lang},
     modals::{ConfirmAction, ModalState, PromptTarget, TextEditorModal},
     theme::Theme,
-    ws_control, ws_logs, ws_profiles, ws_routing, ws_traffic,
+    ws_control, ws_logs, ws_profiles, ws_routing, ws_settings, ws_traffic,
 };
 use astra_ipc::management::v2::{MonitorSnapshot, NetworkReport, NodeSourceInfo};
 use astra_model::{
@@ -124,12 +124,18 @@ pub struct AppState {
     pub should_quit: bool,
     pub mouse_enabled: bool,
 
+    pub preferences: crate::client::preferences::Preferences,
+    pub preferences_path: Option<PathBuf>,
+    pub preferences_error: Option<String>,
+    pub system_info: Option<SystemInfoSnapshot>,
+
     // Per-workspace isolated state structs owned by Wave 2 workers.
     pub control: ws_control::State,
     pub traffic: ws_traffic::State,
     pub routing: ws_routing::State,
     pub profiles: ws_profiles::State,
     pub logs: ws_logs::State,
+    pub settings: ws_settings::State,
 }
 
 impl AppState {
@@ -223,11 +229,16 @@ impl AppState {
             pending_elevation_handoff: None,
             should_quit: false,
             mouse_enabled: true,
+            preferences: Default::default(),
+            preferences_path: None,
+            preferences_error: None,
+            system_info: None,
             control: ws_control::State::default(),
             traffic,
             routing,
             profiles,
             logs: ws_logs::State::default(),
+            settings: ws_settings::State::default(),
         }
     }
 
@@ -418,6 +429,9 @@ impl AppState {
                 }
             }
             WorkspaceTab::Control => {}
+            WorkspaceTab::Settings => {
+                self.send(UiCommand::LoadSystemInfo);
+            }
         }
     }
 
@@ -668,15 +682,20 @@ impl AppState {
         }
     }
 
-    pub fn toggle_lang(&mut self) {
-        self.lang = self.lang.toggle();
-        crate::i18n::set_language(Some(self.lang.to_app()));
+    pub fn set_lang(&mut self, lang: Lang) {
+        self.lang = lang;
+        crate::i18n::set_language(Some(lang.to_app()));
         let msg = format!(
             "{}: {}",
             tr(self.lang, "语言已切换", "Language switched"),
             self.lang.short_label()
         );
         self.set_toast(true, msg);
+    }
+
+    pub fn toggle_lang(&mut self) {
+        let next = self.lang.toggle();
+        self.set_lang(next);
     }
 
     pub fn toggle_theme(&mut self) {
@@ -1096,6 +1115,19 @@ impl AppState {
             }
             BackendEvent::Toast { ok, message } => {
                 self.set_toast(ok, message);
+            }
+            BackendEvent::SystemInfoLoaded(info) => {
+                self.system_info = Some(*info);
+            }
+            BackendEvent::PreferencesLoaded {
+                path,
+                preferences,
+                error,
+            } => {
+                self.preferences_path = Some(path);
+                self.preferences = preferences.clone();
+                self.preferences_error = error;
+                self.settings.sync_from_preferences(&preferences);
             }
         }
     }

@@ -59,8 +59,6 @@ pub struct FrozenTraffic {
     pub connections: Vec<Connection>,
     pub chains: BTreeMap<u64, ChainPath>,
     pub chain_previews: BTreeMap<String, ChainPath>,
-    pub connection_generations: BTreeMap<u64, u64>,
-    pub active_generation: Option<u64>,
     pub dns_records: Vec<DnsQuery>,
     pub dns_truncated: bool,
 }
@@ -104,7 +102,7 @@ const SHORTCUTS_FILTER_EN: &[(&str, &str)] = &[("Enter/Esc", "Done"), ("Ctrl+U",
 const SHORTCUTS_CONN_ZH: &[(&str, &str)] = &[
     ("v/Tab", "DNS"),
     ("/", "筛选"),
-    ("Space", "冻结"),
+    ("Space", "暂停"),
     ("o", "排序"),
     ("Enter", "详情"),
     ("f", "Fake-IP"),
@@ -113,7 +111,7 @@ const SHORTCUTS_CONN_ZH: &[(&str, &str)] = &[
 const SHORTCUTS_CONN_EN: &[(&str, &str)] = &[
     ("v/Tab", "DNS"),
     ("/", "Filter"),
-    ("Space", "Freeze"),
+    ("Space", "Pause"),
     ("o", "Sort"),
     ("Enter", "Inspect"),
     ("f", "Fake-IP"),
@@ -123,7 +121,7 @@ const SHORTCUTS_CONN_EN: &[(&str, &str)] = &[
 const SHORTCUTS_DNS_ZH: &[(&str, &str)] = &[
     ("v/Tab", "连接"),
     ("/", "筛选"),
-    ("Space", "冻结"),
+    ("Space", "暂停"),
     ("Enter", "详情"),
     ("f", "Fake-IP"),
     ("R", "刷新"),
@@ -131,7 +129,7 @@ const SHORTCUTS_DNS_ZH: &[(&str, &str)] = &[
 const SHORTCUTS_DNS_EN: &[(&str, &str)] = &[
     ("v/Tab", "Conns"),
     ("/", "Filter"),
-    ("Space", "Freeze"),
+    ("Space", "Pause"),
     ("Enter", "Detail"),
     ("f", "Fake-IP"),
     ("R", "Refresh"),
@@ -267,12 +265,10 @@ struct ConnView<'a> {
     total: u64,
     truncated: bool,
     is_frozen: bool,
-    active_generation: Option<u64>,
     ingress_paused: bool,
     rows: Vec<&'a Connection>,
     chains: Option<&'a BTreeMap<u64, ChainPath>>,
     previews: Option<&'a BTreeMap<String, ChainPath>>,
-    generations: Option<&'a BTreeMap<u64, u64>>,
 }
 
 fn build_conn_view<'a>(app: &'a AppState) -> ConnView<'a> {
@@ -283,24 +279,20 @@ fn build_conn_view<'a>(app: &'a AppState) -> ConnView<'a> {
         total,
         truncated,
         is_frozen,
-        active_generation,
         ingress_paused,
         all_conns,
         chains,
         previews,
-        generations,
     ) = if let Some(f) = active_frozen(app) {
         (
             f.active,
             f.total,
             f.truncated,
             true,
-            f.active_generation,
             false,
             f.connections.as_slice(),
             Some(&f.chains),
             Some(&f.chain_previews),
-            Some(&f.connection_generations),
         )
     } else if let Some(rv) = app.runtime.as_ref() {
         let tel = rv.telemetry.as_ref();
@@ -309,16 +301,14 @@ fn build_conn_view<'a>(app: &'a AppState) -> ConnView<'a> {
             rv.snapshot.total,
             rv.snapshot.truncated,
             false,
-            tel.and_then(|t| t.active_generation),
             tel.is_some_and(|t| t.ingress_paused),
             rv.snapshot.connections.as_slice(),
             tel.and_then(|t| t.chains.as_ref())
                 .map(|c| &c.connections),
             tel.and_then(|t| t.chains.as_ref()).map(|c| &c.previews),
-            tel.map(|t| &t.connection_generations),
         )
     } else {
-        (0, 0, false, false, None, false, &[][..], None, None, None)
+        (0, 0, false, false, false, &[][..], None, None)
     };
 
     let mut rows: Vec<&'a Connection> = all_conns
@@ -350,12 +340,10 @@ fn build_conn_view<'a>(app: &'a AppState) -> ConnView<'a> {
         total,
         truncated,
         is_frozen,
-        active_generation,
         ingress_paused,
         rows,
         chains,
         previews,
-        generations,
     }
 }
 
@@ -693,7 +681,7 @@ fn compute_layout(app: &AppState, area: Rect) -> LayoutZones {
             conn_view.is_frozen
         };
         let freeze_txt = if is_frozen {
-            format!(" ⏸ {} ", tr3(l, "已冻结", "已凍結", "FROZEN"))
+            format!(" ⏸ {} ", tr3(l, "暂停", "暫停", "PAUSED"))
         } else {
             format!(" ● {} ", tr(l, "实时", "LIVE"))
         };
@@ -1171,7 +1159,7 @@ fn render_toolbar(
     };
     let (freeze_txt, freeze_style) = if is_frozen {
         (
-            format!(" ⏸ {} ", tr3(l, "已冻结", "已凍結", "FROZEN")),
+            format!(" ⏸ {} ", tr3(l, "暂停", "暫停", "PAUSED")),
             if t.is_mono() {
                 Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
             } else {
@@ -1399,19 +1387,9 @@ fn render_offline_state(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
         lines.push(Line::styled(
             tr3(
                 l,
-                "当前实例为 Server 模式，不采集代理连接与 DNS 查询流水。",
-                "目前實例為 Server 模式，不採集代理連線與 DNS 查詢紀錄。",
-                "Active instance is Server kind; proxy connection and DNS telemetry apply to Core instances.",
-            ),
-            t.text_style(),
-        ));
-        lines.push(Line::raw(""));
-        lines.push(Line::styled(
-            tr3(
-                l,
-                "按 1 前往控制台，或按 4 切换到配置档切换 Core 实例。",
-                "按 1 前往控制台，或按 4 切換到設定檔切換 Core 實例。",
-                "Press 1 for Control or 4 for Profiles to switch to a Core instance.",
+                "当前为 Server 实例 · 请按 1 或 4 切换 Core 实例",
+                "目前為 Server 實例 · 請按 1 或 4 切換 Core 實例",
+                "Server instance · press 1 or 4 for a Core instance",
             ),
             t.muted_style(),
         ));
@@ -1419,12 +1397,7 @@ fn render_offline_state(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
         lines.push(Line::from(vec![
             Span::styled(format!("{} ", app.spinner_char()), t.accent_style()),
             Span::styled(
-                tr3(
-                    l,
-                    "正在等待核心返回实时流量遥测快照...",
-                    "正在等待核心回傳即時流量遙測快照...",
-                    "Waiting for live runtime telemetry snapshot from Core...",
-                ),
+                tr3(l, "正在连接实时流量...", "正在連線即時流量...", "Connecting telemetry..."),
                 t.text_style(),
             ),
         ]));
@@ -1432,9 +1405,9 @@ fn render_offline_state(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
         lines.push(Line::styled(
             tr3(
                 l,
-                "核心未运行，暂无实时连接与 DNS 观测数据。",
-                "核心未執行，暫無即時連線與 DNS 觀測資料。",
-                "Core is stopped; live connections and DNS telemetry are unavailable.",
+                "Core 未运行 · 按 1 启动",
+                "Core 未執行 · 按 1 啟動",
+                "Core stopped · press 1 to start",
             ),
             t.text_style(),
         ));
@@ -1444,16 +1417,6 @@ fn render_offline_state(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
                 t.warning_style(),
             ));
         }
-        lines.push(Line::raw(""));
-        lines.push(Line::styled(
-            tr3(
-                l,
-                "按 1 前往控制台启动核心，或按 R 刷新操作系统网络状态。",
-                "按 1 前往控制台啟動核心，或按 R 重新整理作業系統網路狀態。",
-                "Press 1 for Control to start Core, or R to refresh OS network state.",
-            ),
-            t.muted_style(),
-        ));
     }
 
     if let Some(ns) = &app.network_state {
@@ -1546,7 +1509,7 @@ fn render_connections_table(
             " {} ({}) [{}] ",
             tr3(l, "活动连接", "活動連線", "Connections"),
             view.rows.len(),
-            tr3(l, "冻结", "凍結", "FROZEN")
+            tr3(l, "暂停", "暫停", "PAUSED")
         )
     } else {
         format!(
@@ -1567,8 +1530,8 @@ fn render_connections_table(
         let msg = if query.is_empty() {
             tr3(
                 l,
-                "当前无活动连接 (实时采样中)",
-                "目前無活動連線 (即時採樣中)",
+                "暂无活动连接",
+                "暫無活動連線",
                 "No active connections",
             )
             .to_owned()
@@ -1742,19 +1705,11 @@ fn render_connection_drawer(
     let l = app.lang;
 
     let title = match conn {
-        Some(c) => {
-            let gen_part = view
-                .generations
-                .and_then(|g| g.get(&c.id))
-                .map(|g| format!(" gen {g}"))
-                .unwrap_or_default();
-            format!(
-                " {} #{}{} ",
-                tr3(l, "连接详情", "連線詳情", "Connection"),
-                c.id,
-                gen_part
-            )
-        }
+        Some(c) => format!(
+            " {} #{} ",
+            tr3(l, "连接详情", "連線詳情", "Connection"),
+            c.id
+        ),
         None => format!(" {} ", tr3(l, "连接详情", "連線詳情", "Connection Inspector")),
     };
     let block = t.panel_block(title, true);
@@ -1787,16 +1742,6 @@ fn render_connection_drawer(
 
     let target = format_target(&c.host, c.port);
     let is_ip = parse_host_ip(&c.host).is_some();
-    let gen_str = match view.generations.and_then(|g| g.get(&c.id)) {
-        Some(g) => {
-            if Some(*g) == view.active_generation {
-                format!("#{g} ({})", tr(l, "当前代", "active"))
-            } else {
-                format!("#{g} ({})", tr3(l, "旧代", "舊代", "prior"))
-            }
-        }
-        None => "-".to_owned(),
-    };
 
     let (chain_summary, chain_path, degraded) =
         outbound_chain_display(c, view.chains, view.previews);
@@ -1843,8 +1788,6 @@ fn render_connection_drawer(
         Line::from(vec![
             Span::styled("ID: ", t.muted_style()),
             Span::styled(format!("#{}", c.id), t.text_style()),
-            Span::styled("  Gen: ", t.muted_style()),
-            Span::styled(gen_str, t.text_style()),
             Span::styled("  │  ", t.muted_style()),
             Span::styled(format!("{}: ", tr3(l, "入站", "入站", "Inbound")), t.muted_style()),
             Span::styled(format!("{} · {}", c.network, c.inbound), t.info_style()),
@@ -1957,7 +1900,7 @@ fn render_dns_table(app: &AppState, frame: &mut Frame<'_>, area: Rect, view: &Dn
             " {} ({}) [{}] ",
             tr3(l, "DNS 查询记录", "DNS 查詢紀錄", "DNS Queries"),
             view.rows.len(),
-            tr3(l, "冻结", "凍結", "FROZEN")
+            tr3(l, "暂停", "暫停", "PAUSED")
         )
     } else {
         format!(
@@ -1978,9 +1921,9 @@ fn render_dns_table(app: &AppState, frame: &mut Frame<'_>, area: Rect, view: &Dn
         let msg = if query.is_empty() {
             tr3(
                 l,
-                "暂无 DNS 查询记录",
-                "暫無 DNS 查詢紀錄",
-                "No DNS query records yet",
+                "暂无 DNS 查询",
+                "暫無 DNS 查詢",
+                "No DNS queries",
             )
             .to_owned()
         } else {
@@ -2267,10 +2210,6 @@ fn toggle_freeze(app: &mut AppState) {
             .and_then(|t| t.chains.as_ref())
             .map(|c| c.previews.clone())
             .unwrap_or_default(),
-        connection_generations: tel
-            .map(|t| t.connection_generations.clone())
-            .unwrap_or_default(),
-        active_generation: tel.and_then(|t| t.active_generation),
         dns_records: tel
             .and_then(|t| t.dns.as_ref())
             .map(|d| d.records.clone())
@@ -2973,7 +2912,10 @@ mod tests {
                 .unwrap();
             let text = buffer_text(terminal.backend());
             assert!(text.contains("#101"));
-            assert!(text.contains("gen 4"));
+            assert!(!text.contains("Gen:"));
+            assert!(!text.contains("gen 4"));
+            assert!(!text.contains("当前代"));
+            assert!(!text.contains("旧代"));
             assert!(text.contains("Tokyo-01 (vless)"));
         }
     }

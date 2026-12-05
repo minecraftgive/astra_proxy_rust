@@ -90,7 +90,7 @@ struct Hitbox {
 
 const SHORTCUTS_ZH: &[(&str, &str)] = &[
     ("/", "过滤"),
-    ("Space", "跟随/暂停"),
+    ("Space", "实时/暂停"),
     ("L", "日志级别"),
     ("[/]", "会话"),
     ("T", "TUI日志"),
@@ -100,7 +100,7 @@ const SHORTCUTS_ZH: &[(&str, &str)] = &[
 
 const SHORTCUTS_EN: &[(&str, &str)] = &[
     ("/", "Filter"),
-    ("Space", "Follow/Pause"),
+    ("Space", "Live/Pause"),
     ("L", "Level"),
     ("[/]", "Session"),
     ("T", "TUI log"),
@@ -388,7 +388,7 @@ fn current_session_index(app: &AppState) -> usize {
 fn format_session_pill(app: &AppState) -> String {
     let l = app.lang;
     if app.log_sessions.is_empty() {
-        return format!(" {} ", tr(l, "会话: 实时", "Session: Live"));
+        return format!(" {} ", tr(l, "当前", "Live"));
     }
     let idx = current_session_index(app);
     let entry: &LogSessionEntry = &app.log_sessions[idx];
@@ -884,9 +884,9 @@ fn build_layout(app: &AppState, area: Rect) -> (LayoutPlan, Vec<Hitbox>) {
 
         let following = is_following(app);
         let follow_label = if following {
-            format!(" ● {} ", tr(l, "实时跟随", "FOLLOW"))
+            format!(" ● {} ", tr(l, "实时", "LIVE"))
         } else {
-            format!(" ❚❚ {} ", tr(l, "已暂停", "PAUSED"))
+            format!(" ⏸ {} ", crate::v2::i18n::tr3(l, "暂停", "暫停", "PAUSED"))
         };
         let follow_style = if following {
             t.badge_running()
@@ -1039,8 +1039,8 @@ pub fn render(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
                 truncate_display(
                     tr(
                         l,
-                        " / 输入关键字过滤 · ↑/↓/滚轮 翻阅 · Space 跟随",
-                        " / Filter logs · ↑/↓/Wheel scroll · Space follow",
+                        " / 过滤 · ↑/↓ 翻阅 · Space 暂停",
+                        " / Filter · ↑/↓ scroll · Space pause",
                     ),
                     left_budget,
                 ),
@@ -1077,20 +1077,20 @@ pub fn render(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
         let empty_msg = if !app.logs.filter.text.trim().is_empty() {
             tr(
                 l,
-                "没有匹配当前过滤条件的日志行（按 Esc 清空过滤）。",
-                "No log lines match the current filter (press Esc to clear).",
+                "无匹配日志行 (Esc 清空)",
+                "No matching log lines (Esc clear)",
             )
         } else if clear_off > 0 {
             tr(
                 l,
-                "已清空本地日志视图，等待新日志写入（按 T 或 [/] 切换源重置）。",
-                "Local view cleared; waiting for new log lines (press T or [/] to reset).",
+                "视图已清空 · 等待新日志",
+                "View cleared · waiting for logs",
             )
         } else {
             tr(
                 l,
-                "等待日志输出… 启动实例或按 T 切换到 TUI 内部日志。",
-                "Waiting for log output... start an instance or press T for TUI logs.",
+                "暂无日志 · 启动实例或按 T 查看 TUI 日志",
+                "No logs yet · start instance or press T",
             )
         };
         frame.render_widget(
@@ -1320,7 +1320,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| shell::render(&app, f)).unwrap();
         let txt = buffer_text(&terminal);
-        assert!(txt.contains("FOLLOW"));
+        assert!(txt.contains("LIVE"));
         assert!(txt.contains("core-hk"));
         assert!(txt.contains("INFO"));
     }

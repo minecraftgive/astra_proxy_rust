@@ -392,8 +392,10 @@ fn theme_and_formatting_handle_cjk_widths_safely() {
 
 #[test]
 fn language_toggle_and_tabs_work() {
+    assert_eq!(WorkspaceTab::ALL.len(), 6);
     assert_eq!(WorkspaceTab::from_digit('1'), Some(WorkspaceTab::Control));
     assert_eq!(WorkspaceTab::from_digit('5'), Some(WorkspaceTab::Logs));
+    assert_eq!(WorkspaceTab::from_digit('6'), Some(WorkspaceTab::Settings));
     assert_eq!(WorkspaceTab::from_digit('9'), None);
 
     let l = Lang::ZhCn;
@@ -402,7 +404,7 @@ fn language_toggle_and_tabs_work() {
 }
 
 #[test]
-fn shell_renders_all_five_workspaces_across_sizes_and_themes_without_panic() {
+fn shell_renders_all_six_workspaces_across_sizes_and_themes_without_panic() {
     let (mut app, _rx) = populated_app();
 
     for theme_mode in [ThemeMode::Dark, ThemeMode::Mono] {
@@ -494,6 +496,20 @@ fn text_input_capture_blocks_global_hotkeys() {
     assert!(app.modal.is_none());
     app.logs.search_focused = false;
 
+    app.tab = WorkspaceTab::Settings;
+    app.settings.editing_terminal = true;
+    for ch in ['1', '6', 'q', '?', ':'] {
+        assert_eq!(
+            shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
+            KeyOutcome::Handled
+        );
+    }
+    assert_eq!(app.tab, WorkspaceTab::Settings);
+    assert!(!app.should_quit);
+    assert!(app.modal.is_none());
+    assert_eq!(app.settings.terminal_input.text, "16q?:");
+    app.settings.editing_terminal = false;
+
     let outcome = shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
     assert_eq!(outcome, KeyOutcome::Handled);
     assert_eq!(app.tab, WorkspaceTab::Routing);
@@ -507,12 +523,13 @@ fn header_tab_switching_mode_toggles_and_mouse_clicks_work_e2e() {
     let (mut app, mut rx) = populated_app();
     let area = ratatui::layout::Rect::new(0, 0, 120, 36);
 
-    // Keyboard tab switching 1..5.
+    // Keyboard tab switching 1..6.
     for (digit, expected) in [
         ('2', WorkspaceTab::Traffic),
         ('3', WorkspaceTab::Routing),
         ('4', WorkspaceTab::Profiles),
         ('5', WorkspaceTab::Logs),
+        ('6', WorkspaceTab::Settings),
         ('1', WorkspaceTab::Control),
     ] {
         shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char(digit), KeyModifiers::NONE));
@@ -819,6 +836,14 @@ fn launch_view_routes_diagnostics_dns_and_nodes() {
     let (tui_log_app, _) = make(crate::windows::View::TuiLog);
     assert_eq!(tui_log_app.tab, WorkspaceTab::Logs);
     assert!(tui_log_app.tui_log_enabled);
+
+    let (mut settings_app, mut settings_rx) = make(crate::windows::View::Settings);
+    assert_eq!(settings_app.tab, WorkspaceTab::Settings);
+    settings_app.switch_tab(WorkspaceTab::Settings);
+    assert!(matches!(
+        settings_rx.try_recv(),
+        Ok(UiCommand::LoadSystemInfo)
+    ));
 }
 
 #[test]
@@ -862,6 +887,13 @@ fn ctrl_c_quits_even_when_input_or_modal_focused() {
     app.switch_tab(WorkspaceTab::Logs);
     shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
     assert!(app.logs.search_focused);
+    assert_eq!(shell::handle_key(&mut app, ctrl_c), KeyOutcome::Quit);
+    assert!(app.should_quit);
+
+    // Settings terminal input active
+    let (mut app, _) = populated_app();
+    app.switch_tab(WorkspaceTab::Settings);
+    app.settings.editing_terminal = true;
     assert_eq!(shell::handle_key(&mut app, ctrl_c), KeyOutcome::Quit);
     assert!(app.should_quit);
 
@@ -1417,4 +1449,159 @@ fn scoped_route_and_fake_ip_drop_stale_and_cjk_editor_scrolls() {
         panic!("expected editor");
     };
     assert!(ed.scroll_x > 0);
+}
+
+#[test]
+fn main_workspaces_hide_pid_and_generation_details_and_settings_exposes_them() {
+    use astra_model::runtime::GenerationTelemetry;
+
+    let (mut app, mut rx) = populated_app();
+    if let Some(rv) = app.runtime.as_mut() {
+        rv.snapshot.connections[0].outbound = "hk-01".into();
+        if let Some(tel) = rv.telemetry.as_mut() {
+            tel.host_boot_id = "boot-777".into();
+            tel.active_generation = Some(4);
+            tel.sample_sequence = 99;
+            tel.sample_age_ms = 14;
+            tel.generations = vec![
+                GenerationTelemetry {
+                    generation: 3,
+                    sample_age_ms: Some(250),
+                    healthy: true,
+                },
+                GenerationTelemetry {
+                    generation: 4,
+                    sample_age_ms: Some(14),
+                    healthy: true,
+                },
+            ];
+            tel.connection_generations = BTreeMap::from([(101, 4)]);
+        }
+    }
+
+    let draw_screen = |app: &AppState| -> String {
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        term.draw(|f| super::render_app(app, f)).unwrap();
+        let buf = term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            let mut x = 0;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                out.push_str(sym);
+                let step = super::theme::display_width(sym).max(1) as u16;
+                x = x.saturating_add(step);
+            }
+            out.push('\n');
+        }
+        out
+    };
+
+    // 1. Control hides PID and renders LIVE / 实时
+    app.switch_tab(WorkspaceTab::Control);
+    app.lang = Lang::ZhCn;
+    let ctrl_zh = draw_screen(&app);
+    assert!(ctrl_zh.contains("实时"));
+    assert!(!ctrl_zh.contains("PID"));
+    assert!(!ctrl_zh.contains("4242"));
+
+    app.lang = Lang::En;
+    let ctrl_en = draw_screen(&app);
+    assert!(ctrl_en.contains("LIVE"));
+    assert!(!ctrl_en.contains("PID"));
+    assert!(!ctrl_en.contains("4242"));
+
+    // 2. Traffic hides Gen:/当前代/旧代/PID and uses 实时/暂停
+    app.switch_tab(WorkspaceTab::Traffic);
+    app.traffic.inspector_open = true;
+    app.lang = Lang::ZhCn;
+    let traffic_zh = draw_screen(&app);
+    assert!(traffic_zh.contains("实时"));
+    assert!(traffic_zh.contains("#101"));
+    assert!(!traffic_zh.contains("Gen:"));
+    assert!(!traffic_zh.contains("当前代"));
+    assert!(!traffic_zh.contains("旧代"));
+    assert!(!traffic_zh.contains("PID"));
+
+    shell::handle_key(&mut app, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    let paused_zh = draw_screen(&app);
+    assert!(paused_zh.contains("暂停"));
+    assert!(!paused_zh.contains("已冻结"));
+
+    app.lang = Lang::En;
+    let paused_en = draw_screen(&app);
+    assert!(paused_en.contains("PAUSED"));
+    assert!(!paused_en.contains("FROZEN"));
+
+    // 4. Profiles hides PID and 状态提示
+    app.switch_tab(WorkspaceTab::Profiles);
+    app.lang = Lang::ZhCn;
+    let profiles_zh = draw_screen(&app);
+    assert!(profiles_zh.contains("1h 01m"));
+    assert!(!profiles_zh.contains("PID"));
+    assert!(!profiles_zh.contains("4242"));
+    assert!(!profiles_zh.contains("状态提示"));
+
+    // 5. Logs uses 实时/LIVE and hides FOLLOW/实时跟随
+    app.switch_tab(WorkspaceTab::Logs);
+    let logs_zh = draw_screen(&app);
+    assert!(logs_zh.contains("实时"));
+    assert!(!logs_zh.contains("实时跟随"));
+
+    app.lang = Lang::En;
+    let logs_en = draw_screen(&app);
+    assert!(logs_en.contains("LIVE"));
+    assert!(!logs_en.contains("FOLLOW"));
+
+    // 6. Settings loads system info and displays 第 N 代, PID, boot_id, and preferences
+    while rx.try_recv().is_ok() {}
+    app.lang = Lang::ZhCn;
+    app.switch_tab(WorkspaceTab::Settings);
+    assert!(matches!(rx.try_recv(), Ok(UiCommand::LoadSystemInfo)));
+
+    let mut prefs = crate::client::preferences::Preferences::default();
+    prefs.terminal = "wezterm".into();
+    app.apply_backend_event(BackendEvent::PreferencesLoaded {
+        path: PathBuf::from("/tmp/ui-preferences.json"),
+        preferences: prefs,
+        error: None,
+    });
+    let settings_zh = draw_screen(&app);
+    assert!(settings_zh.contains("设置"));
+    assert!(settings_zh.contains("偏好设置"));
+    assert!(settings_zh.contains("第 4 代"));
+    assert!(settings_zh.contains("4242"));
+    assert!(settings_zh.contains("boot-777"));
+    assert!(settings_zh.contains("wezterm"));
+}
+
+#[test]
+fn preferences_persistence_roundtrip_writes_ui_preferences_json() {
+    let unique = format!(
+        "astra-tui-prefs-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let temp_home = std::env::temp_dir().join(unique);
+    let (saved_path, saved_prefs) = crate::v2::backend::save_ui_preferences_sync(
+        &temp_home,
+        crate::client::preferences::LanguageChoice::English,
+        "wezterm".into(),
+    )
+    .expect("save ui preferences");
+
+    assert_eq!(
+        saved_prefs.language,
+        crate::client::preferences::LanguageChoice::English
+    );
+    assert_eq!(saved_prefs.terminal, "wezterm");
+    let (loaded, err) = crate::client::preferences::load(&saved_path);
+    assert!(err.is_none(), "unexpected load err: {err:?}");
+    assert_eq!(loaded.language, saved_prefs.language);
+    assert_eq!(loaded.terminal, "wezterm");
+
+    let _ = std::fs::remove_dir_all(&temp_home);
 }

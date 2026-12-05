@@ -1516,17 +1516,9 @@ fn build_explanation_lines(
     let l = app.lang;
     let Some(exp) = &app.last_route_explanation else {
         let msg = if !app.is_core_running() {
-            tr(
-                l,
-                "提示: 请先启动 Core 实例，随后按 Enter 或 x 模拟分流匹配。",
-                "Tip: Start a Core instance, then press Enter or x to simulate routing.",
-            )
+            tr(l, "Core 未运行 · 启动后按 Enter/x 测试", "Core stopped · start to test")
         } else {
-            tr(
-                l,
-                "按 Enter 或 x 模拟匹配目标请求，查看规则命中与转发路径。",
-                "Press Enter or x to test target routing and inspect matched rule & path.",
-            )
+            tr(l, "按 Enter/x 测试路由匹配", "Press Enter/x to test route")
         };
         return vec![Line::styled(truncate_display(msg, width), t.muted_style())];
     };
@@ -1733,8 +1725,8 @@ fn render_rules_editor_card(
             Line::styled(
                 tr(
                     l,
-                    "无法编辑结构化规则。按 E 打开源码编辑器修复 TOML，或按 r 重新加载。",
-                    "Cannot edit structured rules. Press E to fix TOML in editor, or r to reload.",
+                    "无法解析结构化规则 · 按 E 编辑源码或 r 重载",
+                    "Cannot parse structured rules · E editor · r reload",
                 ),
                 t.muted_style(),
             ),
@@ -1746,17 +1738,9 @@ fn render_rules_editor_card(
 
     if app.routing_doc.is_none() && app.routing_doc_error.is_none() {
         let msg = if app.active_kind() == Some(CoreKind::Server) {
-            tr(
-                l,
-                "Server 实例不使用 .routing.toml 分流规则。",
-                "Server instances do not use .routing.toml routing rules.",
-            )
+            tr(l, "Server 实例无分流规则", "Server has no routing rules")
         } else {
-            tr(
-                l,
-                "正在等待加载 .routing.toml（按 r 手动加载）...",
-                "Waiting for .routing.toml (press r to load)...",
-            )
+            tr(l, "正在加载 .routing.toml…", "Loading .routing.toml…")
         };
         let rest = Rect::new(inner.x, y, inner.width, max_y.saturating_sub(y));
         frame.render_widget(Paragraph::new(Line::styled(msg, t.muted_style())), rest);
@@ -1784,9 +1768,9 @@ fn render_rules_editor_card(
     let body_h = body_rect.height as usize;
     if visible.is_empty() {
         let empty_msg = if !app.routing.filter.text.trim().is_empty() {
-            tr(l, "  无匹配过滤条件的规则 (Esc 清除过滤)", "  No rules match filter (Esc to clear)")
+            tr(l, "  无匹配规则 (Esc 清空)", "  No matching rules (Esc clear)")
         } else {
-            tr(l, "  暂无分流规则，按 a 添加新规则", "  No routing rules yet — press a to add one")
+            tr(l, "  暂无规则 · 按 a 新增", "  No rules · press a to add")
         };
         frame.render_widget(Paragraph::new(Line::styled(empty_msg, t.muted_style())), body_rect);
         return;
@@ -4152,22 +4136,22 @@ fn build_diag_config_lines(
         let note = match st.diag_probe {
             DiagProbeKind::Trace if matches!(st.diag_egress.0, Egress::System) => tr(
                 l,
-                "提示: Trace 需选择物理网卡 iface 或 bound DIRECT 出口 (按 g 切换)",
-                "Note: Trace requires a physical interface or bound DIRECT egress (press g)",
+                "! Trace 需选网卡或 DIRECT (按 g 切换)",
+                "! Trace needs iface or DIRECT (g)",
             ),
             DiagProbeKind::Trace => tr(
                 l,
-                "Trace 每跳超时上限 1000ms · 按 x 运行 / c 或 Esc 取消",
-                "Trace timeout capped at 1000ms/probe · x Run / c or Esc Cancel",
+                "Trace 超时 1000ms/跳 · x 运行 · c/Esc 取消",
+                "Trace 1000ms/hop · x Run · c/Esc Cancel",
             ),
             DiagProbeKind::Dns => tr(
                 l,
-                "支持域名或 name@server · d 切换记录类型 · u 切换 DNS 服务器",
-                "Enter name or name@server · d cycle record · u cycle DNS server",
+                "name / name@server · d 记录类型 · u 上游",
+                "name / name@server · d type · u server",
             ),
             _ => tr(
                 l,
-                "f 编辑目标 · p 探针 · g 出口 · w 预设 · x 运行 · c/Esc 取消",
+                "f 目标 · p 探针 · g 出口 · w 预设 · x 运行 · c/Esc 取消",
                 "f Target · p Probe · g Egress · w Preset · x Run · c/Esc Cancel",
             ),
         };
@@ -4335,20 +4319,12 @@ fn render_diag_results_card(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
     if app.active_diag_op.is_none() && app.diag_report.is_none() && items_snapshot.is_empty() {
         let empty = vec![
             Line::styled(
-                tr(
-                    l,
-                    "尚未运行诊断。配置上方参数后按 Enter 或 x 启动隔离网络诊断 (astra-nettool)。",
-                    "No diagnostic run yet. Configure probe & egress above and press Enter or x.",
-                ),
+                tr(l, "按 Enter 或 x 运行诊断", "Press Enter or x to run diagnostics"),
                 t.muted_style(),
             ),
             Line::raw(""),
             Line::styled(
-                tr(
-                    l,
-                    "支持: Ping (ICMP) · TCP 握手 · DNS 解析 · HTTP/HTTPS 时序 · 物理路由 Trace",
-                    "Supports: Ping (ICMP) · TCP connect · DNS query · HTTP/HTTPS timings · Trace",
-                ),
+                "Ping · TCP · DNS · HTTP · Trace",
                 t.info_style(),
             ),
         ];

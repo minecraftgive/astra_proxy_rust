@@ -1055,7 +1055,7 @@ fn build_instance_meta_line(app: &AppState, max_cols: usize) -> Line<'static> {
     };
     let running = row.pid.is_some();
     let badge = if running {
-        tr(l, "● 运行中", "● Running")
+        tr(l, "● 实时", "● LIVE")
     } else {
         tr(l, "○ 已停止", "○ Stopped")
     };
@@ -1065,11 +1065,11 @@ fn build_instance_meta_line(app: &AppState, max_cols: usize) -> Line<'static> {
         t.muted_style()
     };
 
-    let mut meta_parts = vec![kind_str.to_owned()];
-    if let Some(pid) = row.pid {
-        meta_parts.push(format!("PID {pid}"));
+    let mut meta_parts = Vec::new();
+    if running {
         meta_parts.push(format_duration(row.uptime));
     }
+    meta_parts.push(kind_str.to_owned());
     if row.instance.kind == CoreKind::Core {
         if let Some(snap) = app.snapshot() {
             meta_parts.push(format!(
@@ -1471,37 +1471,10 @@ fn render_empty_state(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
         Line::raw(""),
         Line::styled(
             truncate_display(
-                tr(
-                    l,
-                    "当前还没有配置代理 (Core) 或服务端 (Server) 实例。",
-                    "No proxy (Core) or server instances are configured yet.",
-                ),
+                tr(l, "暂无实例 · 按 4 前往「配置」新建", "No instances · press 4 for Profiles"),
                 pad.width as usize,
             ),
             t.text_style().add_modifier(Modifier::BOLD),
-        ),
-        Line::raw(""),
-        Line::styled(
-            truncate_display(
-                tr(
-                    l,
-                    "• 按 4 前往「配置 Profiles」新建实例、绑定配置或导入订阅链接",
-                    "• Press 4 to open Profiles to create an instance or import subscriptions",
-                ),
-                pad.width as usize,
-            ),
-            t.muted_style(),
-        ),
-        Line::styled(
-            truncate_display(
-                tr(
-                    l,
-                    "• 按 : 或 Ctrl+P 打开命令面板快速创建实例",
-                    "• Press : or Ctrl+P to open the Command Palette",
-                ),
-                pad.width as usize,
-            ),
-            t.muted_style(),
         ),
     ];
     while lines.len() >= pad.height as usize {
@@ -1554,9 +1527,6 @@ fn render_server_state(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
     let row = app.active_instance_ref();
     let details = app.active_details();
     let running = app.is_running();
-    let pid_str = row
-        .and_then(|r| r.pid)
-        .map_or_else(|| "-".into(), |p| p.to_string());
     let uptime_str = row.map_or_else(|| "0s".into(), |r| format_duration(r.uptime));
     let config_str = row.map_or_else(
         || "-".into(),
@@ -1567,7 +1537,7 @@ fn render_server_state(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
         Line::from(vec![
             Span::styled(
                 if running {
-                    tr(l, " ● 运行中 ", " ● Running ")
+                    tr(l, " ● 实时 ", " ● LIVE ")
                 } else {
                     tr(l, " ○ 已停止 ", " ○ Stopped ")
                 },
@@ -1578,13 +1548,13 @@ fn render_server_state(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
                 },
             ),
             Span::raw("  "),
-            Span::styled("CoreKind::Server", t.info_style()),
-            Span::raw("  "),
-            Span::styled(format!("PID {pid_str}"), t.text_style()),
-            Span::raw("  "),
             Span::styled(
-                format!("{}: {uptime_str}", tr(l, "运行时间", "Uptime")),
-                t.muted_style(),
+                if running {
+                    format!("Server · {uptime_str}")
+                } else {
+                    "Server".to_owned()
+                },
+                t.info_style(),
             ),
         ]),
         Line::from(vec![
@@ -1648,11 +1618,7 @@ fn render_server_state(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
         lines.push(Line::raw(""));
         lines.push(Line::styled(
             truncate_display(
-                tr(
-                    l,
-                    "服务端当前处于待机状态。按 x 或 Enter 启动，或按 5 查看历史日志。",
-                    "Server is stopped. Press x or Enter to start, or 5 to view logs.",
-                ),
+                tr(l, "Server 未运行 · 按 x 启动", "Server stopped · press x to start"),
                 pad.width as usize,
             ),
             t.muted_style(),
@@ -1697,7 +1663,7 @@ fn render_stopped_core_state(app: &AppState, frame: &mut Frame<'_>, area: Rect) 
         Line::from(vec![
             Span::styled(tr(l, " ○ 已停止 ", " ○ Stopped "), t.badge_stopped()),
             Span::raw("  "),
-            Span::styled("CoreKind::Core", t.info_style()),
+            Span::styled("Core", t.info_style()),
         ]),
         Line::from(vec![
             Span::styled(tr(l, "配置文件: ", "Config:   "), t.muted_style()),
@@ -1714,8 +1680,8 @@ fn render_stopped_core_state(app: &AppState, frame: &mut Frame<'_>, area: Rect) 
                 truncate_display(
                     tr(
                         l,
-                        "配置文件暂不可用，请按 4 前往「配置」检查路径或修复内容。",
-                        "Config file unavailable; press 4 to check path in Profiles.",
+                        "配置不可用 · 按 4 检查",
+                        "Config unavailable · press 4",
                     ),
                     pad.width as usize,
                 ),
@@ -1753,8 +1719,8 @@ fn render_stopped_core_state(app: &AppState, frame: &mut Frame<'_>, area: Rect) 
         truncate_display(
             tr(
                 l,
-                "核心尚未运行，启动后即可在此管理策略组、切换节点与查看实时测速。",
-                "Core is stopped. Press x or Enter to start, or 4 to edit Profiles.",
+                "Core 未运行 · 按 x 启动",
+                "Core stopped · press x to start",
             ),
             pad.width as usize,
         ),
@@ -1796,8 +1762,8 @@ fn render_syncing_core_state(app: &AppState, frame: &mut Frame<'_>, area: Rect) 
                     app.spinner_char(),
                     tr(
                         l,
-                        "代理核心已启动，正在同步运行时策略组与节点状态…",
-                        "Core is running; syncing runtime proxy groups and nodes…",
+                        "正在同步策略组与节点…",
+                        "Syncing runtime groups and nodes…",
                     )
                 ),
                 pad.width as usize,
@@ -2348,8 +2314,8 @@ fn render_chain_banner(app: &AppState, group: &Group, area: Rect, frame: &mut Fr
             tr(l, "链路:", "Chain:"),
             tr(
                 l,
-                "未覆盖运行时中继链（配置 relay 后可按 c 重置）",
-                "No custom runtime relay chain on this group",
+                "未覆盖运行时中继链",
+                "No custom runtime relay chain",
             )
         )
     };
@@ -3222,7 +3188,7 @@ mod tests {
         let (mut app, _rx) = make_app();
         // 1) Empty state (no instances)
         let empty_text = render_buffer_text(&app, 80, 21);
-        assert!(empty_text.contains("No proxy (Core) or server instances"));
+        assert!(empty_text.contains("No instances"));
 
         // 2) Stopped Core state
         app.apply_backend_event(BackendEvent::InstancesUpdated {
@@ -3269,7 +3235,10 @@ mod tests {
         });
         let srv_text = render_buffer_text(&app, 80, 21);
         assert!(srv_text.contains("Server Instance"));
-        assert!(srv_text.contains("9001"));
+        assert!(srv_text.contains("LIVE"));
+        assert!(srv_text.contains("1h 00m"));
+        assert!(!srv_text.contains("PID"));
+        assert!(!srv_text.contains("9001"));
         assert!(srv_text.contains("Logs"));
 
         // 4) Running Core with groups, nodes, sparklines, egress, DNS, exit probe

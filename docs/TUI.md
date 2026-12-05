@@ -46,10 +46,10 @@ cargo run --bin astra-server-tui
   - For `Core` instances: clickable **Mode** segmented pill (`Rule` · `Global` · `Direct`) and quick toggle pills (`Sys` System Proxy, `TUN`, `LAN` Allow LAN).
   - Right-aligned live telemetry: egress interface, last exit probe latency/IP, live `↑` / `↓` throughput rates, and active connection count (`C:<count>`).
 - **Row 2 — Workspace Navigation & Utilities**:
-  - 5 clickable workspace tabs: `1 Control`, `2 Traffic`, `3 Routing`, `4 Profiles`, `5 Logs`.
+  - 6 clickable workspace tabs: `1 Control`, `2 Traffic`, `3 Routing`, `4 Profiles`, `5 Logs`, `6 Settings`.
   - Right-aligned clickable utility pills: **Language** (`简中` / `EN` / `繁中`), **Theme** (`Dark` / `Mono`), and **Help** (`?`).
 
-### 2. Five Workspaces
+### 2. Six Workspaces
 
 | Tab | Workspace | Focus |
 | :--- | :--- | :--- |
@@ -58,6 +58,7 @@ cargo run --bin astra-server-tui
 | `3` | **Routing** (`路由`) | Routing rules table, rule-sets, `ExplainRoute` simulator, `.routing.toml` editing, and network diagnostics. |
 | `4` | **Profiles** (`配置`) | Master-detail profile manager, node sources, subscriptions, YAML/share-link import, and TOML/`$EDITOR` editing. |
 | `5` | **Logs** (`日志`) | Real-time log tailing, session switcher, TUI internal logs, level control, and keyword highlighting. |
+| `6` | **Settings** (`设置`) | UI preferences (`ui-preferences.json`), language/theme/preferred terminal, runtime internals (`PID`, `boot_id`, reload generations), IPC API versions, paths, and notes. |
 
 ### 3. Footer Status Bar
 
@@ -69,11 +70,11 @@ Displays toast notifications (`✓` / `!`), active background operation spinner,
 
 ### Global Keys
 
-> Single-key global hotkeys (`1`–`5`, `m`, `s`, `t`, `l`, `:`, `?`, `q`) are bypassed whenever an inline filter/input or modal overlay is capturing text input. `Ctrl+C` always quits safely from any state.
+> Single-key global hotkeys (`1`–`6`, `m`, `s`, `t`, `l`, `:`, `?`, `q`) are bypassed whenever an inline filter/input or modal overlay is capturing text input. `Ctrl+C` always quits safely from any state.
 
 | Key | Action |
 | :--- | :--- |
-| `1` .. `5` | Switch to Workspace 1–5 |
+| `1` .. `6` | Switch to Workspace 1–6 |
 | `m` | Cycle proxy mode (`Rule` → `Global` → `Direct`) on running `Core` |
 | `s` | Toggle **System Proxy** on running `Core` |
 | `t` | Toggle **TUN** virtual interface on running `Core` (triggers `sudo` hand-off modal on Unix if elevation is needed) |
@@ -116,7 +117,7 @@ Displays toast notifications (`✓` / `!`), active background operation spinner,
 | :--- | :--- |
 | `v` / `Tab` | Switch between **Connections** and **DNS Queries** sub-views |
 | `/` | Focus inline search filter (`Enter`/`Esc` exits focus, `Ctrl+U` clears) |
-| `Space` | Freeze/unfreeze live snapshot for steady inspection |
+| `Space` | Pause/resume live snapshot (`LIVE` / `PAUSED`) for steady inspection |
 | `o` | Cycle connection sort order (`Bytes ↓` → `Newest` → `Host A-Z`) |
 | `Enter` | Toggle Connection / DNS Inspector drawer |
 | `f` | Run Fake-IP reverse lookup (auto-fills IP when selected, or opens prompt) |
@@ -167,7 +168,7 @@ Displays toast notifications (`✓` / `!`), active background operation spinner,
 | `T` | Toggle between active instance logs and **TUI internal logs** |
 | `[` / `]` | Switch to older (`[`) or newer (`]`) log session |
 | `L` | Cycle runtime log level (`Error` → `Warn` → `Info` → `Debug` → `Trace`) |
-| `Space` | Toggle **FOLLOW** (auto-tail) vs **PAUSED** |
+| `Space` | Toggle **LIVE** (auto-tail) vs **PAUSED** |
 | `/` | Focus inline keyword filter with live match highlighting (`Enter` keeps filter, `Esc` clears) |
 | `↑` / `↓` / `j` / `k` / `PgUp` / `PgDn` | Scroll log lines (scrolling up automatically pauses follow) |
 | `g` / `Home` · `G` / `End` | Jump to oldest line (`g`) or jump to bottom and resume follow (`G`) |
@@ -175,8 +176,21 @@ Displays toast notifications (`✓` / `!`), active background operation spinner,
 | `C` | Clear local visible display offset cleanly |
 | Mouse | Click toolbar pills or any log line to select; scroll wheel up/down in log body |
 
+### Workspace 6 · Settings (`6`)
+
+| Key / Mouse | Action |
+| :--- | :--- |
+| `Tab` / `BackTab` | Switch focus between **Preferences** and **Runtime & Internals** |
+| `↑` / `↓` / `j` / `k` | Navigate preference fields or scroll technical runtime info |
+| `g` / `c` | Cycle UI language (`简中` / `繁中` / `EN`) (`g`) or theme (`Dark` / `Mono`) (`c`) |
+| `n` / `e` | Cycle discovered terminal (`n`) or edit preferred terminal ID inline (`e`) |
+| `Ctrl+S` | Save language and preferred terminal to `ui-preferences.json` |
+| `r` / `F5` / `Ctrl+R` | Refresh local/manager `ProgramInfo`, `StoragePaths`, and terminal discovery |
+| `PgUp` / `PgDn` / `Home` / `End` | Scroll technical details pane (`PID`, `boot_id`, generations, IPC, paths, notes) |
+| Mouse | Click preference pills, terminal selector, `Save` / `Refresh`, or scroll internals pane |
+
 ### Mouse Support Summary
 
-- **Header**: Click active instance pill to cycle profiles, click `Rule` / `Global` / `Direct` or `Sys` / `TUN` / `LAN` toggles, click tabs `1..5`, or click `Lang` / `Theme` / `?`.
+- **Header**: Click active instance pill to cycle profiles, click `Rule` / `Global` / `Direct` or `Sys` / `TUN` / `LAN` toggles, click tabs `1..6`, or click `Lang` / `Theme` / `?`.
 - **Lists & Tables**: Left-click to select items or trigger action pills; scroll wheel up/down to navigate lists or scroll logs.
 - **Modals**: Click outside a modal dialog (except the text editor) to dismiss it, or click confirm/cancel buttons and command palette rows.

@@ -1,7 +1,8 @@
 //! Async Tokio backend actor driving manager v2 IPC, core control sockets, diagnostics, and log tailing.
 use crate::client::{core_link, logs::LogCursor, network_diagnostics, protocol};
 use crate::v2::action::{
-    BackendEvent, DocKind, ExitProbeResult, LoadedDoc, LogSessionEntry, UiCommand,
+    BackendEvent, DocKind, ExitProbeResult, LoadedDoc, LogSessionEntry, SystemInfoSnapshot,
+    UiCommand,
 };
 use astra_ipc::management::v2::{self, NetworkReport, NetworkState, ResponseBody, StartOutcome};
 use astra_model::{runtime::Command as RuntimeCmd, CoreKind};
@@ -106,6 +107,7 @@ struct ActorState {
     log_task: TaskSlot,
     tui_log_task: TaskSlot,
     auto_start_task: TaskSlot,
+    sys_info_task: TaskSlot,
     bg_tasks: Vec<JoinHandle<()>>,
 }
 
@@ -135,6 +137,7 @@ impl Default for ActorState {
             log_task: TaskSlot::default(),
             tui_log_task: TaskSlot::default(),
             auto_start_task: TaskSlot::default(),
+            sys_info_task: TaskSlot::default(),
             bg_tasks: Vec::new(),
         }
     }
@@ -2096,7 +2099,164 @@ fn handle_command(
                 }
             }));
         }
+        UiCommand::LoadSystemInfo => {
+            let endpoint = endpoint.to_owned();
+            let home = context.home.clone();
+            let event_tx = event_tx.clone();
+            state.sys_info_task.replace(tokio::spawn(async move {
+                let local_res = tokio::task::spawn_blocking(move || {
+                    let pref_path = crate::client::protocol::session_home(&home)
+                        .unwrap_or(home)
+                        .join(crate::client::preferences::FILE);
+                    let (preferences, pref_error) = crate::client::preferences::load(&pref_path);
+                    let terminals = crate::client::terminals::discover();
+                    let local_info = astra_platform::program_info::ProgramInfo::collect(
+                        astra_platform::build_info!(),
+                        vec![],
+                    );
+                    (pref_path, preferences, pref_error, terminals, local_info)
+                })
+                .await;
+
+                let (terminals, local_info, local_err) = match local_res {
+                    Ok((pref_path, preferences, pref_error, terminals, local_info)) => {
+                        let _ = event_tx
+                            .send(BackendEvent::PreferencesLoaded {
+                                path: pref_path,
+                                preferences,
+                                error: pref_error,
+                            })
+                            .await;
+                        (terminals, Some(local_info), None)
+                    }
+                    Err(err) => (Vec::new(), None, Some(format!("Local info: {err}"))),
+                };
+
+                let (paths_res, mgr_res) = tokio::join!(
+                    tokio::time::timeout(Duration::from_secs(3), protocol::storage_paths(&endpoint)),
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        protocol::query(&endpoint, v2::Query::ProgramInfo)
+                    )
+                );
+
+                let mut errors: Vec<String> = Vec::new();
+                if let Some(err) = local_err {
+                    errors.push(err);
+                }
+                let storage_paths = match paths_res {
+                    Ok(Ok(paths)) => Some(paths),
+                    Ok(Err(err)) => {
+                        errors.push(format!("StoragePaths: {err:#}"));
+                        None
+                    }
+                    Err(_) => {
+                        errors.push("StoragePaths: timed out".into());
+                        None
+                    }
+                };
+                let manager_info = match mgr_res {
+                    Ok(Ok(ResponseBody::ProgramInfo(info))) => Some(info),
+                    Ok(Ok(other)) => {
+                        errors.push(format!("ProgramInfo: unexpected {other:?}"));
+                        None
+                    }
+                    Ok(Err(err)) => {
+                        errors.push(format!("ProgramInfo: {err:#}"));
+                        None
+                    }
+                    Err(_) => {
+                        errors.push("ProgramInfo: timed out".into());
+                        None
+                    }
+                };
+
+                let error = if errors.is_empty() {
+                    None
+                } else {
+                    Some(errors.join(" · "))
+                };
+                let _ = event_tx
+                    .send(BackendEvent::SystemInfoLoaded(Box::new(SystemInfoSnapshot {
+                        storage_paths,
+                        manager_info,
+                        local_info,
+                        terminals,
+                        error,
+                    })))
+                    .await;
+            }));
+        }
+        UiCommand::SaveUiPreferences { language, terminal } => {
+            let home = context.home.clone();
+            let event_tx = event_tx.clone();
+            state.bg_tasks.push(tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    save_ui_preferences_sync(&home, language, terminal)
+                })
+                .await;
+                match res {
+                    Ok(Ok((path, preferences))) => {
+                        let _ = event_tx
+                            .send(BackendEvent::PreferencesLoaded {
+                                path,
+                                preferences,
+                                error: None,
+                            })
+                            .await;
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: true,
+                                message: "Preferences saved".into(),
+                            })
+                            .await;
+                    }
+                    Ok(Err(err)) => {
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: false,
+                                message: format!("Cannot save preferences: {err:#}"),
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = event_tx
+                            .send(BackendEvent::Toast {
+                                ok: false,
+                                message: format!("Save preferences task failed: {err}"),
+                            })
+                            .await;
+                    }
+                }
+            }));
+        }
     }
+}
+
+pub(crate) fn save_ui_preferences_sync(
+    home: &Path,
+    language: crate::client::preferences::LanguageChoice,
+    terminal: String,
+) -> anyhow::Result<(PathBuf, crate::client::preferences::Preferences)> {
+    let pref_path = crate::client::protocol::session_home(home)
+        .unwrap_or_else(|_| home.to_path_buf())
+        .join(crate::client::preferences::FILE);
+    let (mut prefs, _) = crate::client::preferences::load(&pref_path);
+    prefs.language = language;
+    let clean_term: String = terminal
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    prefs.terminal = if clean_term.is_empty() {
+        "auto".to_owned()
+    } else {
+        clean_term
+    };
+    astra_platform::storage::prepare_parent(&pref_path)?;
+    let data = serde_json::to_vec_pretty(&prefs)?;
+    astra_platform::storage::atomic_write_default(&pref_path, &data)?;
+    Ok((pref_path, prefs))
 }
 
 enum DiagSubmitKind {

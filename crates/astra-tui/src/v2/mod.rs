@@ -10,6 +10,7 @@ pub mod ws_control;
 pub mod ws_logs;
 pub mod ws_profiles;
 pub mod ws_routing;
+pub mod ws_settings;
 pub mod ws_traffic;
 #[cfg(test)]
 mod tests;
@@ -173,15 +174,45 @@ struct PendingExternalEditor {
 
 pub async fn run(
     endpoint: PathBuf,
-    context: crate::windows::Context,
+    mut context: crate::windows::Context,
     launch: crate::windows::Launch,
 ) -> Result<()> {
     install_panic_hook();
+
+    let (prefs_path, prefs, prefs_err) = tokio::task::spawn_blocking({
+        let home = context.home.clone();
+        move || {
+            let path = crate::client::protocol::session_home(&home)
+                .unwrap_or(home)
+                .join(crate::client::preferences::FILE);
+            let (prefs, err) = crate::client::preferences::load(&path);
+            (path, prefs, err)
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            context.home.join(crate::client::preferences::FILE),
+            Default::default(),
+            None,
+        )
+    });
+    if !crate::i18n::command_line_language() {
+        if let Some(saved_lang) = prefs.language.language() {
+            crate::i18n::set_language(Some(saved_lang));
+            context.language = saved_lang;
+        }
+    }
 
     let (cmd_tx, cmd_rx) = mpsc::channel(crate::v2::state::CMD_CHANNEL_CAP);
     let (event_tx, mut event_rx) = mpsc::channel(crate::v2::state::EVENT_CHANNEL_CAP);
 
     let mut app = AppState::new(endpoint.clone(), context.clone(), launch.clone(), cmd_tx);
+    app.apply_backend_event(crate::v2::action::BackendEvent::PreferencesLoaded {
+        path: prefs_path,
+        preferences: prefs,
+        error: prefs_err,
+    });
     let backend_task = backend::spawn(
         endpoint,
         context.clone(),

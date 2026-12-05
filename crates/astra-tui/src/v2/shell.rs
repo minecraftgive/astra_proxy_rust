@@ -5,7 +5,7 @@ use crate::v2::{
     modals,
     state::AppState,
     theme::{format_rate, truncate_display},
-    ws_control, ws_logs, ws_profiles, ws_routing, ws_traffic,
+    ws_control, ws_logs, ws_profiles, ws_routing, ws_settings, ws_traffic,
 };
 use astra_model::{runtime::Mode, CoreKind};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -41,6 +41,7 @@ pub fn active_ws_captures_text_input(app: &AppState) -> bool {
         WorkspaceTab::Routing => ws_routing::captures_text_input(app),
         WorkspaceTab::Profiles => ws_profiles::captures_text_input(app),
         WorkspaceTab::Logs => ws_logs::captures_text_input(app),
+        WorkspaceTab::Settings => ws_settings::captures_text_input(app),
     }
 }
 
@@ -51,6 +52,7 @@ pub fn active_ws_shortcuts(app: &AppState) -> &'static [(&'static str, &'static 
         WorkspaceTab::Routing => ws_routing::shortcuts(app),
         WorkspaceTab::Profiles => ws_profiles::shortcuts(app),
         WorkspaceTab::Logs => ws_logs::shortcuts(app),
+        WorkspaceTab::Settings => ws_settings::shortcuts(app),
     }
 }
 
@@ -61,6 +63,7 @@ fn active_ws_render(app: &AppState, frame: &mut Frame<'_>, area: Rect) {
         WorkspaceTab::Routing => ws_routing::render(app, frame, area),
         WorkspaceTab::Profiles => ws_profiles::render(app, frame, area),
         WorkspaceTab::Logs => ws_logs::render(app, frame, area),
+        WorkspaceTab::Settings => ws_settings::render(app, frame, area),
     }
 }
 
@@ -71,6 +74,7 @@ fn active_ws_handle_key(app: &mut AppState, key: KeyEvent) -> KeyOutcome {
         WorkspaceTab::Routing => ws_routing::handle_key(app, key),
         WorkspaceTab::Profiles => ws_profiles::handle_key(app, key),
         WorkspaceTab::Logs => ws_logs::handle_key(app, key),
+        WorkspaceTab::Settings => ws_settings::handle_key(app, key),
     }
 }
 
@@ -81,6 +85,7 @@ fn active_ws_handle_mouse(app: &mut AppState, mouse: MouseEvent, area: Rect) -> 
         WorkspaceTab::Routing => ws_routing::handle_mouse(app, mouse, area),
         WorkspaceTab::Profiles => ws_profiles::handle_mouse(app, mouse, area),
         WorkspaceTab::Logs => ws_logs::handle_mouse(app, mouse, area),
+        WorkspaceTab::Settings => ws_settings::handle_mouse(app, mouse, area),
     }
 }
 
@@ -285,7 +290,7 @@ fn build_header(app: &AppState, area: Rect) -> (Line<'static>, Line<'static>, Ve
         row1_spans.push(Span::styled(fitted, t.muted_style()));
     }
 
-    // Row 2: 5 clickable workspace tabs + right language/theme/help pills
+    // Row 2: 6 clickable workspace tabs + right language/theme/help pills
     let y2 = area.y.saturating_add(1);
     let mut row2_spans: Vec<Span<'static>> = Vec::new();
     let mut x2 = area.x;
@@ -425,7 +430,7 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> KeyOutcome {
 
     if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
         match key.code {
-            KeyCode::Char(c) if ('1'..='5').contains(&c) => {
+            KeyCode::Char(c) if ('1'..='6').contains(&c) => {
                 if let Some(tab) = WorkspaceTab::from_digit(c) {
                     app.switch_tab(tab);
                     return KeyOutcome::Handled;
@@ -483,6 +488,7 @@ pub fn handle_paste(app: &mut AppState, text: &str) -> KeyOutcome {
         WorkspaceTab::Routing => ws_routing::paste_text(app, text),
         WorkspaceTab::Profiles => ws_profiles::paste_text(app, text),
         WorkspaceTab::Logs => ws_logs::paste_text(app, text),
+        WorkspaceTab::Settings => ws_settings::paste_text(app, text),
     }
     KeyOutcome::Handled
 }

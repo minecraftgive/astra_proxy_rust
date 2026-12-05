@@ -715,8 +715,8 @@ fn render_help(app: &AppState, frame: &mut Frame<'_>, area: Rect, scroll: usize)
             t.accent_style(),
         ),
         Line::from(vec![
-            Span::styled("  1..5        ", t.info_style()),
-            Span::raw(tr(l, "切换工作区 (控制/流量/路由/配置/日志)", "Switch workspace (Control/Traffic/Routing/Profiles/Logs)")),
+            Span::styled("  1..6        ", t.info_style()),
+            Span::raw(tr(l, "切换工作区 (控制/流量/路由/配置/日志/设置)", "Switch workspace (Control/Traffic/Routing/Profiles/Logs/Settings)")),
         ]),
         Line::from(vec![
             Span::styled("  m           ", t.info_style()),
@@ -764,8 +764,8 @@ fn render_help(app: &AppState, frame: &mut Frame<'_>, area: Rect, scroll: usize)
             tr(l, "2 流量", "2 Traffic"),
             tr(
                 l,
-                "v/Tab 连接/DNS · / 筛选 · Space 冻结 · o 排序 · Enter 详情 · f Fake-IP · d/D 断开",
-                "v/Tab Conns/DNS · / Filter · Space Freeze · o Sort · Enter Inspect · f Fake-IP · d/D Close",
+                "v/Tab 连接/DNS · / 筛选 · Space 暂停 · o 排序 · Enter 详情 · f Fake-IP · d/D 断开",
+                "v/Tab Conns/DNS · / Filter · Space Pause · o Sort · Enter Inspect · f Fake-IP · d/D Close",
             ),
         ),
         (
@@ -788,8 +788,16 @@ fn render_help(app: &AppState, frame: &mut Frame<'_>, area: Rect, scroll: usize)
             tr(l, "5 日志", "5 Logs"),
             tr(
                 l,
-                "T TUI日志 · [/] 会话 · L 级别 · Space 跟随暂停 · / 过滤 · ↑/↓/g/G 滚动 · y 复制 · C 清屏",
-                "T TUI log · [/] Session · L Level · Space Follow · / Filter · ↑/↓/g/G Scroll · y Copy · C Clear",
+                "T TUI日志 · [/] 会话 · L 级别 · Space 实时/暂停 · / 过滤 · ↑/↓/g/G 滚动 · y 复制 · C 清屏",
+                "T TUI log · [/] Session · L Level · Space Live/Pause · / Filter · ↑/↓/g/G Scroll · y Copy · C Clear",
+            ),
+        ),
+        (
+            tr(l, "6 设置", "6 Settings"),
+            tr(
+                l,
+                "Tab 切焦 · Space/Enter 切换 · e 编辑终端 · Ctrl+S 保存偏好 · r 刷新系统信息 · ↑/↓ 滚动",
+                "Tab Focus · Space/Enter Change · e Edit Term · Ctrl+S Save · r Refresh · ↑/↓ Scroll",
             ),
         ),
         (

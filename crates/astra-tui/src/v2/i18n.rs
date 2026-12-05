@@ -25,6 +25,14 @@ impl Lang {
         }
     }
 
+    pub fn to_choice(self) -> crate::client::preferences::LanguageChoice {
+        match self {
+            Self::ZhCn => crate::client::preferences::LanguageChoice::Simplified,
+            Self::ZhTw => crate::client::preferences::LanguageChoice::Traditional,
+            Self::En => crate::client::preferences::LanguageChoice::English,
+        }
+    }
+
     pub fn toggle(self) -> Self {
         match self {
             Self::ZhCn => Self::En,
