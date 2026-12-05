@@ -204,3 +204,10 @@ pub fn load(path: &std::path::Path) -> (Preferences, Option<String>) {
         ),
     }
 }
+
+pub fn preferred_terminal(home: &std::path::Path) -> String {
+    let path = crate::client::protocol::session_home(home)
+        .unwrap_or_else(|_| home.to_path_buf())
+        .join(FILE);
+    load(&path).0.terminal
+}

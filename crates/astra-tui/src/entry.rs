@@ -3,14 +3,11 @@ use crate::client::bootstrap::configure_manager_background;
 #[cfg(test)]
 use crate::client::bootstrap::{finish_launch, validate_silent_launch};
 use crate::client::bootstrap::{headless_options, manager_executable};
-use crate::{i18n, protocol, ui, windows};
+use crate::{i18n, protocol, windows};
 use anyhow::{Context, Result};
 #[cfg(all(unix, test))]
 use std::process::{Command, Stdio};
-use std::{path::PathBuf, time::Duration};
-
-// Shared cadence for passive UI data, core subscriptions and log tailing.
-pub(crate) const UI_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+use std::path::PathBuf;
 
 pub(crate) fn is_manager_invocation(args: &[std::ffi::OsString]) -> bool {
     let mut iter = args.iter();
@@ -70,7 +67,10 @@ pub(crate) async fn run(default_kind: Option<protocol::Kind>) -> Result<()> {
                         .map(|p| p.join(".astra/tui"))
                 });
             if let Some(home) = home {
-                let _ = ui::log_startup(&home, &format!("Startup failed: {error:#}"));
+                let _ = crate::client::startup_instances::log_startup(
+                    &home,
+                    &format!("Startup failed: {error:#}"),
+                );
             }
         }
     }
@@ -166,7 +166,7 @@ async fn launch_terminal(
     let args = terminal_arguments(context, launch, i18n::command_line_language())?;
     let context = context.clone();
     tokio::task::spawn_blocking(move || {
-        let preference = ui::preferred_terminal(&context.home);
+        let preference = crate::client::preferences::preferred_terminal(&context.home);
         if !should_launch_terminal(terminal_child, terminal_native, here, &preference, tty) {
             return Ok(false);
         }
@@ -247,14 +247,14 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
             language: i18n::language(),
         };
         return if silent {
-            ui::run_silent(endpoint, context).await
+            crate::client::startup_instances::run_silent(endpoint, context).await
         } else {
             if launch_terminal(&context, &launch, terminal_child, terminal_native, here).await? {
                 return Ok(());
             }
             #[cfg(windows)]
             prepare_interactive_console(native_console, terminal_child, &launch)?;
-            ui::run(endpoint, context, launch).await
+            crate::v2::run(endpoint, context, launch).await
         };
     }
     astra_platform::storage::private_dir(&config_home)?;
@@ -294,14 +294,14 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
         language: i18n::language(),
     };
     if silent {
-        ui::run_silent(socket, context).await
+        crate::client::startup_instances::run_silent(socket, context).await
     } else {
         if launch_terminal(&context, &launch, terminal_child, terminal_native, here).await? {
             return Ok(());
         }
         #[cfg(windows)]
         prepare_interactive_console(native_console, terminal_child, &launch)?;
-        ui::run(socket, context, launch).await
+        crate::v2::run(socket, context, launch).await
     }
 }
 
