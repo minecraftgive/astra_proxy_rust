@@ -232,23 +232,17 @@ impl Ui {
                             .join(" + ")
                     })
                     .unwrap_or_default();
-                let kind_tag = match row.instance.kind {
-                    Kind::Core => "[C] ",
-                    Kind::Server => "[S] ",
-                };
                 let mut first_spans = vec![
                     Span::styled(
                         if row.pid.is_some() { "● " } else { "○ " },
                         Style::default().fg(color),
                     ),
-                    Span::styled(kind_tag, theme::label()),
                     Span::styled(
                         format!("{}  ", row.instance.name),
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
                 ];
-                if row.instance.kind == Kind::Core && active.as_deref() == Some(&row.instance.name)
-                {
+                if active.as_deref() == Some(&row.instance.name) {
                     first_spans.push(widgets::badge(t("active"), Tone::Accent));
                     first_spans.push(Span::raw("  "));
                 }

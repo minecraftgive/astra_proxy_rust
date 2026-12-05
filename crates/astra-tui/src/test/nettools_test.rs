@@ -146,7 +146,6 @@ async fn live_network_tools_probe_through_manager_and_profile_outbound() {
         &socket,
         Action::Add(protocol::Instance {
             name: "proxy".into(),
-            kind: protocol::Kind::Core,
             config,
         }),
     )

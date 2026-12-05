@@ -130,6 +130,24 @@ pub enum Anchor {
     UpperThird,
 }
 
+pub fn clear_popup(frame: &mut ratatui::Frame<'_>, popup: Rect) {
+    if popup.width == 0 || popup.height == 0 {
+        return;
+    }
+    if popup.x > frame.area().x {
+        let prev_x = popup.x - 1;
+        let buf = frame.buffer_mut();
+        for y in popup.y..popup.bottom() {
+            if let Some(cell) = buf.cell_mut((prev_x, y)) {
+                if super::text::width(cell.symbol()) > 1 {
+                    cell.set_symbol(" ");
+                }
+            }
+        }
+    }
+    frame.render_widget(ratatui::widgets::Clear, popup);
+}
+
 pub fn popup(area: Rect, content_width: u16, content_height: u16, anchor: Anchor) -> Rect {
     let preferred_width = content_width.saturating_add(4).clamp(28, 76);
     let width = area
@@ -174,6 +192,47 @@ pub fn content_popup(area: Rect, text: &str) -> Rect {
         .line_count(width.saturating_sub(2).max(1)) as u16)
         .min(17);
     popup(area, content_width, content_height, Anchor::Center)
+}
+
+/// Splits `area` into `(left, right)` according to the responsive dual-pane breakpoints:
+/// - `>= 110 cols`: 34% / 66%
+/// - `85..=109 cols`: 40% / 60%
+/// - `< 85 cols`: single-pane collapsed view showing only the focused pane
+pub fn split_dual_pane(
+    area: Rect,
+    focus_left: bool,
+) -> (
+    Option<Rect>,
+    Option<Rect>,
+    crate::client::navigation::ResponsiveLayout,
+) {
+    use crate::client::navigation::{responsive_layout, ResponsiveLayout};
+    use ratatui::layout::{Constraint, Layout};
+    let layout = responsive_layout(area.width);
+    match layout {
+        ResponsiveLayout::Wide {
+            left_percent,
+            right_percent,
+        }
+        | ResponsiveLayout::Compact {
+            left_percent,
+            right_percent,
+        } => {
+            let chunks = Layout::horizontal([
+                Constraint::Percentage(left_percent),
+                Constraint::Percentage(right_percent),
+            ])
+            .split(area);
+            (Some(chunks[0]), Some(chunks[1]), layout)
+        }
+        ResponsiveLayout::SinglePane => {
+            if focus_left {
+                (Some(area), None, layout)
+            } else {
+                (None, Some(area), layout)
+            }
+        }
+    }
 }
 
 #[cfg(test)]

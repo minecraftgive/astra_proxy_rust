@@ -17,7 +17,8 @@ async fn late_tui_log_failure_does_not_reopen_a_replaced_overlay_and_current_fai
                     entered.notify_one();finish.notified().await;
                     test_rpc::error(stream,request,"TUI log unavailable in test").await;
                 });
-                let mut ui = Ui::new(Kind::Core);
+                let mut ui = Ui::new();
+                ui.wizard.open = false;
                 ui.editor = Some(Editor::new("draft".into(), "auto_start=true\n".into()));
                 let draft_text = ui.editor.as_ref().unwrap().text();
                 let mut jobs = Jobs::new(&socket, ui.notify.clone());
@@ -79,8 +80,8 @@ async fn late_tui_log_failure_does_not_reopen_a_replaced_overlay_and_current_fai
 }
 #[test]
 fn details_and_tui_log_capture_input_without_touching_editor() {
-    let mut ui = Ui::new(Kind::Core);
-    ui.editor = Some(Editor::new("draft".into(), "auto_start=true\n".into()).with_kind(Kind::Core));
+    let mut ui = Ui::new();
+    ui.editor = Some(Editor::new("draft".into(), "auto_start=true\n".into()));
     let draft = ui.editor.as_ref().unwrap().text();
     ui.tasks.records.push_back(Record {
         id: 1,
@@ -138,7 +139,7 @@ fn details_and_tui_log_capture_input_without_touching_editor() {
 #[test]
 fn status_line_truncates_cjk_emoji_on_grapheme_boundaries_and_styles_f6() {
     crate::i18n::with_language(crate::i18n::Language::English, || {
-        let mut ui = Ui::new(Kind::Core);
+        let mut ui = Ui::new();
         ui.message = "🚀 代理配置已成功保存：🇯🇵 东京节点测试完成 👨‍👩‍👧‍👦 超长状态提示信息".into();
         ui.client.tasks.notice_message(&ui.client.message);
         for width in [20, 32, 48, 80, 120] {
@@ -176,7 +177,7 @@ fn status_line_truncates_cjk_emoji_on_grapheme_boundaries_and_styles_f6() {
 fn task_details_overlay_uses_panel_badges_and_muted_timestamps() {
     use ratatui::backend::TestBackend;
     crate::i18n::with_language(crate::i18n::Language::English, || {
-        let mut ui = Ui::new(Kind::Core);
+        let mut ui = Ui::new();
         ui.tasks.records.push_back(Record {
             id: 1,
             title: "Save draft".into(),

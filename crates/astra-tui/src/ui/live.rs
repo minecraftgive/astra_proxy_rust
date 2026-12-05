@@ -3,7 +3,7 @@ use super::connections::ConnectionRowKey;
 use super::dashboard::{card, Target, BLUE, MUTED};
 use super::shell::{CONNECTIONS, OVERVIEW, PROXIES};
 use super::*;
-pub(super) use crate::client::live::{bytes, exit_chain, rate_value};
+pub(super) use crate::client::live::{bytes, rate_value};
 use astra_model::runtime::Command;
 #[cfg(test)]
 use astra_model::runtime::Coverage;

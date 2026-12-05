@@ -18,8 +18,10 @@ fn rendered(ui: &Ui) -> String {
 fn log_limit_shortcut_and_help_survive_page_and_overlay_dispatch() {
     crate::i18n::with_language(crate::i18n::Language::English, || {
         for frontend in [false, true] {
-            let mut ui = Ui::new(Kind::Core);
+            let mut ui = Ui::new();
+            ui.wizard.open = false;
             ui.page = shell::LOGS;
+            ui.activity.subview = crate::client::activity::ActivitySubview::Logs;
             let mut viewer = logs::Viewer::new("test".into(), Default::default());
             for index in 0..10 {
                 viewer.push(format!("INFO {index}"));
@@ -64,7 +66,7 @@ fn log_limit_shortcut_and_help_survive_page_and_overlay_dispatch() {
 
 #[test]
 fn extra_modifiers_do_not_trigger_global_shortcuts() {
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     ui.viewer = Some(logs::Viewer::new("test".into(), Default::default()));
     for modifiers in [
         KeyModifiers::ALT,
@@ -106,9 +108,9 @@ fn extra_modifiers_do_not_trigger_global_shortcuts() {
 #[test]
 fn global_overlay_keys_replace_visible_layers_and_preserve_underlying_input() {
     crate::i18n::with_language(crate::i18n::Language::English, || {
-        let mut ui = Ui::new(Kind::Core);
+        let mut ui = Ui::new();
         ui.editor = Some(Editor::new("draft".into(), "auto_start=true\n".into()));
-        ui.prompt(Prompt::AddName(Kind::Core));
+        ui.prompt(Prompt::AddName);
         ui.paste_prompt("pending name");
         let editor_text = ui.editor.as_ref().unwrap().text();
         press(&mut ui, KeyCode::F(2));
@@ -149,7 +151,7 @@ fn global_overlay_keys_replace_visible_layers_and_preserve_underlying_input() {
         press(&mut ui, KeyCode::F(2));
         press(&mut ui, KeyCode::Esc);
         assert_eq!(ui.input, "pending name");
-        assert!(matches!(ui.prompt, Some(Prompt::AddName(Kind::Core))));
+        assert!(matches!(ui.prompt, Some(Prompt::AddName)));
         assert_eq!(ui.editor.as_ref().unwrap().text(), editor_text);
         ui.prompt = None;
         press(&mut ui, KeyCode::F(6));
@@ -169,8 +171,8 @@ fn global_overlay_keys_replace_visible_layers_and_preserve_underlying_input() {
 }
 #[test]
 fn ordinary_text_edits_at_unicode_cursor_and_palette_paste_stays_local() {
-    let mut ui = Ui::new(Kind::Core);
-    ui.prompt(Prompt::AddName(Kind::Core));
+    let mut ui = Ui::new();
+    ui.prompt(Prompt::AddName);
     ui.paste_prompt("a界c");
     press(&mut ui, KeyCode::Left);
     press(&mut ui, KeyCode::Backspace);
@@ -192,7 +194,7 @@ fn ordinary_text_edits_at_unicode_cursor_and_palette_paste_stays_local() {
 }
 #[test]
 fn focus_navigation_and_quit_do_not_apply_or_lose_a_draft() {
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     ui.editor = Some(Editor::new("a".into(), "auto_start=true\n".into()));
     ui.editor
         .as_mut()
@@ -200,7 +202,7 @@ fn focus_navigation_and_quit_do_not_apply_or_lose_a_draft() {
         .import("auto_start=false\n".into())
         .unwrap();
     press(&mut ui, KeyCode::Tab);
-    assert_eq!(ui.focus.region, focus::Region::Controls);
+    assert_eq!(ui.client.pane_focus, crate::client::navigation::PaneFocus::Right);
     assert_eq!(ui.page, 0);
     assert!(matches!(press(&mut ui, KeyCode::Char('q')), Input::Idle));
     assert!(matches!(ui.prompt, Some(Prompt::QuitUnsaved)));
@@ -220,12 +222,11 @@ fn focus_navigation_and_quit_do_not_apply_or_lose_a_draft() {
 fn connection_search_cycles_filtered_results_by_identity_and_wraps() {
     use astra_model::runtime::Connection;
     use astra_model::runtime::Snapshot;
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     ui.page = shell::CONNECTIONS;
     ui.rows.push(Row {
         instance: Instance {
             name: "proxy".into(),
-            kind: Kind::Core,
             config: "proxy.toml".into(),
         },
         pid: Some(42),
@@ -237,6 +238,7 @@ fn connection_search_cycles_filtered_results_by_identity_and_wraps() {
         id,
         host: host.into(),
         source: None,
+        process: None,
         port: 443,
         network: "tcp".into(),
         inbound: "socks".into(),
@@ -271,7 +273,9 @@ fn connection_search_cycles_filtered_results_by_identity_and_wraps() {
 }
 #[test]
 fn repeat_space_does_not_toggle_member_picker_but_repeated_text_inserts() {
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
+    ui.wizard.open = false;
+    ui.page = shell::RULES;
     let mut editor = Editor::new("draft".into(), "auto_start=true\n".into());
     editor.form.mode = crate::client::editor::Mode::Members {
         options: vec!["DIRECT".into()],
@@ -288,7 +292,7 @@ fn repeat_space_does_not_toggle_member_picker_but_repeated_text_inserts() {
         crate::client::editor::Mode::Members { chosen, .. } if chosen.is_empty()
     ));
     ui.editor = None;
-    ui.prompt(Prompt::AddName(Kind::Core));
+    ui.prompt(Prompt::AddName);
     repeated.code = KeyCode::Char('a');
     ui.key(repeated);
     ui.key(repeated);
@@ -311,7 +315,7 @@ fn command_registry_has_unique_ids_and_consistent_repeat_policy() {
 
 #[test]
 fn f2_inside_editor_field_toggles_secret_reveal_instead_of_opening_palette() {
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     let mut editor = Editor::new(
         "draft".into(),
         "[[outbounds]]\ntag='n1'\nkind='vless'\nserver='1.1.1.1:443'\nuuid='secret'\n".into(),

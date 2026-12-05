@@ -94,7 +94,7 @@ impl Ui {
         if rect.width < 4 || rect.height < 3 {
             return;
         }
-        f.render_widget(Clear, rect);
+        crate::kit::layout::clear_popup(f, rect);
         self.hits.borrow_mut().clear();
         let hints = crate::kit::theme::key_hints_fit(
             &format!(" {hint_text} "),

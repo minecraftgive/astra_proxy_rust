@@ -3,11 +3,11 @@
 use super::dashboard::{Target, BLUE, MUTED};
 use super::*;
 
-use astra_model::runtime::Mode;
 use ratatui::{layout::Rect, style::Modifier};
 
 pub use crate::client::navigation::{
-    CONNECTIONS, DNS, LOGS, NODES, OVERVIEW, PAGES, PROFILES, PROXIES, RULES, SETTINGS,
+    ACTIVITY, CONNECTIONS, DNS, DOCTOR, HOME, LOGS, NODES, OVERVIEW, PAGES, PROFILES, PROXIES,
+    RULES, SETTINGS,
 };
 
 pub(super) fn page_at(index: usize) -> usize {
@@ -105,6 +105,15 @@ impl Ui {
                     .unwrap_or_default()
             ));
         }
+        if self.tui_viewer.is_some()
+            || (self.page == ACTIVITY
+                && self.activity.subview == crate::client::activity::ActivitySubview::Logs
+                && self.viewer.is_some())
+        {
+            text.push('\n');
+            text.push_str(t(logs::KEY_HELP));
+            text.push('\n');
+        }
         text
     }
 
@@ -125,14 +134,17 @@ impl Ui {
 
     /// Page switching is allowed whenever no dialog, editor or text input owns the keyboard.
     pub(super) fn can_switch_page(&self) -> bool {
-        self.active_editor().is_none_or(Editor::browsing)
+        !self.text_input_active()
+            && self.editor.is_none()
             && self.prompt.is_none()
+            && !self.wizard.open
+            && !self.proxies.chain_editor.open
+            && !self.persistent_rollback.picker_open
             && self.overlays.diagnostics.is_none()
             && self.overlays.explanation.is_none()
             && self.help_scroll.is_none()
             && self.palette.is_none()
             && self.overlays.monitor.is_none()
-            && self.viewer.as_ref().is_none_or(logs::Viewer::browsing)
     }
 
     /// Keys shared by every page; `None` lets the page handle the key.
@@ -141,15 +153,39 @@ impl Ui {
         if key.code == KeyCode::Char('/') && !control && !key.modifiers.contains(KeyModifiers::ALT)
         {
             match self.page {
-                PROXIES | PROFILES => {
-                    let page = self.page;
-                    self.prompt(Prompt::Find(page));
+                PROXIES => {
+                    if self.proxies.subview == crate::client::proxies::ProxiesSubview::Sources {
+                        return Some(self.node_search());
+                    }
+                    self.proxies.filtering = true;
                     return Some(Input::Idle);
                 }
-                NODES => return Some(self.node_search()),
-                RULES => return Some(self.rule_search()),
-                CONNECTIONS => {
-                    self.live_state.connection_filtering = true;
+                PROFILES => {
+                    self.profiles.filtering = true;
+                    return Some(Input::Idle);
+                }
+                RULES => {
+                    if self.rules.subview == crate::client::rules::RulesSubview::Toml {
+                        return Some(self.rule_search());
+                    }
+                    self.rule_sim_focus = true;
+                    return Some(Input::Idle);
+                }
+                ACTIVITY => {
+                    match self.activity.subview {
+                        crate::client::activity::ActivitySubview::Connections => {
+                            self.live_state.connection_filtering = true;
+                        }
+                        crate::client::activity::ActivitySubview::Dns => {
+                            self.dns_state.filtering = true;
+                        }
+                        crate::client::activity::ActivitySubview::Logs => {
+                            if let Some(viewer) = self.viewer.as_mut() {
+                                let cmd = viewer.key(key);
+                                return Some(self.client.log_command(cmd));
+                            }
+                        }
+                    }
                     return Some(Input::Idle);
                 }
                 _ => {}
@@ -161,53 +197,34 @@ impl Ui {
         {
             return None;
         }
-        if let KeyCode::Char(c @ '1'..='9') = key.code {
+        if let KeyCode::Char(c @ '1'..='6') = key.code {
             return Some(self.navigate(page_at(c as usize - '1' as usize)));
         }
-        if self.page == PROFILES || self.viewer.is_some() {
+        if key.code == KeyCode::Char(',') {
+            return Some(self.navigate(SETTINGS));
+        }
+        if self.viewer.is_some()
+            && self.page == ACTIVITY
+            && self.activity.subview == crate::client::activity::ActivitySubview::Logs
+        {
             return None;
         }
-        if self.kind == Kind::Server {
-            return self.server_key(key);
+        match self.page {
+            HOME => self.home_key(key),
+            PROXIES => self.proxies_key(key),
+            ACTIVITY => self.activity_key(key),
+            RULES => self.rules_key(key),
+            DOCTOR => self.doctor_key(key),
+            PROFILES => None,
+            SETTINGS => None,
+            _ => None,
         }
-        Some(match (self.page, key.code) {
-            (_, KeyCode::Char('q')) => self.run_command(commands::Id::Quit),
-            (_, KeyCode::Char('c')) => self.toggle_active(),
-            (page, KeyCode::Char('r')) if !matches!(page, NODES | RULES) => {
-                self.active_operation(Operation::Reload)
-            }
-            (page, KeyCode::Char('R')) if !matches!(page, NODES | RULES) => {
-                self.active_operation(Operation::Restart)
-            }
-            (_, KeyCode::Char('U')) => self.active_operation(Operation::UpdateSubscriptions),
-            (OVERVIEW | PROXIES, KeyCode::Char('e')) => self.active_operation(Operation::Edit),
-            (OVERVIEW | PROXIES, KeyCode::Char('D')) => {
-                self.active_operation(Operation::Diagnostics)
-            }
-            (OVERVIEW | PROXIES, KeyCode::Char('N')) => self.active_operation(Operation::NetTools),
-            (NODES, KeyCode::Char('[')) => self.cycle_node_source(-1),
-            (NODES, KeyCode::Char(']')) => self.cycle_node_source(1),
-            (NODES, KeyCode::Char('A')) => {
-                self.editor_action(crate::client::intents::EditorAction::AttachNodeFile)
-            }
-            (NODES, KeyCode::Char('S')) => {
-                self.editor_action(crate::client::intents::EditorAction::AddSubscriptionNodeFile)
-            }
-            (NODES, KeyCode::Char('X')) => {
-                self.editor_action(crate::client::intents::EditorAction::DetachNodeFile)
-            }
-            (RULES, KeyCode::Char('t')) => self.explain_active_route(),
-            (LOGS, KeyCode::Enter | KeyCode::Char('[')) => match self.log_source() {
-                Some(name) => self.open_logs(name),
-                None => Input::Idle,
-            },
-            _ => return None,
-        })
     }
 
-    /// `[` and page numbers while a log is open on the Logs page.
+    /// `[` / `]` / `w` and page numbers while a log is open on the Activity Logs subview.
     pub(super) fn viewer_page_key(&mut self, key: event::KeyEvent) -> Option<Input> {
-        if self.page != LOGS
+        if self.page != ACTIVITY
+            || self.activity.subview != crate::client::activity::ActivitySubview::Logs
             || !self.viewer.as_ref().is_some_and(logs::Viewer::browsing)
             || key
                 .modifiers
@@ -216,11 +233,21 @@ impl Ui {
             return None;
         }
         match key.code {
-            KeyCode::Char('[') => {
-                let name = self.log_source()?;
-                Some(self.open_logs(name))
+            KeyCode::Char('[') => Some(self.client.cycle_activity_subview(false)),
+            KeyCode::Char(']') | KeyCode::Char('w') => {
+                Some(self.client.cycle_activity_subview(true))
             }
-            KeyCode::Char(c @ '1'..='9') => Some(self.navigate(page_at(c as usize - '1' as usize))),
+            KeyCode::Char('L') => {
+                if let Some(viewer) = self.viewer.as_mut() {
+                    let mut k = key;
+                    k.code = KeyCode::Char('v');
+                    let cmd = viewer.key(k);
+                    return Some(self.client.log_command(cmd));
+                }
+                None
+            }
+            KeyCode::Char(c @ '1'..='6') => Some(self.navigate(page_at(c as usize - '1' as usize))),
+            KeyCode::Char(',') => Some(self.navigate(SETTINGS)),
             _ => None,
         }
     }
@@ -301,344 +328,255 @@ impl Ui {
         Input::Idle
     }
 
-    /// Status bar, page bar and hint line; returns the page content area.
+    /// Top header, navigation tabs, content area, contextual hints, and bottom toast/status line.
     pub(super) fn render_frame(&self, f: &mut Frame<'_>) -> Rect {
         let area = f.area();
         let rows = Layout::vertical([
-            Constraint::Length(if self.kind == Kind::Server { 1 } else { 2 }),
-            Constraint::Length(1),
-            Constraint::Min(0),
-            Constraint::Length(1),
-            Constraint::Length(1),
+            Constraint::Length(1), // Top border header: ╭─ Astra Client ─── ● <ActiveProfile> │ <State> ─╮
+            Constraint::Length(1), // Nav tabs: 1:概览  2:节点 ... ,:设置  ?:帮助
+            Constraint::Length(1), // Separator: ├────────────────────────┤
+            Constraint::Min(0),    // Main content
+            Constraint::Length(1), // Contextual hints / DryRun impact bar
+            Constraint::Length(1), // Bottom Toast / status line (rendered by render_background)
         ])
         .split(area);
         self.render_status_bar(f, rows[0]);
         self.render_page_bar(f, rows[1]);
-        let (content, hint) = (rows[2], rows[3]);
-        // This page's keys, whole entries only; results live in the status line below.
-        let global = Line::from(crate::theme::key_hints(t("F2 / Ctrl-K commands · F1 help")));
-        let global_width = global.width() as u16;
-        let hints = if hint.width >= global_width + 22 {
+        if rows[2].width > 0 && rows[2].height > 0 {
+            let line = if rows[2].width >= 2 {
+                format!("├{}┤", "─".repeat(rows[2].width as usize - 2))
+            } else {
+                "─".repeat(rows[2].width as usize)
+            };
             f.render_widget(
-                Paragraph::new(global),
-                Rect::new(
-                    hint.right() - global_width,
-                    hint.y,
-                    global_width,
-                    hint.height,
-                ),
+                Paragraph::new(Span::styled(line, crate::kit::theme::separator())),
+                rows[2],
             );
-            Rect::new(hint.x, hint.y, hint.width - global_width - 2, hint.height)
-        } else {
-            hint
-        };
-        let chip = [
-            Span::styled("[", crate::kit::theme::separator()),
-            Span::styled(self.focus_label(), crate::kit::theme::label()),
-            Span::styled("]", crate::kit::theme::separator()),
-            Span::raw(" "),
-        ];
-        let chip_width: usize = chip.iter().map(Span::width).sum();
-        let page_hints = format!("{} · {}", t("Tab focus"), self.hint().trim_start());
-        let mut spans = Vec::new();
-        if (hints.width as usize) > chip_width {
-            spans.extend(chip);
-            let remaining = (hints.width as usize).saturating_sub(chip_width);
-            spans.extend(crate::theme::key_hints_fit(
-                &page_hints,
-                remaining,
-                t("F1 more"),
-            ));
-        } else {
-            spans.extend(crate::theme::key_hints_fit(
-                &page_hints,
-                hints.width as usize,
-                t("F1 more"),
-            ));
         }
-        f.render_widget(Paragraph::new(Line::from(spans)), hints);
+        let (content, hint) = (rows[3], rows[4]);
+        if self.page == RULES && self.rules.dry_run.outcome.is_some() {
+            self.render_rules_impact_bar(f, hint);
+        } else {
+            let global = Line::from(crate::theme::key_hints(t(":命令面板  ?:帮助")));
+            let global_width = global.width() as u16;
+            let hints = if hint.width >= global_width + 20 {
+                f.render_widget(
+                    Paragraph::new(global),
+                    Rect::new(
+                        hint.right() - global_width,
+                        hint.y,
+                        global_width,
+                        hint.height,
+                    ),
+                );
+                Rect::new(hint.x, hint.y, hint.width - global_width - 2, hint.height)
+            } else {
+                hint
+            };
+            let chip = [
+                Span::styled("[", crate::kit::theme::separator()),
+                Span::styled(self.focus_label(), crate::kit::theme::label()),
+                Span::styled("]", crate::kit::theme::separator()),
+                Span::raw(" "),
+            ];
+            let chip_width: usize = chip.iter().map(Span::width).sum();
+            let switch_label = if crate::i18n::language() == crate::i18n::Language::English {
+                "Tab / h / l switch pane"
+            } else {
+                "Tab / h / l 切换分栏"
+            };
+            let page_hints = format!("{switch_label} · {}", self.hint().trim_start());
+            let mut spans = Vec::new();
+            if (hints.width as usize) > chip_width {
+                spans.extend(chip);
+                let remaining = (hints.width as usize).saturating_sub(chip_width);
+                spans.extend(crate::theme::key_hints_fit(
+                    &page_hints,
+                    remaining,
+                    t("? 更多"),
+                ));
+            } else {
+                spans.extend(crate::theme::key_hints_fit(
+                    &page_hints,
+                    hints.width as usize,
+                    t("? 更多"),
+                ));
+            }
+            f.render_widget(Paragraph::new(Line::from(spans)), hints);
+        }
         content
     }
 
-    /// The same two header rows on every page: profile, mode and exit with upload
-    /// rates; listeners, switches and telemetry health with download rates.
-    fn render_status_bar(&self, f: &mut Frame<'_>, area: Rect) {
-        if self.kind == Kind::Server {
-            self.render_server_header(f, area);
+    fn render_rules_impact_bar(&self, f: &mut Frame<'_>, area: Rect) {
+        use astra_ipc::management::v2::EffectKind;
+        let Some(outcome) = &self.rules.dry_run.outcome else {
             return;
+        };
+        let (tone_color, summary) = match outcome.effect {
+            EffectKind::Applied => (
+                Color::Green,
+                "变更影响评估: 保存后立即热重载 · 无需重启 Core · 0 连接中断".to_owned(),
+            ),
+            EffectKind::NextStart => (
+                Color::Yellow,
+                "变更影响评估: 需要重启 Core 后生效".to_owned(),
+            ),
+            EffectKind::Rejected => (
+                Color::Red,
+                format!("变更校验失败: {}", outcome.message),
+            ),
+        };
+        let right = Line::from(crate::theme::key_hints("Ctrl-S 保存  Ctrl-Z 还原"));
+        let right_w = right.width() as u16;
+        let left_w = area.width.saturating_sub(right_w + 1);
+        let text = crate::kit::text::truncate_cells(&format!(" {summary}"), left_w as usize, "…");
+        f.render_widget(
+            Paragraph::new(Span::styled(text, Style::default().fg(tone_color))),
+            Rect::new(area.x, area.y, left_w, 1),
+        );
+        if area.width > right_w {
+            f.render_widget(
+                Paragraph::new(right),
+                Rect::new(area.right() - right_w, area.y, right_w, 1),
+            );
         }
+    }
+
+    /// Top header: `╭─ Astra Client ─── ● <ActiveProfile> │ <RunningState / ↑Rate ↓Rate> ─╮`
+    fn render_status_bar(&self, f: &mut Frame<'_>, area: Rect) {
         if area.width == 0 || area.height == 0 {
             return;
         }
         let bold = Style::default().add_modifier(Modifier::BOLD);
-        let muted = crate::kit::theme::label();
         let dark = crate::kit::theme::separator();
-        let sep = || Span::styled(" │ ", dark);
-        let brand = vec![Span::styled(" Astra", bold.fg(BLUE)), sep()];
-        let Some(row) = self.active_core() else {
-            let mut spans = brand;
-            spans.push(Span::styled(
-                t("No profile yet · 8 then n to create one"),
-                muted,
-            ));
-            f.render_widget(Paragraph::new(Line::from(spans)), area);
-            return;
-        };
-        let failed = row.state.starts_with("Exited")
-            || row.state.starts_with("Unresponsive")
-            || row.state.starts_with("Failed");
-        let (dot, color, state) = if failed {
-            ("●", Color::Red, t("Failed"))
-        } else if row.pid.is_some() {
-            ("●", Color::Green, t("Profile connected"))
-        } else {
-            ("○", MUTED, t("Not connected"))
-        };
-        let live = self.live();
-        let width = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
+        let left_brand = vec![
+            Span::styled("╭─ ", dark),
+            Span::styled("Astra Client", bold.fg(BLUE)),
+            Span::styled(" ", dark),
+        ];
 
-        // Row one, richest first: a narrow terminal drops the exit IP, uptime,
-        // intermediate hops, the state word, the exit and finally the mode.
-        let mut connect = (0, 0);
-        let first = |level: usize, connect: &mut (usize, usize)| {
-            let mut spans = brand.clone();
-            connect.0 = width(&spans);
-            spans.push(Span::styled(format!("{dot} "), Style::default().fg(color)));
-            spans.push(Span::styled(row.instance.name.clone(), bold));
-            if level < 4 {
-                spans.push(Span::styled(
-                    format!(" {state}"),
+        let mut right: Vec<Span<'static>> = Vec::new();
+        if let Some(row) = self.active_core() {
+            let failed = row.state.starts_with("Exited")
+                || row.state.starts_with("Unresponsive")
+                || row.state.starts_with("Failed");
+            let (dot, color, state_label) = if failed {
+                ("●", Color::Red, t("Failed"))
+            } else if row.pid.is_some() {
+                ("●", Color::Green, "运行中")
+            } else {
+                ("○", MUTED, "已停止")
+            };
+            right.push(Span::raw(" "));
+            right.push(Span::styled(format!("{dot} "), Style::default().fg(color)));
+            right.push(Span::styled(row.instance.name.clone(), bold));
+            right.push(Span::styled(" │ ", dark));
+
+            // Contextual status badge on the right of the header.
+            if self.page == DOCTOR && self.doctor.is_incomplete() {
+                right.push(Span::styled(
+                    "⚠ 检测未完整执行",
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                ));
+            } else if self.page == RULES && self.rule_editor.as_ref().is_some_and(Editor::is_dirty)
+            {
+                right.push(Span::styled("1 项未保存", Style::default().fg(Color::Yellow)));
+            } else if self.page == PROFILES {
+                right.push(Span::styled(
+                    format!("共 {} 项", self.rows().len()),
+                    Style::default().fg(MUTED),
+                ));
+            } else if self.page == SETTINGS {
+                right.push(Span::styled(
+                    format!("v{}", env!("CARGO_PKG_VERSION")),
+                    Style::default().fg(MUTED),
+                ));
+            } else if !self.runtime.error.is_empty() {
+                let text = if self.live_state.frozen.is_some() {
+                    format!("{} · {}", t("RECONNECTING"), t("PAUSED"))
+                } else {
+                    t("RECONNECTING").into()
+                };
+                right.push(Span::styled(text, Style::default().fg(Color::Yellow)));
+            } else if self.live_state.frozen.is_some() {
+                right.push(Span::styled(
+                    format!("{state_label} · {}", t("PAUSED")),
+                    Style::default().fg(Color::Yellow),
+                ));
+            } else if self.runtime_rates_available() && area.width >= 90 {
+                let up = live::rate_value(Some(self.runtime.rates[0]), true);
+                let down = live::rate_value(Some(self.runtime.rates[1]), true);
+                right.push(Span::styled(
+                    format!("{state_label} · ↑{} ↓{}", up.trim(), down.trim()),
                     Style::default().fg(color),
                 ));
-            }
-            if level < 2 && row.pid.is_some() {
-                spans.push(Span::styled(format!(" {}", duration(row.uptime)), muted));
-            }
-            connect.1 = width(&spans);
-            if level >= 6 {
-                return spans;
-            }
-            spans.push(sep());
-            let Some(snapshot) = live else {
-                spans.push(Span::styled(
-                    format!("{} {}", self.spinner(), t("Waiting for runtime data…")),
-                    muted,
-                ));
-                return spans;
-            };
-            let (mode, mode_color) = match snapshot.mode {
-                Mode::Rule => ("Rule", Color::Cyan),
-                Mode::Global => ("Global", BLUE),
-                Mode::Direct => ("Direct", Color::Green),
-            };
-            spans.push(Span::styled(t(mode), bold.fg(mode_color)));
-            let (chain, _, _) = live::exit_chain(snapshot);
-            if level >= 5 {
-                return spans;
-            }
-            if !chain.is_empty() {
-                spans.push(Span::styled(format!(" {} ", t("Exit")), muted));
-                let skip = if level < 3 { 0 } else { chain.len() - 1 };
-                for (index, hop) in chain.iter().enumerate().skip(skip) {
-                    if index > skip {
-                        spans.push(Span::styled(" ▸ ", dark));
-                    }
-                    spans.push(if index + 1 == chain.len() {
-                        Span::styled(hop.clone(), bold.fg(BLUE))
-                    } else {
-                        Span::raw(hop.clone())
-                    });
-                }
-                // Shared rule: a known result always shows (every connect and
-                // switch probes once); an enabled setting keeps its place.
-                let exit = chain.last().map(String::as_str).unwrap_or_default();
-                let (ip, latency) = self.exit_probe_fields(&row.instance.name, exit);
-                let mut fields = vec![];
-                if let Some(ip) = ip.filter(|_| level < 1) {
-                    fields.push(Span::styled(format!("ip: {ip}"), muted));
-                }
-                if let Some(latency) = latency {
-                    use crate::client::overview::ExitLatency;
-                    fields.push(match latency {
-                        ExitLatency::Measured(ms) => live::delay_span(Some(ms), Some(true)),
-                        ExitLatency::Failed => live::delay_span(None, Some(false)),
-                        ExitLatency::Pending => live::delay_span(None, None),
-                    });
-                }
-                if !fields.is_empty() {
-                    spans.push(Span::styled(" (", muted));
-                    for (index, field) in fields.into_iter().enumerate() {
-                        if index > 0 {
-                            spans.push(Span::styled(" | ", muted));
-                        }
-                        spans.push(field);
-                    }
-                    spans.push(Span::styled(")", muted));
-                }
-            }
-            spans.push(sep());
-            spans
-        };
-        // Row two: listeners, every switch, then telemetry health; narrow terminals
-        // drop the health, then the off switches, then the listeners.
-        let listeners = self
-            .details
-            .get(&row.instance.name)
-            .map(|details| details.listeners.join(" · "))
-            .unwrap_or_default();
-        let second = |level: usize| {
-            let mut spans = vec![Span::raw(" ")];
-            if level < 3 && !listeners.is_empty() {
-                spans.push(Span::raw(listeners.clone()));
-                spans.push(Span::raw("  "));
-            }
-            if let Some(snapshot) = live {
-                let switches = [
-                    (t("System proxy"), snapshot.system_proxy),
-                    ("TUN", snapshot.tun),
-                    ("LAN", snapshot.allow_lan),
-                ];
-                for (label, on) in switches.iter().filter(|(_, on)| level < 2 || *on) {
-                    spans.push(Span::styled(
-                        format!("{} {label}  ", if *on { "●" } else { "○" }),
-                        if *on {
-                            Style::default().fg(Color::Green)
-                        } else {
-                            muted
-                        },
-                    ));
-                }
-            }
-            if level < 1 {
-                spans.push(Span::styled(
-                    format!("    {}", self.runtime_health()),
-                    muted,
-                ));
-            }
-            spans
-        };
-        const LEVELS: [usize; 2] = [6, 3];
-        // Rates share one format on both rows so the columns line up. Out of room,
-        // they switch to P / D labels, then short numbers (while the rows drop
-        // detail), and are left out only when even that cannot fit.
-        let rates = |row: usize, variant: usize| {
-            // Shown as — before runtime data arrives so the columns never jump.
-            if variant < 3 {
-                self.rate_spans(row, variant >= 2, variant >= 1)
             } else {
-                vec![]
+                right.push(Span::styled(state_label.to_owned(), Style::default().fg(color)));
             }
-        };
-        let fits =
-            |left: &[Span], right: &[Span]| width(left) + width(right) <= area.width as usize;
-        // Rates may push out the IP, uptime, middle hops and off switches, but
-        // never the state, the exit node or the switches that are on.
-        let deepest = |row: usize, variant: usize| match variant {
-            0 | 1 => 0,
-            2 => [3, 2][row],
-            _ => LEVELS[row],
-        };
-        let fitting_level = |row: usize, variant: usize, connect: &mut (usize, usize)| {
-            let right = rates(row, variant);
-            (0..=deepest(row, variant)).find(|&level| {
-                let left = if row == 0 {
-                    first(level, connect)
-                } else {
-                    second(level)
-                };
-                fits(&left, &right)
-            })
-        };
-        let variant = (0..3)
-            .find(|&variant| {
-                fitting_level(0, variant, &mut connect).is_some()
-                    && (area.height < 2 || fitting_level(1, variant, &mut connect).is_some())
-            })
-            .unwrap_or(3);
-        let pick = |row: usize, build: &mut dyn FnMut(usize) -> Vec<Span<'static>>| {
-            let right = rates(row, variant);
-            let mut left = (0..=LEVELS[row])
-                .map(&mut *build)
-                .find(|left| fits(left, &right))
-                .unwrap_or_else(|| build(LEVELS[row]));
-            // The trailing separator only leads into the rates.
-            if right.is_empty() && left.last().is_some_and(|span| span.content == " │ ") {
-                left.pop();
-            }
-            (left, right)
-        };
-        let (left, right) = pick(0, &mut |level| first(level, &mut connect));
-        // `connect` now spans the profile segment of the row actually drawn.
-        let (start, end) = connect;
-        Self::render_right_aligned(f, Rect::new(area.x, area.y, area.width, 1), left, right);
-        // Clicking the profile segment connects or disconnects, like the GUI switch.
-        self.hit(
-            Rect::new(area.x + start as u16, area.y, (end - start) as u16, 1).intersection(area),
-            Target::Connect,
-        );
-        if area.height >= 2 {
-            let (left, right) = pick(1, &mut |level| second(level));
-            Self::render_right_aligned(
-                f,
-                Rect::new(area.x, area.y + 1, area.width, 1),
-                left,
-                right,
-            );
+            right.push(Span::styled(" ─╮", dark));
+        } else {
+            right.push(Span::styled(" ○ 无配置档 ─╮", Style::default().fg(MUTED)));
         }
+
+        let left_w: usize = left_brand.iter().map(Span::width).sum();
+        let right_w: usize = right.iter().map(Span::width).sum();
+        let fill = (area.width as usize).saturating_sub(left_w + right_w);
+        let mut spans = left_brand;
+        if fill > 0 {
+            spans.push(Span::styled("─".repeat(fill), dark));
+        }
+        spans.extend(right);
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
     fn render_page_bar(&self, f: &mut Frame<'_>, area: Rect) {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        let mut x = area.x + 1;
-        let row_width = |labels: &[String]| -> usize {
-            1 + labels
-                .iter()
-                .map(|label| crate::kit::text::width(label))
-                .sum::<usize>()
-                + labels.len().saturating_sub(1)
-        };
-        let full: Vec<String> = PAGES
-            .iter()
-            .enumerate()
-            .map(|(i, (_, title))| format!(" {} {} ", i + 1, t(title)))
-            .collect();
-        let labels = if row_width(&full) <= area.width as usize {
-            full
+        let help_label = " ?:帮助 ";
+        let help_w = crate::kit::text::width(help_label) as u16;
+        let settings_label = if self.page == SETTINGS {
+            "[,:设置]"
         } else {
-            let short: Vec<String> = PAGES
-                .iter()
-                .enumerate()
-                .map(|(i, &(page, _))| {
-                    let short_name = t(crate::client::navigation::PAGE_SHORT_NAMES[i]);
-                    if page == self.page {
-                        format!(" {} {} ", i + 1, short_name)
-                    } else {
-                        format!("{} {}", i + 1, short_name)
-                    }
-                })
-                .collect();
-            if row_width(&short) <= area.width as usize {
-                short
-            } else {
-                PAGES
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &(page, title))| {
-                        if page == self.page {
-                            format!(" {} {} ", i + 1, t(title))
-                        } else {
-                            format!(" {} ", i + 1)
-                        }
-                    })
-                    .collect()
-            }
+            " ,:设置 "
         };
-        for (&(page, _), label) in PAGES.iter().zip(labels) {
-            if x >= area.right() {
+        let settings_w = crate::kit::text::width(settings_label) as u16;
+        let show_right = area.width >= help_w + settings_w + 16;
+        let left_limit = if show_right {
+            area.right().saturating_sub(help_w + settings_w + 2)
+        } else {
+            area.right()
+        };
+
+        let main_pages = &PAGES[..6]; // 1:概览 .. 6:配置档
+        let mut x = area.x + 1;
+        let full_width: usize = main_pages
+            .iter()
+            .map(|&(p, title)| {
+                let text = if p == self.page {
+                    format!("[{title}]")
+                } else {
+                    format!(" {title} ")
+                };
+                crate::kit::text::width(&text) + 1
+            })
+            .sum();
+        let use_compact = full_width + 2 > left_limit.saturating_sub(area.x) as usize;
+        for (idx, &(page, title)) in main_pages.iter().enumerate() {
+            if x >= left_limit {
                 break;
             }
+            let label = if !use_compact {
+                if page == self.page {
+                    format!("[{title}]")
+                } else {
+                    format!(" {title} ")
+                }
+            } else if page == self.page {
+                format!("[{title}]")
+            } else {
+                format!(" {} ", idx + 1)
+            };
             let width = crate::kit::text::width(&label) as u16;
             let rect = Rect::new(x, area.y, width, 1).intersection(area);
             f.render_widget(
@@ -648,6 +586,25 @@ impl Ui {
             self.hit(rect, Target::Page(page));
             x = x.saturating_add(width + 1);
         }
+        if show_right {
+            let settings_rect = Rect::new(
+                area.right().saturating_sub(help_w + settings_w + 1),
+                area.y,
+                settings_w,
+                1,
+            );
+            f.render_widget(
+                Paragraph::new(settings_label).style(crate::kit::theme::tab(self.page == SETTINGS)),
+                settings_rect,
+            );
+            self.hit(settings_rect, Target::Page(SETTINGS));
+
+            let help_rect = Rect::new(area.right().saturating_sub(help_w), area.y, help_w, 1);
+            f.render_widget(
+                Paragraph::new(help_label).style(crate::kit::theme::tab(self.help_scroll.is_some())),
+                help_rect,
+            );
+        }
     }
 
     fn hint(&self) -> String {
@@ -655,39 +612,28 @@ impl Ui {
             return format!(" {}", Self::confirm_footer(prompt));
         }
         let text = if self.palette.is_some() {
-            "↑↓ select · Enter run · Esc close · type to filter"
-        } else if self
-            .prompt
-            .as_ref()
-            .is_some_and(Prompt::allows_multiline_input)
-        {
-            "Enter confirm · Shift/Alt+Enter or Ctrl+J newline · Esc cancel · Ctrl-U clear"
+            "↑↓选择  Enter执行  Esc关闭  输入过滤"
+        } else if self.prompt.as_ref().is_some_and(Prompt::allows_multiline_input) {
+            "Enter确认  Shift/Alt+Enter换行  Esc取消  Ctrl-U清空"
         } else if self.prompt.is_some() {
-            "Enter confirm · Esc cancel · Ctrl-U clear"
+            "Enter确认  Esc取消  Ctrl-U清空"
         } else if self.editor.is_some() {
-            "Enter edit · Space toggle · c connect/stop · Ctrl-S save · Ctrl-Z/Y undo/redo · Esc leave"
-        } else if self.editing_nodes() {
-            "n add node · Enter edit · d delete · [ ] source · A attach · S sub · X detach · Ctrl-I import · Ctrl-S save"
-        } else if self.editing_routing() {
-            "n add rule · Enter edit · d delete · K/J move · / search · t test route · c connect/stop · Ctrl-S save"
+            "Enter编辑  Space切换  c连接/断开  Ctrl-S保存  Ctrl-Z/Y撤销  Esc返回"
         } else if self.viewer.is_some() {
-            "m memory limit · End bottom · / search · f filter · v level · Space pause · Esc close · ? all keys"
-        } else if self.runtime_picker.is_some() {
-            "↑↓ member · Enter select · / find · t test · Esc groups"
+            "[ / ]或w切换  /搜索  f过滤  L日志级  Space暂停  Esc关闭"
         } else {
             match self.page {
-                OVERVIEW => "e edit · D diagnostics · N net tools · ? help",
-                PROXIES => "↑↓ group · Enter members · / find · t test · D node tests · U update subscriptions",
-                CONNECTIONS => "↑↓ select · / filter · x close · X close all · Esc clear filter",
-                DNS => "↑↓ select · Enter details · / filter · Space pause · Esc back",
-                NODES => "e edit nodes · [ ] source · A attach · S sub · X detach · / search",
-                RULES => "t test a route · / search rules",
-                LOGS => "Enter open · [ core log · F7 TUI log",
-                SETTINGS => "↑↓ select · ←→ change · PgUp/PgDn scroll · Home top · r refresh",
-                _ => "↑↓ select · Enter use · e edit · o config · c start/stop · r reload · R restart · n new · d remove",
+                HOME => "↑↓/jk移动  c连接/断开  Space切换入站项  p双出口探测  m切换模式  u撤销",
+                PROXIES => "w切换节点/订阅源  Enter选用节点  t单节点测速  T整组测速  s排序  U更新订阅  E链式编排",
+                ACTIVITY => "[/]或w切换连接/DNS/日志  /过滤  Space暂停  m维度  p代理  o直连  b拦截  x断开  e定位规则",
+                RULES => "e切换结构/TOML/Diff  n新增  d删除  J/K调优先级  H历史回滚  Ctrl-S保存  Ctrl-E外部编辑",
+                DOCTOR => "Enter应用修复  x忽略此项  d展开详情  r重检  a切换A/B对照  Ctrl-Z回滚配置",
+                PROFILES => "Enter平滑切换并激活  n新建引导  i导入  y克隆  a自启  F接管异常  d移除",
+                SETTINGS => "Enter修改当前项  K清理诊断锁  q仅退出界面  Q停止服务并退出  Esc返回",
+                _ => "↑↓/jk移动  Tab/hl切换分栏  :命令面板",
             }
         };
-        format!(" {}", t(text))
+        format!(" {text}")
     }
 
     pub(super) fn render_palette(&self, f: &mut Frame<'_>) {
@@ -703,7 +649,7 @@ impl Ui {
             content_height,
             crate::kit::layout::Anchor::UpperThird,
         );
-        f.render_widget(Clear, popup);
+        crate::kit::layout::clear_popup(f, popup);
         let mut bottom_spans = vec![Span::raw(" ")];
         bottom_spans.extend(crate::theme::key_hints_fit(
             t("↑↓ select · Enter run · Tab list · Esc close"),

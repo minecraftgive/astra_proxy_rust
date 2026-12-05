@@ -1,6 +1,6 @@
 //! Modal and in-page layer precedence and key dispatch.
 use super::commands::{shortcut, Id};
-use super::shell::{DNS, SETTINGS};
+use super::shell::{ACTIVITY, PROFILES, PROXIES, RULES, SETTINGS};
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,6 +10,9 @@ pub(super) enum Layer {
     Confirm,
     Prompt,
     NodeTransfer,
+    Wizard,
+    ChainEditor,
+    HistoryPicker,
     Editor,
     LogViewer,
     Monitor,
@@ -27,6 +30,26 @@ pub(super) enum Handled {
 }
 
 impl Ui {
+    fn inline_editor_active(&self) -> bool {
+        if self.editor.is_some() {
+            return true;
+        }
+        if self.page == PROXIES
+            && self.proxies.subview == crate::client::proxies::ProxiesSubview::Sources
+            && self.node_editor.is_some()
+        {
+            return true;
+        }
+        if self.page == RULES
+            && ((self.rules.subview == crate::client::rules::RulesSubview::Toml
+                && self.rule_editor.is_some())
+                || self.rule_editor.as_ref().is_some_and(|e| !e.browsing()))
+        {
+            return true;
+        }
+        false
+    }
+
     /// Returns the active top-most layer in strict modal precedence order.
     pub(super) fn top_layer(&self) -> Option<Layer> {
         if self.help_scroll.is_some() {
@@ -45,11 +68,17 @@ impl Ui {
             Some(Layer::NodeTransfer)
         } else if self.prompt.is_some() {
             Some(Layer::Prompt)
+        } else if self.wizard.open {
+            Some(Layer::Wizard)
+        } else if self.proxies.chain_editor.open {
+            Some(Layer::ChainEditor)
+        } else if self.persistent_rollback.picker_open {
+            Some(Layer::HistoryPicker)
         } else if self.overlays.explanation.is_some() {
             Some(Layer::Explanation)
         } else if self.overlays.diagnostics.is_some() {
             Some(Layer::Diagnostics)
-        } else if self.active_editor().is_some() {
+        } else if self.inline_editor_active() {
             Some(Layer::Editor)
         } else if self.viewer.is_some() {
             Some(Layer::LogViewer)
@@ -65,10 +94,20 @@ impl Ui {
             Layer::Confirm | Layer::Prompt | Layer::NodeTransfer => {
                 self.prompt = None;
                 self.prompt_error = None;
+                self.remedy_detail_open = false;
             }
+            Layer::Wizard => self.wizard.skip(),
+            Layer::ChainEditor => self.proxies.chain_editor.close(),
+            Layer::HistoryPicker => self.persistent_rollback.picker_open = false,
             Layer::Editor => {
-                self.client
-                    .editor_action(crate::client::intents::EditorAction::Suspend);
+                if self.editor.is_some() {
+                    self.client
+                        .editor_action(crate::client::intents::EditorAction::Suspend);
+                } else if self.page == PROXIES {
+                    self.proxies.subview = crate::client::proxies::ProxiesSubview::NodeSelect;
+                } else if self.page == RULES {
+                    self.rules.subview = crate::client::rules::RulesSubview::Structured;
+                }
             }
             Layer::LogViewer => self.close_viewer(),
             Layer::Monitor => self.overlays.monitor = None,
@@ -132,10 +171,7 @@ impl Ui {
                     .diagnostics
                     .as_ref()
                     .is_some_and(|v| v.tools.is_some()))
-            && !(top.is_none()
-                && (self.live_state.connection_filtering
-                    || (self.page == DNS
-                        && (self.dns_state.filtering || self.dns_state.query_open))));
+            && !(top.is_none() && self.text_input_active());
         if ui_vim_g_allowed && key.code == KeyCode::Char('g') && key.modifiers.is_empty() {
             if std::mem::take(&mut self.vim_g) {
                 key.code = KeyCode::Home;
@@ -174,6 +210,9 @@ impl Ui {
                 Handled::Consumed(self.key_node_transfer(key).unwrap_or(Input::Idle))
             }
             Layer::Prompt => Handled::Consumed(self.key_text_prompt(key)),
+            Layer::Wizard => self.key_wizard_layer(key),
+            Layer::ChainEditor => self.key_chain_editor_layer(key),
+            Layer::HistoryPicker => self.key_history_picker_layer(key),
             Layer::Explanation => self.key_explanation_layer(key),
             Layer::Diagnostics => self.key_diagnostics_layer(key),
             Layer::Editor => self.key_editor_layer(key),
@@ -308,12 +347,12 @@ impl Ui {
     fn key_editor_layer(&mut self, key: event::KeyEvent) -> Handled {
         let browsing = self.active_editor().is_some_and(Editor::browsing);
         if browsing {
-            if matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
-                || self.focus.region != focus::Region::Main
-            {
-                if let Some(input) = self.focus_key(key) {
-                    return Handled::Consumed(input);
-                }
+            if self.page == PROXIES && key.code == KeyCode::Char('w') && key.modifiers.is_empty() {
+                self.client.toggle_proxies_subview();
+                return Handled::Consumed(Input::Idle);
+            }
+            if let Some(input) = self.focus_key(key) {
+                return Handled::Consumed(input);
             }
             if let Some(id) = shortcut(key) {
                 if matches!(id, Id::Undo | Id::Redo | Id::NextMatch | Id::PreviousMatch | Id::CopyTerminal) {
@@ -321,7 +360,7 @@ impl Ui {
                 }
             }
             if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
-                && matches!(key.code, KeyCode::Char('1'..='9' | 'q' | '?' | ':'))
+                && matches!(key.code, KeyCode::Char('1'..='6' | ',' | 'q' | 'Q' | '?' | ':'))
                 && !self
                     .active_editor()
                     .is_some_and(|e| e.form.vim_z || e.form.vim_g)
@@ -347,7 +386,7 @@ impl Ui {
                 }
             }
             if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
-                && matches!(key.code, KeyCode::Char('1'..='9' | 'q' | '?' | ':'))
+                && matches!(key.code, KeyCode::Char('1'..='6' | ',' | 'q' | 'Q' | '?' | ':'))
             {
                 return Handled::Pass;
             }
@@ -360,8 +399,14 @@ impl Ui {
     }
 
     fn dispatch_page_key(&mut self, key: event::KeyEvent) -> Input {
-        if self.page == DNS && (self.dns_state.filtering || self.dns_state.query_open) {
-            return self.dns_key(key).unwrap_or(Input::Idle);
+        if self.text_input_active() {
+            return match self.page {
+                PROXIES => self.proxies_key(key).unwrap_or(Input::Idle),
+                PROFILES => self.key_profiles_focus(key),
+                RULES => self.rules_key(key).unwrap_or(Input::Idle),
+                ACTIVITY => self.activity_key(key).unwrap_or(Input::Idle),
+                _ => Input::Idle,
+            };
         }
         if self.page == SETTINGS && self.terminals.picker.is_some() {
             if let Some(input) = self.settings_key(key) {
@@ -371,23 +416,15 @@ impl Ui {
         if let Some(input) = self.focus_key(key) {
             return input;
         }
-        if self.page == DNS {
-            if let Some(input) = self.dns_key(key) {
-                return input;
-            }
-        }
         if self.page == SETTINGS {
             if let Some(input) = self.settings_key(key) {
                 return input;
             }
         }
-        if let Some(input) = self.live_key(key) {
-            return input;
-        }
         if let Some(input) = self.page_key(key) {
             return input;
         }
-        if self.page == shell::PROFILES {
+        if self.page == PROFILES {
             return self.key_profiles_focus(key);
         }
         Input::Idle

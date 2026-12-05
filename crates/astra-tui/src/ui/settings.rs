@@ -94,6 +94,40 @@ impl Ui {
         if self.terminals.picker.is_some() {
             return self.terminal_picker_key(key);
         }
+        if key.code == KeyCode::Char('K') && key.modifiers == KeyModifiers::SHIFT {
+            return Some(self.client.clear_diagnostic_latch());
+        }
+        if key.code == KeyCode::Char('K') && key.modifiers.is_empty() {
+            return Some(self.client.clear_diagnostic_latch());
+        }
+        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            let target = if self.previous_page == shell::SETTINGS {
+                shell::HOME
+            } else {
+                self.previous_page
+            };
+            return Some(self.navigate(target));
+        }
+        if self.client.pane_focus == crate::client::navigation::PaneFocus::Left
+            && key.modifiers.is_empty()
+        {
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.settings_category = self.settings_category.saturating_sub(1);
+                    return Some(Input::Idle);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.settings_category =
+                        (self.settings_category + 1).min(SETTINGS_CATEGORIES.len() - 1);
+                    return Some(Input::Idle);
+                }
+                KeyCode::Enter => {
+                    self.client.pane_focus = crate::client::navigation::PaneFocus::Right;
+                    return Some(Input::Idle);
+                }
+                _ => {}
+            }
+        }
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
         if !(ctrl && matches!(key.code, KeyCode::Char('d' | 'u')))
             && key
@@ -121,11 +155,12 @@ impl Ui {
         }
         let field = self.settings_field();
         let current = self.setting_index(field);
+        let code = key.code;
         if let Some(range) = field.range() {
             let big = key.modifiers.contains(KeyModifiers::SHIFT);
-            let up = match key.code {
-                KeyCode::Left | KeyCode::Char('h') => Some(false),
-                KeyCode::Right | KeyCode::Char('l') => Some(true),
+            let up = match code {
+                KeyCode::Left => Some(false),
+                KeyCode::Right => Some(true),
                 _ => None,
             };
             if let Some(up) = up {
@@ -136,13 +171,13 @@ impl Ui {
                 self.settings_view.follow_selection.set(true);
                 return Some(Input::Idle);
             }
-            if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+            if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) {
                 self.settings_view.follow_selection.set(true);
                 return Some(Input::Idle);
             }
         }
         let count = self.setting_choice_count(field);
-        match key.code {
+        match code {
             KeyCode::Char('r') => {
                 self.refresh_program_info();
                 self.request_terminal_scan();
@@ -150,12 +185,12 @@ impl Ui {
             }
             KeyCode::PageUp | KeyCode::PageDown => {
                 let step = self.settings_view.height.get().saturating_sub(1).max(1);
-                self.move_settings_view(key.code == KeyCode::PageDown, step);
+                self.move_settings_view(code == KeyCode::PageDown, step);
                 return Some(Input::Idle);
             }
             KeyCode::Char('u' | 'd') if ctrl => {
                 let step = self.settings_view.height.get().saturating_sub(1).max(1);
-                self.move_settings_view(key.code == KeyCode::Char('d'), step);
+                self.move_settings_view(code == KeyCode::Char('d'), step);
                 return Some(Input::Idle);
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -171,13 +206,9 @@ impl Ui {
                 return Some(Input::Idle);
             }
             KeyCode::End | KeyCode::Char('G') => self.settings_cursor = ALL_FIELDS.len() - 1,
-            KeyCode::Left | KeyCode::Char('h') if current > 0 => {
-                self.choose_setting(field, current - 1)
-            }
-            KeyCode::Right | KeyCode::Char('l') if current + 1 < count => {
-                self.choose_setting(field, current + 1)
-            }
-            KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {}
+            KeyCode::Left if current > 0 => self.choose_setting(field, current - 1),
+            KeyCode::Right if current + 1 < count => self.choose_setting(field, current + 1),
+            KeyCode::Left | KeyCode::Right => {}
             KeyCode::Enter | KeyCode::Char(' ') => {
                 if field == Field::Terminal {
                     self.open_terminal_picker();
@@ -219,7 +250,51 @@ impl Ui {
     }
 
     pub(super) fn render_settings(&self, f: &mut Frame<'_>, area: Rect) {
-        let block = self.focused_card("Settings", focus::Region::Main);
+        let (left_area, right_area, _) = crate::kit::layout::split_dual_pane(
+            area,
+            self.client.pane_focus == crate::client::navigation::PaneFocus::Left,
+        );
+        if let Some(left) = left_area {
+            self.render_settings_left(f, left);
+        }
+        if let Some(right) = right_area {
+            self.render_settings_right(f, right, area);
+        }
+    }
+
+    fn render_settings_left(&self, f: &mut Frame<'_>, area: Rect) {
+        let block = self.pane_card("客户端全局设置", true);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if inner.width < 4 || inner.height == 0 {
+            return;
+        }
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for (idx, cat) in SETTINGS_CATEGORIES.iter().enumerate() {
+            let selected = idx == self.settings_category;
+            let text = format!(" {} {}", if selected { "▸" } else { " " }, cat.label());
+            lines.push(Line::styled(
+                text,
+                if selected {
+                    crate::theme::selected()
+                } else {
+                    Style::default()
+                },
+            ));
+        }
+        lines.push(Line::styled(
+            format!(" {}", "─".repeat(inner.width.saturating_sub(2) as usize)),
+            crate::kit::theme::separator(),
+        ));
+        lines.push(Line::styled(" 状态恢复与退出控制", crate::kit::theme::label()));
+        lines.push(Line::from(crate::theme::key_hints("   K 清理残留诊断锁")));
+        lines.push(Line::from(crate::theme::key_hints("   q 仅关闭界面 (保持运行)")));
+        lines.push(Line::from(crate::theme::key_hints("   Q 停止所有代理并彻底退出")));
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    }
+
+    fn render_settings_right(&self, f: &mut Frame<'_>, area: Rect, full_area: Rect) {
+        let block = self.pane_card("系统权限、运行路径与操作审计", false);
         let inner = block.inner(area);
         f.render_widget(block, area);
         if inner.width < 4 || inner.height == 0 {
@@ -233,13 +308,8 @@ impl Ui {
             .max()
             .unwrap_or(0)
             + 2;
-        // (line, field row) — section titles and spacing have no row.
-        let mut lines: Vec<(Line<'static>, Option<usize>)> = self
-            .settings_program_info(inner.width.saturating_sub(1))
-            .into_iter()
-            .map(|line| (line, None))
-            .collect();
-        lines.push((Line::raw(""), None));
+        let mut lines: Vec<(Line<'static>, Option<usize>)> = Vec::new();
+
         let row_width = inner.width.saturating_sub(1) as usize;
         for (index, (title, range)) in SECTIONS.iter().enumerate() {
             if range.start >= ALL_FIELDS.len() {
@@ -280,6 +350,98 @@ impl Ui {
                 }
             }
         }
+        lines.push((Line::raw(""), None));
+        // Runtime privilege, directory & socket byte check + audit trail section
+        let tun_active = self.live().is_some_and(|s| s.tun);
+        let tun_auth = if tun_active {
+            "● 已授权运行 (TUN active)"
+        } else if self
+            .active_core()
+            .and_then(|r| self.details.get(&r.instance.name))
+            .is_some_and(|d| d.elevation_supported)
+        {
+            "○ 待授权 (支持管理员提权)"
+        } else {
+            "○ 未启用 TUN"
+        };
+        let state_dir = if self.state_dir.as_os_str().is_empty() {
+            std::path::PathBuf::from("~/.astra/tui")
+        } else {
+            self.state_dir.clone()
+        };
+        let sock_path = state_dir.join("management.sock");
+        let (sock_bytes, sock_max, sock_ok) = socket_path_byte_check(&sock_path);
+        lines.push((
+            Line::from(vec![
+                Span::styled(" TUN 授权状态 : ", crate::kit::theme::label()),
+                Span::styled(
+                    tun_auth,
+                    Style::default().fg(if tun_active { Color::Green } else { MUTED }),
+                ),
+            ]),
+            None,
+        ));
+        lines.push((
+            Line::styled(
+                format!(" {}", "─".repeat(inner.width.saturating_sub(2) as usize)),
+                crate::kit::theme::separator(),
+            ),
+            None,
+        ));
+        lines.push((
+            Line::styled(" 运行目录与 Unix Socket 路径检查", crate::kit::theme::label()),
+            None,
+        ));
+        lines.push((
+            Line::raw(format!("  状态目录 : {} (权限 0o700)", state_dir.display())),
+            None,
+        ));
+        lines.push((
+            Line::from(vec![
+                Span::raw(format!("  Socket路径: {sock_bytes} / {sock_max} 字节")),
+                Span::styled(
+                    if sock_ok { " ✓" } else { " ⚠ 超出 104 字节上限" },
+                    Style::default().fg(if sock_ok { Color::Green } else { Color::Red }),
+                ),
+            ]),
+            None,
+        ));
+        lines.push((
+            Line::styled(
+                format!(" {}", "─".repeat(inner.width.saturating_sub(2) as usize)),
+                crate::kit::theme::separator(),
+            ),
+            None,
+        ));
+        lines.push((
+            Line::styled(" 近期幂等操作记录 (operation_id)", crate::kit::theme::label()),
+            None,
+        ));
+        if self.audit_trail.is_empty() {
+            lines.push((
+                Line::styled("  暂无近期变更操作记录", Style::default().fg(MUTED)),
+                None,
+            ));
+        } else {
+            for entry in self.audit_trail.iter().take(4) {
+                let icon = if entry.ok { "✓" } else { "✕" };
+                let color = if entry.ok { Color::Green } else { Color::Red };
+                lines.push((
+                    Line::from(vec![
+                        Span::styled(format!("  {icon} "), Style::default().fg(color)),
+                        Span::styled(format!("{} ", entry.operation_id), Style::default().fg(MUTED)),
+                        Span::raw(format!("{} · {}", entry.action, entry.status)),
+                    ]),
+                    None,
+                ));
+            }
+        }
+        lines.push((Line::raw(""), None));
+        lines.extend(
+            self.settings_program_info(inner.width.saturating_sub(1))
+                .into_iter()
+                .map(|line| (line, None)),
+        );
         let mut description_lines = vec![Line::styled(
             t(ALL_FIELDS[selected].description()).to_owned(),
             Style::default().fg(MUTED),
@@ -292,8 +454,6 @@ impl Ui {
             as u16)
             .min(inner.height / 3);
         let list_height = inner.height.saturating_sub(description_height + 1).max(1) as usize;
-        // Follow keyboard selection only after a preference action. On entry,
-        // show the program information at the top even in a short terminal.
         let selected_line = lines
             .iter()
             .position(|(_, row)| *row == Some(selected))
@@ -313,9 +473,7 @@ impl Ui {
         view.offset.set(offset);
         view.selected_visible
             .set(selected_line >= offset && selected_line < offset + list_height);
-        let focused = self.focus.region == focus::Region::Main
-            && self.palette.is_none()
-            && self.prompt.is_none();
+        let focused = self.is_pane_focused(false);
         for (line_index, (line, row)) in lines.iter().enumerate().skip(offset).take(list_height) {
             let y = inner.y + (line_index - offset) as u16;
             let rect = Rect::new(inner.x, y, inner.width.saturating_sub(1), 1);
@@ -358,7 +516,7 @@ impl Ui {
                 ),
             );
         }
-        self.render_terminal_picker(f, area);
+        self.render_terminal_picker(f, full_area);
     }
 
     fn render_setting_row(

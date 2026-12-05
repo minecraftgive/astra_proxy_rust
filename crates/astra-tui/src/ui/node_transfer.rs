@@ -62,7 +62,7 @@ impl Ui {
             measure.push_str(&format!("\n{warnings}"));
         }
         let popup = crate::help::popup(frame.area(), &measure);
-        frame.render_widget(Clear, popup);
+        crate::kit::layout::clear_popup(frame, popup);
         let block = Block::default()
             .borders(Borders::ALL)
             .title(title)

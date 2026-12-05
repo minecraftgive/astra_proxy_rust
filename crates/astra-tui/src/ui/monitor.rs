@@ -3,14 +3,13 @@ use super::*;
 #[cfg(test)]
 use crate::client::monitor::rates;
 pub use crate::client::monitor::View;
-use crate::client::monitor::{bytes, mean_duration_ms, number, trend, LIMIT};
+use crate::client::monitor::{bytes, mean_duration_ms, trend, LIMIT};
 #[cfg(test)]
 use astra_ipc::management::v2::MonitorSnapshot;
 use ratatui::{layout::Rect, style::Modifier};
 
-fn format_sampled_at(sampled_at_ms: &str) -> String {
-    sampled_at_ms
-        .parse::<i64>()
+fn format_sampled_at(sampled_at_ms: u64) -> String {
+    i64::try_from(sampled_at_ms)
         .ok()
         .and_then(chrono::DateTime::from_timestamp_millis)
         .map(|dt| {
@@ -55,22 +54,15 @@ pub(super) fn render(view: &View, f: &mut Frame<'_>, area: Rect) -> u16 {
             .pid
             .map(|pid| pid.to_string())
             .unwrap_or_else(|| "—".into());
-        let uptime = number(&s.uptime_secs)
-            .map(shell::duration)
-            .unwrap_or_else(|| "—".into());
-        let sampled_at = format_sampled_at(&s.sampled_at_ms);
+        let uptime = shell::duration(s.uptime_secs);
+        let sampled_at = format_sampled_at(s.sampled_at_ms);
         let cpu = s
             .cpu_percent
             .filter(|v| v.is_finite())
             .map(|v| format!("{v:.1}%"))
             .unwrap_or_else(|| "—".into());
-        let rss = bytes(s.memory_bytes.as_deref().and_then(number).map(|n| n as f64));
-        let vmem = bytes(
-            s.virtual_memory_bytes
-                .as_deref()
-                .and_then(number)
-                .map(|n| n as f64),
-        );
+        let rss = bytes(s.memory_bytes.map(|n| n as f64));
+        let vmem = bytes(s.virtual_memory_bytes.map(|n| n as f64));
         let up_rate = format!("{}/s", bytes(sample.rates[0]));
         let down_rate = format!("{}/s", bytes(sample.rates[1]));
         let active_total = format!(
@@ -78,15 +70,12 @@ pub(super) fn render(view: &View, f: &mut Frame<'_>, area: Rect) -> u16 {
             s.active_connections
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "—".into()),
-            s.total_connections.as_deref().unwrap_or("—"),
+            s.total_connections
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "—".into()),
         );
-        let up_total = bytes(s.upload_bytes.as_deref().and_then(number).map(|n| n as f64));
-        let down_total = bytes(
-            s.download_bytes
-                .as_deref()
-                .and_then(number)
-                .map(|n| n as f64),
-        );
+        let up_total = bytes(s.upload_bytes.map(|n| n as f64));
+        let down_total = bytes(s.download_bytes.map(|n| n as f64));
 
         let left_items: Vec<(String, Vec<Span<'static>>)> = vec![
             ("PID".into(), vec![Span::raw(pid)]),
@@ -206,13 +195,7 @@ pub(super) fn render(view: &View, f: &mut Frame<'_>, area: Rect) -> u16 {
             Color::Green,
             view.samples
                 .iter()
-                .map(|s| {
-                    s.snapshot
-                        .memory_bytes
-                        .as_deref()
-                        .and_then(number)
-                        .map(|n| n as f64)
-                })
+                .map(|s| s.snapshot.memory_bytes.map(|n| n as f64))
                 .collect(),
         ),
         (

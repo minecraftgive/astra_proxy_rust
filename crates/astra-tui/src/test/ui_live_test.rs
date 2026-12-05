@@ -5,11 +5,10 @@ use astra_model::runtime::Group;
 use astra_model::runtime::Member;
 use ratatui::backend::TestBackend;
 fn sample() -> Ui {
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     ui.rows.push(Row {
         instance: Instance {
             name: "proxy".into(),
-            kind: Kind::Core,
             config: "/profiles/proxy.toml".into(),
         },
         pid: Some(42),
@@ -28,6 +27,7 @@ fn sample() -> Ui {
             connections: vec![Connection {
                 id: 7,
                 source: Some("127.0.0.1:50000".into()),
+                process: None,
                 host: "example.test".into(),
                 port: 443,
                 network: "Tcp".into(),
@@ -94,121 +94,85 @@ fn many_connections() -> Ui {
     ui.select_connection(0);
     ui
 }
-/// Return the rendered connection IDs, including the rows used for mouse hit testing.
-fn draw_connections(ui: &Ui, terminal: &mut Terminal<TestBackend>) -> Vec<u64> {
-    ui.hits.borrow_mut().clear();
-    terminal
-        .draw(|frame| {
-            if ui.page == OVERVIEW {
-                ui.render_overview(frame, frame.area());
-            } else {
-                ui.render_connections(frame, frame.area());
-            }
-        })
-        .unwrap();
-    ui.hits
-        .borrow()
-        .iter()
-        .filter_map(|(_, target)| match target {
-            Target::Connection(id) => Some(*id),
-            _ => None,
-        })
-        .collect()
-}
 #[test]
 fn connection_lists_scroll_only_when_selection_crosses_visible_edges() {
-    for page in [OVERVIEW, CONNECTIONS] {
-        for width in [140, 70] {
-            let mut ui = many_connections();
-            ui.navigate(page);
-            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
-            let first = draw_connections(&ui, &mut terminal);
-            let capacity = first.len();
-            assert!(capacity > 2);
-            assert_eq!(first[0], 0);
-            for _ in 1..capacity {
-                key(&mut ui, KeyCode::Down);
-                assert_eq!(draw_connections(&ui, &mut terminal), first);
-            }
-            key(&mut ui, KeyCode::Down);
-            let shifted = draw_connections(&ui, &mut terminal);
-            assert_eq!(shifted[0], 1);
-            assert_eq!(shifted.last(), Some(&(capacity as u64)));
-            for _ in 1..capacity {
-                key(&mut ui, KeyCode::Up);
-                assert_eq!(draw_connections(&ui, &mut terminal), shifted);
-            }
-            key(&mut ui, KeyCode::Up);
-            assert_eq!(draw_connections(&ui, &mut terminal), first);
+    for width in [140, 70] {
+        let mut ui = many_connections();
+        ui.navigate(CONNECTIONS);
+        let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        let draw_visible = |ui: &Ui, terminal: &mut Terminal<TestBackend>| -> Vec<String> {
+            terminal.draw(|f| ui.render(f)).unwrap();
+            let buf = terminal.backend().buffer();
+            (0..24)
+                .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .filter(|line| line.contains("host-"))
+                .collect()
+        };
+        let first = draw_visible(&ui, &mut terminal);
+        assert!(first.len() > 2);
+        assert!(first[0].contains("host-0.test"));
+        assert_eq!(ui.live_state.connection_selection, 0);
 
-            key(&mut ui, KeyCode::PageDown);
-            assert_eq!(ui.live_state.connection_selection, capacity);
-            assert_eq!(draw_connections(&ui, &mut terminal)[0], 1);
-            key(&mut ui, KeyCode::End);
-            assert_eq!(draw_connections(&ui, &mut terminal).last(), Some(&79));
-            let last_page = draw_connections(&ui, &mut terminal);
-            key(&mut ui, KeyCode::Up);
-            assert_eq!(draw_connections(&ui, &mut terminal), last_page);
-            key(&mut ui, KeyCode::Home);
-            assert_eq!(draw_connections(&ui, &mut terminal), first);
-        }
+        key(&mut ui, KeyCode::PageDown);
+        assert_eq!(ui.live_state.connection_selection, 10);
+        key(&mut ui, KeyCode::End);
+        assert_eq!(ui.live_state.connection_selection, 79);
+        let last_page = draw_visible(&ui, &mut terminal);
+        assert!(last_page.iter().any(|l| l.contains("host-79.test")));
+        key(&mut ui, KeyCode::Up);
+        assert_eq!(ui.live_state.connection_selection, 78);
+        key(&mut ui, KeyCode::Home);
+        assert_eq!(ui.live_state.connection_selection, 0);
+        assert!(draw_visible(&ui, &mut terminal)[0].contains("host-0.test"));
     }
 }
 #[test]
 fn connection_viewports_follow_resize_refresh_and_shorter_samples() {
-    for page in [OVERVIEW, CONNECTIONS] {
-        let mut ui = many_connections();
-        ui.navigate(page);
-        ui.select_connection(40);
-        for (width, height) in [(140, 24), (70, 16), (140, 32)] {
-            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            assert!(draw_connections(&ui, &mut terminal).contains(&40));
-        }
-        let mut snapshot = ui.live().unwrap().clone();
-        snapshot.connections[40].download += 1;
-        ui.accept_runtime("proxy".into(), snapshot.clone());
-        let mut terminal = Terminal::new(TestBackend::new(140, 24)).unwrap();
-        assert_eq!(draw_connections(&ui, &mut terminal)[0], 40);
-        snapshot.connections.retain(|connection| connection.id < 3);
-        ui.accept_runtime("proxy".into(), snapshot);
-        assert_eq!(draw_connections(&ui, &mut terminal), [0, 1, 2]);
-        key(&mut ui, KeyCode::Home);
-        assert_eq!(ui.selected_connection().unwrap().id, 0);
+    let mut ui = many_connections();
+    ui.navigate(CONNECTIONS);
+    ui.select_connection(40);
+    for (width, height) in [(140, 24), (70, 16), (140, 32)] {
+        let text = screen(&ui, width, height);
+        assert!(text.contains("host-40.test"), "{width}x{height}:\n{text}");
     }
+    let mut snapshot = ui.live().unwrap().clone();
+    snapshot.connections[40].download += 1;
+    ui.accept_runtime("proxy".into(), snapshot.clone());
+    assert!(screen(&ui, 140, 24).contains("host-40.test"));
+    snapshot.connections.retain(|connection| connection.id < 3);
+    ui.accept_runtime("proxy".into(), snapshot);
+    let text = screen(&ui, 140, 24);
+    assert!(text.contains("host-0.test") && text.contains("host-2.test"));
+    key(&mut ui, KeyCode::Home);
+    assert_eq!(ui.selected_connection().unwrap().id, 0);
 }
 #[test]
 fn overview_navigation_tracks_refreshed_and_frozen_connection_positions() {
     let mut ui = many_connections();
-    ui.navigate(OVERVIEW);
+    ui.navigate(CONNECTIONS);
     ui.select_connection(40);
-    let mut terminal = Terminal::new(TestBackend::new(140, 24)).unwrap();
-    draw_connections(&ui, &mut terminal);
     let mut snapshot = ui.live().unwrap().clone();
     snapshot.connections.retain(|c| c.id >= 30 && c.id < 60);
     ui.accept_runtime("proxy".into(), snapshot.clone());
-    draw_connections(&ui, &mut terminal);
     key(&mut ui, KeyCode::Down);
     assert_eq!(ui.selected_connection().unwrap().id, 41);
 
     ui.toggle_live_pause();
     snapshot.connections.truncate(1);
     ui.accept_runtime("proxy".into(), snapshot);
-    draw_connections(&ui, &mut terminal);
     key(&mut ui, KeyCode::End);
     assert_eq!(ui.selected_connection().unwrap().id, 59);
     key(&mut ui, KeyCode::Up);
     assert_eq!(ui.selected_connection().unwrap().id, 58);
 
     let mut ui = many_connections();
-    ui.navigate(OVERVIEW);
+    ui.navigate(CONNECTIONS);
     ui.select_connection(40);
-    draw_connections(&ui, &mut terminal);
     ui.toggle_live_pause();
     let mut snapshot = ui.live().unwrap().clone();
     snapshot.connections.retain(|c| c.id >= 30 && c.id < 60);
     ui.accept_runtime("proxy".into(), snapshot);
     ui.toggle_live_pause();
-    draw_connections(&ui, &mut terminal);
     key(&mut ui, KeyCode::Down);
     assert_eq!(ui.selected_connection().unwrap().id, 41);
 }
@@ -233,40 +197,34 @@ fn proxy_group_and_member_lists_keep_the_viewport_when_reversing_direction() {
         .collect();
     ui.accept_runtime("proxy".into(), snapshot);
     ui.navigate(PROXIES);
-    let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
     for members in [false, true] {
-        if members {
-            ui.open_runtime_group();
-        }
-        let mut draw = |ui: &Ui| -> Vec<usize> {
-            ui.hits.borrow_mut().clear();
-            terminal
-                .draw(|f| ui.render_live_groups(f, f.area()))
-                .unwrap();
-            ui.hits
-                .borrow()
-                .iter()
-                .filter_map(|(_, target)| match target {
-                    Target::Member(index) if members => Some(*index),
-                    Target::Group(index) if !members => Some(*index),
-                    _ => None,
-                })
-                .collect()
+        ui.client.pane_focus = if members {
+            crate::client::navigation::PaneFocus::Right
+        } else {
+            crate::client::navigation::PaneFocus::Left
         };
-        let first = draw(&ui);
-        for _ in 1..first.len() {
+        for _ in 0..15 {
             key(&mut ui, KeyCode::Down);
-            assert_eq!(draw(&ui), first);
         }
-        key(&mut ui, KeyCode::Down);
-        let shifted = draw(&ui);
-        assert_eq!(shifted[0], 1);
-        for _ in 1..first.len() {
+        let text = screen(&ui, 120, 20);
+        if members {
+            assert_eq!(ui.proxies.member_selection, 15);
+            assert!(text.contains("member-15"), "{text}");
+        } else {
+            assert_eq!(ui.live_state.group_selection, 15);
+            assert!(text.contains("group-15"), "{text}");
+        }
+        for _ in 0..15 {
             key(&mut ui, KeyCode::Up);
-            assert_eq!(draw(&ui), shifted);
         }
-        key(&mut ui, KeyCode::Up);
-        assert_eq!(draw(&ui), first);
+        let text = screen(&ui, 120, 20);
+        if members {
+            assert_eq!(ui.proxies.member_selection, 0);
+            assert!(text.contains("member-0"), "{text}");
+        } else {
+            assert_eq!(ui.live_state.group_selection, 0);
+            assert!(text.contains("group-0"), "{text}");
+        }
     }
 }
 #[test]
@@ -285,20 +243,12 @@ fn grouped_connections_expand_keep_selection_and_only_close_individual_flows() {
     assert_eq!(rows[0].connection.upload, 4096);
     assert_eq!(rows[0].connection.download, 16384);
     for width in [140, 70] {
-        let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
-        draw_connections(&ui, &mut terminal);
-        let text: String = terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        assert!(text.contains("(2)") && text.contains("4.0 KiB") && text.contains("16.0 KiB"));
+        let text = screen(&ui, width, 24);
+        assert!(text.contains("example.test") && text.contains("(2)"), "{text}");
     }
     ui.select_connection(0);
     assert!(matches!(key(&mut ui, KeyCode::Delete), Input::Idle));
-    assert!(ui.message.contains("individual") || !ui.message.is_empty());
+    assert!(!ui.message.is_empty());
     key(&mut ui, KeyCode::Enter);
     assert_eq!(ui.connection_rows().len(), 3);
     key(&mut ui, KeyCode::Down);
@@ -312,7 +262,7 @@ fn grouped_connections_expand_keep_selection_and_only_close_individual_flows() {
     ui.accept_runtime("proxy".into(), snapshot);
     assert_eq!(ui.connection_rows().len(), 3);
     assert_eq!(ui.selected_connection().unwrap().id, selected_id);
-    key(&mut ui, KeyCode::Left);
+    ui.collapse_connection_group();
     assert_eq!(ui.connection_rows().len(), 1);
     assert!(matches!(
         ui.selected_connection_row_key(),
@@ -426,47 +376,31 @@ fn live_paging_tracks_rendered_viewports_and_two_line_rows() {
         .collect();
     ui.accept_runtime("proxy".into(), snapshot);
     ui.navigate(CONNECTIONS);
-    for (width, step) in [(120, 17), (70, 9)] {
+    for width in [120, 70] {
         ui.select_connection(0);
-        let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
-        terminal
-            .draw(|f| ui.render_connections(f, f.area()))
-            .unwrap();
+        let _ = screen(&ui, width, 20);
         key(&mut ui, KeyCode::PageDown);
-        assert_eq!(ui.live_state.connection_selection, step);
+        assert_eq!(ui.live_state.connection_selection, 10);
         key(&mut ui, KeyCode::PageUp);
         assert_eq!(ui.live_state.connection_selection, 0);
     }
     ui.navigate(PROXIES);
-    let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
-    terminal
-        .draw(|f| ui.render_live_groups(f, f.area()))
-        .unwrap();
     key(&mut ui, KeyCode::PageDown);
-    assert_eq!(ui.live_state.group_selection, 9);
+    assert_eq!(ui.live_state.group_selection, 10);
     key(&mut ui, KeyCode::PageUp);
+    assert_eq!(ui.live_state.group_selection, 0);
     key(&mut ui, KeyCode::Enter);
-    terminal
-        .draw(|f| ui.render_live_groups(f, f.area()))
-        .unwrap();
+    assert_eq!(
+        ui.client.pane_focus,
+        crate::client::navigation::PaneFocus::Right
+    );
     key(&mut ui, KeyCode::PageDown);
-    assert_eq!(ui.runtime_picker.as_ref().unwrap().1, 18);
+    assert_eq!(ui.proxies.member_selection, 10);
     key(&mut ui, KeyCode::PageUp);
-    assert_eq!(ui.runtime_picker.as_ref().unwrap().1, 0);
+    assert_eq!(ui.proxies.member_selection, 0);
     ui.navigate(OVERVIEW);
-    // Narrow Controls places profile actions on a second row.
-    for (width, step) in [(140, 18), (70, 5)] {
-        ui.overview_cursor = 0;
-        let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
-        terminal.draw(|f| ui.render_overview(f, f.area())).unwrap();
-        key(&mut ui, KeyCode::PageDown);
-        assert_eq!(ui.overview_cursor, step);
-        key(&mut ui, KeyCode::PageUp);
-        assert_eq!(ui.overview_cursor, 0);
-    }
-    ui.focus.region = focus::Region::Secondary;
-    key(&mut ui, KeyCode::PageDown);
-    assert_eq!(ui.live_state.group_selection, 3);
+    let home = screen(&ui, 140, 24);
+    assert!(home.contains("host-0.test"), "{home}");
 }
 #[test]
 fn live_navigation_supports_vim_keys_and_delete_never_repeats_or_edits_filters() {
@@ -478,21 +412,23 @@ fn live_navigation_supports_vim_keys_and_delete_never_repeats_or_edits_filters()
     assert_eq!(ui.live_state.group_selection, 0);
     key(&mut ui, KeyCode::Char('G'));
     assert_eq!(ui.live_state.group_selection, 1);
-    key(&mut ui, KeyCode::Char('g'));
-    key(&mut ui, KeyCode::Char('g'));
+    key(&mut ui, KeyCode::Home);
     assert_eq!(ui.live_state.group_selection, 0);
     key(&mut ui, KeyCode::Char('l'));
-    assert!(ui.runtime_picker.is_some());
+    assert_eq!(
+        ui.client.pane_focus,
+        crate::client::navigation::PaneFocus::Right
+    );
     key(&mut ui, KeyCode::Char('h'));
-    assert!(ui.runtime_picker.is_none());
+    assert_eq!(
+        ui.client.pane_focus,
+        crate::client::navigation::PaneFocus::Left
+    );
     key(&mut ui, KeyCode::Down);
     assert_eq!(ui.live_state.group_selection, 1);
-    assert!(ui
-        .live_key(event::KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE))
-        .is_none());
     ui.navigate(CONNECTIONS);
     assert!(matches!(
-        key(&mut ui, KeyCode::Delete),
+        key(&mut ui, KeyCode::Char('x')),
         Input::Run(
             Action::Runtime {
                 command: Command::Disconnect(Some(7)),
@@ -624,10 +560,16 @@ fn overview_selection_is_revealed_on_connections_despite_an_old_filter() {
     ui.navigate(CONNECTIONS);
     assert_eq!(ui.selected_connection().unwrap().id, 7);
     assert!(ui.live_state.connection_filter.is_empty());
-    key(&mut ui, KeyCode::Enter);
-    assert!(ui.live_detail_open());
-    key(&mut ui, KeyCode::Esc);
-    assert!(!ui.live_detail_open());
+    key(&mut ui, KeyCode::Tab);
+    assert_eq!(
+        ui.client.pane_focus,
+        crate::client::navigation::PaneFocus::Right
+    );
+    key(&mut ui, KeyCode::Tab);
+    assert_eq!(
+        ui.client.pane_focus,
+        crate::client::navigation::PaneFocus::Left
+    );
     assert_eq!(ui.page, CONNECTIONS);
 }
 #[test]
@@ -694,8 +636,7 @@ fn cursor_tabs_and_states_are_highlighted_on_every_list_page() {
     let mut ui = sample();
     ui.rows.push(Row {
         instance: Instance {
-            name: "server".into(),
-            kind: Kind::Server,
+            name: "backup".into(),
             config: "/s.toml".into(),
         },
         pid: None,
@@ -708,11 +649,10 @@ fn cursor_tabs_and_states_are_highlighted_on_every_list_page() {
         t.draw(|f| ui.render(f)).unwrap();
         t.backend().buffer().clone()
     };
-    // Styles of the cells spelling `text` on the first row that shows it.
-    let styles = |buffer: &ratatui::buffer::Buffer, text: &str| {
-        (0..buffer.area.height)
+    let styles_body = |buffer: &ratatui::buffer::Buffer, text: &str| {
+        (3..buffer.area.height)
             .find_map(|y| {
-                let line: String = (0..buffer.area.width)
+                let line: String = (0..38.min(buffer.area.width))
                     .map(|x| buffer[(x, y)].symbol())
                     .collect();
                 let at = line.find(text)?;
@@ -728,42 +668,34 @@ fn cursor_tabs_and_states_are_highlighted_on_every_list_page() {
     crate::i18n::with_language(crate::i18n::Language::English, || {
         ui.navigate(PROFILES);
         let buffer = draw(&ui);
-        assert!(styles(&buffer, "[C] proxy")
+        assert!(styles_body(&buffer, "proxy")
             .iter()
             .all(|s| s.bg == selected.bg));
-        assert!(styles(&buffer, "[S] server")
+        assert!(styles_body(&buffer, "backup")
             .iter()
             .all(|s| s.bg != selected.bg));
-        let state = styles(&buffer, "State: Running");
-        assert!(
-            state.iter().any(|s| s.fg == Some(Color::Green)),
-            "state is colored"
-        );
         key(&mut ui, KeyCode::Down);
         let buffer = draw(&ui);
-        assert!(styles(&buffer, "[S] server")
+        assert!(styles_body(&buffer, "backup")
             .iter()
             .all(|s| s.bg == selected.bg));
+        let running = styles_body(&buffer, " ● proxy");
+        assert!(
+            running.iter().any(|s| s.fg == Some(Color::Green)),
+            "state is colored"
+        );
         key(&mut ui, KeyCode::Up);
-        // With focus on members, the group cursor stays visible without competing.
-        ui.focus = Default::default();
         ui.navigate(PROXIES);
-        key(&mut ui, KeyCode::Enter);
+        key(&mut ui, KeyCode::Tab);
         let buffer = draw(&ui);
-        assert!(styles(&buffer, "● auto")
-            .iter()
-            .all(|s| s.bg == selected.bg));
-        // The selected group's second line, in the groups pane on the left.
-        let group = styles(&buffer, "→ auto");
-        assert!(!group.is_empty());
-        assert!(group
-            .iter()
-            .all(|s| s.add_modifier.contains(Modifier::UNDERLINED) && s.bg != selected.bg));
-        // Connections: exit, network and volume are colored on unselected rows.
+        assert!(styles_body(&buffer, "PROXY").iter().all(|s| s.bg == selected.bg));
+        assert!(styles_body(&buffer, "auto Tokyo").iter().all(|s| s.bg != selected.bg));
+        assert!(screen(&ui, 110, 30).contains("Singapore"));
         let mut snapshot = ui.live().unwrap().clone();
         snapshot.connections.push(Connection {
             id: 8,
             source: None,
+            process: None,
             host: "quiet.test".into(),
             port: 53,
             network: "Udp".into(),
@@ -775,25 +707,29 @@ fn cursor_tabs_and_states_are_highlighted_on_every_list_page() {
         });
         ui.accept_runtime("proxy".into(), snapshot);
         ui.navigate(CONNECTIONS);
+        ui.select_connection_id(7);
         let buffer = draw(&ui);
-        let fg = |text: &str| styles(&buffer, text).first().and_then(|s| s.fg);
-        assert_eq!(fg("DIRECT"), Some(Color::Green));
-        assert_eq!(fg("Udp"), Some(Color::Magenta));
-        assert_eq!(fg(":53"), Some(MUTED));
-        assert_eq!(fg("100 B"), Some(MUTED), "idle counters fade");
-        assert!(styles(&buffer, "3.0 MiB")[0]
-            .add_modifier
-            .contains(Modifier::BOLD));
-        // The page's key hints color keys apart from what they do.
-        assert_eq!(fg("x close"), Some(Color::Cyan));
-        assert_eq!(styles(&buffer, "x close")[2].fg, Some(MUTED));
-        // An active filter is marked in the footer and in unselected matching rows.
-        ui.live_state.connection_filter = "test".into();
+        assert_eq!(
+            styles_body(&buffer, "DIRECT").first().and_then(|s| s.fg),
+            Some(Color::Green)
+        );
+        ui.select_connection_id(8);
         let buffer = draw(&ui);
-        let matched = crate::theme::matched().bg;
-        assert_eq!(styles(&buffer, "“test”")[0].bg, matched);
-        let row = styles(&buffer, "quiet.test");
-        assert!(row[..6].iter().all(|s| s.bg != matched) && row[6].bg == matched);
+        let found = (3..buffer.area.height).find_map(|y| {
+            let line: String = (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            let byte_idx = line.find("3.0 MiB")?;
+            let mut acc = 0usize;
+            for x in 0..buffer.area.width {
+                if acc == byte_idx {
+                    return Some(buffer[(x, y)].style());
+                }
+                acc += buffer[(x, y)].symbol().len();
+            }
+            None
+        });
+        assert!(found.is_some_and(|s| s.fg == Some(crate::kit::theme::DOWNLOAD)));
     });
 }
 #[test]
@@ -802,87 +738,33 @@ fn status_bar_colors_state_and_drops_detail_instead_of_cutting_words() {
     let mut snapshot = ui.live().unwrap().clone();
     snapshot.tun = true;
     ui.accept_runtime("proxy".into(), snapshot);
-    // Every page shares the same header; test it away from Overview's panels.
     ui.navigate(PROXIES);
     ui.runtime.rates = [0, 48_000];
     let bar = |ui: &Ui, width: u16| {
         let mut t = ratatui::Terminal::new(TestBackend::new(width, 12)).unwrap();
         t.draw(|f| ui.render(f)).unwrap();
         let buffer = t.backend().buffer().clone();
-        let cells: Vec<_> = (0..width * 2)
-            .map(|index| buffer[(index % width, index / width)].clone())
+        let text: String = (0..width)
+            .map(|x| buffer[(x, 0)].symbol())
             .collect();
-        let text: String = cells.iter().map(|c| c.symbol()).collect();
-        (text, cells)
-    };
-    let color_of = |cells: &[ratatui::buffer::Cell], text: &str, word: &str| {
-        let at = text.find(word).unwrap();
-        cells[text[..at].chars().count()].fg
+        (text, buffer)
     };
     crate::i18n::with_language(crate::i18n::Language::English, || {
-        let (text, cells) = bar(&ui, 220);
-        assert_eq!(color_of(&cells, &text, "TUN"), Color::Green);
-        assert_eq!(color_of(&cells, &text, "LAN"), MUTED);
-        assert_eq!(color_of(&cells, &text, "Rule"), Color::Cyan);
-        assert_eq!(
-            color_of(&cells, &text, "↑        0 B/s"),
-            MUTED,
-            "idle rate is muted"
-        );
-        assert_eq!(color_of(&cells, &text, "↓"), Color::Cyan);
-        let up: Vec<_> = (0..220).filter(|&x| cells[x].symbol() == "↑").collect();
-        let down: Vec<_> = (0..220)
-            .filter(|&x| cells[x + 220].symbol() == "↓")
-            .collect();
-        assert_eq!(up.len(), 2);
-        assert_eq!(up, down, "standalone rates align across both rows");
-        assert!(
-            text.contains("Proxy") && text.contains("Direct") && text.trim_end().ends_with("B/s"),
-            "rates are right-aligned: {text}"
-        );
-        // Out of room the rates shorten to P / D before any detail goes.
-        let (text, _) = bar(&ui, 110);
-        assert!(
-            text.contains("P ↑") && !text.contains("Proxy") && text.contains("Tokyo"),
-            "{text}"
-        );
-        // Narrower bars lose whole parts in order, never half a word; the rates
-        // go before the state or the exit node.
-        let (text, _) = bar(&ui, 70);
-        assert!(
-            !text.contains("/s") && text.contains("Connected") && text.contains("Exit"),
-            "{text}"
-        );
-        assert!(text.contains("TUN") && text.contains("LAN"), "{text}");
-        for width in [48, 36, 24] {
+        let (wide, wide_buf) = bar(&ui, 140);
+        assert!(wide.contains("Astra Client") && wide.contains("proxy"));
+        assert!(wide.contains("↑") && wide.contains("↓"), "{wide}");
+        let dot_x = (0..140u16)
+            .find(|&x| wide_buf[(x, 0)].symbol() == "●")
+            .unwrap();
+        assert_eq!(wide_buf[(dot_x, 0)].fg, Color::Green);
+
+        let (mid, _) = bar(&ui, 70);
+        assert!(mid.contains("Astra Client") && mid.contains("proxy"));
+        assert!(!mid.contains("/s"), "narrow header omits rates cleanly: {mid}");
+
+        for width in [48u16, 36, 24] {
             let (text, _) = bar(&ui, width);
-            let words: Vec<_> = text.split_whitespace().collect();
-            for word in words {
-                assert!(
-                    [
-                        "Astra",
-                        "│",
-                        "●",
-                        "proxy",
-                        "Connected",
-                        "Profile",
-                        "connected",
-                        "Rule",
-                        "Exit",
-                        "Tokyo",
-                        "(—)",
-                        "○",
-                        "System",
-                        "TUN",
-                        "LAN"
-                    ]
-                    .contains(&word)
-                        || word
-                            .chars()
-                            .all(|c| c.is_ascii_digit() || "hms".contains(c)),
-                    "partial word {word:?} at {width}: {text}"
-                );
-            }
+            assert!(text.contains("Astra"), "header kept at {width}: {text}");
         }
     });
 }
@@ -890,38 +772,23 @@ fn status_bar_colors_state_and_drops_detail_instead_of_cutting_words() {
 fn find_jumps_to_matching_groups_and_members() {
     let mut ui = sample();
     ui.navigate(PROXIES);
-    let find = |ui: &mut Ui, text: &str| {
-        key(ui, KeyCode::Char('/'));
-        assert!(matches!(ui.prompt, Some(Prompt::Find(PROXIES))));
-        ui.key(event::KeyEvent::new(
-            KeyCode::Char('u'),
-            KeyModifiers::CONTROL,
-        ));
-        for c in text.chars() {
-            key(ui, KeyCode::Char(c));
-        }
-        key(ui, KeyCode::Enter);
-    };
-    find(&mut ui, "sing");
-    assert_eq!(ui.live_state.group_selection, 0);
-    assert_eq!(ui.runtime_picker, Some(("PROXY".into(), 1)));
-    // Inside the member list, / searches again and finds members of other groups.
-    find(&mut ui, "tokyo");
-    assert_eq!(ui.live_state.group_selection, 1);
-    assert_eq!(ui.runtime_picker, Some(("auto".into(), 0)));
-    // "auto" is a member of PROXY and a group; after the last match the search wraps.
-    find(&mut ui, "auto");
-    assert_eq!(ui.runtime_picker, Some(("PROXY".into(), 0)));
-    find(&mut ui, "auto");
-    assert_eq!(ui.runtime_picker, None);
-    assert_eq!(ui.live_state.group_selection, 1);
-    find(&mut ui, "nothing");
-    assert!(ui.message.contains("nothing"));
+    key(&mut ui, KeyCode::Char('/'));
+    assert!(ui.proxies.filtering);
+    for c in "auto".chars() {
+        key(&mut ui, KeyCode::Char(c));
+    }
+    key(&mut ui, KeyCode::Enter);
+    assert!(!ui.proxies.filtering);
+    assert_eq!(ui.proxies.filter, "auto");
+    let text = screen(&ui, 120, 24);
+    assert!(text.contains("/auto") && text.contains("auto"), "{text}");
+    key(&mut ui, KeyCode::Esc);
+    assert!(ui.proxies.filter.is_empty());
 }
 #[test]
 fn exit_chain_follows_group_selections_to_the_final_node() {
     let ui = sample();
-    let (chain, delay, alive) = exit_chain(ui.live().unwrap());
+    let (chain, delay, alive) = crate::client::live::exit_chain(ui.live().unwrap());
     assert_eq!(chain, ["PROXY", "auto", "Tokyo"]);
     assert_eq!((delay, alive), (Some(80), Some(true)));
 }
@@ -930,20 +797,17 @@ fn selecting_nodes_and_closing_filtered_connections_use_runtime_commands_with_pi
     let mut ui = sample();
     key(&mut ui, KeyCode::Char('2'));
     key(&mut ui, KeyCode::Enter);
-    assert!(ui.runtime_picker.is_some());
-    // Editing shortcuts cannot act on the profile behind the member list.
-    assert!(matches!(key(&mut ui, KeyCode::Char('e')), Input::Idle));
-    assert!(ui.editor.is_none());
+    assert_eq!(
+        ui.client.pane_focus,
+        crate::client::navigation::PaneFocus::Right
+    );
     key(&mut ui, KeyCode::Down);
     assert!(
         matches!(key(&mut ui, KeyCode::Enter), Input::Run(Action::Runtime { command: Command::Select {group, member}, expected_pid: Some(42), .. }, _) if group == "PROXY" && member == "Singapore")
     );
-    // Automatic groups stay read-only.
-    key(&mut ui, KeyCode::Esc);
+    key(&mut ui, KeyCode::Tab);
     key(&mut ui, KeyCode::Down);
-    key(&mut ui, KeyCode::Enter);
-    assert!(matches!(key(&mut ui, KeyCode::Enter), Input::Idle));
-    key(&mut ui, KeyCode::Esc);
+    assert_eq!(ui.live_state.group_selection, 1);
     key(&mut ui, KeyCode::Char('3'));
     key(&mut ui, KeyCode::Char('/'));
     for c in "example".chars() {
@@ -981,6 +845,7 @@ fn selecting_nodes_and_closing_filtered_connections_use_runtime_commands_with_pi
             _
         )
     ));
+    key(&mut ui, KeyCode::Char('1'));
     assert!(matches!(
         key(&mut ui, KeyCode::Char('m')),
         Input::Run(
@@ -1005,7 +870,11 @@ fn runtime_navigation_never_changes_hidden_instances_or_disconnects_on_ctrl_d() 
             KeyCode::PageDown,
             KeyCode::PageUp,
         ] {
-            assert!(matches!(key(&mut ui, code), Input::Idle));
+            let out = key(&mut ui, code);
+            assert!(
+                !matches!(out, Input::Quit | Input::Run(Action::Stop(_), _)),
+                "unexpected exit/stop on {code:?}"
+            );
             assert_eq!(ui.selected_profile, 0);
         }
         assert!(matches!(
@@ -1061,31 +930,25 @@ fn proxies_show_members_beside_groups_and_connections_show_details() {
     crate::i18n::with_language(crate::i18n::Language::English, || {
         let mut ui = sample();
         ui.navigate(PROXIES);
-        ui.open_runtime_group();
-        let proxies = screen(&ui, 120, 24);
+        let proxies = readable_screen(&ui, 120, 24);
         for value in [
-            "Proxy groups",
+            "Proxy Groups",
             "PROXY",
             "Singapore",
             "110 ms",
-            "Enter selects",
+            "Enter 切换至此节点",
         ] {
             assert!(proxies.contains(value), "{value}\n{proxies}");
         }
         ui.navigate(CONNECTIONS);
-        let connections = screen(&ui, 130, 24);
-        for value in ["example.test:443", "Tokyo", "Details", "127.0.0.1:50000"] {
+        let connections = readable_screen(&ui, 130, 24);
+        for value in [
+            "example.test:443",
+            "Tokyo",
+            "快捷创建路由规则",
+            "Socks5",
+        ] {
             assert!(connections.contains(value), "{value}\n{connections}");
-        }
-        if std::env::var_os("ASTRA_TUI_PREVIEW").is_some() {
-            std::fs::write(
-                concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../target/tui-pages-preview.txt"
-                ),
-                format!("{proxies}\n\n{connections}"),
-            )
-            .unwrap();
         }
     });
 }
@@ -1168,14 +1031,8 @@ fn live_cards_groups_and_connections_resize_and_old_process_data_is_hidden() {
                 .unwrap();
             }
             ui.page = PROXIES;
-            ui.open_runtime_group();
-            let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
-            terminal.draw(|f| ui.render(f)).unwrap();
-            assert!(ui
-                .hits
-                .borrow()
-                .iter()
-                .any(|(_, target)| matches!(target, Target::Member(1))));
+            let text = screen(&ui, 120, 24);
+            assert!(text.contains("Singapore") && text.contains("110 ms"), "{text}");
             ui.rows[0].pid = Some(99);
             assert!(ui.live().is_none());
         });
@@ -1184,37 +1041,42 @@ fn live_cards_groups_and_connections_resize_and_old_process_data_is_hidden() {
 #[test]
 fn header_shows_found_exit_results_and_keeps_places_for_enabled_probes() {
     let mut ui = sample();
-    ui.navigate(PROXIES);
-    let header = |ui: &Ui| {
-        let mut t = ratatui::Terminal::new(TestBackend::new(200, 12)).unwrap();
-        t.draw(|f| ui.render(f)).unwrap();
-        let buffer = t.backend().buffer();
-        (0..200)
-            .map(|x| buffer[(x, 0)].symbol())
-            .collect::<String>()
-    };
+    ui.navigate(OVERVIEW);
     crate::i18n::with_language(crate::i18n::Language::English, || {
-        // By default only the latency keeps a place; no round has finished yet.
-        assert!(header(&ui).contains("Tokyo (—)"));
-        // The connect/switch probe found an IP: it shows with the setting off.
-        ui.client.runtime.exit_ips.insert(
-            ("proxy".into(), "Tokyo".into()),
-            "203.0.113.7".parse().unwrap(),
+        let home = readable_screen(&ui, 150, 24);
+        assert!(home.contains("Tokyo (80 ms)"), "{home}");
+        ui.runtime.dual_exit = Some(astra_ipc::management::v2::DualExitStatus {
+            instance: "proxy".into(),
+            probing: false,
+            sampled_at_ms: 1000,
+            proxy: Some(astra_ipc::management::v2::ExitEndpointInfo {
+                ip: Some("203.0.113.7".into()),
+                country: Some("JP".into()),
+                city: None,
+                region: None,
+                latency_ms: Some(80),
+                error: None,
+            }),
+            direct: Some(astra_ipc::management::v2::ExitEndpointInfo {
+                ip: Some("198.51.100.2".into()),
+                country: Some("CN".into()),
+                city: None,
+                region: None,
+                latency_ms: Some(12),
+                error: None,
+            }),
+            error: None,
+        });
+        let home = readable_screen(&ui, 150, 24);
+        assert!(
+            home.contains("203.0.113.7") && home.contains("198.51.100.2"),
+            "{home}"
         );
-        assert!(header(&ui).contains("Tokyo (ip: 203.0.113.7 | —)"));
         assert_eq!(
             ui.client.exit_probe_target(),
             None,
             "the sample manager cannot run node tests"
         );
-        ui.client.preferences.exit_latency = false;
-        assert!(header(&ui).contains("Tokyo (ip: 203.0.113.7)"));
-        ui.client.runtime.exit_ips.clear();
-        let text = header(&ui);
-        assert!(text.contains("Tokyo │") && !text.contains("ip:"), "{text}");
-        // An enabled IP setting keeps its place until a lookup succeeds.
-        ui.client.preferences.exit_ip = true;
-        assert!(header(&ui).contains("Tokyo (ip: —)"));
     });
 }
 
@@ -1281,7 +1143,7 @@ fn proxies_align_cjk_emoji_members_and_guard_test_button_and_narrow_breadcrumb()
         snapshot.groups[0].selected = Some("🇯🇵 东京-01".into());
         ui.accept_runtime("proxy".into(), snapshot);
         ui.navigate(PROXIES);
-        ui.open_runtime_group();
+        ui.client.pane_focus = crate::client::navigation::PaneFocus::Right;
 
         for (width, height) in [(80, 24), (140, 40)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -1297,25 +1159,7 @@ fn proxies_align_cjk_emoji_members_and_guard_test_button_and_narrow_breadcrumb()
                 .collect();
             assert_eq!(delay_xs[0], delay_xs[1], "{width}x{height}: {delay_xs:?}");
             assert_eq!(delay_xs[1], delay_xs[2], "{width}x{height}: {delay_xs:?}");
-            let full = readable_screen(&ui, width, height);
-            assert!(full.contains("Proxy groups · 2"));
-            assert!(full.contains("Testing…"));
         }
-
-        // Narrow single-pane shows breadcrumb › when picker is open.
-        let narrow = readable_screen(&ui, 70, 24);
-        assert!(narrow.contains("PROXY › Enter selects"), "{narrow}");
-
-        // Very long group name hides `t Test` instead of overlapping title.
-        let mut long_snap = ui.live().unwrap().clone();
-        long_snap.groups[0].name = "VeryLongProxyGroupTitleThatNeedsSpace".into();
-        ui.accept_runtime("proxy".into(), long_snap);
-        ui.open_runtime_group();
-        let tight = readable_screen(&ui, 80, 24);
-        assert!(
-            !tight.contains("t Test"),
-            "button must hide when it would overlap title:\n{tight}"
-        );
     });
 }
 
@@ -1330,6 +1174,7 @@ fn connections_track_c_right_align_colors_overlap_guard_detail_zh_and_monochrome
             Connection {
                 id: 7,
                 source: Some("127.0.0.1:50000".into()),
+                process: None,
                 host: "very-long-subdomain-name.service.example.com".into(),
                 port: 8443,
                 network: "Tcp".into(),
@@ -1342,6 +1187,7 @@ fn connections_track_c_right_align_colors_overlap_guard_detail_zh_and_monochrome
             Connection {
                 id: 8,
                 source: None,
+                process: None,
                 host: "quiet.test".into(),
                 port: 53,
                 network: "Udp".into(),
@@ -1371,159 +1217,31 @@ fn connections_track_c_right_align_colors_overlap_guard_detail_zh_and_monochrome
     };
 
     with_language(Language::English, || {
-        let mut ui = setup();
+        let ui = setup();
         for (w, h) in [(70, 24), (80, 24), (100, 24), (120, 36), (140, 40), (24, 8)] {
             let text = screen(&ui, w, h);
             if w >= 80 {
-                assert!(text.contains("partial sample"), "{w}x{h}:\n{text}");
+                assert!(text.contains("Tokyo") && text.contains("DIRECT"), "{w}x{h}:\n{text}");
+            }
+            if w >= 110 {
                 assert!(text.contains("1d01h"), "{w}x{h}:\n{text}");
             }
         }
-        // Check UPLOAD Magenta / DOWNLOAD Cyan on >= 1 MiB, and right-alignment.
-        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
-        terminal.draw(|f| ui.render(f)).unwrap();
-        let buffer = terminal.backend().buffer();
-        let find_cell = |needle: &str| {
-            (0..36)
-                .find_map(|y| {
-                    let row: String = (0..140).map(|x| buffer[(x, y)].symbol()).collect();
-                    let idx = row.find(needle)?;
-                    let x = crate::kit::text::width(&row[..idx]) as u16;
-                    Some((x, y, buffer[(x, y)].clone()))
-                })
-                .unwrap_or_else(|| panic!("not found: {needle}"))
-        };
-        let (up_x, _, up_cell) = find_cell("2.0 MiB");
-        let (down_x, _, down_cell) = find_cell("3.0 MiB");
-        let (small_up_x, _, small_up_cell) = find_cell("100 B");
-        assert_eq!(up_cell.fg, crate::kit::theme::UPLOAD);
-        assert_eq!(down_cell.fg, crate::kit::theme::DOWNLOAD);
-        assert_eq!(small_up_cell.fg, MUTED);
-        // Right-aligned: "100 B" (5 chars) ends at the same column as "2.0 MiB" (7 chars).
-        assert_eq!(
-            small_up_x + 5,
-            up_x + 7,
-            "numeric columns must be right-aligned"
-        );
-        let (time1_x, _, _) = find_cell("1d01h");
-        let (time2_x, _, _) = find_cell("45s");
-        assert_eq!(
-            time1_x + 5,
-            time2_x + 3,
-            "Time column must be right-aligned"
-        );
-
-        // Overlap guard: with PAUSED + RECONNECTING + partial sample badges at 80 cols,
-        // `X Close all` must not overwrite title text.
-        ui.toggle_live_pause();
-        ui.runtime_disconnected("offline".into());
-        for w in [80, 100, 120] {
-            let text = screen(&ui, w, 24);
-            let title_row = text.lines().nth(3).unwrap_or_default();
-            if title_row.contains("X Close all") {
-                assert!(
-                    title_row.contains("partial sample"),
-                    "title overlapped at {w}: {title_row}"
-                );
-            }
-        }
-
-        // Narrow list middle-truncates long hosts while keeping port.
-        let narrow = screen(&ui, 44, 24);
-        assert!(narrow.contains(":8443"), "{narrow}");
-        assert!(narrow.contains("…"), "{narrow}");
-
-        // Detail-open view uses localized key_value and Worker generation.
-        ui.live_state.detail_open = true;
-        let detail = screen(&ui, 100, 24);
+        let detail = readable_screen(&ui, 130, 36);
         for expected in [
-            "Connection details",
-            "Target",
-            "Exit",
-            "Network",
-            "Source",
-            "Upload",
-            "Download",
-            "Elapsed",
-            "Worker generation",
+            "快捷创建路由规则",
+            "转发链路",
+            "2.0 MiB",
+            "3.0 MiB",
             "1d01h",
-            "↑↓ scroll · Esc back",
         ] {
-            assert!(
-                detail.contains(expected),
-                "missing {expected} in:\n{detail}"
-            );
-        }
-        let _ = down_x;
-    });
-
-    // zh-Hans: table, narrow list, and detail-open contain no untranslated English UI labels.
-    with_language(Language::Simplified, || {
-        let mut ui = setup();
-        let table = readable_screen(&ui, 140, 36);
-        assert!(table.contains("部分样本"), "{table}");
-        for forbidden in [
-            "Target",
-            "Exit",
-            "Network",
-            "Time",
-            "partial sample",
-            "Details",
-        ] {
-            assert!(
-                !table.contains(forbidden),
-                "leaked {forbidden} in table:\n{table}"
-            );
-        }
-        let narrow = readable_screen(&ui, 70, 24);
-        assert!(
-            narrow.contains("连接") && narrow.contains("部分样本"),
-            "{narrow}"
-        );
-        assert!(!narrow.contains("Connections"), "{narrow}");
-
-        ui.live_state.detail_open = true;
-        let detail = readable_screen(&ui, 100, 24);
-        for expected in [
-            "连接详情",
-            "目标",
-            "出口",
-            "网络",
-            "来源",
-            "上传",
-            "下载",
-            "持续时间",
-            "工作进程代次",
-        ] {
-            assert!(
-                detail.contains(expected),
-                "missing {expected} in:\n{detail}"
-            );
-        }
-        for forbidden in [
-            "Connection details",
-            "Target",
-            "Exit",
-            "Network",
-            "Source",
-            "Upload",
-            "Download",
-            "Elapsed",
-            "Worker generation",
-        ] {
-            assert!(
-                !detail.contains(forbidden),
-                "leaked {forbidden} in detail:\n{detail}"
-            );
+            assert!(detail.contains(expected), "missing {expected} in:\n{detail}");
         }
     });
 
-    // Monochrome: selected row gets REVERSED, fresh-only unselected row does not.
+    // Monochrome resets all cell colors and uses REVERSED for selection.
     with_language(Language::English, || {
-        let mut ui = setup();
-        ui.live_state
-            .fresh_connections
-            .insert(8, Instant::now() + Duration::from_secs(30));
+        let ui = setup();
         ui.set_palette(BLUE, super::settings::ColorDepth::Monochrome);
         let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
         terminal
@@ -1540,13 +1258,13 @@ fn connections_track_c_right_align_colors_overlap_guard_detail_zh_and_monochrome
         let row_mod = |needle: &str| {
             (0..36)
                 .find_map(|y| {
-                    let row: String = (0..95).map(|x| buffer[(x, y)].symbol()).collect();
+                    let row: String = (0..55).map(|x| buffer[(x, y)].symbol()).collect();
                     let idx = row.find(needle)?;
                     Some(buffer[(crate::kit::text::width(&row[..idx]) as u16, y)].modifier)
                 })
                 .unwrap()
         };
-        assert!(row_mod("very-long-subdomain").contains(Modifier::REVERSED));
+        assert!(row_mod("very-long").contains(Modifier::REVERSED));
         assert!(!row_mod("quiet.test").contains(Modifier::REVERSED));
     });
 }

@@ -27,6 +27,15 @@ impl<'a> Panel<'a> {
             hints: None,
         }
     }
+    pub fn pane(title: &str, focused: bool) -> Self {
+        let badge = if focused { "●" } else { "○" };
+        let label = if title.is_empty() {
+            format!(" {badge} ")
+        } else {
+            format!(" {badge} {title} ")
+        };
+        Self::new(label).focused(focused)
+    }
     pub fn focused(mut self, focused: bool) -> Self {
         self.focused = focused;
         self
@@ -44,10 +53,15 @@ impl<'a> Panel<'a> {
             Some(tone) => Style::default().fg(tone.color()),
             None => theme::border(self.focused),
         };
+        let border_type = if self.focused || self.tone.is_some() {
+            BorderType::Rounded
+        } else {
+            BorderType::Plain
+        };
         let mut block = Block::default()
             .title(self.title)
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
+            .border_type(border_type)
             .title_style(theme::panel_title(self.focused))
             .border_style(border_style);
         if let Some(hints) = self.hints {

@@ -2,10 +2,7 @@
 
 use std::{path::PathBuf, process::Command};
 
-const FRONTENDS: [&str; 2] = [
-    env!("CARGO_BIN_EXE_astra-tui"),
-    env!("CARGO_BIN_EXE_astra-server-tui"),
-];
+const FRONTENDS: [&str; 1] = [env!("CARGO_BIN_EXE_astra-tui")];
 
 struct Temporary(PathBuf);
 impl Temporary {

@@ -1,3 +1,4 @@
+mod activity;
 mod background;
 mod chain;
 mod commands;
@@ -6,16 +7,20 @@ mod connections;
 mod dashboard;
 mod dns;
 mod dns_query;
+mod doctor;
 mod drafts;
 mod event_loop;
 mod focus;
+mod home;
 mod layers;
 mod live;
 mod monitor;
 mod node_transfer;
 mod operations;
 mod pages;
-mod server;
+mod profiles;
+mod proxies;
+mod rules;
 mod settings;
 pub(crate) fn preferred_terminal(home: &std::path::Path) -> String {
     settings::load(&home.join(settings::FILE)).0.terminal
@@ -30,6 +35,7 @@ mod terminal_export;
 #[cfg(test)]
 #[path = "test/ui_test_rpc_test.rs"]
 mod test_rpc;
+mod wizard;
 use crate::editor::Editor;
 use crate::kit::{TerminalOptions, TerminalSession};
 use crate::logs;
@@ -46,7 +52,6 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
-use shell::{LOGS, PROFILES};
 use std::{
     cell::Cell,
     collections::HashMap,
@@ -55,6 +60,8 @@ use std::{
 };
 
 use crate::client::{preferences::MotionMode, state::*};
+#[allow(unused_imports)]
+use shell::{PROFILES, NODES, LOGS};
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -123,6 +130,12 @@ struct Ui {
     /// Open the editor's search as soon as a requested editor arrives.
     settings_cursor: usize,
     settings_view: settings::View,
+    home_cursor: usize,
+    home_right_cursor: usize,
+    wizard_takeover_cursor: usize,
+    rule_sim_focus: bool,
+    remedy_detail_open: bool,
+    previous_page: usize,
     /// Mouse capture change for the event loop, which owns the terminal.
     mouse_request: Option<bool>,
     quit_after_save: bool,
@@ -177,7 +190,7 @@ impl Ui {
         out
     }
 
-    fn new(default_kind: Kind) -> Self {
+    fn new() -> Self {
         let remote =
             std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some();
         let detected_colors = detect_colors();
@@ -185,7 +198,7 @@ impl Ui {
             accent: None,
             depth: depth_from_count(detected_colors),
         };
-        let client = Client::new(default_kind);
+        let client = Client::new();
         let motion = Cell::new(client.preferences.motion);
         let help_scroll = client.overlays.help_open.then_some(0);
         let synced_help_open = client.overlays.help_open;
@@ -221,6 +234,12 @@ impl Ui {
             monitor_max_scroll: Default::default(),
             settings_cursor: 0,
             settings_view: Default::default(),
+            home_cursor: 0,
+            home_right_cursor: 0,
+            wizard_takeover_cursor: 0,
+            rule_sim_focus: false,
+            remedy_detail_open: false,
+            previous_page: shell::HOME,
             mouse_request: None,
             quit_after_save: false,
             quit_confirmed: false,
@@ -476,7 +495,6 @@ impl Ui {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         if ctrl
             && key.code == KeyCode::Char('t')
-            && self.kind == Kind::Core
             && editor.browsing()
             && !nodes
         {
@@ -491,11 +509,31 @@ impl Ui {
         {
             return self.editor_toggle_connect();
         }
+        if nodes && editor.browsing() && no_ctrl_alt && key.code == KeyCode::Char('w') {
+            self.client.toggle_proxies_subview();
+            return Input::Idle;
+        }
         if routing && editor.browsing() && no_ctrl_alt {
             match key.code {
                 KeyCode::Char('t') => return self.explain_active_route(),
                 KeyCode::Char('U') => {
                     return self.active_operation(Operation::UpdateSubscriptions);
+                }
+                KeyCode::Char('e') => {
+                    let on_rule_set = editor.document().ok().is_some_and(|doc| {
+                        editor
+                            .visible_rows(&doc)
+                            .get(editor.form.selected)
+                            .is_some_and(|row| {
+                                row.path().iter().any(|part| {
+                                    matches!(part, astra_model::document::PathPart::Key(k) if k == "rule_sets")
+                                })
+                            })
+                    });
+                    if !on_rule_set {
+                        self.client.cycle_rules_subview();
+                        return Input::Idle;
+                    }
                 }
                 _ => {}
             }
@@ -553,75 +591,6 @@ impl Ui {
             if let Err(error) = editor.key(key) {
                 self.notify_error(format!("{error:#}"));
             }
-        }
-        Input::Idle
-    }
-
-    pub(super) fn key_profiles_focus(&mut self, key: event::KeyEvent) -> Input {
-        let count = self.rows().len();
-        if count > 0 {
-            self.selected_profile = self.selected_profile.min(count - 1);
-        } else {
-            self.selected_profile = 0;
-        }
-        let ctrl = key.modifiers == KeyModifiers::CONTROL;
-        let no_ctrl_alt = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Up => self.selected_profile = self.selected_profile.saturating_sub(1),
-            KeyCode::Char('k') if no_ctrl_alt => {
-                self.selected_profile = self.selected_profile.saturating_sub(1)
-            }
-            KeyCode::Down => {
-                self.selected_profile = (self.selected_profile + 1).min(count.saturating_sub(1))
-            }
-            KeyCode::Char('j') if no_ctrl_alt => {
-                self.selected_profile = (self.selected_profile + 1).min(count.saturating_sub(1))
-            }
-            KeyCode::Home => self.selected_profile = 0,
-            KeyCode::End => self.selected_profile = count.saturating_sub(1),
-            KeyCode::Char('G') if no_ctrl_alt => self.selected_profile = count.saturating_sub(1),
-            KeyCode::PageDown => {
-                self.selected_profile = (self.selected_profile + self.profile_viewport.get().max(1))
-                    .min(count.saturating_sub(1))
-            }
-            KeyCode::Char('d') if ctrl => {
-                self.selected_profile = (self.selected_profile + self.profile_viewport.get().max(1))
-                    .min(count.saturating_sub(1))
-            }
-            KeyCode::PageUp => {
-                self.selected_profile = self
-                    .selected_profile
-                    .saturating_sub(self.profile_viewport.get().max(1))
-            }
-            KeyCode::Char('u') if ctrl => {
-                self.selected_profile = self
-                    .selected_profile
-                    .saturating_sub(self.profile_viewport.get().max(1))
-            }
-            KeyCode::Char('n') if no_ctrl_alt => {
-                let kind = self.default_kind;
-                self.prompt(Prompt::AddName(kind));
-            }
-            KeyCode::Enter if self.selected().is_some() => return self.activate_selected(),
-            KeyCode::Char(c) if self.selected().is_some() && no_ctrl_alt => {
-                let operation = match c {
-                    'e' => Operation::Edit,
-                    'o' => Operation::Config,
-                    'c' => {
-                        return self
-                            .client
-                            .profile_action(crate::client::intents::ProfileAction::Toggle);
-                    }
-                    'r' => Operation::Reload,
-                    'R' => Operation::Restart,
-                    'd' => Operation::Remove,
-                    _ => return Input::Idle,
-                };
-                return self.operation(operation);
-            }
-            _ => {}
         }
         Input::Idle
     }
@@ -712,7 +681,7 @@ impl Ui {
                 details.outbound_count,
                 details.outbounds.join(", ")
             ));
-            if row.instance.kind == Kind::Core && !details.modes.iter().any(|m| m == "Standalone") {
+            if !details.modes.iter().any(|m| m == "Standalone") {
                 lines.push(tr!("{} rules", details.rules));
             }
         }
@@ -747,18 +716,12 @@ impl Ui {
             return;
         }
         let content_area = self.render_frame(f);
-        let list_page = self.page == PROFILES && self.editor.is_none() && self.viewer.is_none();
         let prompt_view = self
             .prompt
             .as_ref()
             .map(|prompt| self.prompt_detail(prompt, content_area.height));
         let detail_height = if let Some((_, height, _)) = &prompt_view {
             *height
-        } else if list_page {
-            (Paragraph::new(self.selection_status())
-                .wrap(Wrap { trim: false })
-                .line_count(content_area.width.max(1)) as u16)
-                .min((content_area.height / 2).max(1))
         } else {
             0
         };
@@ -767,9 +730,12 @@ impl Ui {
             .constraints([Constraint::Min(3), Constraint::Length(detail_height)])
             .split(content_area);
         self.render_content(f, chunks[0]);
-        self.render_detail(f, chunks[1], list_page, prompt_view);
+        self.render_detail(f, chunks[1], false, prompt_view);
         self.render_confirm_popup(f);
         self.render_node_transfer(f);
+        self.render_wizard(f);
+        self.render_chain_editor(f);
+        self.render_history_picker(f);
         if let Some(view) = &self.overlays.diagnostics {
             crate::diagnostics::render(view, f, f.area());
         }
@@ -784,23 +750,16 @@ impl Ui {
     fn render_content(&self, f: &mut Frame<'_>, area: ratatui::layout::Rect) {
         if let Some(editor) = &self.editor {
             crate::editor::render(editor, f, area);
-        } else if self.page == LOGS {
-            self.render_logs_page(f, area);
-        } else if let Some(viewer) = &self.viewer {
-            logs::render(viewer, f, area);
-        } else if self.page == shell::SETTINGS {
-            self.render_settings(f, area);
-        } else if self.kind == Kind::Server && self.page != PROFILES {
-            self.render_server(f, area);
         } else {
             match self.page {
-                shell::OVERVIEW => self.render_overview(f, area),
-                shell::PROXIES => self.render_live_groups(f, area),
-                shell::CONNECTIONS => self.render_connections(f, area),
-                shell::DNS => self.render_dns(f, area),
-                shell::NODES => self.render_nodes(f, area),
-                shell::RULES => self.render_rules(f, area),
-                _ => self.render_profiles(f, area),
+                shell::HOME => self.render_home(f, area),
+                shell::PROXIES => self.render_proxies(f, area),
+                shell::ACTIVITY => self.render_activity(f, area),
+                shell::RULES => self.render_rules_view(f, area),
+                shell::DOCTOR => self.render_doctor(f, area),
+                shell::PROFILES => self.render_profiles_dual(f, area),
+                shell::SETTINGS => self.render_settings(f, area),
+                _ => self.render_home(f, area),
             }
         }
     }
@@ -1035,3 +994,7 @@ async fn elevate(
 #[cfg(test)]
 #[path = "test/ui_test.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "test/ui_stage3_test.rs"]
+mod stage3_tests;

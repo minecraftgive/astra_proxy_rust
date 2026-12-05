@@ -14,8 +14,40 @@ impl Ui {
         match prompt {
             Prompt::QuitUnsaved => self.key_quit_unsaved(key),
             Prompt::OverwriteConflict { .. } => self.key_overwrite_conflict(key),
+            Prompt::Remedy(_) | Prompt::ForceTakeover { .. } => self.key_enter_confirm(key, matches!(prompt, Prompt::Remedy(_))),
             _ => self.key_standard_confirm(key),
         }
+    }
+
+    fn key_enter_confirm(&mut self, key: event::KeyEvent, allow_detail: bool) -> Handled {
+        if !key.modifiers.is_empty() && key.modifiers != KeyModifiers::SHIFT {
+            return Handled::Consumed(Input::Idle);
+        }
+        let input = match key.code {
+            KeyCode::Esc | KeyCode::Char('n' | 'N') => {
+                self.prompt = None;
+                self.remedy_detail_open = false;
+                Input::Idle
+            }
+            KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
+                self.remedy_detail_open = false;
+                self.submit_prompt("yes".into())
+            }
+            KeyCode::Char('d') if allow_detail => {
+                self.remedy_detail_open = !self.remedy_detail_open;
+                Input::Idle
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.scroll = self.scroll.saturating_sub(1);
+                Input::Idle
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.scroll = self.scroll.saturating_add(1);
+                Input::Idle
+            }
+            _ => Input::Idle,
+        };
+        Handled::Consumed(input)
     }
 
     fn key_quit_unsaved(&mut self, key: event::KeyEvent) -> Handled {
@@ -145,11 +177,21 @@ impl Ui {
         }
     }
 
-    pub(super) fn confirm_footer(prompt: &Prompt) -> &'static str {
+    pub(super) fn confirm_footer(prompt: &Prompt) -> String {
         match prompt {
-            Prompt::OverwriteConflict { .. } => t("o overwrite · l reload · n / Esc cancel"),
-            Prompt::QuitUnsaved => t("y save & quit · d / n discard & quit · Esc cancel"),
-            _ => t("y confirm · n / Esc cancel"),
+            Prompt::OverwriteConflict { .. } => {
+                t("o overwrite · l reload · n / Esc cancel").to_owned()
+            }
+            Prompt::QuitUnsaved => {
+                t("y save & quit · d / n discard & quit · Esc cancel").to_owned()
+            }
+            Prompt::Remedy(Remedy::ReallocatePort { suggested_port, .. }) => {
+                format!("Enter 改用空闲端口 {suggested_port} 并连接 · d 查看详情 · Esc 取消")
+            }
+            Prompt::Remedy(_) => "Enter 确认执行 · d 查看详情 · Esc 取消".to_owned(),
+            Prompt::ForceTakeover { .. } => "Enter 清理状态并启动 · Esc 取消".to_owned(),
+            Prompt::Remove(_) => "y 确认移除 · Esc 取消".to_owned(),
+            _ => t("y confirm · n / Esc cancel").to_owned(),
         }
     }
 
@@ -165,28 +207,33 @@ impl Ui {
             | Prompt::QuitUnsaved => crate::kit::theme::Tone::Danger,
             _ => crate::kit::theme::Tone::Warning,
         };
-        let (title, body) = match prompt {
-            Prompt::ImportConfirm { notices, .. } => (t("Replace editor draft?"), notices.clone()),
-            Prompt::ForceStart(_) => (
-                t("Force start and replace previous sessions?"),
-                prompt.body().unwrap_or_default(),
-            ),
-            Prompt::OverwriteConflict { .. } => (
-                t("File changed on disk"),
-                t("The configuration changed on disk since this draft was opened.\no overwrite disk with draft · l reload from disk · n / Esc cancel").into(),
-            ),
-            Prompt::QuitUnsaved => (
-                t("Unsaved changes"),
-                t("You have unsaved configuration drafts.\ny save and quit · d / n discard and quit · Esc cancel").into(),
-            ),
-            _ => (prompt.title(), prompt.body().unwrap_or_default()),
+        let mut body = match prompt {
+            Prompt::ImportConfirm { notices, .. } => notices.clone(),
+            Prompt::ForceStart(_) => prompt.body().unwrap_or_default(),
+            Prompt::OverwriteConflict { .. } => {
+                t("The configuration changed on disk since this draft was opened.\no overwrite disk with draft · l reload from disk · n / Esc cancel").into()
+            }
+            Prompt::QuitUnsaved => {
+                t("You have unsaved configuration drafts.\ny save and quit · d / n discard and quit · Esc cancel").into()
+            }
+            _ => prompt.body().unwrap_or_default(),
+        };
+        if matches!(prompt, Prompt::Remedy(_)) && self.remedy_detail_open {
+            body.push_str("\n\n安全边界: 仅重分配本地空闲端口，严禁越权终止外部第三方进程 PID。");
+        }
+        let title = match prompt {
+            Prompt::ImportConfirm { .. } => t("Replace editor draft?"),
+            Prompt::ForceStart(_) => t("Force start and replace previous sessions?"),
+            Prompt::OverwriteConflict { .. } => t("File changed on disk"),
+            Prompt::QuitUnsaved => t("Unsaved changes"),
+            _ => prompt.title(),
         };
         let area = f.area();
         let title_text = format!(" {title} ");
         let bottom = Self::confirm_footer(prompt);
         let body_width = body.lines().map(crate::kit::text::width).max().unwrap_or(0);
         let content_width = crate::kit::text::width(&title_text)
-            .max(crate::kit::text::width(bottom) + 2)
+            .max(crate::kit::text::width(&bottom) + 2)
             .max(body_width + 2)
             .min(u16::MAX as usize) as u16;
         let preview_width = area
@@ -212,12 +259,12 @@ impl Ui {
         );
         let mut bottom_spans = vec![Span::raw(" ")];
         bottom_spans.extend(crate::theme::key_hints_fit(
-            bottom,
+            &bottom,
             popup.width.saturating_sub(4) as usize,
             t("F1 more"),
         ));
         bottom_spans.push(Span::raw(" "));
-        f.render_widget(Clear, popup);
+        crate::kit::layout::clear_popup(f, popup);
         let inner = crate::kit::Panel::new(title_text)
             .focused(true)
             .tone(tone)

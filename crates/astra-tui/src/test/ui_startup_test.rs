@@ -1,10 +1,9 @@
 use super::*;
 
-fn row(name: &str, kind: Kind, pid: Option<u32>) -> Row {
+fn row(name: &str, pid: Option<u32>) -> Row {
     Row {
         instance: Instance {
             name: name.into(),
-            kind,
             config: format!("{name}.toml").into(),
         },
         pid,
@@ -37,42 +36,42 @@ fn assert_start(action: Option<Action>, name: &str) {
 
 #[test]
 fn waits_for_initial_snapshot_and_only_starts_stopped_instances_once() {
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     enable_all(&mut ui);
     let mut startup = Instances::new();
     assert!(next(&mut startup, &ui, false).is_none());
     ui.rows = vec![
-        row("running", Kind::Core, Some(12)),
-        row("core", Kind::Core, None),
-        row("server", Kind::Server, None),
+        row("running", Some(12)),
+        row("core", None),
+        row("extra", None),
     ];
     enable_all(&mut ui);
     assert_start(next(&mut startup, &ui, true), "core");
-    assert_start(next(&mut startup, &ui, true), "server");
+    assert_start(next(&mut startup, &ui, true), "extra");
     // An unchanged stopped state (including a failed start) is not retried.
     assert!(next(&mut startup, &ui, true).is_none());
-    ui.rows.push(row("created-later", Kind::Core, None));
+    ui.rows.push(row("created-later", None));
     assert!(next(&mut startup, &ui, false).is_none());
     assert!(next(&mut startup, &ui, true).is_none());
 }
 
 #[test]
 fn unselected_instances_never_queue_starts() {
-    let mut ui = Ui::new(Kind::Core);
-    ui.rows.push(row("core", Kind::Core, None));
+    let mut ui = Ui::new();
+    ui.rows.push(row("core", None));
     let mut disabled = Instances::new();
     assert!(next(&mut disabled, &ui, true).is_none());
 }
 
 #[test]
 fn only_configs_with_auto_start_and_healthy_states_are_selected() {
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     ui.rows = vec![
-        row("missing-details", Kind::Core, None),
-        row("default-off", Kind::Core, None),
-        row("unavailable", Kind::Core, None),
-        row("core", Kind::Core, None),
-        row("server", Kind::Server, None),
+        row("missing-details", None),
+        row("default-off", None),
+        row("unavailable", None),
+        row("core", None),
+        row("extra", None),
     ];
     for state in [
         "Unreachable",
@@ -80,7 +79,7 @@ fn only_configs_with_auto_start_and_healthy_states_are_selected() {
         "Exited: 1",
         "Session recovery required",
     ] {
-        let mut row = row(state, Kind::Core, None);
+        let mut row = row(state, None);
         row.state = state.into();
         ui.rows.push(row);
     }
@@ -116,7 +115,7 @@ fn only_configs_with_auto_start_and_healthy_states_are_selected() {
         },
     );
     ui.details.insert(
-        "server".into(),
+        "extra".into(),
         InstanceDetails {
             auto_start: true,
             ..Default::default()
@@ -124,7 +123,7 @@ fn only_configs_with_auto_start_and_healthy_states_are_selected() {
     );
     let mut startup = Instances::new();
     assert_start(next(&mut startup, &ui, true), "core");
-    assert_start(next(&mut startup, &ui, true), "server");
+    assert_start(next(&mut startup, &ui, true), "extra");
     assert!(next(&mut startup, &ui, true).is_none());
     ui.details.get_mut("default-off").unwrap().auto_start = true;
     assert!(next(&mut startup, &ui, true).is_none());
@@ -135,12 +134,12 @@ fn only_configs_with_auto_start_and_healthy_states_are_selected() {
 
 #[test]
 fn rechecks_running_and_removed_instances_before_dispatch() {
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     ui.rows = vec![
-        row("first", Kind::Core, None),
-        row("already-up", Kind::Core, None),
-        row("removed", Kind::Core, None),
-        row("last", Kind::Server, None),
+        row("first", None),
+        row("already-up", None),
+        row("removed", None),
+        row("last", None),
     ];
     enable_all(&mut ui);
     let mut startup = Instances::new();
@@ -153,11 +152,8 @@ fn rechecks_running_and_removed_instances_before_dispatch() {
 
 #[test]
 fn disabling_cancels_pending_starts_and_reenabling_does_not_rearm() {
-    let mut ui = Ui::new(Kind::Core);
-    ui.rows = vec![
-        row("first", Kind::Core, None),
-        row("second", Kind::Core, None),
-    ];
+    let mut ui = Ui::new();
+    ui.rows = vec![row("first", None), row("second", None)];
     enable_all(&mut ui);
     let mut startup = Instances::new();
     assert_start(next(&mut startup, &ui, true), "first");
@@ -169,11 +165,8 @@ fn disabling_cancels_pending_starts_and_reenabling_does_not_rearm() {
 
 #[test]
 fn a_prompt_pauses_pending_starts_until_dismissed() {
-    let mut ui = Ui::new(Kind::Core);
-    ui.rows = vec![
-        row("first", Kind::Core, None),
-        row("second", Kind::Core, None),
-    ];
+    let mut ui = Ui::new();
+    ui.rows = vec![row("first", None), row("second", None)];
     enable_all(&mut ui);
     let mut startup = Instances::new();
     assert_start(next(&mut startup, &ui, true), "first");
@@ -185,11 +178,8 @@ fn a_prompt_pauses_pending_starts_until_dismissed() {
 
 #[test]
 fn configuration_review_pauses_remaining_starts() {
-    let mut ui = Ui::new(Kind::Core);
-    ui.rows = vec![
-        row("first", Kind::Core, None),
-        row("second", Kind::Core, None),
-    ];
+    let mut ui = Ui::new();
+    ui.rows = vec![row("first", None), row("second", None)];
     enable_all(&mut ui);
     let mut startup = Instances::new();
     assert_start(next(&mut startup, &ui, true), "first");
@@ -206,11 +196,10 @@ fn snapshot(rows: Vec<Row>) -> astra_ipc::management::v2::ResponseBody {
             .map(|row| v::Instance {
                 id: row.instance.name.clone(),
                 name: row.instance.name,
-                kind: row.instance.kind,
                 config: row.instance.config,
                 pid: row.pid,
                 state: row.state,
-                uptime_secs: "0".into(),
+                uptime_secs: 0,
                 capabilities: vec![],
                 changed: false,
                 details: Some(InstanceDetails {
@@ -239,14 +228,14 @@ async fn refresh_after_each_start_skips_externally_started_instances_even_when_u
     let socket = fixture.0.join("management.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
     let initial = vec![
-        row("first", Kind::Core, None),
-        row("started-externally", Kind::Server, None),
+        row("first", None),
+        row("started-externally", None),
     ];
     let snapshots = [
         initial.clone(),
         vec![
-            row("first", Kind::Core, Some(1)),
-            row("started-externally", Kind::Server, Some(2)),
+            row("first", Some(1)),
+            row("started-externally", Some(2)),
         ],
     ];
     let server = tokio::spawn(async move {
@@ -259,7 +248,7 @@ async fn refresh_after_each_start_skips_externally_started_instances_even_when_u
             test_rpc::reply(stream, request, snapshot(rows)).await;
         }
     });
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     ui.rows = initial;
     enable_all(&mut ui);
     let mut startup = Instances::new();
@@ -290,10 +279,10 @@ async fn refresh_failure_cancels_remaining_startup_requests() {
         ));
         test_rpc::error(stream, request, "manager unavailable").await;
     });
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     ui.rows = vec![
-        row("first", Kind::Core, None),
-        row("second", Kind::Core, None),
+        row("first", None),
+        row("second", None),
     ];
     enable_all(&mut ui);
     let mut startup = Instances::new();
@@ -316,14 +305,14 @@ async fn refreshed_config_cancels_start_even_when_the_ui_still_shows_auto_start(
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
     let server = tokio::spawn(async move {
         let (stream, request) = test_rpc::next(&listener).await;
-        let mut response = snapshot(vec![row("proxy", Kind::Core, None)]);
+        let mut response = snapshot(vec![row("proxy", None)]);
         if let v::ResponseBody::Instances(rows) = &mut response {
             rows[0].details.as_mut().unwrap().auto_start = false;
         }
         test_rpc::reply(stream, request, response).await;
     });
-    let mut ui = Ui::new(Kind::Core);
-    ui.rows = vec![row("proxy", Kind::Core, None)];
+    let mut ui = Ui::new();
+    ui.rows = vec![row("proxy", None)];
     enable_all(&mut ui);
     let mut startup = Instances::new();
     assert!(startup.poll(&mut ui, &socket, true).await.is_none());
@@ -370,7 +359,7 @@ async fn silent_start_ignores_ui_preferences_and_session_when_no_instances_opt_i
             request.body,
             v::RequestBody::Query(v::Query::Instances)
         ));
-        let mut response = snapshot(vec![row("default-off", Kind::Core, None)]);
+        let mut response = snapshot(vec![row("default-off", None)]);
         if let v::ResponseBody::Instances(rows) = &mut response {
             rows[0].details = Some(InstanceDetails::default());
         }
@@ -404,13 +393,13 @@ async fn silent_start_rechecks_instances_and_never_falls_back_to_interactive_com
     let recorded = starts.clone();
     let server = tokio::spawn(async move {
         let rows = Arc::new(Mutex::new(vec![
-            row("already-running", Kind::Core, Some(9)),
-            row("default-off", Kind::Core, None),
-            row("first", Kind::Core, None),
-            row("disabled-later", Kind::Core, None),
-            row("started-elsewhere", Kind::Core, None),
-            row("unsupported", Kind::Core, None),
-            row("last", Kind::Server, None),
+            row("already-running", Some(9)),
+            row("default-off", None),
+            row("first", None),
+            row("disabled-later", None),
+            row("started-elsewhere", None),
+            row("unsupported", None),
+            row("last", None),
         ]));
         let mut peers = tokio::task::JoinSet::new();
         loop {

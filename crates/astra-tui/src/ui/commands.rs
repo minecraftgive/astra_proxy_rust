@@ -8,10 +8,35 @@ impl Ui {
         self.prompt
             .as_ref()
             .is_some_and(|p| !p.confirmation() && !p.picker())
-            || self.live_state.connection_filtering
-            || (self.page == shell::DNS && (self.dns_state.filtering || self.dns_state.query_open))
-            || self.active_editor().is_some_and(|e| !e.browsing())
-            || self.viewer.as_ref().is_some_and(|v| !v.browsing())
+            || (self.wizard.open
+                && self.wizard.step == crate::client::wizard::WizardStep::ImportSource
+                && self.wizard.method != crate::client::wizard::WizardImportMethod::SkipManual)
+            || (self.page == shell::PROXIES && self.proxies.filtering)
+            || (self.page == shell::PROFILES && self.profiles.filtering)
+            || (self.page == shell::RULES && self.rule_sim_focus)
+            || (self.page == shell::ACTIVITY
+                && ((self.activity.subview
+                    == crate::client::activity::ActivitySubview::Connections
+                    && self.live_state.connection_filtering)
+                    || (self.activity.subview == crate::client::activity::ActivitySubview::Dns
+                        && (self.dns_state.filtering || self.dns_state.query_open))))
+            || self.editor.as_ref().is_some_and(Editor::accepts_text_input)
+            || ((self.page == shell::PROXIES
+                && self.proxies.subview == crate::client::proxies::ProxiesSubview::Sources)
+                && self
+                    .node_editor
+                    .as_ref()
+                    .is_some_and(Editor::accepts_text_input))
+            || ((self.page == shell::RULES
+                && self.rules.subview == crate::client::rules::RulesSubview::Toml)
+                && self
+                    .rule_editor
+                    .as_ref()
+                    .is_some_and(Editor::accepts_text_input))
+            || self
+                .viewer
+                .as_ref()
+                .is_some_and(logs::Viewer::accepts_text_input)
             || self.palette.is_some()
     }
 
@@ -31,8 +56,7 @@ impl Ui {
         if let Some(prompt) = &self.prompt {
             return !prompt.confirmation() && !prompt.picker();
         }
-        self.live_state.connection_filtering
-            || (self.page == shell::DNS && (self.dns_state.filtering || self.dns_state.query_open))
+        self.text_input_active()
             || self.active_editor().is_some_and(Editor::accepts_text_input)
             || self
                 .viewer
@@ -82,10 +106,7 @@ impl Ui {
                 return self.navigate(shell::SETTINGS);
             }
             Id::CreateCore => {
-                self.prompt(Prompt::AddName(Kind::Core));
-            }
-            Id::CreateServer => {
-                self.prompt(Prompt::AddName(Kind::Server));
+                self.prompt(Prompt::AddName);
             }
             Id::Restart => {
                 return if self.page == shell::PROFILES {
@@ -174,30 +195,24 @@ impl Ui {
         }
         if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
             match key.code {
-                KeyCode::Char(c @ '1'..='9') => {
+                KeyCode::Char(c @ '1'..='6') => {
                     self.suspend_editor();
                     self.focus = Default::default();
                     return Some(self.navigate(shell::page_at((c as u8 - b'1') as usize)));
                 }
+                KeyCode::Char(',') => {
+                    self.suspend_editor();
+                    self.focus = Default::default();
+                    return Some(self.navigate(shell::SETTINGS));
+                }
                 KeyCode::Char('q') => return Some(self.run_command(Id::Quit)),
+                KeyCode::Char('Q') => return Some(self.run_command(Id::Shutdown)),
+                KeyCode::Char('u') => return Some(self.run_command(Id::TransientUndo)),
+                KeyCode::Char('H') if self.page == shell::RULES => {
+                    return Some(self.run_command(Id::History));
+                }
                 KeyCode::Char('?') => return Some(self.run_command(Id::Help)),
                 KeyCode::Char(':') => return Some(self.run_command(Id::Palette)),
-                KeyCode::Char('R')
-                    if !matches!(
-                        self.page,
-                        shell::PROFILES | shell::NODES | shell::RULES | shell::SETTINGS
-                    ) =>
-                {
-                    return Some(self.active_operation(Operation::Restart));
-                }
-                KeyCode::Char('r')
-                    if !matches!(
-                        self.page,
-                        shell::PROFILES | shell::NODES | shell::RULES | shell::SETTINGS
-                    ) =>
-                {
-                    return Some(self.active_operation(Operation::Reload));
-                }
                 _ => {}
             }
         }

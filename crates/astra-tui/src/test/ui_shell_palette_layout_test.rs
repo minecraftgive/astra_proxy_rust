@@ -1,17 +1,11 @@
 use super::*;
 
 fn profile_ui() -> Ui {
-    let mut ui = Ui::new(Kind::Core);
-    for (name, kind) in [
-        ("core-a", Kind::Core),
-        ("core-b", Kind::Core),
-        ("server-a", Kind::Server),
-        ("server-b", Kind::Server),
-    ] {
+    let mut ui = Ui::new();
+    for name in ["core-a", "core-b"] {
         ui.rows.push(Row {
             instance: Instance {
                 name: name.into(),
-                kind,
                 config: format!("{name}.toml").into(),
             },
             pid: None,
@@ -39,12 +33,12 @@ fn palette_toggles_search_and_list_focus_and_invokes_create_commands() {
         assert_eq!(ui.palette.as_ref().unwrap().focus, PaletteFocus::List);
         press(&mut ui, KeyCode::Tab);
         assert_eq!(ui.palette.as_ref().unwrap().focus, PaletteFocus::Search);
-        ui.palette.as_mut().unwrap().insert("New server");
+        ui.palette.as_mut().unwrap().insert("New instance");
         let matches = ui.palette_matches();
         assert!(!matches.is_empty());
         press(&mut ui, KeyCode::Enter);
         assert!(ui.palette.is_none());
-        assert!(matches!(ui.prompt, Some(Prompt::AddName(Kind::Server))));
+        assert!(matches!(ui.prompt, Some(Prompt::AddName)));
     });
 }
 
@@ -96,20 +90,17 @@ fn page_bar_uses_three_tiers_and_aligns_hit_rects_across_breakpoints() {
     crate::i18n::with_language(crate::i18n::Language::English, || {
         let ui = profile_ui();
 
-        // 80x24: Tier 2 — all 8 short labels fit.
+        // 80x24: nav bar fits 6+1 labels.
         let mut t80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
         t80.draw(|f| ui.render(f)).unwrap();
-        let bar80 = buffer_row(t80.backend().buffer(), 2);
-        for (i, short) in crate::client::navigation::PAGE_SHORT_NAMES
-            .iter()
-            .enumerate()
-        {
-            let expected = format!("{} {short}", i + 1);
+        let bar80 = buffer_row(t80.backend().buffer(), 1);
+        for &(page, title) in &PAGES[..6] {
             assert!(
-                bar80.contains(&expected),
-                "80x24 missing {expected}: {bar80}"
+                bar80.contains(title) || bar80.contains(&format!(" {} ", page + 1)),
+                "80x24 missing tab {page}: {bar80}"
             );
         }
+        assert!(bar80.contains("?:帮助"), "80x24 missing help tab: {bar80}");
         for &(page, _) in &PAGES {
             let rect = ui
                 .hits
@@ -117,35 +108,27 @@ fn page_bar_uses_three_tiers_and_aligns_hit_rects_across_breakpoints() {
                 .iter()
                 .find_map(|(r, tgt)| matches!(tgt, Target::Page(p) if *p == page).then_some(*r))
                 .expect("tab hit rect at 80x24");
-            let label: String = (rect.left()..rect.right())
-                .map(|x| t80.backend().buffer()[(x, rect.y)].symbol())
-                .collect();
-            let short = crate::client::navigation::PAGE_SHORT_NAMES[page];
-            assert!(
-                label.contains(short),
-                "hit rect for page {page} did not cover {short}: {label:?}"
-            );
+            assert_eq!(rect.y, 1);
         }
 
-        // 120x36: Tier 1 — full labels for all tabs.
+        // 120x36: all 6+1 full labels shown.
         let mut t120 = Terminal::new(TestBackend::new(120, 36)).unwrap();
         t120.draw(|f| ui.render(f)).unwrap();
-        let bar120 = buffer_row(t120.backend().buffer(), 2);
-        for (i, (_, title)) in PAGES.iter().enumerate() {
-            let expected = format!(" {} {} ", i + 1, title);
+        let bar120 = buffer_row(t120.backend().buffer(), 1);
+        for (_, title) in &PAGES {
             assert!(
-                bar120.contains(&expected),
-                "120x36 missing {expected}: {bar120}"
+                bar120.contains(title),
+                "120x36 missing {title}: {bar120}"
             );
         }
 
-        // 70x24: Tier 3 — numbers only for inactive tabs, full label for active tab.
+        // 70x24: compact tabs show active label + numbers for inactive tabs.
         let mut t70 = Terminal::new(TestBackend::new(70, 24)).unwrap();
         t70.draw(|f| ui.render(f)).unwrap();
-        let bar70 = buffer_row(t70.backend().buffer(), 2);
-        assert!(bar70.contains(" 1 Overview "), "{bar70}");
+        let bar70 = buffer_row(t70.backend().buffer(), 1);
+        assert!(bar70.contains("[1:概览]"), "{bar70}");
         assert!(
-            !bar70.contains("Settings"),
+            !bar70.contains("2:节点"),
             "inactive label should collapse at 70x24: {bar70}"
         );
         for &(page, _) in &PAGES {
@@ -155,10 +138,7 @@ fn page_bar_uses_three_tiers_and_aligns_hit_rects_across_breakpoints() {
                 .iter()
                 .find_map(|(r, tgt)| matches!(tgt, Target::Page(p) if *p == page).then_some(*r))
                 .expect("tab hit rect at 70x24");
-            let label: String = (rect.left()..rect.right())
-                .map(|x| t70.backend().buffer()[(x, rect.y)].symbol())
-                .collect();
-            assert!(label.contains(&(page + 1).to_string()), "{label:?}");
+            assert_eq!(rect.y, 1);
         }
     });
 }
@@ -175,7 +155,7 @@ fn hint_line_styles_tab_as_key_and_translates_focus_chip() {
             let hint_y = height - 2;
             let row = buffer_row(buf, hint_y);
             assert!(
-                row.contains("[Content] Tab focus"),
+                row.contains("[Left Pane]") && row.contains("Tab / h / l"),
                 "{width}x{height}: {row}"
             );
             let tab_col = row.find("Tab").expect("Tab in hint row") as u16;
@@ -203,10 +183,10 @@ fn hint_line_styles_tab_as_key_and_translates_focus_chip() {
             let hint_y = height - 2;
             let row = buffer_row(buf, hint_y);
             assert!(
-                row.contains("[内容] Tab 切换焦点"),
+                row.contains("[左侧分栏]") && row.contains("Tab / h / l"),
                 "{width}x{height}: {row}"
             );
-            assert!(!row.contains("[Content]"), "{width}x{height}: {row}");
+            assert!(!row.contains("[Left Pane]"), "{width}x{height}: {row}");
             assert!(
                 !row.contains("F2 / Ctrl-K commands"),
                 "{width}x{height}: {row}"
@@ -245,9 +225,9 @@ fn palette_highlights_query_matches_shows_count_headers_hints_and_breathing_room
             "{screen}"
         );
 
-        // Popup leaves >= 1 free row top and bottom at 80x24 (borders not on row 0 or row 23).
+        // Popup leaves >= 1 free row top and bottom at 80x24 (popup border not on row 0 or row 23).
         assert!(
-            !buffer_row(buf, 0).contains('╭'),
+            !(1..79).any(|x| buf[(x, 0)].symbol() == "╭"),
             "top row should be free of popup"
         );
         assert!(
@@ -364,8 +344,9 @@ fn confirm_popups_render_centered_rounded_panels_with_tone_borders_and_zh_transl
                 });
                 let (cx, cy) = corner.unwrap_or_else(|| {
                     panic!(
-                        "missing rounded border of color {expected_border:?} for {:?} at {width}x{height}",
-                        prompt.title()
+                        "missing rounded border of color {expected_border:?} for {:?} at {width}x{height}:\n{}",
+                        prompt.title(),
+                        buffer_screen(buf),
                     )
                 });
                 assert!(
@@ -414,29 +395,29 @@ fn shell_profiles_rules_logs_render_matrix_and_empty_states() {
         crate::i18n::with_language(language, || {
             for (width, height) in [(70, 24), (80, 24), (120, 36), (140, 40), (20, 6)] {
                 // Empty Profiles shows empty_state copy.
-                let mut empty_ui = Ui::new(Kind::Core);
+                let mut empty_ui = Ui::new();
                 empty_ui.page = PROFILES;
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal.draw(|f| empty_ui.render(f)).unwrap();
                 if width >= 70 && height >= 24 {
                     let screen = buffer_screen(terminal.backend().buffer());
-                    assert!(screen.contains(t("No profile yet.")), "{screen}");
+                    assert!(screen.contains("尚未创建配置档"), "{screen}");
                     assert!(
-                        screen.contains(t("n new profile · : all commands")),
+                        screen.contains("n 新建引导 · i 导入配置 · : 命令面板"),
                         "{screen}"
                     );
                 }
 
-                // Profiles with active badge & reload pending, plus Rules and Logs pages.
+                // Profiles with active badge & reload pending, plus Rules and Activity pages.
                 let mut ui = profile_ui();
                 ui.rows[1].changed = true;
-                for page in [OVERVIEW, PROFILES, RULES, LOGS] {
+                for page in [OVERVIEW, PROFILES, RULES, ACTIVITY] {
                     ui.page = page;
                     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                     terminal.draw(|f| ui.render(f)).unwrap();
                     if page == PROFILES && width >= 80 {
                         let screen = buffer_screen(terminal.backend().buffer());
-                        assert!(screen.contains(&format!(" {} ", t("active"))), "{screen}");
+                        assert!(screen.contains(" 当前 "), "{screen}");
                     }
                 }
             }

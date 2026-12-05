@@ -117,13 +117,33 @@ async fn exercise(case: String) {
                     v::RequestBody::Query(v::Query::LogLevel { .. }) => {
                         v::ResponseBody::LogLevel(LogLevel::Debug)
                     }
+                    v::RequestBody::Query(v::Query::LogChunk { cursor, .. }) => {
+                        let first = cursor.is_none();
+                        v::ResponseBody::LogChunk(v::LogChunkReply {
+                            waiting: !first,
+                            text: if first {
+                                "INFO stack regression\n".into()
+                            } else {
+                                String::new()
+                            },
+                            cursor: Some(v::LogCursor {
+                                device: 1,
+                                inode: 2,
+                                offset: 22,
+                            }),
+                            reset: first,
+                            skip_prefix: false,
+                            more: false,
+                            sessions: vec![],
+                        })
+                    }
                     other => panic!("Unexpected management request: {other:?}"),
                 };
                 test_rpc::reply(stream, request, response).await;
             });
         }
     });
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Box::new(Ui::new());
     ui.client.state_dir = fixture.0.clone();
     let mut jobs = background::Jobs::new(&socket, ui.notify.clone());
     let action = match case.as_str() {

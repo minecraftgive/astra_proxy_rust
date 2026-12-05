@@ -38,6 +38,7 @@ pub(super) async fn save_error(
                 code,
                 message: outcome.message.clone(),
                 details: Some(outcome),
+                remedy: None,
             }),
         },
     )

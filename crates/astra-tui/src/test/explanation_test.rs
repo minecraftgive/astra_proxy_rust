@@ -15,6 +15,7 @@ fn active_route_explanation_renders_in_three_languages_and_small_windows() {
             path: "rules[114] -> geosite(\"geolocation-!cn\")".into(),
             default_action: "proxy:default".into(),
             condition: Some(("domain_suffix".into(), "ip.sb".into())),
+            rule_number: None,
         },
         scroll: 0,
     };

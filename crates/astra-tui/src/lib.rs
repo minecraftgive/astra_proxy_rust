@@ -24,11 +24,8 @@ mod ui;
 mod windows;
 use entry::UI_REFRESH_INTERVAL;
 
-/// Shared terminal application; executable entry points only select an initial view.
+/// Shared terminal application.
 pub async fn run() -> anyhow::Result<()> {
-    entry::run(None).await
-}
-pub async fn run_server() -> anyhow::Result<()> {
-    entry::run(Some(protocol::Kind::Server)).await
+    entry::run().await
 }
 pub mod kit;

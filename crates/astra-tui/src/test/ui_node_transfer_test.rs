@@ -7,11 +7,10 @@ fn key(code: KeyCode) -> event::KeyEvent {
 }
 
 fn ui() -> Ui {
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     ui.rows.push(Row {
         instance: Instance {
             name: "proxy".into(),
-            kind: Kind::Core,
             config: "proxy.toml".into(),
         },
         pid: None,
@@ -20,7 +19,8 @@ fn ui() -> Ui {
         changed: false,
     });
     ui.active_profile = Some("proxy".into());
-    ui.page = shell::NODES;
+    ui.page = shell::PROXIES;
+    ui.proxies.subview = crate::client::proxies::ProxiesSubview::Sources;
     let mut editor = Editor::new_nodes("proxy".into(), NODES.into())
         .with_source_path(Some("proxy.nodes.toml".into()));
     for _ in 0..100 {

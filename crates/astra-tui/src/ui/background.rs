@@ -70,7 +70,6 @@ impl Jobs {
             selected: ui.selected().map(|r| r.instance.name.clone()),
             view_context: (
                 ui.page,
-                ui.kind,
                 ui.active_core().map(|row| row.instance.name.clone()),
             ),
             overlay_epoch: ui.overlays.overlay_epoch,
@@ -143,7 +142,6 @@ impl Jobs {
                     let selected = ui.selected().map(|r| r.instance.name.clone());
                     let context = (
                         ui.page,
-                        ui.kind,
                         ui.active_core().map(|row| row.instance.name.clone()),
                     );
                     let origin = crate::client::jobs::Origin {
@@ -339,12 +337,66 @@ impl Ui {
             if self.prompt.is_none() {
                 self.hit(status, dashboard::Target::TaskDetails);
             }
-            f.render_widget(Paragraph::new(self.status_line(status.width)), status);
+            if let Some(line) = self.toast_line(status.width) {
+                f.render_widget(Paragraph::new(line), status);
+            } else {
+                f.render_widget(Paragraph::new(self.status_line(status.width)), status);
+            }
         }
     }
 }
 
 impl Ui {
+    fn toast_line(&self, width: u16) -> Option<Line<'static>> {
+        use crate::client::undo::ToastKind;
+        use crate::kit::theme::Tone;
+        let toast = self.client.toast.as_ref()?;
+        let now = Instant::now();
+        if toast.expires_at.is_some_and(|at| now >= at) {
+            return None;
+        }
+        let (icon, tone) = match toast.kind {
+            ToastKind::Info => ("•", Tone::Info),
+            ToastKind::Success | ToastKind::TransientUndo | ToastKind::PersistentRollback => {
+                ("✓", Tone::Success)
+            }
+            ToastKind::Warning => ("!", Tone::Warning),
+            ToastKind::Error => ("✕", Tone::Danger),
+        };
+        let hint = match toast.kind {
+            ToastKind::TransientUndo => self
+                .client
+                .transient_undo_remaining_secs()
+                .map(|secs| format!("[u] 撤销切换 ({secs}s)"))
+                .or_else(|| toast.action_hint.clone()),
+            _ => toast.action_hint.clone(),
+        }
+        .unwrap_or_default();
+        let right = if hint.is_empty() {
+            String::new()
+        } else {
+            format!(" {hint} ")
+        };
+        let right_w = crate::kit::text::width(&right);
+        let room = (width as usize).saturating_sub(right_w);
+        let left_text =
+            crate::kit::text::truncate_cells(&format!(" {icon} {}", toast.message), room, "…");
+        let pad = room.saturating_sub(crate::kit::text::width(&left_text));
+        let mut spans = vec![
+            Span::styled(left_text, Style::default().fg(tone.color())),
+            Span::raw(" ".repeat(pad)),
+        ];
+        if !right.is_empty() {
+            spans.push(Span::styled(
+                right,
+                Style::default()
+                    .fg(crate::kit::theme::FOCUS)
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            ));
+        }
+        Some(Line::from(spans))
+    }
+
     /// One line for what just happened: a running task, else the latest result.
     /// Fresh results are bright, older ones fade; time and F6 sit on the right.
     fn status_line(&self, width: u16) -> Line<'static> {

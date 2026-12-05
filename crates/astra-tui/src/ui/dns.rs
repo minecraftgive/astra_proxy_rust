@@ -254,6 +254,11 @@ impl Ui {
         }
     }
     pub(super) fn render_dns(&self, f: &mut Frame<'_>, area: Rect) {
+        let (left_area, right_area, _) = crate::kit::layout::split_dual_pane(
+            area,
+            self.client.pane_focus == crate::client::navigation::PaneFocus::Left,
+        );
+        let list_target = left_area.unwrap_or(area);
         let rows = self.dns_rows();
         let title = format!(
             "{} · {}/{}{}{}",
@@ -271,9 +276,9 @@ impl Ui {
                 String::new()
             }
         );
-        let block = self.focused_card(&title, focus::Region::Main);
-        let inner = block.inner(area);
-        f.render_widget(block, area);
+        let block = self.pane_card(&title, true);
+        let inner = block.inner(list_target);
+        f.render_widget(block, list_target);
         let inner = self.render_dns_tools(f, inner);
         if self.dns_state.status_open {
             return;
@@ -301,133 +306,128 @@ impl Ui {
             )))),
             bands[2],
         );
-        if rows.is_empty() && !self.dns_state.detail {
-            f.render_widget(
-                Paragraph::new(self.dns_empty())
-                    .wrap(Wrap { trim: false })
-                    .style(Style::default().fg(MUTED)),
-                bands[1],
-            );
-            return;
-        }
         let index = self.dns_selected_index().min(rows.len().saturating_sub(1));
-        let (list, detail) = if self.dns_state.detail {
-            if bands[1].height < 12 || bands[1].width < 70 {
-                (Rect::default(), Some(bands[1]))
+        if left_area.is_some() {
+            if rows.is_empty() {
+                f.render_widget(
+                    Paragraph::new(self.dns_empty())
+                        .wrap(Wrap { trim: false })
+                        .style(Style::default().fg(MUTED)),
+                    bands[1],
+                );
             } else {
-                let parts =
-                    Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)])
-                        .split(bands[1]);
-                (parts[0], Some(parts[1]))
-            }
-        } else {
-            (bands[1], None)
-        };
-        let wide = list.width >= 90;
-        let row_height = if wide { 1 } else { 2 };
-        let capacity = (list.height as usize / row_height).max(1);
-        self.dns_viewport.set(capacity);
-        let start = index.saturating_sub(capacity - 1);
-        for (offset, row) in rows.iter().skip(start).take(capacity).enumerate() {
-            if list.height == 0 {
-                break;
-            }
-            let width = list.width as usize;
-            let summary = format!(
-                "{} {} · {} · {:.2} ms",
-                row.query_type,
-                row.status,
-                source(row),
-                row.duration_us as f64 / 1000.0
-            );
-            let lines = if wide {
-                vec![Line::from(vec![
-                    Span::styled(
-                        format!("{} ", time(row.timestamp_ms)),
-                        Style::default().fg(MUTED),
-                    ),
-                    Span::raw(pad(&row.domain, width.saturating_sub(58))),
-                    Span::styled(format!(" {summary}"), Style::default().fg(color(row))),
-                ])]
-            } else {
-                vec![
-                    Line::raw(fit(
-                        &format!("{} {}", time(row.timestamp_ms), row.domain),
-                        width,
-                    )),
-                    Line::styled(fit(&summary, width), Style::default().fg(color(row))),
-                ]
-            };
-            let rect = Rect::new(
-                list.x,
-                list.y + (offset * row_height) as u16,
-                list.width,
-                row_height as u16,
-            )
-            .intersection(list);
-            f.render_widget(
-                Paragraph::new(lines).style(if start + offset == index {
-                    crate::theme::selected()
-                } else {
-                    Style::default()
-                }),
-                rect,
-            );
-            self.hit(rect, Target::DnsQuery(row.resolver.clone(), row.id));
-        }
-        if let Some((area, row)) = detail.zip(
-            self.dns_state
-                .detail_record
-                .as_ref()
-                .or_else(|| rows.get(index).copied()),
-        ) {
-            let block = card("DNS query details · Esc close");
-            let inner = block.inner(area);
-            let mut lines = vec![
-                Line::raw(format!(
-                    "{} · {} · {}",
-                    row.domain,
-                    row.query_type,
-                    time(row.timestamp_ms)
-                )),
-                Line::styled(
-                    format!(
-                        "{} · {} · {:.2} ms",
+                let list = bands[1];
+                let wide = list.width >= 70;
+                let row_height = if wide { 1 } else { 2 };
+                let capacity = (list.height as usize / row_height).max(1);
+                self.dns_viewport.set(capacity);
+                let start = index.saturating_sub(capacity - 1);
+                for (offset, row) in rows.iter().skip(start).take(capacity).enumerate() {
+                    if list.height == 0 {
+                        break;
+                    }
+                    let width = list.width as usize;
+                    let summary = format!(
+                        "{} {} · {} · {:.2} ms",
+                        row.query_type,
                         row.status,
                         source(row),
                         row.duration_us as f64 / 1000.0
+                    );
+                    let lines = if wide {
+                        vec![Line::from(vec![
+                            Span::styled(
+                                format!("{} ", time(row.timestamp_ms)),
+                                Style::default().fg(MUTED),
+                            ),
+                            Span::raw(pad(&row.domain, width.saturating_sub(42))),
+                            Span::styled(format!(" {summary}"), Style::default().fg(color(row))),
+                        ])]
+                    } else {
+                        vec![
+                            Line::raw(fit(
+                                &format!("{} {}", time(row.timestamp_ms), row.domain),
+                                width,
+                            )),
+                            Line::styled(fit(&summary, width), Style::default().fg(color(row))),
+                        ]
+                    };
+                    let rect = Rect::new(
+                        list.x,
+                        list.y + (offset * row_height) as u16,
+                        list.width,
+                        row_height as u16,
+                    )
+                    .intersection(list);
+                    f.render_widget(
+                        Paragraph::new(lines).style(if start + offset == index {
+                            crate::theme::selected()
+                        } else {
+                            Style::default()
+                        }),
+                        rect,
+                    );
+                    self.hit(rect, Target::DnsQuery(row.resolver.clone(), row.id));
+                }
+            }
+        }
+        if let Some(detail_area) = right_area {
+            let selected_row = self
+                .dns_state
+                .detail_record
+                .as_ref()
+                .or_else(|| rows.get(index).copied());
+            let block = self.pane_card("DNS 解析详情", false);
+            let inner = block.inner(detail_area);
+            f.render_widget(block, detail_area);
+            if let Some(row) = selected_row {
+                let mut lines = vec![
+                    Line::raw(format!(
+                        "{} · {} · {}",
+                        row.domain,
+                        row.query_type,
+                        time(row.timestamp_ms)
+                    )),
+                    Line::styled(
+                        format!(
+                            "{} · {} · {:.2} ms",
+                            row.status,
+                            source(row),
+                            row.duration_us as f64 / 1000.0
+                        ),
+                        Style::default().fg(color(row)),
                     ),
-                    Style::default().fg(color(row)),
-                ),
-            ];
-            if let Some(upstream) = &row.upstream {
-                lines.push(Line::raw(format!("{}: {upstream}", t("Upstream"))));
+                ];
+                if let Some(upstream) = &row.upstream {
+                    lines.push(Line::raw(format!("{}: {upstream}", t("Upstream"))));
+                }
+                if let Some(error) = &row.error {
+                    lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)));
+                }
+                lines.push(Line::styled(t("Answers"), Style::default().fg(MUTED)));
+                if row.answers.is_empty() {
+                    lines.push(Line::raw("—"));
+                }
+                lines.extend(row.answers.iter().cloned().map(Line::raw));
+                if row.answers_truncated {
+                    lines.push(Line::styled(
+                        t("Answer preview truncated"),
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
+                let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+                let max = paragraph
+                    .line_count(inner.width.max(1))
+                    .saturating_sub(inner.height as usize)
+                    .min(u16::MAX as usize) as u16;
+                self.dns_detail_max.set(max);
+                f.render_widget(
+                    paragraph.scroll((self.dns_state.detail_scroll.min(max), 0)),
+                    inner,
+                );
+            } else {
+                crate::kit::widgets::empty_state(f, inner, "选择左侧 DNS 查询查看解析结果", None);
             }
-            if let Some(error) = &row.error {
-                lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)));
-            }
-            lines.push(Line::styled(t("Answers"), Style::default().fg(MUTED)));
-            if row.answers.is_empty() {
-                lines.push(Line::raw("—"));
-            }
-            lines.extend(row.answers.iter().cloned().map(Line::raw));
-            if row.answers_truncated {
-                lines.push(Line::styled(
-                    t("Answer preview truncated"),
-                    Style::default().fg(Color::Yellow),
-                ));
-            }
-            let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-            let max = paragraph
-                .line_count(inner.width.max(1))
-                .saturating_sub(inner.height as usize)
-                .min(u16::MAX as usize) as u16;
-            self.dns_detail_max.set(max);
-            f.render_widget(block, area);
-            f.render_widget(
-                paragraph.scroll((self.dns_state.detail_scroll.min(max), 0)),
-                inner,
-            );
         }
     }
 }

@@ -10,10 +10,6 @@ default-run = "astra-tui"
 name = "astra-tui"
 path = "src/main.rs"
 
-[[bin]]
-name = "astra-server-tui"
-path = "src/server_main.rs"
-
 [dependencies]
 astra-platform = { path = "../astra-platform" }
 astra-model = { path = "../astra-model" }

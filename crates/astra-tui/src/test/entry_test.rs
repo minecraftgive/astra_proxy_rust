@@ -33,7 +33,6 @@ fn terminal_handoff_resolves_paths_and_preserves_language_override_intent() {
     let launch = windows::Launch {
         view: Some(windows::View::Logs),
         instance: Some("selected-instance".into()),
-        kind: Some(protocol::Kind::Core),
     };
     let args = terminal_arguments(&context, &launch, false).unwrap();
     assert!(!args.iter().any(|arg| arg == "--lang"));
@@ -110,7 +109,6 @@ fn silent_launch_cannot_accidentally_open_a_window() {
     let targeted = windows::Launch {
         view: Some(windows::View::Profiles),
         instance: None,
-        kind: Some(protocol::Kind::Core),
     };
     assert!(validate_silent_launch(true, false, false, false, &targeted).is_err());
 }
@@ -139,18 +137,14 @@ fn silent_manager_gets_an_independent_session_without_process_group_conflicts() 
 }
 
 #[test]
-fn server_default_view_is_profiles_and_explicit_view_is_preserved() {
-    let mut primary = windows::Launch {
-        kind: Some(protocol::Kind::Server),
-        ..Default::default()
-    };
-    finish_launch(&mut primary, Some(protocol::Kind::Server));
-    assert_eq!(primary.view, Some(windows::View::Profiles));
+fn default_view_is_profiles_and_explicit_view_is_preserved() {
+    let mut primary = windows::Launch::default();
+    finish_launch(&mut primary);
+    assert_eq!(primary.view, None);
     let mut explicit = windows::Launch {
         view: Some(windows::View::Connections),
-        kind: Some(protocol::Kind::Server),
         ..Default::default()
     };
-    finish_launch(&mut explicit, Some(protocol::Kind::Server));
+    finish_launch(&mut explicit);
     assert_eq!(explicit.view, Some(windows::View::Connections));
 }

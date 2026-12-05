@@ -2,8 +2,8 @@ use super::*;
 
 #[test]
 fn background_disk_observation_preserves_newer_foreground_draft_and_conflict_diff() {
-    let mut ui = Ui::new(Kind::Core);
-    ui.editor = Some(Editor::new("proxy".into(), "auto_start=true\n".into()).with_kind(Kind::Core));
+    let mut ui = Ui::new();
+    ui.editor = Some(Editor::new("proxy".into(), "auto_start=true\n".into()));
     ui.editor
         .as_mut()
         .unwrap()
@@ -39,8 +39,8 @@ async fn slow_save_keeps_navigation_live_and_preserves_newer_draft() {
             entered.notify_one();finish.notified().await;
             test_rpc::reply(stream,request,astra_ipc::management::v2::ResponseBody::SaveOutcome(test_rpc::save_outcome(""))).await;
         });
-        let mut ui = Ui::new(Kind::Core);
-        ui.editor=Some(Editor::new("proxy".into(),"auto_start=true\n".into()).with_kind(Kind::Core));
+        let mut ui = Ui::new();
+        ui.editor=Some(Editor::new("proxy".into(),"auto_start=true\n".into()));
         let mut jobs=Jobs::new(&path, ui.notify.clone());
         jobs.start(&mut ui,Action::Save{name:"proxy".into(),original:"auto_start=false\n".into(),text:"auto_start=true\n".into()},None);
         tokio::time::timeout(Duration::from_secs(2),started.notified()).await.unwrap();
@@ -74,25 +74,31 @@ async fn state_feed_reconnects_after_server_disconnects() {
     let server = tokio::spawn(async move {
         use astra_ipc::management::v2::*;
         for name in ["first", "reconnected"] {
-            let (stream, request) = test_rpc::next(&listener).await;
-            assert!(matches!(request.body, RequestBody::Query(Query::Instances)));
-            test_rpc::reply(
-                stream,
-                request,
-                ResponseBody::Instances(vec![Instance {
-                    id: name.into(),
-                    name: name.into(),
-                    kind: astra_model::CoreKind::Core,
-                    config: "proxy.toml".into(),
-                    pid: None,
-                    state: "Stopped".into(),
-                    uptime_secs: "0".into(),
-                    capabilities: vec![],
-                    changed: false,
-                    details: None,
-                }]),
-            )
-            .await;
+            loop {
+                let (stream, request) = test_rpc::next(&listener).await;
+                if matches!(request.body, RequestBody::Query(Query::Events { .. })) {
+                    test_rpc::error(stream, request, "reconnect").await;
+                    continue;
+                }
+                assert!(matches!(request.body, RequestBody::Query(Query::Instances)));
+                test_rpc::reply(
+                    stream,
+                    request,
+                    ResponseBody::Instances(vec![Instance {
+                        id: name.into(),
+                        name: name.into(),
+                        config: "proxy.toml".into(),
+                        pid: None,
+                        state: "Stopped".into(),
+                        uptime_secs: 0,
+                        capabilities: vec![],
+                        changed: false,
+                        details: None,
+                    }]),
+                )
+                .await;
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     });

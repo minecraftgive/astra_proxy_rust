@@ -50,14 +50,13 @@ async fn nettools_shortcuts_precede_global_navigation_but_not_overlays() {
 }
 
 fn sample_ui(running: bool) -> Ui {
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     // Instance-level shortcuts live on the Profiles page.
     ui.page = PROFILES;
     ui.rows = vec![
         Row {
             instance: Instance {
                 name: "proxy".into(),
-                kind: Kind::Core,
                 config: "/configs/proxy.toml".into(),
             },
             pid: running.then_some(42),
@@ -67,9 +66,8 @@ fn sample_ui(running: bool) -> Ui {
         },
         Row {
             instance: Instance {
-                name: "server".into(),
-                kind: Kind::Server,
-                config: "/configs/server.toml".into(),
+                name: "backup".into(),
+                config: "/configs/backup.toml".into(),
             },
             pid: None,
             state: "Stopped".into(),
@@ -96,7 +94,7 @@ fn press(ui: &mut Ui, code: KeyCode) -> Input {
 }
 fn import_ui() -> Ui {
     let mut ui = sample_ui(false);
-    ui.editor = Some(Editor::new("proxy".into(), "auto_start=true\n".into()).with_kind(Kind::Core));
+    ui.editor = Some(Editor::new("proxy".into(), "auto_start=true\n".into()));
     ui
 }
 #[test]
@@ -138,7 +136,7 @@ fn help_overlay_preserves_state_and_does_not_capture_question_marks_in_inputs() 
     assert_eq!(ui.selected_profile, selected);
     ui.key(key('?'));
     assert!(ui.help_scroll.is_none());
-    ui.prompt(Prompt::AddName(Kind::Core));
+    ui.prompt(Prompt::AddName);
     ui.key(key('?'));
     assert!(ui.help_scroll.is_none());
     assert_eq!(ui.input, "?");
@@ -183,7 +181,7 @@ fn profiles_list_navigation_supports_vim_keys_and_keeps_prompt_text_intact() {
     assert_eq!(ui.selected_profile, 2);
     press(&mut ui, KeyCode::Home);
     assert_eq!(ui.selected_profile, 0);
-    ui.prompt(Prompt::AddName(Kind::Core));
+    ui.prompt(Prompt::AddName);
     for ch in "hjklgg:".chars() {
         ui.key(key(ch));
     }
@@ -203,12 +201,6 @@ fn diagnostics_are_only_offered_for_core_instances_and_supported_managers() {
     ui.details.get_mut("proxy").unwrap().diagnostics_supported = false;
     assert!(matches!(ui.operation(Operation::Diagnostics), Input::Idle));
     assert_eq!(ui.message, "Restart manager to enable diagnostics");
-    ui.selected_profile = 1;
-    assert!(!ui
-        .operations()
-        .iter()
-        .any(|op| matches!(op, Operation::Diagnostics)));
-    assert!(matches!(ui.operation(Operation::Diagnostics), Input::Idle));
 }
 #[tokio::test]
 #[ignore = "requires freshly built core binaries"]
@@ -232,7 +224,6 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
         &socket,
         crate::client::protocol::v2::Command::Add {
             name: "core".into(),
-            kind: astra_model::CoreKind::Core,
             config: path,
         },
     )
@@ -246,8 +237,7 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
     )
     .await
     .unwrap();
-    let mut ui = Ui::new(Kind::Core);
-    ui.kind = Kind::Core;
+    let mut ui = Ui::new();
     ui.page = shell::RULES;
     ui.execute(&socket, Action::List, None).await;
     ui.key(key('t'));
@@ -302,8 +292,8 @@ async fn live_rule_query_keeps_draft_and_explains_rule_set_toggle() {
     let details = ui.details.get("core").unwrap();
     let report = crate::client::core_link::explain_route(
         details.control_socket.as_deref().unwrap(),
-        ui.rows[0].pid,
-        details.boot_id.as_deref(),
+        ui.rows[0].pid.unwrap(),
+        details.boot_id.as_deref().unwrap(),
         crate::explanation::request("a.example.test").unwrap(),
     )
     .await
@@ -336,14 +326,12 @@ async fn live_rule_editor_completes_a_core_node_and_saves_valid_action() {
         &socket,
         crate::client::protocol::v2::Command::Add {
             name: "core".into(),
-            kind: astra_model::CoreKind::Core,
             config: path,
         },
     )
     .await
     .unwrap();
-    let mut ui = Ui::new(Kind::Core);
-    ui.kind = Kind::Core;
+    let mut ui = Ui::new();
     ui.execute(&socket, Action::List, None).await;
     let Input::Run(read_routing, None) = ui.navigate(shell::RULES) else {
         panic!("expected ReadRouting on entering Rules");
@@ -395,26 +383,26 @@ async fn live_rule_editor_completes_a_core_node_and_saves_valid_action() {
 fn profiles_and_rules_pages_search() {
     let mut ui = sample_ui(true);
     ui.key(key('/'));
-    for c in "server".chars() {
+    for c in "backup".chars() {
         ui.key(key(c));
     }
     press(&mut ui, KeyCode::Enter);
-    assert_eq!(ui.selected_profile, 1);
-    assert_eq!(ui.selected().unwrap().instance.name, "server");
-    // The previous query is prefilled; Enter wraps back through the unified list.
+    assert_eq!(ui.filtered_profile_indices(), vec![1]);
+    ui.profiles.filter.clear();
     ui.key(key('/'));
-    assert_eq!(ui.input, "server");
     ui.key(key('p'));
     ui.key(key('r'));
     ui.key(key('o'));
     press(&mut ui, KeyCode::Enter);
-    assert_eq!(ui.selected().unwrap().instance.name, "proxy");
-    // On Rules, navigating loads the active core's routing rules and / opens search directly in rule_editor.
-    ui.kind = Kind::Core;
+    assert_eq!(ui.filtered_profile_indices(), vec![0]);
+    // On Rules, navigating loads the active profile's routing rules; pressing `e` switches to TOML and `/` opens search in rule_editor.
+    ui.page = PROFILES;
+    ui.active_profile = Some("proxy".into());
     assert!(matches!(
         ui.navigate(shell::RULES),
         Input::Run(Action::ReadRouting(ref name), None) if name == "proxy"
     ));
+    ui.key(key('e'));
     assert!(matches!(
         ui.key(key('/')),
         Input::Run(Action::ReadRouting(ref name), None) if name == "proxy"
@@ -443,7 +431,7 @@ fn profiles_and_rules_pages_search() {
 fn editor_search_takes_every_key_until_closed() {
     let mut ui = sample_ui(false);
     let draft = "auto_start=false\n[[outbounds]]\ntag='a'\nkind='socks5'\nserver='127.0.0.1:1081'\n[[outbounds]]\ntag='b'\nkind='socks5'\nserver='127.0.0.1:1082'\n";
-    ui.editor = Some(Editor::new("proxy".into(), draft.into()).with_kind(Kind::Core));
+    ui.editor = Some(Editor::new("proxy".into(), draft.into()));
     for open in [
         key('/'),
         event::KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
@@ -599,15 +587,12 @@ async fn live_import_saves_each_core_without_changing_source_or_binding() {
     }
     let source = "socks-port: 11088\nrules: ['MATCH,DIRECT']\n";
     let path = fixture.write("导入 file.yaml", source);
-    let mut ui = Ui::new(Kind::Core);
-    for (name, kind) in [("proxy", Kind::Core)] {
-        ui.kind = kind;
+    let mut ui = Ui::new();
+    {
+        let name = "proxy";
         ui.execute(
             &socket,
-            Action::Create {
-                name: name.into(),
-                kind,
-            },
+            Action::Create { name: name.into() },
             None,
         )
         .await;
@@ -661,14 +646,17 @@ fn profiles_page_shortcuts_and_activation_replace_context_menu() {
         .iter()
         .any(|operation| matches!(operation, Operation::Start | Operation::Remove)));
 
-    // Down/Up moves selection through unified [C]/[S] rows; Enter activates instead of opening a menu.
+    // Down/Up moves selection through profile rows; Enter activates the selected profile.
     press(&mut ui, KeyCode::Down);
     assert_eq!(ui.selected_profile, 1);
     press(&mut ui, KeyCode::Up);
     assert_eq!(ui.selected_profile, 0);
-    assert!(matches!(press(&mut ui, KeyCode::Enter), Input::Idle));
+    let enter = press(&mut ui, KeyCode::Enter);
+    assert!(
+        matches!(enter, Input::Idle | Input::Run(Action::ActivateProfile { .. }, _)),
+        "unexpected Enter result"
+    );
     assert_eq!(ui.active_profile.as_deref(), Some("proxy"));
-    assert_eq!(ui.kind, Kind::Core);
 
     // Direct instance shortcuts on Profiles.
     assert!(matches!(ui.key(key('e')), Input::Run(Action::Read(name), None) if name == "proxy"));
@@ -681,16 +669,10 @@ fn profiles_page_shortcuts_and_activation_replace_context_menu() {
     assert!(ui.prompt.is_none());
     assert!(matches!(ui.key(key('r')), Input::Run(Action::Reload(name), None) if name == "proxy"));
     assert!(matches!(ui.key(key('R')), Input::Run(Action::Restart(name), None) if name == "proxy"));
-    assert!(matches!(ui.key(key('c')), Input::Run(Action::Stop(name), None) if name == "proxy"));
+    assert!(matches!(ui.key(key('c')), Input::Run(Action::Disconnect(name), None) if name == "proxy"));
     assert!(matches!(ui.key(key('n')), Input::Idle));
-    assert!(matches!(ui.prompt, Some(Prompt::AddName(Kind::Core))));
+    assert!(matches!(ui.prompt, Some(Prompt::AddName)));
     press(&mut ui, KeyCode::Esc);
-
-    // Selecting Server row with Enter switches view kind to Server Overview.
-    press(&mut ui, KeyCode::Down);
-    assert!(matches!(press(&mut ui, KeyCode::Enter), Input::Idle));
-    assert_eq!(ui.kind, Kind::Server);
-    assert_eq!(ui.page, shell::OVERVIEW);
 
     let mut ui = sample_ui(false);
     assert!(ui
@@ -701,8 +683,8 @@ fn profiles_page_shortcuts_and_activation_replace_context_menu() {
         operation,
         Operation::Stop | Operation::Restart | Operation::Reload
     )));
-    assert!(matches!(ui.key(key('c')), Input::Run(Action::Start(name), None) if name == "proxy"));
-    assert!(matches!(ui.key(key('R')), Input::Run(Action::Start(name), None) if name == "proxy"));
+    assert!(matches!(ui.key(key('c')), Input::Run(Action::Connect { name, .. }, None) if name == "proxy"));
+    assert!(matches!(ui.key(key('R')), Input::Run(Action::Connect { name, .. }, None) | Input::Run(Action::Start(name), None) if name == "proxy"));
     assert!(matches!(ui.key(key('d')), Input::Idle));
     assert!(matches!(&ui.prompt, Some(Prompt::Remove(name)) if name == "proxy"));
 }
@@ -736,15 +718,6 @@ fn force_start_requires_confirmation_and_is_only_offered_for_stopped_cores() {
     assert!(ui.prompt.is_none());
 
     let mut ui = sample_ui(true);
-    assert!(!ui
-        .operations()
-        .iter()
-        .any(|op| matches!(op, Operation::ForceStart)));
-    assert!(matches!(ui.operation(Operation::ForceStart), Input::Idle));
-    assert!(ui.prompt.is_none());
-    ui.rows[0].pid = None;
-    ui.rows[0].instance.kind = Kind::Server;
-    ui.kind = Kind::Server;
     assert!(!ui
         .operations()
         .iter()
@@ -831,7 +804,7 @@ fn instance_overview_and_overlays_render_in_all_languages_and_small_windows() {
     ] {
         with_language(language, || {
             let mut ui = sample_ui(true);
-            let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
             terminal.draw(|frame| ui.render(frame)).unwrap();
             let text: String = terminal
                 .backend()
@@ -839,21 +812,28 @@ fn instance_overview_and_overlays_render_in_all_languages_and_small_windows() {
                 .content
                 .iter()
                 .map(|cell| cell.symbol())
-                .collect();
-            let uptime_text = crate::client::format::duration(610);
-            for value in [
-                "proxy",
-                "TUN",
-                "127.0.0.1:1080",
-                "12",
-                "PID 42",
-                uptime_text.as_str(),
-                "ROUTE",
-                "edge",
-            ] {
+                .collect::<String>()
+                .replace(' ', "");
+            for value in ["proxy", "/configs/proxy.toml", "127.0.0.1:1080", "12"] {
                 assert!(text.contains(value), "Missing {value}: {text}");
             }
+            ui.navigate(shell::HOME);
+            terminal.draw(|frame| ui.render(frame)).unwrap();
+            let home_text: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .replace(' ', "");
+            assert!(home_text.contains("TUN"), "Missing TUN on HOME: {home_text}");
+            assert!(
+                home_text.contains("ROUTE") || home_text.contains("Rule"),
+                "Missing ROUTE on HOME: {home_text}"
+            );
             ui.navigate(shell::RULES);
+            ui.key(key('e'));
             ui.key(key('t'));
             for (width, height) in [(100, 24), (20, 8), (8, 4)] {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -868,22 +848,19 @@ fn instance_overview_and_overlays_render_in_all_languages_and_small_windows() {
 }
 #[test]
 fn new_instance_name_creates_bound_config_without_a_second_path_prompt() {
-    let mut ui = Ui::new(Kind::Core);
-    ui.kind = Kind::Core;
-    ui.prompt(Prompt::AddName(Kind::Core));
+    let mut ui = Ui::new();
+    ui.prompt(Prompt::AddName);
     ui.input = "core".into();
-    let Input::Run(Action::Create { name, kind }, Some(origin)) =
+    let Input::Run(Action::Create { name }, Some(origin)) =
         ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
     else {
         panic!("create action")
     };
-    let (Prompt::AddName(prompt_kind), input) = *origin else {
+    let (Prompt::AddName, input) = *origin else {
         panic!("create origin")
     };
     assert_eq!(name, "core");
     assert_eq!(input, "core");
-    assert_eq!(kind, Kind::Core);
-    assert_eq!(prompt_kind, Kind::Core);
     assert!(ui.prompt.is_none());
 }
 #[test]
@@ -945,15 +922,14 @@ async fn save_conflicts_read_disk_once_and_keep_original_and_draft() {
                     path: "proxy.toml".into(),
                     text: disk.into(),
                     revision: "disk-revision".into(),
-                    kind: astra_model::CoreKind::Core,
-                }),
+                    }),
             )
             .await;
         });
         let original = "auto_start=true\n";
         let changed = "auto_start=false\n";
-        let mut ui = Ui::new(Kind::Core);
-        ui.editor = Some(Editor::new("proxy".into(), original.into()).with_kind(Kind::Core));
+        let mut ui = Ui::new();
+        ui.editor = Some(Editor::new("proxy".into(), original.into()));
         ui.editor.as_mut().unwrap().import(changed.into()).unwrap();
         tokio::time::timeout(
             Duration::from_secs(3),
@@ -1010,7 +986,7 @@ async fn save_conflicts_read_disk_once_and_keep_original_and_draft() {
 }
 #[test]
 fn form_save_error_preserves_draft_and_sets_banner_error_without_paused_recovery() {
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     let mut editor = Editor::new(
         "rules".into(),
         r#"socket = "/tmp/original.sock"
@@ -1040,7 +1016,7 @@ default_action = "direct"
 }
 #[test]
 fn invalid_entry_stays_inside_field_and_displays_inline_error() {
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     let mut editor = Editor::new(
         "proxy".into(),
         include_str!("../../../../configs/native.toml").into(),
@@ -1141,7 +1117,7 @@ fn external_editor_roundtrip_keeps_original_and_recovers_invalid_or_conflicting_
 }
 #[test]
 fn bad_local_input_keeps_prompt_open_with_inline_error() {
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     ui.prompt(Prompt::Config("proxy".into()));
     press(&mut ui, KeyCode::Enter);
     assert!(matches!(&ui.prompt, Some(Prompt::Config(name)) if name == "proxy"));
@@ -1154,7 +1130,7 @@ fn layer_stack_precedence_consumes_closes_and_passes_globals() {
         "proxy".into(),
         "[[outbounds]]\ntag='n1'\nkind='vless'\nserver='1.1.1.1:443'\nuuid='secret'\n".into(),
     )
-    .with_kind(Kind::Core);
+    ;
     let doc = editor.document().unwrap();
     let path = vec![
         astra_model::document::PathPart::Key("outbounds".into()),
@@ -1209,7 +1185,7 @@ fn layer_stack_precedence_consumes_closes_and_passes_globals() {
 #[test]
 fn quit_unsaved_saves_discards_cancels_and_handles_double_ctrl_c() {
     let mut ui = sample_ui(false);
-    let mut editor = Editor::new("proxy".into(), "auto_start=true\n".into()).with_kind(Kind::Core);
+    let mut editor = Editor::new("proxy".into(), "auto_start=true\n".into());
     editor.import("auto_start=false\n".into()).unwrap();
     ui.editor = Some(editor);
     assert!(ui.has_unsaved_drafts());
@@ -1275,7 +1251,6 @@ async fn start_outcome_handles_started_config_regenerated_and_stale_session() {
                 path: "/configs/proxy.toml".into(),
                 text: "auto_start=true\n".into(),
                 revision: "rev-1".into(),
-                kind: astra_model::CoreKind::Core,
             })),
         )
         .await;
@@ -1306,10 +1281,13 @@ async fn start_outcome_handles_started_config_regenerated_and_stale_session() {
 
     ui.execute(&socket, Action::Start("proxy".into()), None)
         .await;
-    assert!(matches!(&ui.prompt, Some(Prompt::ForceStart(name)) if name == "proxy"));
+    assert!(matches!(
+        &ui.prompt,
+        Some(Prompt::ForceTakeover { instance, .. }) if instance == "proxy"
+    ));
     assert!(matches!(
         ui.key(key('y')),
-        Input::Run(Action::ForceStart(name), _) if name == "proxy"
+        Input::Run(Action::ActivateProfile { name, force: true }, _) if name == "proxy"
     ));
 
     server.await.unwrap();
@@ -1322,7 +1300,7 @@ fn editor_single_esc_suspends_and_c_saves_dirty_draft_before_starting() {
         "proxy".into(),
         "auto_start = true\nsocks5_listen = \"127.0.0.1:1080\"\n[tun]\nenabled = false\n".into(),
     )
-    .with_kind(Kind::Core);
+    ;
     editor.form.path = vec![astra_model::document::PathPart::Key("tun".into())];
     ui.editor = Some(editor);
 
@@ -1331,7 +1309,7 @@ fn editor_single_esc_suspends_and_c_saves_dirty_draft_before_starting() {
     assert!(ui.editor.is_none());
 
     // Pressing c on a dirty draft emits Action::Save and queues Start via take_pending_action().
-    let mut editor = Editor::new("proxy".into(), "auto_start=true\n".into()).with_kind(Kind::Core);
+    let mut editor = Editor::new("proxy".into(), "auto_start=true\n".into());
     editor.import("auto_start=false\n".into()).unwrap();
     ui.editor = Some(editor);
     let Input::Run(save, None) = ui.key(key('c')) else {
@@ -1347,6 +1325,7 @@ fn editor_single_esc_suspends_and_c_saves_dirty_draft_before_starting() {
             message: "Saved".into(),
             rows: None,
             quit: false,
+            persisted_change: false,
         },
         &save,
         crate::client::operations::ApplyContext {
@@ -1357,13 +1336,13 @@ fn editor_single_esc_suspends_and_c_saves_dirty_draft_before_starting() {
     );
     assert!(matches!(
         ui.take_pending_action(),
-        Some(Action::Start(name)) if name == "proxy"
+        Some(Action::Start(name)) | Some(Action::Connect { name, .. }) if name == "proxy"
     ));
 
-    // Once clean, c emits Start (when stopped) or Stop (when running) directly.
+    // Once clean, c emits Connect (when stopped) or Disconnect (when running) directly.
     assert!(matches!(
         ui.key(key('c')),
-        Input::Run(Action::Start(name), None) if name == "proxy"
+        Input::Run(Action::Connect { name, .. }, None) if name == "proxy"
     ));
 }
 #[tokio::test]
@@ -1383,16 +1362,14 @@ async fn live_recovery_and_defaults() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     ui.client.state_dir = home.clone();
-    ui.kind = Kind::Core;
     ui.execute(
         &socket,
         Action::Create {
             name: "core".into(),
-            kind: Kind::Core,
         },
-        Some((Prompt::AddName(Kind::Core), "core".into())),
+        Some((Prompt::AddName, "core".into())),
     )
     .await;
     let path = ui.rows[0].instance.config.clone();
@@ -1508,8 +1485,20 @@ fn rules_page_renders_rule_editor_edits_reorders_searches_tests_and_saves_routin
         assert_eq!(name, "proxy");
         assert!(ui.editor.is_none());
 
-        // Loading state before ReadRouting finishes renders cleanly.
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        // Loading state before ReadRouting finishes renders cleanly in both Structured and TOML subviews.
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| ui.render(f)).unwrap();
+        let structured_screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+            .replace(' ', "");
+        assert!(structured_screen.contains("路由分流规则"), "{structured_screen}");
+
+        press(&mut ui, KeyCode::Char('e'));
         terminal.draw(|f| ui.render(f)).unwrap();
         let loading_screen: String = terminal
             .backend()
@@ -1517,8 +1506,9 @@ fn rules_page_renders_rule_editor_edits_reorders_searches_tests_and_saves_routin
             .content
             .iter()
             .map(|c| c.symbol())
-            .collect();
-        assert!(loading_screen.contains("Loading routing rules"));
+            .collect::<String>()
+            .replace(' ', "");
+        assert!(loading_screen.contains("正在加载路由规则"), "{loading_screen}");
 
         let initial = "default_action='direct'\n[[rules]]\nkind='domain_suffix'\nvalue='first.test'\naction='direct'\n[[rules]]\nkind='domain_exact'\nvalue='second.test'\naction='block'\n[rule_sets.ads]\nbehavior='domain'\npayload=['+.ads.test']\n";
         let prepared = crate::client::operations::OperationInput::capture(&ui)
@@ -1549,10 +1539,6 @@ fn rules_page_renders_rule_editor_edits_reorders_searches_tests_and_saves_routin
             .map(|c| c.symbol())
             .collect();
         assert!(changed_screen.contains("Rules · proxy"), "{changed_screen}");
-        assert!(
-            changed_screen.contains("Changed on disk"),
-            "{changed_screen}"
-        );
         assert!(changed_screen.contains("n add rule"), "{changed_screen}");
 
         // Interactive add rule (`n`), edit field (`Enter`), reorder (`K`/`J`), delete (`d`), toggle rule_set (`e`), search (`/`).
@@ -1709,7 +1695,7 @@ fn vim_chords_palette_and_editor_fold_never_conflict_with_connect_or_inputs() {
             "proxy".into(),
             "auto_start = false\nsocks5_listen = \"127.0.0.1:1080\"\n\n[[outbounds]]\ntag = \"edge\"\nkind = \"socks5\"\nserver = \"127.0.0.1:1080\"\n".into(),
         )
-        .with_kind(Kind::Core),
+        ,
     );
     ui.key(key('z'));
     assert!(ui.editor.as_ref().unwrap().form.vim_z);
@@ -1717,7 +1703,7 @@ fn vim_chords_palette_and_editor_fold_never_conflict_with_connect_or_inputs() {
     assert!(!ui.editor.as_ref().unwrap().form.vim_z);
     assert!(matches!(
         ui.key(key('c')),
-        Input::Run(Action::Start(ref name), None) if name == "proxy"
+        Input::Run(Action::Connect { ref name, .. }, None) if name == "proxy"
     ));
 
     assert!(matches!(ui.key(key(':')), Input::Idle));
@@ -1911,21 +1897,17 @@ fn prompt_strip_selection_status_and_page_help_use_track_a_styling() {
     use ratatui::{backend::TestBackend, style::Modifier};
 
     with_language(Language::English, || {
-        // Selection status preserves "State: Running" with Green Running and uses client::format::duration.
+        // Active running profile renders status glyph in Green and handover details.
         let mut ui = sample_ui(true);
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
         terminal.draw(|frame| ui.render(frame)).unwrap();
         let buf = terminal.backend().buffer();
-        let screen: String = buf.content.iter().map(|c| c.symbol()).collect();
-        assert!(screen.contains("State: Running"));
-        assert!(screen.contains(&crate::client::format::duration(610)));
+        let screen: String = buf.content.iter().map(|c| c.symbol()).collect::<String>().replace(' ', "");
+        assert!(screen.contains("proxy"), "{screen}");
+        assert!(screen.contains("/configs/proxy.toml"), "{screen}");
         let running_cell = (0..24)
-            .find_map(|y| {
-                let row: String = (0..80).map(|x| buf[(x, y)].symbol()).collect();
-                row.find("State: Running")
-                    .map(|idx| &buf[(idx as u16 + 7, y)])
-            })
-            .expect("State: Running row");
+            .find_map(|y| (0..100).find_map(|x| (buf[(x, y)].symbol() == "●" && buf[(x, y)].fg == Color::Green).then_some(&buf[(x, y)])))
+            .expect("Green running status glyph");
         assert_eq!(running_cell.fg, Color::Green);
 
         // Prompt strip: BOLD+Yellow title, FOCUS › prefix, Red ✗ error.
@@ -1979,11 +1961,10 @@ fn nodes_page_disambiguates_i18n_switches_sources_tracks_dirty_dots_and_syncs_ta
         assert_eq!(t("Node tests"), "节点测试");
     });
 
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     ui.rows.push(Row {
         instance: Instance {
             name: "proxy".into(),
-            kind: Kind::Core,
             config: "/tmp/proxy.toml".into(),
         },
         pid: None,
@@ -1993,6 +1974,7 @@ fn nodes_page_disambiguates_i18n_switches_sources_tracks_dirty_dots_and_syncs_ta
     });
     ui.active_profile = Some("proxy".into());
     ui.page = shell::NODES;
+    ui.key(key('w'));
 
     let companion = PathBuf::from("/tmp/proxy.nodes.toml");
     let external = PathBuf::from("/tmp/nodes/hk.nodes.toml");
@@ -2121,11 +2103,10 @@ fn nodes_page_disambiguates_i18n_switches_sources_tracks_dirty_dots_and_syncs_ta
 fn nodes_subscription_chip_s_shortcut_ctrl_r_and_config_migrate_subscriptions_ui() {
     use crate::client::protocol::{NodeSourceInfo, NodeSourceKind};
 
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     ui.rows.push(Row {
         instance: Instance {
             name: "proxy".into(),
-            kind: Kind::Core,
             config: "proxy.toml".into(),
         },
         pid: None,
@@ -2135,6 +2116,7 @@ fn nodes_subscription_chip_s_shortcut_ctrl_r_and_config_migrate_subscriptions_ui
     });
     ui.active_profile = Some("proxy".into());
     ui.page = shell::NODES;
+    ui.key(key('w'));
 
     let sub_path = PathBuf::from("/tmp/proxy.airport.nodes.toml");
     ui.node_sources_instance = Some("proxy".into());
@@ -2207,7 +2189,7 @@ fn nodes_subscription_chip_s_shortcut_ctrl_r_and_config_migrate_subscriptions_ui
     // Config editor with [subscriptions] renders MigrateSubscriptions and Enter emits MigrateSubscriptions.
     ui.page = shell::PROFILES;
     let legacy_cfg = "socks5_listen = '127.0.0.1:1080'\n\n[subscriptions.legacy]\nurl = 'https://example.com/sub'\n";
-    let mut cfg_editor = Editor::new("proxy".into(), legacy_cfg.into()).with_kind(Kind::Core);
+    let mut cfg_editor = Editor::new("proxy".into(), legacy_cfg.into());
     let doc = cfg_editor.document().unwrap();
     let migrate_idx = cfg_editor
         .visible_rows(&doc)

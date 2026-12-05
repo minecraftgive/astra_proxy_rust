@@ -35,7 +35,7 @@ pub(crate) fn is_manager_invocation(args: &[std::ffi::OsString]) -> bool {
     false
 }
 
-pub(crate) async fn run(default_kind: Option<protocol::Kind>) -> Result<()> {
+pub(crate) async fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if is_manager_invocation(&args) {
         return astra_manager::run().await;
@@ -54,7 +54,7 @@ pub(crate) async fn run(default_kind: Option<protocol::Kind>) -> Result<()> {
     #[cfg(not(windows))]
     let console: Result<()> = Ok(());
     let result = match console {
-        Ok(()) => run_inner(default_kind, &mut silent).await,
+        Ok(()) => run_inner(&mut silent).await,
         Err(error) => Err(error),
     };
     if silent {
@@ -179,9 +179,9 @@ async fn launch_terminal(
     .context("Choose terminal")?
 }
 
-async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> Result<()> {
+async fn run_inner(silent: &mut bool) -> Result<()> {
     i18n::init()?;
-    let options = crate::client::bootstrap::Options::parse(default_kind, std::env::args().skip(1))?;
+    let options = crate::client::bootstrap::Options::parse(std::env::args().skip(1))?;
     *silent = options.silent;
     let crate::client::bootstrap::Options {
         executable,
@@ -212,7 +212,7 @@ async fn run_inner(default_kind: Option<protocol::Kind>, silent: &mut bool) -> R
         println!("--endpoint PATH: connect to a trusted local manager IPC endpoint");
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         println!("--silent: start the manager and configured auto-start instances without opening the TUI; errors are saved to STATE_DIR/startup.log");
-        println!("--view overview|proxies|connections|rules|logs|profiles|settings|dns|tui-log|diagnostics [--instance NAME] [--core core|server]");
+        println!("--view overview|proxies|activity|rules|doctor|profiles|settings|dns|logs|tui-log [--instance NAME]");
 
         return Ok(());
     }

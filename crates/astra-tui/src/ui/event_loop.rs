@@ -6,7 +6,7 @@ pub(super) async fn run_local(
     context: crate::windows::Context,
     launch: crate::windows::Launch,
 ) -> Result<()> {
-    let mut ui = Ui::new(launch.kind.unwrap_or(Kind::Core));
+    let mut ui = Box::new(Ui::new());
     ui.client.state_dir = context.home.clone();
     // Preferences are per user, shared by every launch and remote target.
     ui.load_preferences(context.home.join(settings::FILE));
@@ -18,9 +18,6 @@ pub(super) async fn run_local(
         if let Some(page) = view.page() {
             ui.client.page = page;
         }
-    }
-    if let Some(kind) = launch.kind {
-        ui.kind = kind;
     }
     if let Some(home) = socket.parent() {
         crate::client::tui_log::begin_session(home);
@@ -111,15 +108,17 @@ pub(super) async fn run_local(
                     redraw = true;
                 }
             }
-            if ui.page != shell::NODES || ui.kind != Kind::Core {
+            if ui.page != shell::PROXIES
+                || ui.proxies.subview != crate::client::proxies::ProxiesSubview::Sources
+            {
                 attempted_nodes = None;
             } else if let Some(editor) = &ui.node_editor {
                 if ui.active_node_source.is_none() || editor.source_path == ui.active_node_source {
                     attempted_nodes = Some((editor.name.clone(), editor.source_path.clone()));
                 }
             }
-            if ui.page == shell::NODES
-                && ui.kind == Kind::Core
+            if ui.page == shell::PROXIES
+                && ui.proxies.subview == crate::client::proxies::ProxiesSubview::Sources
                 && ui.node_editor.is_none()
                 && feeds.ready
                 && ui.editor.is_none()
@@ -136,7 +135,7 @@ pub(super) async fn run_local(
                     }
                 }
             }
-            if ui.page != shell::RULES || ui.kind != Kind::Core {
+            if ui.page != shell::RULES {
                 attempted_routing = None;
             } else if let Some(editor) = &ui.rule_editor {
                 attempted_routing = Some(editor.name.clone());
@@ -150,6 +149,25 @@ pub(super) async fn run_local(
                     }
                 }
             }
+            if ui.page == shell::RULES {
+                if let Some(hash) = ui.rule_text_hash() {
+                    if ui
+                        .rules
+                        .dry_run
+                        .should_dispatch(hash, Instant::now())
+                    {
+                        ui.rules.dry_run.last_checked_hash = Some(hash);
+                        if let Input::Run(action, origin) = ui.client.trigger_dry_run_save() {
+                            jobs.start(&mut ui, action, origin.map(|origin| *origin));
+                            redraw = true;
+                        }
+                    }
+                } else if ui.rules.dry_run.last_checked_hash.is_some() {
+                    ui.rules.dry_run = Default::default();
+                    redraw = true;
+                }
+            }
+            redraw |= ui.client.expire_transient_undo();
             let changed = jobs.take_changed();
             redraw |= changed;
             if quit {
@@ -213,6 +231,15 @@ pub(super) async fn run_local(
         let notice_deadline = tokio::time::Instant::from_std(
             notice_expiry.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600)),
         );
+        let toast_expiry = ui
+            .client
+            .toast
+            .as_ref()
+            .and_then(|t| t.expires_at)
+            .or_else(|| ui.client.transient_undo.as_ref().map(|u| u.expires_at));
+        let toast_deadline = tokio::time::Instant::from_std(
+            toast_expiry.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600)),
+        );
         let event = tokio::select! {
             result = &mut shutdown => break 'ui result.map_err(Into::into),
             event = events.as_mut().expect("terminal input is attached").next() => {
@@ -230,6 +257,10 @@ pub(super) async fn run_local(
             }
             _ = tokio::time::sleep_until(notice_deadline), if notice_expiry.is_some() => {
                 redraw |= ui.expire_notices();
+                continue;
+            }
+            _ = tokio::time::sleep_until(toast_deadline), if toast_expiry.is_some() => {
+                redraw |= ui.client.expire_transient_undo();
                 continue;
             }
             _ = tokio::time::sleep_until(deadline), if scheduled => { redraw = true; continue; }

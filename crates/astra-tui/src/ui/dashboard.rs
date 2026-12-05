@@ -77,7 +77,11 @@ pub(super) fn card(title: &str) -> Block<'_> {
 
 impl Ui {
     pub(super) fn navigate(&mut self, page: usize) -> Input {
+        if self.page != page && page == shell::SETTINGS {
+            self.previous_page = self.page;
+        }
         self.focus = Default::default();
+        self.rule_sim_focus = false;
         let input = self.client.navigate(page);
         self.sync_overview_cursor(None);
         input

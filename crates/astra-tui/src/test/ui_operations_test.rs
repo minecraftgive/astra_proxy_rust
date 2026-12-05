@@ -33,7 +33,7 @@ async fn force_start_skips_configuration_preparation_that_blocks_unverified_sess
             });
         }
     });
-    let ui = Ui::new(Kind::Core);
+    let ui = Ui::new();
     let result = tokio::time::timeout(
         Duration::from_secs(5),
         perform(
@@ -56,74 +56,10 @@ async fn force_start_skips_configuration_preparation_that_blocks_unverified_sess
     astra_platform::platform::remove_socket(&socket);
 }
 
-#[tokio::test]
-async fn server_logs_read_local_files_without_requesting_capture_control() {
-    let fixture = crate::import::tests::Fixture::new();
-    let socket = fixture.0.join("management.sock");
-    let log_dir = fixture.0.join("logs").join("server-edge");
-    std::fs::create_dir_all(&log_dir).unwrap();
-    std::fs::write(
-        log_dir.join("20260101T000000.000Z.log"),
-        "INFO server started\n",
-    )
-    .unwrap();
-    let mut ui = Ui::new(Kind::Core);
-    ui.client.state_dir = fixture.0.clone();
-    // The target kind wins even when a server's log is opened from the
-    // client perspective or a detached log window.
-    ui.kind = Kind::Core;
-    ui.rows.push(Row {
-        instance: Instance {
-            name: "edge".into(),
-            kind: Kind::Server,
-            config: fixture.0.join("server.toml"),
-        },
-        pid: None,
-        state: "Stopped".into(),
-        uptime: 0,
-        changed: false,
-    });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let result = perform(
-            &socket,
-            OperationInput::capture(&ui),
-            Action::Logs("edge".into()),
-            None,
-        )
-        .await;
-        let JobResult::Logs(mut viewer) = result else {
-            panic!("Server log viewer did not open: {}", result.message());
-        };
-        assert!(!viewer.capture_supported);
-        assert!(viewer
-            .source
-            .ends_with("logs/server-edge/20260101T000000.000Z.log"));
-        loop {
-            assert!(viewer.poll().is_none());
-            if viewer
-                .records
-                .iter()
-                .any(|r| r.text.contains("INFO server started"))
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(matches!(
-            viewer.key(event::KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE)),
-            logs::Command::None
-        ));
-        assert!(viewer.browsing());
-        viewer.stop();
-    })
-    .await
-    .unwrap();
-}
-
 #[test]
 fn late_document_is_cached_without_replacing_a_newer_view_or_save_baseline() {
-    let mut ui = Ui::new(Kind::Core);
-    ui.editor = Some(Editor::new("proxy".into(), "auto_start=true\n".into()).with_kind(Kind::Core));
+    let mut ui = Ui::new();
+    ui.editor = Some(Editor::new("proxy".into(), "auto_start=true\n".into()));
     ui.remember_draft();
     let prepared = OperationInput::capture(&ui)
         .prepare("proxy".into(), "auto_start=true\n# external\n".into());
@@ -150,6 +86,7 @@ fn late_document_is_cached_without_replacing_a_newer_view_or_save_baseline() {
             message: "saved".into(),
             rows: None,
             quit: false,
+            persisted_change: false,
         },
         &Action::Save {
             name: "proxy".into(),

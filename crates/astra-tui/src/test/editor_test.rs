@@ -1,7 +1,6 @@
 use super::*;
 use crate::app::schema::Row;
 use crate::kit::TextInput;
-use crate::protocol::Kind as CoreKind;
 use astra_model::document::DocumentPath as Path;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{backend::TestBackend, Terminal};
@@ -621,7 +620,7 @@ mod runtime_profile_tests {
     #[test]
     fn saving_keeps_network_parameters_and_conflict_base() {
         let source = "http_listen='127.0.0.1:8080'\n[system_proxy]\n[tun]\nmtu=1400\n";
-        let mut editor = Editor::new("proxy".into(), source.into()).with_kind(CoreKind::Core);
+        let mut editor = Editor::new("proxy".into(), source.into());
         let doc = editor.document().unwrap();
         assert!(!editor
             .schema_rows(&doc, &[])
@@ -665,7 +664,6 @@ mod interaction_tests {
             "proxy".into(),
             include_str!("../../../../configs/native.toml").into(),
         )
-        .with_kind(CoreKind::Core)
     }
     #[test]
     fn booleans_toggle_in_place_and_every_edit_can_be_undone_and_redone() {
@@ -716,8 +714,7 @@ mod interaction_tests {
     }
     #[test]
     fn modal_core_editor_omits_routing_and_rejects_routing_table() {
-        let mut e = Editor::new("core".into(), "socks5_listen='127.0.0.1:1080'\n".into())
-            .with_kind(CoreKind::Core);
+        let mut e = Editor::new("core".into(), "socks5_listen='127.0.0.1:1080'\n".into());
         let doc = e.document().unwrap();
         assert!(!e.visible_rows(&doc).iter().any(|row| {
             matches!(

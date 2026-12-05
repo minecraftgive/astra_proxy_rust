@@ -3,7 +3,7 @@ use ratatui::{backend::TestBackend, Terminal};
 
 fn settings_ui() -> (Ui, tempdir::Dir) {
     let dir = tempdir::Dir::new();
-    let mut ui = Ui::new(Kind::Core);
+    let mut ui = Ui::new();
     ui.load_preferences(dir.path().join(FILE));
     ui.navigate(shell::SETTINGS);
     (ui, dir)
@@ -86,12 +86,13 @@ fn terminal_picker_saves_ids_handles_escape_and_keeps_choice_on_save_failure() {
         .position(|field| *field == Field::Terminal)
         .unwrap();
     let page = ui.page;
+    press(&mut ui, KeyCode::Tab);
     press(&mut ui, KeyCode::Enter);
     assert!(ui.terminals.picker.is_some());
     press(&mut ui, KeyCode::Tab);
     assert_eq!(
         ui.focus.region,
-        focus::Region::Main,
+        focus::Region::Secondary,
         "dropdown owns local focus keys"
     );
     let selected = ui.terminals.picker.clone();
@@ -113,6 +114,7 @@ fn terminal_picker_saves_ids_handles_escape_and_keeps_choice_on_save_failure() {
     );
     press(&mut ui, KeyCode::Enter);
     press(&mut ui, KeyCode::End);
+    press(&mut ui, KeyCode::Tab);
     press(&mut ui, KeyCode::Enter);
     assert_eq!(ui.preferences.terminal, "wezterm");
     assert!(ui.terminals.picker.is_none());
@@ -205,6 +207,7 @@ fn terminal_dropdown_renders_and_mouse_selects_only_visible_choices() {
 #[test]
 fn keys_change_apply_and_persist_preferences() {
     let (mut ui, dir) = settings_ui();
+    press(&mut ui, KeyCode::Tab);
     let motion_row = ALL_FIELDS.iter().position(|f| *f == Field::Motion).unwrap();
     for _ in 0..motion_row {
         press(&mut ui, KeyCode::Down);
@@ -244,9 +247,10 @@ fn page_renders_at_any_size_and_choices_are_clickable() {
             .iter()
             .map(|c| c.symbol())
             .collect();
+        let compact = text.replace(' ', "");
         assert!(
-            text.contains("Settings") || text.contains("设置"),
-            "{width}x{height}"
+            compact.contains("Settings") || compact.contains("设置"),
+            "{width}x{height}: {text}"
         );
     }
     let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();

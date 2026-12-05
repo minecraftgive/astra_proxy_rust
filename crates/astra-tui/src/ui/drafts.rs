@@ -16,7 +16,6 @@ impl Ui {
         else {
             return false;
         };
-        self.kind = draft.kind;
         self.editor = Some(draft.editor);
         self.apply_pending_search();
         true
