@@ -85,8 +85,16 @@ impl Worker {
         self.input.write_all(&first).await?;
         Ok(())
     }
-    async fn close(mut self) -> Result<()> {
-        super::network::terminate(&mut self._child).await
+    async fn close(self) -> Result<()> {
+        let Self {
+            mut _child,
+            input,
+            output,
+            ..
+        } = self;
+        drop(input);
+        drop(output);
+        super::network::terminate(&mut _child).await
     }
     async fn ask(&mut self, request: &ProbeRequest) -> Result<Probe> {
         let mut line = serde_json::to_vec(request)?;
@@ -176,7 +184,9 @@ impl Probes {
             send_overrides,
         };
         let slot = self.slot(name);
-        let mut guard = slot.lock().await;
+        let mut guard = tokio::time::timeout(Duration::from_secs(30), slot.lock())
+            .await
+            .map_err(|_| anyhow::anyhow!("Exit probe slot busy; retry shortly"))?;
         // A changed configuration or core build needs a freshly loaded worker.
         if guard.worker.as_ref().is_some_and(|w| w.key != key) {
             if let Some(worker) = guard.worker.take() {

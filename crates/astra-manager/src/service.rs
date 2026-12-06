@@ -137,12 +137,42 @@ pub async fn run_config(mut config: ManagerConfig) -> Result<()> {
     result
 }
 
+async fn wait_peer_disconnect(stream: &mut astra_platform::platform::LocalStream) {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 16];
+    let mut trailing = 0usize;
+    loop {
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                trailing += n;
+                if trailing > 64 {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn send_response(
+    stream: &mut astra_platform::platform::LocalStream,
+    response: &Response,
+) {
+    let _ = tokio::time::timeout(
+        Duration::from_secs(35),
+        astra_ipc::management::client::send(stream, response),
+    )
+    .await;
+}
+
 async fn serve_local(
     listener: astra_platform::platform::LocalListener,
     agent: Arc<crate::agent::AgentService>,
     max_connections: usize,
 ) -> Result<()> {
-    let capacity = Arc::new(tokio::sync::Semaphore::new(max_connections));
+    let capacity = Arc::new(tokio::sync::Semaphore::new(max_connections.max(4)));
+    let events_capacity = Arc::new(tokio::sync::Semaphore::new((max_connections / 2).clamp(2, 16)));
+    let overflow = Arc::new(tokio::sync::Semaphore::new(16));
     loop {
         let (mut stream, _) = match listener.accept().await {
             Ok(value) => value,
@@ -153,11 +183,44 @@ async fn serve_local(
             Err(error) => return Err(error.into()),
         };
         let agent = agent.clone();
-        let Ok(permit) = capacity.clone().try_acquire_owned() else {
-            continue;
+        let (capacity_permit, overflow_permit) = match capacity.clone().try_acquire_owned() {
+            Ok(permit) => (Some(permit), None),
+            Err(_) => match overflow.clone().try_acquire_owned() {
+                Ok(permit) => (None, Some(permit)),
+                Err(_) => continue,
+            },
         };
+        let capacity_ref = capacity.clone();
+        let events_ref = events_capacity.clone();
         tokio::spawn(async move {
-            let _permit = permit;
+            let mut _capacity_permit = capacity_permit;
+            let overflow_permit = overflow_permit;
+            if _capacity_permit.is_none() {
+                match tokio::time::timeout(Duration::from_secs(2), capacity_ref.acquire_owned())
+                    .await
+                {
+                    Ok(Ok(promoted)) => {
+                        drop(overflow_permit);
+                        _capacity_permit = Some(promoted);
+                    }
+                    _ => {
+                        if let Ok(Ok(request)) = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            astra_ipc::management::client::receive::<_, Request>(&mut stream),
+                        )
+                        .await
+                        {
+                            let response = Response::error(
+                                request.id,
+                                ErrorCode::Conflict,
+                                "Management service busy; retry shortly",
+                            );
+                            send_response(&mut stream, &response).await;
+                        }
+                        return;
+                    }
+                }
+            }
             let request = match tokio::time::timeout(
                 Duration::from_secs(5),
                 astra_ipc::management::client::receive::<_, Request>(&mut stream),
@@ -167,12 +230,63 @@ async fn serve_local(
                 Ok(Ok(request)) => request,
                 _ => return,
             };
-            let response = agent.handle(request).await;
-            let _ = tokio::time::timeout(
-                Duration::from_secs(35),
-                astra_ipc::management::client::send(&mut stream, &response),
-            )
-            .await;
+            let request_id = request.id.clone();
+            let _events_permit = if matches!(&request.body, RequestBody::Query(Query::Events { .. }))
+            {
+                match tokio::time::timeout(Duration::from_secs(2), events_ref.acquire_owned()).await
+                {
+                    Ok(Ok(permit)) => Some(permit),
+                    _ => {
+                        let response = Response::error(
+                            request_id,
+                            ErrorCode::Conflict,
+                            "Too many concurrent event stream subscribers",
+                        );
+                        send_response(&mut stream, &response).await;
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            match &request.body {
+                RequestBody::Query(_) => {
+                    let handle = agent.handle(request);
+                    tokio::pin!(handle);
+                    tokio::select! {
+                        response = &mut handle => {
+                            send_response(&mut stream, &response).await;
+                        }
+                        _ = wait_peer_disconnect(&mut stream) => {
+                            return;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(90)) => {
+                            let response = Response::error(
+                                request_id,
+                                ErrorCode::Internal,
+                                "Management query timed out",
+                            );
+                            send_response(&mut stream, &response).await;
+                        }
+                    }
+                }
+                RequestBody::Execute { .. } | RequestBody::Local(_) => {
+                    let response = match tokio::time::timeout(
+                        Duration::from_secs(300),
+                        agent.handle(request),
+                    )
+                    .await
+                    {
+                        Ok(response) => response,
+                        Err(_) => Response::error(
+                            request_id,
+                            ErrorCode::OutcomeUnknown,
+                            "Management operation timed out; query operation ID before retrying",
+                        ),
+                    };
+                    send_response(&mut stream, &response).await;
+                }
+            }
         });
     }
 }

@@ -469,3 +469,197 @@ printf '%s\n' '{"event":"done"}'
     assert!(running.is_finished());
     assert!(!endpoint.exists());
 }
+
+fn ipc_test_dir() -> tempfile::TempDir {
+    if cfg!(unix) {
+        tempfile::Builder::new()
+            .prefix("ipc-")
+            .tempdir_in("/tmp")
+            .unwrap()
+    } else {
+        tempfile::Builder::new().prefix("ipc-").tempdir().unwrap()
+    }
+}
+
+async fn start_ipc_service(
+    root: &std::path::Path,
+    ipc_connections: usize,
+) -> (
+    std::path::PathBuf,
+    JoinSet<Result<()>>,
+) {
+    crate::private_dir(root).unwrap();
+    let bin_dir = root.join("bin");
+    crate::private_dir(&bin_dir).unwrap();
+    let mut config = ManagerConfig {
+        state_dir: root.join("state"),
+        config_dir: root.join("config"),
+        runtime_dir: Some(root.join("run")),
+        bin_dir,
+        ..ManagerConfig::default()
+    };
+    config.limits.ipc_connections = ipc_connections;
+    let endpoint = config.endpoint();
+    let mut service = JoinSet::new();
+    let task = service.spawn(run_config(config));
+    timeout(Duration::from_secs(10), async {
+        while !endpoint.exists() {
+            assert!(!task.is_finished(), "manager exited before binding IPC");
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    (endpoint, service)
+}
+
+#[tokio::test]
+async fn aborted_events_and_queries_release_ipc_permits_without_broken_pipe() {
+    let temporary = ipc_test_dir();
+    let (endpoint, mut service) = start_ipc_service(temporary.path(), 8).await;
+    let client = ManagerClient::new(endpoint.clone());
+
+    // Ensure actor & listener are ready before flooding aborted long-polls.
+    request(&client, "ready", RequestBody::Query(Query::Hello)).await;
+
+    for idx in 0..32 {
+        let mut conn = astra_platform::platform::connect_trusted(&endpoint)
+            .await
+            .unwrap();
+        astra_ipc::management::client::send(
+            &mut conn,
+            &Request::new(
+                format!("aborted-events-{idx}"),
+                RequestBody::Query(Query::Events {
+                    cursor: 0,
+                    wait_ms: 25_000,
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        sleep(Duration::from_millis(10)).await;
+        drop(conn);
+    }
+
+    sleep(Duration::from_millis(60)).await;
+    let hello = request(&client, "after-aborts", RequestBody::Query(Query::Hello)).await;
+    assert!(matches!(hello, ResponseBody::Hello(_)));
+
+    request(
+        &client,
+        "shutdown",
+        RequestBody::Execute {
+            operation_id: "shutdown-aborts".into(),
+            command: Command::Shutdown,
+        },
+    )
+    .await;
+    timeout(Duration::from_secs(5), service.join_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn saturated_ipc_connections_return_structured_conflict_not_broken_pipe() {
+    let temporary = ipc_test_dir();
+    let (endpoint, mut service) = start_ipc_service(temporary.path(), 8).await;
+    let client = ManagerClient::new(endpoint.clone());
+    request(&client, "ready", RequestBody::Query(Query::Hello)).await;
+
+    // 1. Saturate events_capacity (= 4 for ipc_connections = 8): 5th subscriber gets Conflict,
+    // while short non-Events Query::Hello still succeeds immediately.
+    let mut event_holders = JoinSet::new();
+    for idx in 0..4 {
+        let c = client.clone();
+        event_holders.spawn(async move {
+            c.request_v2(Request::new(
+                format!("hold-events-{idx}"),
+                RequestBody::Query(Query::Events {
+                    cursor: 0,
+                    wait_ms: 25_000,
+                }),
+            ))
+            .await
+        });
+    }
+    sleep(Duration::from_millis(50)).await;
+    let hello_during_events = request(&client, "hello-with-events", RequestBody::Query(Query::Hello)).await;
+    assert!(matches!(hello_during_events, ResponseBody::Hello(_)));
+
+    let fifth_event = timeout(
+        Duration::from_secs(5),
+        client.request_v2(Request::new(
+            "fifth-event",
+            RequestBody::Query(Query::Events {
+                cursor: 0,
+                wait_ms: 25_000,
+            }),
+        )),
+    )
+    .await
+    .unwrap()
+    .expect("5th event subscriber should get structured error, not EPIPE");
+    let Err(ApiError { code, message, .. }) = fifth_event.result else {
+        panic!("expected Conflict error when events_capacity is full");
+    };
+    assert!(matches!(code, ErrorCode::Conflict), "{code:?}: {message}");
+    assert!(message.contains("event stream"), "{message}");
+
+    event_holders.abort_all();
+    while event_holders.join_next().await.is_some() {}
+    sleep(Duration::from_millis(60)).await;
+
+    // 2. Saturate all 8 capacity slots past the 2s promotion window: 9th client on overflow
+    // receives structured ErrorCode::Conflict instead of raw Broken pipe.
+    let mut slot_holders = Vec::new();
+    for _ in 0..8 {
+        slot_holders.push(
+            astra_platform::platform::connect_trusted(&endpoint)
+                .await
+                .unwrap(),
+        );
+    }
+    sleep(Duration::from_millis(40)).await;
+
+    let ninth = timeout(
+        Duration::from_secs(6),
+        client.request_v2(Request::new(
+            "ninth-overflow",
+            RequestBody::Query(Query::Hello),
+        )),
+    )
+    .await
+    .unwrap()
+    .expect("9th overflow client must receive structured Conflict response, not EPIPE");
+    let Err(ApiError { code, message, .. }) = ninth.result else {
+        panic!("expected Conflict when capacity slots are saturated");
+    };
+    assert!(matches!(code, ErrorCode::Conflict), "{code:?}: {message}");
+    assert!(message.contains("busy"), "{message}");
+
+    // Releasing the saturated holders lets subsequent queries succeed again.
+    drop(slot_holders);
+    sleep(Duration::from_millis(60)).await;
+    let recovered = request(&client, "recovered-hello", RequestBody::Query(Query::Hello)).await;
+    assert!(matches!(recovered, ResponseBody::Hello(_)));
+
+    request(
+        &client,
+        "shutdown",
+        RequestBody::Execute {
+            operation_id: "shutdown-saturated".into(),
+            command: Command::Shutdown,
+        },
+    )
+    .await;
+    timeout(Duration::from_secs(5), service.join_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

@@ -317,6 +317,8 @@ impl Feed<RowsSnapshot> {
             let mut delay = INITIAL_RECONNECT_DELAY_MS;
             let mut previous: Option<RowsSnapshot> = None;
             let mut cursor: Option<u64> = None;
+            let mut consecutive_failures: u32 = 0;
+            let mut ever_connected = false;
             let log = socket
                 .parent()
                 .and_then(|p| crate::client::tui_log::Log::frontend(p).ok());
@@ -339,6 +341,8 @@ impl Feed<RowsSnapshot> {
                 };
                 match snapshot {
                     Ok(value) => {
+                        consecutive_failures = 0;
+                        ever_connected = true;
                         if !online {
                             if let Some(log) = &log {
                                 log.write("connection", "connected instance state (events)");
@@ -355,6 +359,7 @@ impl Feed<RowsSnapshot> {
                     Err(error) => {
                         previous = None;
                         cursor = None;
+                        consecutive_failures = consecutive_failures.saturating_add(1);
                         if online {
                             if let Some(log) = &log {
                                 log.write(
@@ -364,8 +369,10 @@ impl Feed<RowsSnapshot> {
                             }
                             online = false;
                         }
-                        sender.send_replace(Some(Err(format!("连接中断，自动重连：{error:#}"))));
-                        notify.notify_one();
+                        if !ever_connected || consecutive_failures >= 2 {
+                            sender.send_replace(Some(Err(format!("连接中断，自动重连：{error:#}"))));
+                            notify.notify_one();
+                        }
                         let mut nudged = false;
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
@@ -394,6 +401,8 @@ impl Feed<RowsSnapshot> {
                     };
                     match batch {
                         Ok(batch) => {
+                            consecutive_failures = 0;
+                            ever_connected = true;
                             cursor = Some(batch.cursor);
                             let mut refresh_instances = batch.resync_required;
                             for event in batch.events {
@@ -419,6 +428,7 @@ impl Feed<RowsSnapshot> {
                             // Fallback cleanly if connected to an older manager or transient disconnect.
                             previous = None;
                             cursor = None;
+                            consecutive_failures = consecutive_failures.saturating_add(1);
                             if online {
                                 if let Some(log) = &log {
                                     log.write(
@@ -428,10 +438,12 @@ impl Feed<RowsSnapshot> {
                                 }
                                 online = false;
                             }
-                            sender.send_replace(Some(Err(format!(
-                                "连接中断，自动重连：{error:#}"
-                            ))));
-                            notify.notify_one();
+                            if !ever_connected || consecutive_failures >= 2 {
+                                sender.send_replace(Some(Err(format!(
+                                    "连接中断，自动重连：{error:#}"
+                                ))));
+                                notify.notify_one();
+                            }
                             let mut nudged = false;
                             tokio::select! {
                                 _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
@@ -735,6 +747,7 @@ impl Feeds {
                         ui.refresh_program_info();
                     }
                     self.list_online = true;
+                    ui.runtime.manager_error.clear();
                     ui.update_rows(snapshot);
                     if was_offline && ui.active_core().and_then(|r| r.pid).is_none() {
                         ui.runtime.error.clear();
@@ -747,7 +760,10 @@ impl Feeds {
                     if ui.program_info.data.is_some() {
                         ui.program_info.error = Some(error.clone());
                     }
-                    ui.runtime.error = error;
+                    ui.runtime.manager_error = error.clone();
+                    if ui.active_core().and_then(|r| r.pid).is_none() {
+                        ui.runtime.error = error;
+                    }
                 }
             }
         }
@@ -1049,5 +1065,207 @@ mod tests {
         assert!(!runtime_view_eq(&a, &b));
         a.telemetry.as_mut().unwrap().egress = None;
         assert!(!runtime_view_eq(&a, &b));
+    }
+
+    #[tokio::test]
+    async fn manager_feed_error_does_not_strobe_core_runtime_error_when_active_core_running() {
+        use astra_model::runtime::{ProcessMetrics, RuntimeTelemetry, RuntimeView, Snapshot, TelemetryFrame};
+
+        let (list_tx, list_rx) = watch::channel(None);
+        let (rt_tx, rt_rx) = watch::channel(None);
+        let (_events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let notify = Arc::new(Notify::new());
+        let list_feed = Feed {
+            receiver: list_rx,
+            nudge: Arc::new(Notify::new()),
+            handle: tokio::spawn(std::future::pending()),
+        };
+        let rt_feed = Feed {
+            receiver: rt_rx,
+            nudge: Arc::new(Notify::new()),
+            handle: tokio::spawn(std::future::pending()),
+        };
+
+        let mut feeds = Feeds {
+            socket: PathBuf::from("/unused-manager-test.sock"),
+            list: list_feed,
+            events_rx,
+            notify: notify.clone(),
+            targets: Arc::new(Mutex::new(NudgeTargets {
+                list: Weak::new(),
+                runtime: None,
+            })),
+            local_build: astra_platform::build_info!(),
+            ready: false,
+            runtime: Some((("proxy".into(), 42, None, None), rt_feed)),
+            metadata: None,
+            metadata_time: Instant::now(),
+            program_info: None,
+            local_info: None,
+            list_online: true,
+        };
+
+        let mut ui = crate::client::state::Client::new();
+        let snapshot = RowsSnapshot {
+            rows: vec![Row {
+                instance: Instance {
+                    name: "proxy".into(),
+                    config: PathBuf::from("proxy.toml"),
+                },
+                pid: Some(42),
+                state: "Running".into(),
+                uptime: 5,
+                changed: false,
+            }],
+            details: None,
+        };
+        ui.update_rows(snapshot.clone());
+        ui.active_profile = Some("proxy".into());
+
+        // Prevent `Feeds::poll` from replacing `self.runtime` or polling `program_info` on the unused socket.
+        feeds.program_info = Some(tokio::spawn(std::future::pending()));
+        feeds.local_info = Some(tokio::spawn(std::future::pending()));
+
+        let frame = || TelemetryFrame {
+            sampled_at_ms: 1000,
+            process: ProcessMetrics::default(),
+            upload_bps: 10,
+            download_bps: 20,
+            view: RuntimeView {
+                snapshot: Snapshot {
+                    pid: 42,
+                    ..Default::default()
+                },
+                telemetry: Some(RuntimeTelemetry {
+                    host_boot_id: "boot-1".into(),
+                    sample_sequence: 1,
+                    sample_elapsed_ms: 1000,
+                    coverage: astra_model::runtime::Coverage::Complete,
+                    ..Default::default()
+                }),
+            },
+        };
+
+        let err_msg = "连接中断，自动重连：Broken pipe (os error 32)".to_owned();
+        list_tx.send_replace(Some(Err(err_msg.clone())));
+        rt_tx.send_replace(Some(Ok(frame())));
+
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                feeds.metadata = Some(("proxy".into(), tokio::task::spawn_local(std::future::pending())));
+                feeds.poll(&mut ui).await;
+                assert!(ui.runtime.error.is_empty());
+                assert_eq!(ui.runtime.manager_error, err_msg);
+
+                // Subsequent healthy telemetry frame must NOT clear `manager_error` (no 500ms strobing).
+                rt_tx.send_replace(Some(Ok(frame())));
+                feeds.poll(&mut ui).await;
+                assert!(ui.runtime.error.is_empty());
+                assert_eq!(ui.runtime.manager_error, err_msg);
+
+                // A succeeding Instances snapshot clears `manager_error` cleanly.
+                list_tx.send_replace(Some(Ok(snapshot)));
+                feeds.poll(&mut ui).await;
+                assert!(ui.runtime.manager_error.is_empty());
+                assert!(ui.runtime.error.is_empty());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn events_feed_suppresses_first_transient_failure_and_surfaces_persistent_failure() {
+        let fixture = crate::client::import::tests::Fixture::new();
+        let socket = fixture.0.join("events-grace.sock");
+        let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
+
+        let server = tokio::spawn(async move {
+            let reply_instances = |stream: astra_platform::platform::LocalStream, id: String| async move {
+                let mut stream = stream;
+                let resp = v2::Response::success(
+                    id,
+                    v2::ResponseBody::Instances(vec![v2::Instance {
+                        id: "1".into(),
+                        name: "proxy".into(),
+                        config: PathBuf::from("proxy.toml"),
+                        pid: None,
+                        state: "Stopped".into(),
+                        uptime_secs: 0,
+                        capabilities: vec![],
+                        changed: false,
+                        details: None,
+                    }]),
+                );
+                astra_ipc::management::client::send(&mut stream, &resp)
+                    .await
+                    .unwrap();
+            };
+
+            // 1. Initial Instances succeeds (`ever_connected = true`).
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req: v2::Request = astra_ipc::management::client::receive(&mut s).await.unwrap();
+            reply_instances(s, req.id).await;
+
+            // 2. First Events call drops immediately (1st transient failure -> suppressed).
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _req: v2::Request = astra_ipc::management::client::receive(&mut s).await.unwrap();
+            drop(s);
+
+            // 3. Recovery Instances succeeds; resets `consecutive_failures = 0`.
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req: v2::Request = astra_ipc::management::client::receive(&mut s).await.unwrap();
+            reply_instances(s, req.id).await;
+
+            // 4. Two consecutive failures -> 2nd emits `Err("连接中断，自动重连：...")`.
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _req: v2::Request = astra_ipc::management::client::receive(&mut s).await.unwrap();
+                drop(s);
+            }
+        });
+
+        let notify = Arc::new(Notify::new());
+        let mut feed = Feed::instances_with_events(socket, notify.clone(), None);
+
+        // Initial snapshot arrives.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(res) = feed.take() {
+                    assert!(res.is_ok());
+                    break;
+                }
+                notify.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Recovery snapshot arrives; first transient failure never surfaced an Err.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(res) = feed.take() {
+                    assert!(res.is_ok(), "1st transient failure must be suppressed: {res:?}");
+                    break;
+                }
+                notify.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Persistent 2nd consecutive failure surfaces Err.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(res) = feed.take() {
+                    let err = res.expect_err("2nd consecutive failure must emit Err");
+                    assert!(err.contains("连接中断，自动重连："));
+                    break;
+                }
+                notify.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
     }
 }

@@ -176,6 +176,11 @@ impl Client {
         if row.pid.is_some() && !self.runtime.error.is_empty() {
             notices.push((Severity::Error, self.runtime.error.clone()));
         }
+        if !self.runtime.manager_error.is_empty()
+            && self.runtime.manager_error != self.runtime.error
+        {
+            notices.push((Severity::Error, self.runtime.manager_error.clone()));
+        }
         if self
             .details
             .get(&row.instance.name)

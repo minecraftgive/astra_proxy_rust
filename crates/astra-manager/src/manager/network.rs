@@ -308,9 +308,11 @@ async fn terminate_inner(child: &mut Child) -> Result<()> {
             }
         }
     }
-    child
-        .wait()
+    tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
         .await
+        .map_err(|_| {
+            anyhow::anyhow!("Reap diagnostic process timed out; cancellation is not confirmed")
+        })?
         .context("Reap diagnostic process; cancellation is not confirmed")?;
     Ok(())
 }

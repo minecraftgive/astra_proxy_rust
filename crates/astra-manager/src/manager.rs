@@ -788,7 +788,14 @@ impl DiagnosticPlan {
                 .stderr(refresh_log.map(Stdio::from).unwrap_or_else(Stdio::piped))
                 .kill_on_drop(true)
                 .spawn()?;
-            let output = collect(&mut child, payload).await?;
+            let output = match timeout(Duration::from_secs(90), collect(&mut child, payload)).await
+            {
+                Ok(result) => result?,
+                Err(_) => {
+                    let _ = network::terminate(&mut child).await;
+                    anyhow::bail!("Diagnostic core timed out");
+                }
+            };
             anyhow::ensure!(
                 output.status.success(),
                 "Diagnostic core failed: {}",

@@ -140,12 +140,29 @@ impl Scheduler {
         tokio::sync::OwnedSemaphorePermit,
     )> {
         self.available()?;
-        let running = Admission::reserve(self.running.clone(), 1)
-            .await?
-            .acquire()
-            .await?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(65);
+        let running = tokio::time::timeout_at(deadline, async {
+            Admission::reserve(self.running.clone(), 1)
+                .await?
+                .acquire()
+                .await
+        })
+        .await
+        .map_err(|_| {
+            crate::error::message(
+                ErrorCode::Conflict,
+                "Diagnostic scheduler busy; retry shortly",
+            )
+        })??;
         self.available()?;
-        let project = self.project_permit().await?;
+        let project = tokio::time::timeout_at(deadline, self.project_permit())
+            .await
+            .map_err(|_| {
+                crate::error::message(
+                    ErrorCode::Conflict,
+                    "Diagnostic scheduler busy; retry shortly",
+                )
+            })??;
         self.available()?;
         Ok((running, project))
     }

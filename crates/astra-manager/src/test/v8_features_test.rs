@@ -785,7 +785,7 @@ async fn health_apply_fix_dual_exit_log_chunk_and_clear_latch() {
     // LogChunk reads incremental sessions and detects truncation/reset.
     let log_dir = root.path().join("state/logs/diag");
     std::fs::create_dir_all(&log_dir).unwrap();
-    let log_file = log_dir.join("20261206T000001.123Z.log");
+    let log_file = log_dir.join("20990101T000001.000Z.log");
     std::fs::write(&log_file, "INFO started\nWARN something happened\n").unwrap();
     let chunk1 = agent
         .handle(query_req(
@@ -806,7 +806,7 @@ async fn health_apply_fix_dual_exit_log_chunk_and_clear_latch() {
     assert!(reply1
         .sessions
         .iter()
-        .any(|s| s.id == "20261206T000001.123Z"));
+        .any(|s| s.id == "20990101T000001.000Z"));
     assert!(reply1.cursor.is_some());
 
     // `@manager` resolves `manager.log` fallback cleanly when no manager sessions exist.
@@ -839,7 +839,7 @@ async fn health_apply_fix_dual_exit_log_chunk_and_clear_latch() {
             "log-2",
             Query::LogChunk {
                 source: "diag".into(),
-                session: Some(reply1.sessions[0].id.clone()),
+                session: Some("20990101T000001.000Z".into()),
                 cursor: reply1.cursor,
                 limit_bytes: None,
                 filter: None,
@@ -859,7 +859,7 @@ async fn health_apply_fix_dual_exit_log_chunk_and_clear_latch() {
             "log-3",
             Query::LogChunk {
                 source: "diag".into(),
-                session: Some(reply1.sessions[0].id.clone()),
+                session: Some("20990101T000001.000Z".into()),
                 cursor: reply2.cursor,
                 limit_bytes: None,
                 filter: None,

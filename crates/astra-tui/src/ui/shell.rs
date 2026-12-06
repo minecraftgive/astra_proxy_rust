@@ -498,6 +498,15 @@ impl Ui {
                     t("RECONNECTING").into()
                 };
                 right.push(Span::styled(text, Style::default().fg(Color::Yellow)));
+            } else if !self.runtime.manager_error.is_empty() {
+                let text = if self.runtime_rates_available() && area.width >= 90 {
+                    let up = live::rate_value(Some(self.runtime.rates[0]), true);
+                    let down = live::rate_value(Some(self.runtime.rates[1]), true);
+                    format!("管理重连中 · ↑{} ↓{}", up.trim(), down.trim())
+                } else {
+                    "管理重连中".into()
+                };
+                right.push(Span::styled(text, Style::default().fg(Color::Yellow)));
             } else if self.live_state.frozen.is_some() {
                 right.push(Span::styled(
                     format!("{state_label} · {}", t("PAUSED")),
