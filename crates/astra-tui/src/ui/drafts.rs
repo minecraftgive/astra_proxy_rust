@@ -2,6 +2,7 @@
 use super::*;
 
 impl Ui {
+    #[allow(dead_code)]
     pub(super) fn open_draft(&mut self, name: &str) -> bool {
         if let Some(editor) = self.editor.as_ref().filter(|e| e.name == name) {
             let _ = editor;

@@ -55,6 +55,7 @@ impl PageId {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.trim() {
             "overview" | "home" | "dashboard" => Some(Self::Overview),
@@ -287,6 +288,7 @@ impl ModuleId {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.trim() {
             "status" => Some(Self::Status),

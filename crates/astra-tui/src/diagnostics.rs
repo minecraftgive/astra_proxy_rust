@@ -1,12 +1,14 @@
 pub use crate::client::diagnostics::*;
+use crate::kit::tokens::{self, Role};
 use crate::{i18n::t, tr};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Style},
+    style::{Modifier, Style},
     widgets::{Block, Borders, Cell, Paragraph, Row, Table},
     Frame,
 };
 use std::time::Instant;
+
 pub(crate) fn render(view: &View, frame: &mut Frame<'_>, area: Rect) {
     if let Some(tools) = &view.tools {
         frame.render_widget(ratatui::widgets::Clear, area);
@@ -26,6 +28,7 @@ pub(crate) fn render(view: &View, frame: &mut Frame<'_>, area: Rect) {
         Paragraph::new(tr!("Connectivity / Exit IP · {}", clean(&view.name))).block(
             Block::default()
                 .borders(Borders::BOTTOM)
+                .border_style(tokens::fg(Role::Line))
                 .title(t("Node tests")),
         ),
         parts[0],
@@ -53,11 +56,18 @@ pub(crate) fn render(view: &View, frame: &mut Frame<'_>, area: Rect) {
                 },
                 clean(tag)
             );
-            let latency = probe
+            let latency_ms = probe
                 .and_then(|p| p.connect_ms)
-                .or_else(|| view.tcp.get(tag).copied())
+                .or_else(|| view.tcp.get(tag).copied());
+            let latency = latency_ms
                 .map(|ms| format!("{ms} ms"))
                 .unwrap_or_else(|| "—".into());
+            let latency_style = match latency_ms {
+                Some(ms) => tokens::fg(
+                    crate::kit::badge::LatencyTier::from_ms(Some(ms), false, false).role(),
+                ),
+                None => tokens::fg(Role::TextMuted),
+            };
             let state = if let Some(p) = probe {
                 t(if p.connect_ms.is_some() {
                     "Connected"
@@ -81,7 +91,7 @@ pub(crate) fn render(view: &View, frame: &mut Frame<'_>, area: Rect) {
                 .unwrap_or_else(|| "—".into());
             Row::new([
                 Cell::from(name),
-                Cell::from(latency),
+                Cell::from(latency).style(latency_style),
                 Cell::from(state),
                 Cell::from(ip),
             ])
@@ -103,7 +113,7 @@ pub(crate) fn render(view: &View, frame: &mut Frame<'_>, area: Rect) {
     )
     .header(
         Row::new([t("Node"), t("TCP latency"), t("Connectivity"), t("Exit IP")])
-            .style(Style::default().fg(Color::Yellow)),
+            .style(tokens::fg(Role::TextMuted).add_modifier(Modifier::BOLD)),
     );
     frame.render_widget(table, parts[1]);
     let completed = view.report.as_ref().map_or(0, |r| r.probes.len());
@@ -161,13 +171,18 @@ pub(crate) fn render(view: &View, frame: &mut Frame<'_>, area: Rect) {
         )
     };
     frame.render_widget(
-        Paragraph::new(status).block(Block::default().borders(Borders::TOP)),
+        Paragraph::new(status).block(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_style(tokens::fg(Role::Line)),
+        ),
         parts[2],
     );
     frame.render_widget(
         Paragraph::new(t(
             "↑↓ select · Space toggle · a all/none · c clear\nEnter/t test selected · x stop · n network tools · Esc back",
-        )),
+        ))
+        .style(tokens::fg(Role::TextMuted)),
         parts[3],
     );
 }

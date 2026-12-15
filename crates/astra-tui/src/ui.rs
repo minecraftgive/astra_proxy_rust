@@ -1,86 +1,49 @@
-mod activity;
 mod background;
-mod chain;
 mod commands;
 mod confirm;
-mod connections;
-mod dashboard;
-mod dns;
-mod dns_query;
-mod doctor;
 mod drafts;
 mod event_loop;
 mod focus;
-mod home;
 mod layers;
-mod live;
-mod monitor;
 mod node_transfer;
 mod operations;
 mod pages;
-mod profiles;
-mod proxies;
-mod rules;
-mod settings;
-pub(crate) fn preferred_terminal(home: &std::path::Path) -> String {
-    settings::load(&home.join(settings::FILE)).0.terminal
-}
 mod shell;
 mod startup;
 pub(crate) use startup::{log_startup, run_silent};
-#[cfg(test)]
-#[path = "test/ui_stack_test.rs"]
-mod stack_tests;
 mod terminal_export;
-#[cfg(test)]
-#[path = "test/ui_test_rpc_test.rs"]
-mod test_rpc;
 mod wizard;
+
+pub(crate) fn preferred_terminal(home: &std::path::Path) -> String {
+    crate::client::preferences::load(&home.join(crate::client::preferences::FILE))
+        .0
+        .terminal
+}
+
+use crate::client::{preferences::MotionMode, state::*};
 use crate::editor::Editor;
+use crate::kit::tokens::{self, Depth, Role};
 use crate::kit::{TerminalOptions, TerminalSession};
 use crate::logs;
 use crate::protocol::*;
 use crate::{i18n::t, tr};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-#[cfg(test)]
-use ratatui::Terminal;
 use ratatui::{
     layout::{Constraint, Direction, Layout},
-    style::{Color, Style},
+    style::{Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Paragraph, Wrap},
     Frame,
 };
 use std::{
     cell::Cell,
-    collections::HashMap,
     path::PathBuf,
     time::{Duration, Instant},
 };
 
-use crate::client::{preferences::MotionMode, state::*};
-#[allow(unused_imports)]
-use shell::{PROFILES, NODES, LOGS};
-
-#[derive(Clone, Copy)]
-struct Palette {
-    accent: Option<Color>,
-    depth: crate::kit::theme::Depth,
-}
-
 fn no_color_disabled(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_none_or(|v| v.is_empty())
-}
-
-fn depth_from_count(detected: Option<u16>) -> crate::kit::theme::Depth {
-    use crate::kit::theme::Depth;
-    match detected {
-        None | Some(0..=1) => Depth::Monochrome,
-        Some(2..=255) => Depth::Ansi16,
-        Some(256..=65534) => Depth::Ansi256,
-        Some(u16::MAX) => Depth::TrueColor,
-    }
 }
 
 fn detect_colors() -> Option<u16> {
@@ -92,62 +55,47 @@ fn detect_colors() -> Option<u16> {
     }
 }
 
-struct Ui {
-    client: Client,
-    scroll: u16,
-    help_scroll: Option<u16>,
+pub(crate) struct Ui {
+    pub(crate) client: Client,
+    pub(super) scroll: u16,
+    pub(super) help_scroll: Option<u16>,
     synced_help_open: bool,
     synced_scroll_reset_epoch: u64,
     focus: focus::Focus,
     motion: Cell<MotionMode>,
     frame_epoch: Instant,
     frame_interval: Duration,
-    detected_colors: Option<u16>,
-    theme_palette: Cell<Palette>,
-    live_view: live::Viewports,
-    dns_viewport: std::cell::Cell<usize>,
-    dns_detail_max: std::cell::Cell<u16>,
-    dns_query_max: std::cell::Cell<u16>,
-    dns_status_max: std::cell::Cell<u16>,
+    pub(crate) detected_colors: Option<u16>,
     palette: Option<shell::Palette>,
-    /// Reject late view-opening results after the user has switched overlays.
-    profile_viewport: std::cell::Cell<usize>,
-    /// Items reachable by Overview scrolling; narrow layouts include proxy groups.
-    overview_cursor: usize,
-    chain_focus: std::cell::RefCell<Option<(String, u32, chain::Source)>>,
-    overview_item_count: std::cell::Cell<usize>,
-    /// Proxy group unfolded in place in the Overview's group column, and the
-    /// node row under the cursor inside it (None while the group row is focused).
-    overview_unfolded: Option<String>,
-    overview_member: Option<usize>,
-    /// First time each transient notice was shown; errors remain until resolved.
-    /// Next expiry from the last rendered notices, consumed once to wake an idle UI.
-    hits: std::cell::RefCell<crate::kit::HitMap<dashboard::Target>>,
-    operation_steps: Vec<String>,
-    operation_result: Option<String>,
+    pub(super) profile_viewport: Cell<usize>,
+    pub(super) overview_cursor: usize,
+    hits: std::cell::RefCell<crate::kit::HitMap<shell::Target>>,
     task_view: background::TaskView,
-    monitor_max_scroll: std::cell::Cell<u16>,
-    /// Open the editor's search as soon as a requested editor arrives.
-    settings_cursor: usize,
-    settings_view: settings::View,
-    home_cursor: usize,
-    home_right_cursor: usize,
-    wizard_takeover_cursor: usize,
-    rule_sim_focus: bool,
-    remedy_detail_open: bool,
-    previous_page: usize,
+    pub(super) settings_cursor: usize,
+    pub(super) settings_scroll: Cell<usize>,
+    pub(super) wizard_takeover_cursor: usize,
+    pub(super) rule_sim_focus: bool,
+    pub(super) remedy_detail_open: bool,
+    pub(super) confirm_focus: usize,
+    pub(super) nettool_index: usize,
+    pub(super) conn_detail_sheet: bool,
+    pub(super) dns_detail_sheet: bool,
+    pub(super) previous_page: usize,
     /// Mouse capture change for the event loop, which owns the terminal.
-    mouse_request: Option<bool>,
-    quit_after_save: bool,
-    quit_confirmed: bool,
-    vim_g: bool,
+    pub(super) mouse_request: Option<bool>,
+    pub(super) quit_after_save: bool,
+    pub(super) quit_confirmed: bool,
+    pub(super) vim_g: bool,
+    pub(super) forced_unicode: Option<bool>,
 }
+
 impl std::ops::Deref for Ui {
     type Target = Client;
     fn deref(&self) -> &Client {
         &self.client
     }
 }
+
 impl std::ops::DerefMut for Ui {
     fn deref_mut(&mut self) -> &mut Client {
         &mut self.client
@@ -155,49 +103,10 @@ impl std::ops::DerefMut for Ui {
 }
 
 impl Ui {
-    fn sync_overlays(&mut self) {
-        if self.client.overlays.scroll_reset_epoch != self.synced_scroll_reset_epoch {
-            self.scroll = 0;
-            self.synced_scroll_reset_epoch = self.client.overlays.scroll_reset_epoch;
-        }
-        if self.client.overlays.help_open != self.synced_help_open {
-            self.synced_help_open = self.client.overlays.help_open;
-            self.help_scroll = self.synced_help_open.then_some(0);
-        } else if self.help_scroll.is_some() != self.synced_help_open {
-            self.synced_help_open = self.help_scroll.is_some();
-            self.client.overlays.help_open = self.synced_help_open;
-        }
-    }
-
-    fn set_help_scroll(&mut self, value: Option<u16>) {
-        self.help_scroll = value;
-        self.synced_help_open = value.is_some();
-        self.client.overlays.help_open = self.synced_help_open;
-    }
-
-    fn submit_prompt(&mut self, input: String) -> Input {
-        let out = match self.client.submit_prompt(input) {
-            Ok(input) => {
-                self.prompt_error = None;
-                input
-            }
-            Err(error) => {
-                self.prompt_error = Some(format!("{:#}", error.error));
-                Input::Idle
-            }
-        };
-        self.sync_overlays();
-        out
-    }
-
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let remote =
             std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some();
         let detected_colors = detect_colors();
-        let theme_palette = Palette {
-            accent: None,
-            depth: depth_from_count(detected_colors),
-        };
         let client = Client::new();
         let motion = Cell::new(client.preferences.motion);
         let help_scroll = client.overlays.help_open.then_some(0);
@@ -214,87 +123,140 @@ impl Ui {
             frame_epoch: Instant::now(),
             frame_interval: Duration::from_millis(if remote { 67 } else { 34 }),
             detected_colors,
-            theme_palette: Cell::new(theme_palette),
-            live_view: Default::default(),
-            dns_viewport: Default::default(),
-            dns_detail_max: Default::default(),
-            dns_query_max: Default::default(),
-            dns_status_max: Default::default(),
             palette: None,
-            profile_viewport: std::cell::Cell::new(1),
+            profile_viewport: Cell::new(1),
             overview_cursor: 0,
-            chain_focus: Default::default(),
-            overview_item_count: Default::default(),
-            overview_unfolded: None,
-            overview_member: None,
             hits: Default::default(),
-            operation_steps: Vec::new(),
-            operation_result: None,
             task_view: Default::default(),
-            monitor_max_scroll: Default::default(),
             settings_cursor: 0,
-            settings_view: Default::default(),
-            home_cursor: 0,
-            home_right_cursor: 0,
+            settings_scroll: Cell::new(0),
             wizard_takeover_cursor: 0,
             rule_sim_focus: false,
             remedy_detail_open: false,
-            previous_page: shell::HOME,
+            confirm_focus: 0,
+            nettool_index: 0,
+            conn_detail_sheet: false,
+            dns_detail_sheet: false,
+            previous_page: shell::OVERVIEW,
             mouse_request: None,
             quit_after_save: false,
             quit_confirmed: false,
             vim_g: false,
+            forced_unicode: None,
         }
     }
+
+    fn sync_overlays(&mut self) {
+        if self.client.overlays.scroll_reset_epoch != self.synced_scroll_reset_epoch {
+            self.scroll = 0;
+            self.synced_scroll_reset_epoch = self.client.overlays.scroll_reset_epoch;
+        }
+        if self.client.overlays.help_open != self.synced_help_open {
+            self.synced_help_open = self.client.overlays.help_open;
+            self.help_scroll = self.synced_help_open.then_some(0);
+        } else if self.help_scroll.is_some() != self.synced_help_open {
+            self.synced_help_open = self.help_scroll.is_some();
+            self.client.overlays.help_open = self.synced_help_open;
+        }
+    }
+
+    pub(super) fn set_help_scroll(&mut self, value: Option<u16>) {
+        self.help_scroll = value;
+        self.synced_help_open = value.is_some();
+        self.client.overlays.help_open = self.synced_help_open;
+    }
+
+    pub(super) fn submit_prompt(&mut self, input: String) -> Input {
+        let out = match self.client.submit_prompt(input) {
+            Ok(input) => {
+                self.prompt_error = None;
+                input
+            }
+            Err(error) => {
+                self.prompt_error = Some(format!("{:#}", error.error));
+                Input::Idle
+            }
+        };
+        self.sync_overlays();
+        out
+    }
+
     pub(super) fn motion_mode(&self) -> MotionMode {
         self.motion.get()
     }
+
     pub(super) fn spinner(&self) -> &'static str {
-        const FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
-        if self.motion.get() != MotionMode::Normal {
-            return "⟳";
+        const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        if self.motion.get() != MotionMode::Normal || !tokens::active().unicode {
+            return tokens::glyphs().ellipsis;
         }
         let step = (self.frame_epoch.elapsed().as_millis() / 80) as usize;
         FRAMES[step % FRAMES.len()]
     }
-    pub(super) fn set_palette(&self, accent: Color, depth: settings::ColorDepth) {
-        use crate::kit::theme::Depth;
-        let depth = match depth {
-            settings::ColorDepth::Auto => depth_from_count(self.detected_colors),
-            settings::ColorDepth::TrueColor => Depth::TrueColor,
-            settings::ColorDepth::Ansi256 => Depth::Ansi256,
-            settings::ColorDepth::Ansi16 => Depth::Ansi16,
-            settings::ColorDepth::Monochrome => Depth::Monochrome,
-        };
-        self.theme_palette.set(Palette {
-            accent: (accent != crate::theme::BLUE).then_some(accent),
-            depth,
-        });
+
+    pub(super) fn load_preferences(&mut self, path: PathBuf) {
+        self.client.load_preferences(path);
+        self.apply_preferences(None);
     }
-    fn apply_palette(&self, f: &mut Frame<'_>) {
-        let palette = self.theme_palette.get();
-        if palette.accent.is_none() && palette.depth == crate::kit::theme::Depth::TrueColor {
-            return;
+
+    pub(super) fn change_preferences(&mut self, change: impl FnOnce(&mut crate::client::preferences::Preferences)) -> bool {
+        let previous = self.client.preferences.clone();
+        let changed = self.client.change_preferences(change);
+        self.apply_preferences(Some(&previous));
+        changed
+    }
+
+    pub(super) fn apply_preferences(
+        &mut self,
+        previous: Option<&crate::client::preferences::Preferences>,
+    ) {
+        let effects = crate::client::settings::effects(previous, &self.client.preferences);
+        if let Some(motion) = effects.motion {
+            self.motion.set(motion);
         }
-        for cell in &mut f.buffer_mut().content {
-            let (fg, bg, modifier) = crate::kit::theme::degrade(
-                cell.fg,
-                cell.bg,
-                cell.modifier,
-                palette.depth,
-                palette.accent,
-            );
-            cell.fg = fg;
-            cell.bg = bg;
-            cell.modifier = modifier;
+        if let Some(mouse) = effects.mouse {
+            self.mouse_request = Some(mouse);
         }
     }
-    /// Switches the Profiles list between proxy instances and rule cores.
-    fn paste(&mut self, text: &str) {
+
+    pub(super) fn runtime_rates_available(&self) -> bool {
+        self.client.live_rates_available()
+    }
+
+    pub(super) fn accept_runtime(&mut self, name: String, snapshot: astra_model::runtime::Snapshot) {
+        self.client.accept_runtime_view(
+            name,
+            astra_model::runtime::RuntimeView {
+                snapshot,
+                telemetry: None,
+            },
+        );
+    }
+
+    pub(super) fn expire_connection_highlights(&mut self) -> bool {
+        self.client.expire_connection_highlights()
+    }
+
+    pub(super) fn toggle_live_pause(&mut self) -> Input {
+        self.client.toggle_live_pause()
+    }
+
+    pub(super) fn open_runtime_group(&mut self) {
+        self.client.open_runtime_group();
+        if self.runtime_picker.is_some() {
+            self.focus.region = focus::Region::Secondary;
+        }
+    }
+
+    pub(super) fn key(&mut self, key: event::KeyEvent) -> Input {
         self.sync_overlays();
-        if self.overlays.monitor.is_some() {
-            return;
-        }
+        let out = self.key_with_layers(key);
+        self.sync_overlays();
+        out
+    }
+
+    pub(super) fn paste(&mut self, text: &str) {
+        self.sync_overlays();
         if self.background_paste(text) {
             return;
         }
@@ -305,8 +267,7 @@ impl Ui {
             palette.insert(text);
             return;
         }
-        if self.overlays.diagnostics.is_some()
-            || self.overlays.explanation.is_some()
+        if self.overlays.explanation.is_some()
             || self.prompt.as_ref().is_some_and(Prompt::confirmation)
         {
             return;
@@ -329,74 +290,6 @@ impl Ui {
             self.prompt_error = None;
             self.client.paste_content(text);
         }
-        self.sync_overlays();
-    }
-    fn key(&mut self, key: event::KeyEvent) -> Input {
-        self.sync_overlays();
-        if key.kind == KeyEventKind::Release {
-            return Input::Idle;
-        }
-        if key.kind == KeyEventKind::Repeat {
-            let navigation = matches!(
-                key.code,
-                KeyCode::Up
-                    | KeyCode::Down
-                    | KeyCode::Left
-                    | KeyCode::Right
-                    | KeyCode::Home
-                    | KeyCode::End
-                    | KeyCode::PageUp
-                    | KeyCode::PageDown
-            ) || (key.modifiers.is_empty()
-                && matches!(key.code, KeyCode::Char('h' | 'j' | 'k' | 'l'))
-                && self.prompt.as_ref().is_none_or(|p| !p.confirmation()))
-                || (key.modifiers == KeyModifiers::CONTROL
-                    && matches!(key.code, KeyCode::Char('d' | 'u'))
-                    && !self.repeat_text_input_active()
-                    && self.prompt.is_none());
-            let text = self.repeat_text_input_active()
-                && matches!(
-                    key.code,
-                    KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
-                )
-                && !key.modifiers.contains(KeyModifiers::CONTROL);
-            if !navigation && !text && !commands::repeatable(key) {
-                return Input::Idle;
-            }
-        }
-        let allow_alt_newline = key.modifiers == KeyModifiers::ALT
-            && key.code == KeyCode::Enter
-            && self
-                .prompt
-                .as_ref()
-                .is_some_and(Prompt::allows_multiline_input);
-        let allow_alt_settings_reorder = key.modifiers == KeyModifiers::ALT
-            && matches!(key.code, KeyCode::Up | KeyCode::Down)
-            && self.page == shell::SETTINGS
-            && self.prompt.is_none();
-        if !allow_alt_newline
-            && !allow_alt_settings_reorder
-            && key.modifiers.intersects(
-                KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
-            )
-        {
-            return Input::Idle;
-        }
-        let out = self.key_with_layers(key);
-        self.sync_overlays();
-        out
-    }
-
-    fn insert_prompt_newline(&mut self) {
-        if self.overlays.prefilled_input {
-            self.input.clear();
-            self.input_cursor = 0;
-            self.overlays.prefilled_input = false;
-        }
-        let byte = self.prompt_byte();
-        self.input.insert(byte, '\n');
-        self.input_cursor += 1;
-        self.prompt_error = None;
     }
 
     pub(super) fn key_text_prompt(&mut self, key: event::KeyEvent) -> Input {
@@ -404,25 +297,24 @@ impl Ui {
             .prompt
             .as_ref()
             .is_some_and(Prompt::allows_multiline_input);
+        if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('u') {
+            self.input.clear();
+            self.input_cursor = 0;
+            self.prompt_error = None;
+            self.overlays.prefilled_input = false;
+            return Input::Idle;
+        }
         match key.code {
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.input.clear();
-                self.input_cursor = 0;
-                self.prompt_error = None;
-                self.overlays.prefilled_input = false;
-            }
-            KeyCode::Char('j')
-                if multiline && key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                self.insert_prompt_newline();
-            }
             KeyCode::Enter
                 if multiline
                     && key
                         .modifiers
                         .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
             {
-                self.insert_prompt_newline();
+                let byte = self.prompt_byte();
+                self.input.insert(byte, '\n');
+                self.input_cursor += 1;
+                self.prompt_error = None;
             }
             KeyCode::Esc => {
                 self.prompt_error = None;
@@ -498,11 +390,7 @@ impl Ui {
         let no_ctrl_alt = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        if ctrl
-            && key.code == KeyCode::Char('t')
-            && editor.browsing()
-            && !nodes
-        {
+        if ctrl && key.code == KeyCode::Char('t') && editor.browsing() && !nodes {
             if let Some(editor) = &self.editor {
                 let name = editor.name.clone();
                 self.prompt(Prompt::Explain(name));
@@ -510,60 +398,17 @@ impl Ui {
             }
             return self.explain_active_route();
         }
-        if editor.browsing() && no_ctrl_alt && key.code == KeyCode::Char('c') && !editor.form.vim_z
-        {
-            return self.editor_toggle_connect();
-        }
-        if nodes && editor.browsing() && no_ctrl_alt && key.code == KeyCode::Char('w') {
-            self.client.toggle_proxies_subview();
-            return Input::Idle;
-        }
-        if routing && editor.browsing() && no_ctrl_alt {
-            match key.code {
-                KeyCode::Char('t') => return self.explain_active_route(),
-                KeyCode::Char('U') => {
-                    return self.active_operation(Operation::UpdateSubscriptions);
-                }
-                KeyCode::Char('e') => {
-                    let on_rule_set = editor.document().ok().is_some_and(|doc| {
-                        editor
-                            .visible_rows(&doc)
-                            .get(editor.form.selected)
-                            .is_some_and(|row| {
-                                row.path().iter().any(|part| {
-                                    matches!(part, astra_model::document::PathPart::Key(k) if k == "rule_sets")
-                                })
-                            })
-                    });
-                    if !on_rule_set {
-                        self.client.cycle_rules_subview();
-                        return Input::Idle;
-                    }
-                }
-                _ => {}
-            }
-        }
         let action = if (config || nodes) && editor.requests_subscription_update(key) {
             Some(EditorAction::UpdateSubscriptions)
-        } else if config
-            && editor.browsing()
-            && editor.requests_migrate_subscriptions(key)
-        {
+        } else if config && editor.browsing() && editor.requests_migrate_subscriptions(key) {
             Some(EditorAction::MigrateSubscriptions)
-        } else if config
-            && editor.browsing()
-            && editor.requests_split_inline_nodes(key)
-        {
+        } else if config && editor.browsing() && editor.requests_split_inline_nodes(key) {
             Some(EditorAction::SplitInlineNodes)
-        } else if nodes && editor.browsing() && no_ctrl_alt && key.code == KeyCode::Char('[') {
-            Some(EditorAction::PrevNodeSource)
-        } else if nodes && editor.browsing() && no_ctrl_alt && key.code == KeyCode::Char(']') {
-            Some(EditorAction::NextNodeSource)
-        } else if nodes && editor.browsing() && no_ctrl_alt && key.code == KeyCode::Char('A') {
+        } else if nodes && editor.browsing() && no_ctrl_alt && key.code == KeyCode::Char('a') {
             Some(EditorAction::AttachNodeFile)
         } else if nodes && editor.browsing() && no_ctrl_alt && key.code == KeyCode::Char('S') {
             Some(EditorAction::AddSubscriptionNodeFile)
-        } else if nodes && editor.browsing() && no_ctrl_alt && key.code == KeyCode::Char('X') {
+        } else if nodes && editor.browsing() && no_ctrl_alt && key.code == KeyCode::Char('d') {
             Some(EditorAction::DetachNodeFile)
         } else if ctrl && key.code == KeyCode::Char('o') {
             Some(EditorAction::Import)
@@ -600,187 +445,91 @@ impl Ui {
         Input::Idle
     }
 
-    fn operation_text(&self) -> String {
-        if self.operation_steps.is_empty()
-            || self
-                .operation_result
-                .as_ref()
-                .is_some_and(|result| result != &self.message)
-        {
-            return t(&self.message).to_owned();
-        }
-        self.operation_steps.last().cloned().unwrap_or_default()
-    }
-    #[cfg(test)]
-    async fn execute(
-        &mut self,
-        socket: &std::path::Path,
-        action: Action,
-        origin: Option<(Prompt, String)>,
-    ) -> bool {
-        let input = operations::OperationInput::capture(self);
-        let result = operations::perform(socket, input, action.clone(), origin).await;
-        self.apply_operation(
-            result,
-            &action,
-            operations::ApplyContext {
-                same: true,
-                log_target_current: true,
-                background: false,
-            },
-        )
-    }
-    fn draw(&self, terminal: &mut crate::kit::Screen) -> Result<()> {
+    pub(super) fn draw(&self, terminal: &mut crate::kit::Screen) -> Result<()> {
         crate::kit::frame::draw(terminal, |frame| {
             self.render(frame);
-            self.apply_palette(frame);
         })?;
         Ok(())
     }
-    /// Details of the selected instance: labels muted, state in its status color.
-    fn selection_status(&self) -> Text<'static> {
-        let Some(row) = self.selected() else {
-            return Text::default();
-        };
-        let label = crate::kit::theme::label();
-        let mut text = Text::from(vec![
-            Line::styled(row.instance.config.display().to_string(), label),
-            Line::from(vec![
-                Span::styled(format!("{}: ", t("State")), label),
-                Span::styled(
-                    t(&row.state).to_owned(),
-                    Style::default().fg(crate::theme::state_color(&row.state)),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("PID ", label),
-                Span::raw(
-                    row.pid
-                        .map(|pid| pid.to_string())
-                        .unwrap_or_else(|| "—".into()),
-                ),
-                Span::styled(format!(" · {} ", t("Uptime")), label),
-                Span::raw(crate::client::format::duration(row.uptime)),
-            ]),
-        ]);
-        let mut lines: Vec<String> = Vec::new();
-        if let Some(details) = self.details.get(&row.instance.name) {
-            if !details.modes.is_empty() {
-                lines.push(
-                    details
-                        .modes
-                        .iter()
-                        .map(|mode| t(mode))
-                        .collect::<Vec<_>>()
-                        .join(" + "),
-                );
-            }
-            lines.extend(details.listeners.iter().cloned());
-            lines.push(format!(
-                "{}: {}",
-                t("Log level"),
-                details.log_level.as_str().to_uppercase()
-            ));
-            lines.push(tr!(
-                "{} outbounds: {}",
-                details.outbound_count,
-                details.outbounds.join(", ")
-            ));
-            if !details.modes.iter().any(|m| m == "Standalone") {
-                lines.push(tr!("{} rules", details.rules));
-            }
+
+    /// Resolve active design tokens once per frame and render the complete UI.
+    pub(crate) fn render(&self, f: &mut Frame<'_>) {
+        let area = f.area();
+        let mut pal = tokens::resolve(&self.preferences, self.detected_colors, area.width);
+        if let Some(u) = self.forced_unicode {
+            pal.unicode = u;
         }
-        text.extend(lines.into_iter().map(Line::from));
-        text
-    }
-    fn render(&self, f: &mut Frame<'_>) {
+        tokens::set_active(pal);
         self.hits.borrow_mut().clear();
-        if let Some(view) = &self.overlays.monitor {
-            self.monitor_max_scroll
-                .set(monitor::render(view, f, f.area()));
+
+        // Viewport minimum size guard (< 60 cols or < 16 rows per DESIGN.md §5.1).
+        if area.width < 60 || area.height < 16 {
+            crate::kit::state::render_too_small(f, area);
+            self.apply_monochrome_pass(f, pal.depth);
             return;
         }
-        if let Some(view) = &self.overlays.diagnostics {
-            crate::diagnostics::render(view, f, f.area());
-            self.render_palette(f);
-            if let Some(scroll) = self.help_scroll {
-                let text = self.command_help();
-                let area = f.area();
-                crate::help::render(
-                    f,
-                    area,
-                    &text,
-                    scroll,
-                    crate::kit::Panel::new(format!(" {} ", t("Help")))
-                        .focused(true)
-                        .block(),
-                    true,
-                );
-            }
-            self.render_background(f);
-            return;
-        }
+
         let content_area = self.render_frame(f);
         let prompt_view = self
             .prompt
             .as_ref()
+            .filter(|p| !p.confirmation() && !p.picker())
             .map(|prompt| self.prompt_detail(prompt, content_area.height));
-        let detail_height = if let Some((_, height, _)) = &prompt_view {
-            *height
-        } else {
-            0
-        };
+        let detail_height = prompt_view.as_ref().map_or(0, |(_, h, _)| *h);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(3), Constraint::Length(detail_height)])
             .split(content_area);
-        self.render_content(f, chunks[0]);
-        self.render_detail(f, chunks[1], false, prompt_view);
-        self.render_confirm_popup(f);
-        self.render_node_transfer(f);
-        self.render_wizard(f);
-        self.render_chain_editor(f);
-        self.render_history_picker(f);
-        if let Some(view) = &self.overlays.diagnostics {
-            crate::diagnostics::render(view, f, f.area());
+
+        if let Some(editor) = &self.editor {
+            crate::editor::render(editor, f, chunks[0]);
+        } else {
+            self.render_active_page(f, chunks[0]);
         }
-        if let Some(view) = &self.overlays.explanation {
-            crate::explanation::render(view, f, f.area());
+
+        if let Some((detail, _, wrap)) = prompt_view {
+            let mut widget = Paragraph::new(detail).style(pal.sunken_style());
+            if wrap {
+                widget = widget.wrap(Wrap { trim: false });
+            }
+            f.render_widget(widget, chunks[1]);
         }
-        self.render_palette(f);
-        self.render_page_help(f);
+
+        // Render modal sheets, drawers, dialogs, palette, and help in precedence order.
         self.render_background(f);
+        if let Some(view) = &self.overlays.explanation {
+            let sheet = crate::kit::overlay::sheet_rect(chunks[0]);
+            crate::explanation::render(view, f, sheet);
+        }
+        self.render_history_picker(f);
+        self.render_chain_editor(f);
+        self.render_wizard(f);
+        self.render_node_transfer(f);
+        self.render_confirm_popup(f);
+        self.render_palette(f);
+        if let Some(scroll) = self.help_scroll {
+            crate::help::render_keymap_overlay(f, f.area(), scroll);
+        }
+
+        self.apply_monochrome_pass(f, pal.depth);
     }
 
-    fn render_content(&self, f: &mut Frame<'_>, area: ratatui::layout::Rect) {
-        if let Some(editor) = &self.editor {
-            crate::editor::render(editor, f, area);
-        } else {
-            match self.page {
-                shell::HOME => self.render_home(f, area),
-                shell::PROXIES => self.render_proxies(f, area),
-                shell::ACTIVITY => self.render_activity(f, area),
-                shell::RULES => self.render_rules_view(f, area),
-                shell::DOCTOR => self.render_doctor(f, area),
-                shell::PROFILES => self.render_profiles_dual(f, area),
-                shell::SETTINGS => self.render_settings(f, area),
-                _ => self.render_home(f, area),
-            }
+    fn apply_monochrome_pass(&self, f: &mut Frame<'_>, depth: Depth) {
+        if depth != Depth::Monochrome {
+            return;
+        }
+        for cell in &mut f.buffer_mut().content {
+            let (fg, bg, modifier) =
+                tokens::degrade_cell_monochrome(cell.fg, cell.bg, cell.modifier);
+            cell.fg = fg;
+            cell.bg = bg;
+            cell.modifier = modifier;
         }
     }
 
     fn prompt_detail(&self, prompt: &Prompt, content_height: u16) -> (Text<'static>, u16, bool) {
-        if prompt.picker() {
-            return (prompt.title().to_owned().into(), 3, true);
-        }
-        if prompt.confirmation() {
-            let height = if self.prompt_error.is_some() { 4 } else { 3 };
-            return (
-                format!("{}\n{}", prompt.title(), Self::confirm_footer(prompt)).into(),
-                height,
-                true,
-            );
-        }
+        let pal = tokens::active();
+        let g = pal.glyphs();
         let byte = self.prompt_byte();
         let combined = format!("{}▏{}", &self.input[..byte], &self.input[byte..]);
         let raw_lines: Vec<&str> = combined.split('\n').collect();
@@ -794,19 +543,17 @@ impl Ui {
         };
         let mut lines = vec![Line::styled(
             title,
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(ratatui::style::Modifier::BOLD),
+            pal.fg(Role::Warning).add_modifier(Modifier::BOLD),
         )];
         let (height, wrap) = if total <= 1 {
             lines.push(Line::from(vec![
-                Span::styled("› ", Style::default().fg(crate::kit::theme::FOCUS)),
-                Span::raw(raw_lines[0].to_owned()),
+                Span::styled(format!("{} ", g.chevron_r), pal.fg(Role::Accent)),
+                Span::styled(raw_lines[0].to_owned(), pal.fg(Role::Text)),
             ]));
             if let Some(error) = &self.prompt_error {
                 lines.push(Line::styled(
-                    format!("{} {error}", crate::kit::theme::Tone::Danger.icon()),
-                    Style::default().fg(Color::Red),
+                    format!("{} {error}", g.fail),
+                    pal.fg(Role::Danger),
                 ));
             }
             (3 + err_lines as u16, true)
@@ -821,18 +568,21 @@ impl Ui {
                 start = total.saturating_sub(max_show);
             }
             let end = (start + max_show).min(total);
-            for (idx, text) in raw_lines.iter().enumerate().take(end).skip(start) {
+            for (idx, text_line) in raw_lines.iter().enumerate().take(end).skip(start) {
                 let prefix = if idx == cursor_line {
-                    Span::styled("› ", Style::default().fg(crate::kit::theme::FOCUS))
+                    Span::styled(format!("{} ", g.chevron_r), pal.fg(Role::Accent))
                 } else {
-                    Span::styled("│ ", Style::default().fg(Color::DarkGray))
+                    Span::styled(format!("{} ", g.vbar), pal.fg(Role::TextFaint))
                 };
-                lines.push(Line::from(vec![prefix, Span::raw((*text).to_owned())]));
+                lines.push(Line::from(vec![
+                    prefix,
+                    Span::styled((*text_line).to_owned(), pal.fg(Role::Text)),
+                ]));
             }
             if let Some(error) = &self.prompt_error {
                 lines.push(Line::styled(
-                    format!("{} {error}", crate::kit::theme::Tone::Danger.icon()),
-                    Style::default().fg(Color::Red),
+                    format!("{} {error}", g.fail),
+                    pal.fg(Role::Danger),
                 ));
             }
             let max_allowed = content_height.saturating_sub(3).max(3) as usize;
@@ -840,53 +590,6 @@ impl Ui {
             (computed, false)
         };
         (Text::from(lines), height, wrap)
-    }
-
-    fn render_detail(
-        &self,
-        f: &mut Frame<'_>,
-        area: ratatui::layout::Rect,
-        list_page: bool,
-        prompt_view: Option<(Text<'static>, u16, bool)>,
-    ) {
-        let (detail, wrap): (Text, bool) = if let Some((detail, _, wrap)) = prompt_view {
-            (detail, wrap)
-        } else if list_page {
-            (self.selection_status(), true)
-        } else {
-            (Text::default(), true)
-        };
-        let widget = Paragraph::new(detail).style(if self.prompt.is_some() {
-            Style::default().fg(Color::Yellow)
-        } else {
-            Style::default()
-        });
-        let widget = if wrap {
-            widget.wrap(Wrap { trim: false })
-        } else {
-            widget
-        };
-        f.render_widget(widget, area);
-    }
-
-    fn render_page_help(&self, f: &mut Frame<'_>) {
-        if let Some(scroll) = self.help_scroll {
-            let text = self.command_help();
-            let popup = crate::help::popup(f.area(), &text);
-            crate::help::render(
-                f,
-                popup,
-                &text,
-                scroll,
-                crate::kit::Panel::new(format!(" {} ", t("Page operations")))
-                    .focused(true)
-                    .hints(Line::from(crate::theme::key_hints(t(
-                        "↑↓ scroll · ? / Esc close",
-                    ))))
-                    .block(),
-                true,
-            );
-        }
     }
 }
 
@@ -901,6 +604,7 @@ pub async fn run(
         .run_until(event_loop::run_local(socket, context, launch))
         .await
 }
+
 /// Ask the manager for a hand-off, run sudo on the real terminal, and wait for
 /// the elevated core as a background job so the UI stays responsive.
 #[cfg(unix)]
@@ -920,8 +624,6 @@ async fn elevate(
             return;
         }
     };
-    // Re-check the paths immediately before launch. Installation trust is
-    // advisory for Astra; the system sudo helper must remain root-controlled.
     let (program, sudo) = match astra_platform::unix_handoff::inspect_program(&offer.binary)
         .and_then(|program| {
             astra_platform::unix_handoff::ensure_root_controlled(&offer.sudo)
@@ -949,7 +651,6 @@ async fn elevate(
             .status()
             .map_err(Into::into)
     })();
-    // Always restore the TUI, including when sudo or the terminal setup fails.
     let restored = (|| -> Result<()> {
         screen.resume()?;
         terminal.backend_mut().writer_mut().invalidate();
@@ -997,9 +698,5 @@ async fn elevate(
 }
 
 #[cfg(test)]
-#[path = "test/ui_test.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "test/ui_stage3_test.rs"]
-mod stage3_tests;
+#[path = "test/snapshot_test.rs"]
+mod snapshot_tests;

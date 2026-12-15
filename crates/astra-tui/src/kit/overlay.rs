@@ -13,8 +13,8 @@ use ratatui::{
 
 /// Compute top-anchored palette popup rectangle at row 2 (`width = min(76, cols-4)`).
 pub fn palette_rect(area: Rect, body_rows: usize) -> Rect {
-    let w = area.width.saturating_sub(4).min(76).max(24).min(area.width);
-    let max_body = area.height.saturating_sub(6).min(14).max(1);
+    let w = area.width.saturating_sub(4).clamp(24, 76).min(area.width);
+    let max_body = area.height.saturating_sub(6).clamp(1, 14);
     let h = ((body_rows as u16).clamp(1, max_body) + 4).min(area.height);
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + 2.min(area.height.saturating_sub(h));
@@ -124,7 +124,7 @@ pub struct DialogSpec<'a> {
 
 /// Render a centered confirmation dialog in `Role::Raised` and return `(cancel_rect, confirm_rect)`.
 pub fn render_dialog(f: &mut Frame<'_>, area: Rect, spec: &DialogSpec<'_>) -> (Rect, Rect) {
-    let w = area.width.saturating_sub(4).min(60).max(28).min(area.width);
+    let w = area.width.saturating_sub(4).clamp(28, 60).min(area.width);
     let body_w = w.saturating_sub(4).max(1) as usize;
     let body_lines = spec
         .body

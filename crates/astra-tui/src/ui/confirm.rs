@@ -1,9 +1,13 @@
-//! Unified confirmation prompt keys and popup rendering.
+//! Unified confirmation dialog keys and token-styled raised popup (DESIGN.md §0.5 & §4).
 use super::layers::Handled;
+use super::shell::Target;
 use super::*;
+use crate::kit::overlay::{render_dialog, DialogSpec};
+use crate::kit::tokens::Role;
 
 impl Ui {
-    /// Handles 1-keystroke confirmations; `Enter` always performs safe cancel.
+    /// Handles confirmation dialogs: Cancel focused by default on destructive actions,
+    /// `Tab`/`←`/`→`/`h`/`l` switches button focus, `y` confirms, `n`/`Esc` cancels.
     pub(super) fn key_confirm(&mut self, key: event::KeyEvent) -> Handled {
         let Some(prompt) = self.prompt.clone() else {
             return Handled::Pass;
@@ -14,7 +18,9 @@ impl Ui {
         match prompt {
             Prompt::QuitUnsaved => self.key_quit_unsaved(key),
             Prompt::OverwriteConflict { .. } => self.key_overwrite_conflict(key),
-            Prompt::Remedy(_) | Prompt::ForceTakeover { .. } => self.key_enter_confirm(key, matches!(prompt, Prompt::Remedy(_))),
+            Prompt::Remedy(_) | Prompt::ForceTakeover { .. } => {
+                self.key_enter_confirm(key, matches!(prompt, Prompt::Remedy(_)))
+            }
             _ => self.key_standard_confirm(key),
         }
     }
@@ -27,22 +33,25 @@ impl Ui {
             KeyCode::Esc | KeyCode::Char('n' | 'N') => {
                 self.prompt = None;
                 self.remedy_detail_open = false;
+                self.confirm_focus = 0;
                 Input::Idle
             }
-            KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
+            KeyCode::Tab | KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {
+                self.confirm_focus = 1 - self.confirm_focus;
+                Input::Idle
+            }
+            KeyCode::Char('y' | 'Y') => {
                 self.remedy_detail_open = false;
+                self.confirm_focus = 0;
+                self.submit_prompt("yes".into())
+            }
+            KeyCode::Enter => {
+                self.remedy_detail_open = false;
+                self.confirm_focus = 0;
                 self.submit_prompt("yes".into())
             }
             KeyCode::Char('d') if allow_detail => {
                 self.remedy_detail_open = !self.remedy_detail_open;
-                Input::Idle
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.scroll = self.scroll.saturating_sub(1);
-                Input::Idle
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.scroll = self.scroll.saturating_add(1);
                 Input::Idle
             }
             _ => Input::Idle,
@@ -60,17 +69,33 @@ impl Ui {
             return Handled::Consumed(Input::Idle);
         }
         let input = match key.code {
-            KeyCode::Esc | KeyCode::Enter => {
+            KeyCode::Esc => {
                 self.prompt = None;
+                self.confirm_focus = 0;
                 Input::Idle
+            }
+            KeyCode::Tab | KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {
+                self.confirm_focus = 1 - self.confirm_focus;
+                Input::Idle
+            }
+            KeyCode::Enter => {
+                self.prompt = None;
+                let foc = std::mem::take(&mut self.confirm_focus);
+                if foc == 1 {
+                    self.save_and_quit()
+                } else {
+                    Input::Idle
+                }
             }
             KeyCode::Char('d' | 'D' | 'n' | 'N') => {
                 self.prompt = None;
+                self.confirm_focus = 0;
                 self.quit_confirmed = true;
                 Input::Quit
             }
             KeyCode::Char('y' | 'Y') => {
                 self.prompt = None;
+                self.confirm_focus = 0;
                 self.save_and_quit()
             }
             _ => Input::Idle,
@@ -85,6 +110,7 @@ impl Ui {
         let input = match key.code {
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n' | 'N') => {
                 self.prompt = None;
+                self.confirm_focus = 0;
                 Input::Idle
             }
             KeyCode::Char('o' | 'O') => self.submit_prompt("yes".into()),
@@ -99,18 +125,27 @@ impl Ui {
             return Handled::Consumed(Input::Idle);
         }
         let input = match key.code {
-            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n' | 'N') => {
+            KeyCode::Esc | KeyCode::Char('n' | 'N') => {
                 self.prompt = None;
+                self.confirm_focus = 0;
                 Input::Idle
             }
-            KeyCode::Char('y' | 'Y') => self.submit_prompt("yes".into()),
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.scroll = self.scroll.saturating_sub(1);
+            KeyCode::Tab | KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {
+                self.confirm_focus = 1 - self.confirm_focus;
                 Input::Idle
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.scroll = self.scroll.saturating_add(1);
-                Input::Idle
+            KeyCode::Enter => {
+                let foc = std::mem::take(&mut self.confirm_focus);
+                if foc == 1 {
+                    self.submit_prompt("yes".into())
+                } else {
+                    self.prompt = None;
+                    Input::Idle
+                }
+            }
+            KeyCode::Char('y' | 'Y') => {
+                self.confirm_focus = 0;
+                self.submit_prompt("yes".into())
             }
             _ => Input::Idle,
         };
@@ -165,33 +200,13 @@ impl Ui {
                 Input::Run(action, None)
             }
             Ok(None) => {
-                self.quit_after_save = false;
                 self.quit_confirmed = true;
                 Input::Quit
             }
             Err(error) => {
-                self.quit_after_save = false;
                 self.notify_error(format!("{error:#}"));
                 Input::Idle
             }
-        }
-    }
-
-    pub(super) fn confirm_footer(prompt: &Prompt) -> String {
-        match prompt {
-            Prompt::OverwriteConflict { .. } => {
-                t("o overwrite · l reload · n / Esc cancel").to_owned()
-            }
-            Prompt::QuitUnsaved => {
-                t("y save & quit · d / n discard & quit · Esc cancel").to_owned()
-            }
-            Prompt::Remedy(Remedy::ReallocatePort { suggested_port, .. }) => {
-                format!("Enter 改用空闲端口 {suggested_port} 并连接 · d 查看详情 · Esc 取消")
-            }
-            Prompt::Remedy(_) => "Enter 确认执行 · d 查看详情 · Esc 取消".to_owned(),
-            Prompt::ForceTakeover { .. } => "Enter 清理状态并启动 · Esc 取消".to_owned(),
-            Prompt::Remove(_) => "y 确认移除 · Esc 取消".to_owned(),
-            _ => t("y confirm · n / Esc cancel").to_owned(),
         }
     }
 
@@ -199,89 +214,136 @@ impl Ui {
         let Some(prompt) = self.prompt.as_ref().filter(|p| p.confirmation()) else {
             return;
         };
-        let tone = match prompt {
-            Prompt::Remove(_)
-            | Prompt::CloseAll { .. }
-            | Prompt::Shutdown
-            | Prompt::Discard
-            | Prompt::QuitUnsaved => crate::kit::theme::Tone::Danger,
-            _ => crate::kit::theme::Tone::Warning,
-        };
-        let mut body = match prompt {
-            Prompt::ImportConfirm { notices, .. } => notices.clone(),
-            Prompt::ForceStart(_) => prompt.body().unwrap_or_default(),
-            Prompt::OverwriteConflict { .. } => {
-                t("The configuration changed on disk since this draft was opened.\no overwrite disk with draft · l reload from disk · n / Esc cancel").into()
+        let (tone, destructive, confirm_label, body, footer) = match prompt {
+            Prompt::Remove(name) => (
+                Role::Danger,
+                true,
+                t("Remove"),
+                tr!(
+                    "Remove profile \"{}\" from list? Configuration file on disk is kept.",
+                    name
+                ),
+                "y confirm · n/Esc cancel",
+            ),
+            Prompt::Shutdown => (
+                Role::Danger,
+                true,
+                t("Stop all"),
+                t("All running cores will be stopped and disconnected.").to_owned(),
+                "y confirm · n/Esc cancel",
+            ),
+            Prompt::CloseAll { name, .. } => {
+                let count = self.live().map_or(0, |s| s.active.max(s.connections.len()));
+                (
+                    Role::Danger,
+                    true,
+                    t("Close all"),
+                    tr!("Close {} active connections on \"{}\"?", count, name),
+                    "y confirm · n/Esc cancel",
+                )
             }
-            Prompt::QuitUnsaved => {
-                t("You have unsaved configuration drafts.\ny save and quit · d / n discard and quit · Esc cancel").into()
-            }
-            _ => prompt.body().unwrap_or_default(),
+            Prompt::StopActive {
+                name,
+                active_connections,
+            } => (
+                Role::Danger,
+                true,
+                t("Stop"),
+                tr!(
+                    "Stop \"{}\"? {} active connections will be dropped.",
+                    name,
+                    active_connections
+                ),
+                "y confirm · n/Esc cancel",
+            ),
+            Prompt::Discard => (
+                Role::Warning,
+                true,
+                t("Discard"),
+                t("Unsaved draft edits will be permanently lost.").to_owned(),
+                "y discard · n/Esc cancel",
+            ),
+            Prompt::QuitUnsaved => (
+                Role::Warning,
+                true,
+                t("Save & quit"),
+                t("You have unsaved configuration drafts. Save before leaving?").to_owned(),
+                "y save & quit · d discard & quit · Esc cancel",
+            ),
+            Prompt::OverwriteConflict { .. } => (
+                Role::Danger,
+                true,
+                t("Overwrite"),
+                t("The file changed on disk since you opened it.").to_owned(),
+                "o overwrite · l reload disk · Esc cancel",
+            ),
+            Prompt::ForceStart(name) => (
+                Role::Warning,
+                true,
+                t("Force start"),
+                tr!("Replace stale session and force start \"{}\"?", name),
+                "y confirm · n/Esc cancel",
+            ),
+            Prompt::ForceTakeover { instance, .. } => (
+                Role::Warning,
+                true,
+                t("Take over"),
+                tr!("Take over stale session and start \"{}\"?", instance),
+                "Enter/y confirm · n/Esc cancel",
+            ),
+            Prompt::DetachNodeFile { label, .. } => (
+                Role::Warning,
+                true,
+                t("Detach"),
+                tr!("Detach external node file \"{}\" from profile?", label),
+                "y confirm · n/Esc cancel",
+            ),
+            Prompt::ElevateTun { name, .. } => (
+                Role::Warning,
+                false,
+                t("Elevate"),
+                tr!("Grant administrator privileges to enable TUN on \"{}\"?", name),
+                "y confirm · n/Esc cancel",
+            ),
+            Prompt::ImportConfirm { notices, .. } => (
+                Role::Warning,
+                false,
+                t("Replace"),
+                if notices.is_empty() {
+                    t("Replace current draft with imported content?").to_owned()
+                } else {
+                    notices.clone()
+                },
+                "y confirm · n/Esc cancel",
+            ),
+            Prompt::Remedy(remedy) => (
+                Role::Warning,
+                false,
+                t("Apply"),
+                format!("{remedy:?}"),
+                "Enter/y apply · n/Esc cancel",
+            ),
+            _ => (
+                Role::Warning,
+                false,
+                t("Confirm"),
+                prompt.title().to_owned(),
+                "y confirm · n/Esc cancel",
+            ),
         };
-        if matches!(prompt, Prompt::Remedy(_)) && self.remedy_detail_open {
-            body.push_str("\n\n安全边界: 仅重分配本地空闲端口，严禁越权终止外部第三方进程 PID。");
-        }
-        let title = match prompt {
-            Prompt::ImportConfirm { .. } => t("Replace editor draft?"),
-            Prompt::ForceStart(_) => t("Force start and replace previous sessions?"),
-            Prompt::OverwriteConflict { .. } => t("File changed on disk"),
-            Prompt::QuitUnsaved => t("Unsaved changes"),
-            _ => prompt.title(),
+        let spec = DialogSpec {
+            title: prompt.title(),
+            body: &body,
+            tone,
+            cancel_label: t("Cancel"),
+            confirm_label,
+            focus: self.confirm_focus,
+            footer_hints: t(footer),
+            destructive,
         };
-        let area = f.area();
-        let title_text = format!(" {title} ");
-        let bottom = Self::confirm_footer(prompt);
-        let body_width = body.lines().map(crate::kit::text::width).max().unwrap_or(0);
-        let content_width = crate::kit::text::width(&title_text)
-            .max(crate::kit::text::width(&bottom) + 2)
-            .max(body_width + 2)
-            .min(u16::MAX as usize) as u16;
-        let preview_width = area
-            .width
-            .saturating_sub(4)
-            .min(content_width.saturating_add(4).clamp(28, 76))
-            .max(1)
-            .min(area.width);
-        let text_width = preview_width.saturating_sub(4).max(1);
-        let content_height = if body.is_empty() {
-            1
-        } else {
-            (Paragraph::new(body.as_str())
-                .wrap(Wrap { trim: false })
-                .line_count(text_width) as u16)
-                .clamp(1, 17)
-        };
-        let popup = crate::kit::layout::popup(
-            area,
-            content_width,
-            content_height,
-            crate::kit::layout::Anchor::Center,
-        );
-        let mut bottom_spans = vec![Span::raw(" ")];
-        bottom_spans.extend(crate::theme::key_hints_fit(
-            &bottom,
-            popup.width.saturating_sub(4) as usize,
-            t("F1 more"),
-        ));
-        bottom_spans.push(Span::raw(" "));
-        crate::kit::layout::clear_popup(f, popup);
-        let inner = crate::kit::Panel::new(title_text)
-            .focused(true)
-            .tone(tone)
-            .hints(Line::from(bottom_spans))
-            .render(f, popup);
-        if !body.is_empty() && inner.width > 0 && inner.height > 0 {
-            let target = if inner.width > 2 {
-                inner.inner(ratatui::layout::Margin::new(1, 0))
-            } else {
-                inner
-            };
-            f.render_widget(
-                Paragraph::new(body)
-                    .wrap(Wrap { trim: false })
-                    .scroll((self.scroll, 0)),
-                target,
-            );
-        }
+        let (cancel_rect, confirm_rect) = render_dialog(f, f.area(), &spec);
+        self.hits.borrow_mut().clear();
+        self.hit(cancel_rect, Target::DialogCancel);
+        self.hit(confirm_rect, Target::DialogConfirm);
     }
 }

@@ -1,13 +1,14 @@
 pub use crate::client::logs::*;
+use crate::kit::tokens::{self, Role};
 use crate::protocol::*;
 use crate::{i18n::t, tr};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Style},
     text::Line,
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
+
 #[cfg(test)]
 pub(crate) fn test_screen(viewer: &Viewer, width: u16, height: u16) -> String {
     let mut terminal =
@@ -23,6 +24,7 @@ pub(crate) fn test_screen(viewer: &Viewer, width: u16, height: u16) -> String {
         .map(|cell| cell.symbol())
         .collect::<String>()
 }
+
 pub(crate) fn render(viewer: &Viewer, frame: &mut Frame<'_>, area: Rect) {
     let parts = Layout::default()
         .direction(Direction::Vertical)
@@ -52,18 +54,17 @@ pub(crate) fn render(viewer: &Viewer, frame: &mut Frame<'_>, area: Rect) {
         .skip(skip)
         .take(height)
         .map(|line| {
-            let color = match line.level {
-                Some(LogLevel::Error) => Color::Red,
-                Some(LogLevel::Warn) => Color::Yellow,
-                Some(LogLevel::Debug | LogLevel::Trace) => Color::Gray,
-                Some(LogLevel::Route) => Color::Cyan,
-                _ => Color::White,
+            let role = match line.level {
+                Some(LogLevel::Error) => Role::Danger,
+                Some(LogLevel::Warn) => Role::Warning,
+                Some(LogLevel::Debug | LogLevel::Trace) => Role::TextMuted,
+                Some(LogLevel::Route) => Role::Info,
+                _ => Role::Text,
             };
-            // Only the matching text is marked; the rest keeps its level color.
             Line::from(crate::theme::mark_matches(
                 &line.text,
                 &viewer.settings.search,
-                Style::default().fg(color),
+                tokens::fg(role),
             ))
         })
         .collect();
@@ -97,8 +98,12 @@ pub(crate) fn render(viewer: &Viewer, frame: &mut Frame<'_>, area: Rect) {
             display
         )
     };
-    let paragraph =
-        Paragraph::new(lines).block(Block::default().title(title).borders(Borders::ALL));
+    let paragraph = Paragraph::new(lines).block(
+        Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(tokens::fg(Role::Line)),
+    );
     let paragraph = if viewer.settings.wrap {
         paragraph
             .wrap(Wrap { trim: false })
@@ -110,7 +115,7 @@ pub(crate) fn render(viewer: &Viewer, frame: &mut Frame<'_>, area: Rect) {
     if viewer.settings.follow && parts[0].height > 2 && parts[0].width > 2 {
         let marker = Rect::new(parts[0].x + 1, parts[0].bottom() - 2, parts[0].width - 2, 1);
         frame.render_widget(
-            Block::default().style(Style::default().bg(Color::DarkGray)),
+            Block::default().style(tokens::bg(Role::SelSubtle)),
             marker,
         );
     }
@@ -120,7 +125,7 @@ pub(crate) fn render(viewer: &Viewer, frame: &mut Frame<'_>, area: Rect) {
             "{} · {}{}",
             viewer.frozen.as_ref().map_or_else(
                 || viewer.status.clone(),
-                |(_, stamp)| format!("{} · 冻结于 {stamp} · 后台仍更新", viewer.status)
+                |(_, stamp)| format!("{} · {} {stamp}", viewer.status, t("Paused"))
             ),
             viewer.session_label(),
             if viewer.sessions.len() > 1 {
@@ -148,6 +153,7 @@ pub(crate) fn render(viewer: &Viewer, frame: &mut Frame<'_>, area: Rect) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
+                .border_style(tokens::fg(Role::Line))
                 .title_bottom(Line::from(crate::theme::key_hints(t(
                     "m memory limit · End bottom / follow",
                 )))),
@@ -169,8 +175,12 @@ pub(crate) fn render(viewer: &Viewer, frame: &mut Frame<'_>, area: Rect) {
             };
             frame.render_widget(Clear, popup);
             frame.render_widget(
-                Paragraph::new(tr!("> {}▏\nEnter 应用 · Esc 取消 · Ctrl-U 清空", input))
-                    .block(Block::default().title(label).borders(Borders::ALL)),
+                Paragraph::new(tr!("> {}▏\nEnter 应用 · Esc 取消 · Ctrl-U 清空", input)).block(
+                    Block::default()
+                        .title(label)
+                        .borders(Borders::ALL)
+                        .border_style(tokens::fg(Role::Accent)),
+                ),
                 popup,
             );
         }
@@ -206,7 +216,8 @@ pub(crate) fn render(viewer: &Viewer, frame: &mut Frame<'_>, area: Rect) {
                             } else {
                                 t("core 记录级别 · 即时生效 · Enter 应用")
                             })
-                            .borders(Borders::ALL),
+                            .borders(Borders::ALL)
+                            .border_style(tokens::fg(Role::Accent)),
                     ),
                 popup,
                 &mut state,
@@ -230,7 +241,8 @@ pub(crate) fn render(viewer: &Viewer, frame: &mut Frame<'_>, area: Rect) {
                     .block(
                         Block::default()
                             .title(t("日志会话 · ↑↓ 选择 · Enter 打开 · Esc 取消"))
-                            .borders(Borders::ALL),
+                            .borders(Borders::ALL)
+                            .border_style(tokens::fg(Role::Accent)),
                     ),
                 popup,
                 &mut state,

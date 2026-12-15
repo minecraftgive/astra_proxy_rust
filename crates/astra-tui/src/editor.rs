@@ -1,11 +1,12 @@
 use crate::app::edit::*;
 use crate::app::schema::{Spec, Type, OUTBOUND_KINDS};
 pub use crate::client::editor::*;
+use crate::kit::tokens::{self, Role};
 use crate::{i18n::t, tr};
 use astra_model::document::PathPart as Part;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
@@ -22,13 +23,13 @@ pub(crate) fn render(editor: &Editor, frame: &mut Frame<'_>, area: Rect) {
     if editor.read_only {
         title.push(Span::styled(
             format!("· {} ", t("read-only")),
-            Style::default().fg(Color::Yellow),
+            tokens::fg(Role::Warning),
         ));
     }
     if dirty {
         title.push(Span::styled(
             tr!("● {} ", t("unsaved")),
-            Style::default().fg(Color::Yellow),
+            tokens::fg(Role::Warning),
         ));
     }
     if !editor.form.marked_nodes.is_empty() {
@@ -37,7 +38,7 @@ pub(crate) fn render(editor: &Editor, frame: &mut Frame<'_>, area: Rect) {
                 " · {} ",
                 tr!("{} nodes selected", editor.form.marked_nodes.len())
             ),
-            Style::default().fg(Color::Cyan),
+            tokens::fg(Role::Accent),
         ));
     }
     if !editor.form.marked_rules.is_empty() {
@@ -46,7 +47,7 @@ pub(crate) fn render(editor: &Editor, frame: &mut Frame<'_>, area: Rect) {
                 " · {} ",
                 tr!("{} rules selected", editor.form.marked_rules.len())
             ),
-            Style::default().fg(Color::Cyan),
+            tokens::fg(Role::Accent),
         ));
     }
     let title = Line::from(title);
@@ -78,7 +79,7 @@ pub(crate) fn render(editor: &Editor, frame: &mut Frame<'_>, area: Rect) {
         frame.render_widget(
             Paragraph::new(Line::styled(
                 format!(" {err}"),
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                tokens::fg(Role::Danger).add_modifier(Modifier::BOLD),
             )),
             sections[0],
         );
@@ -122,10 +123,8 @@ fn render_rows(
         .unwrap_or(0)
         .min((area.width as usize * 2 / 5).max(16));
     let fold = |open: bool| if open { "▾ " } else { "▸ " };
-    let dim = Style::default().fg(Color::DarkGray);
-    let heading = Style::default()
-        .fg(Color::Cyan)
-        .add_modifier(Modifier::BOLD);
+    let dim = tokens::fg(Role::TextMuted);
+    let heading = tokens::fg(Role::Accent).add_modifier(Modifier::BOLD);
     let items: Vec<ListItem> = rows
             .iter()
             .map(|row| {
@@ -156,11 +155,11 @@ fn render_rows(
                             vec![if current.is_some() {
                                 Span::styled(
                                     text,
-                                    Style::default().fg(if on {
-                                        Color::Green
+                                    if on {
+                                        tokens::fg(Role::Success)
                                     } else {
-                                        Color::Reset
-                                    }),
+                                        tokens::fg(Role::Text)
+                                    },
                                 )
                             } else {
                                 Span::styled(tr!("{} · {}", text, t("default")), dim)
@@ -172,7 +171,7 @@ fn render_rows(
                             } else if PLACEHOLDERS.contains(&text.as_str()) {
                                 vec![Span::styled(
                                     tr!("{}  ← {}", text, t("template value")),
-                                    Style::default().fg(Color::Yellow),
+                                    tokens::fg(Role::Warning),
                                 )]
                             } else {
                                 let displayed = editor.display_field_value(path, &spec.key, &text);
@@ -192,7 +191,7 @@ fn render_rows(
                                         &spec.default
                                     }
                                 ),
-                                Style::default().fg(Color::Yellow),
+                                tokens::fg(Role::Warning),
                             )]
                         } else if spec.default.is_empty() {
                             let displayed = editor.display_field_value(path, &spec.key, "");
@@ -231,7 +230,7 @@ fn render_rows(
                     )],
                     FlatRow::Rule { label, .. } => vec![Span::styled(
                         format!("{indent}{label}"),
-                        Style::default().fg(Color::Cyan),
+                        tokens::fg(Role::Accent),
                     )],
                     FlatRow::RuleGroup { start, end, label } => vec![
                         Span::styled(
@@ -239,7 +238,7 @@ fn render_rows(
                                 "{indent}{}{label}",
                                 fold(editor.form.expanded_rule_groups.contains(start))
                             ),
-                            Style::default().fg(Color::Cyan),
+                            tokens::fg(Role::Accent),
                         ),
                         Span::styled(tr!(" · rules {}–{}", start + 1, end + 1), dim),
                     ],
@@ -319,7 +318,7 @@ fn render_rows(
                         let style = if path.len() == 1 {
                             heading
                         } else {
-                            Style::default().fg(Color::Cyan)
+                            tokens::fg(Role::Accent)
                         };
                         vec![
                             Span::styled(format!("{indent}{mark}{label}"), style),
@@ -328,7 +327,7 @@ fn render_rows(
                     }
                     FlatRow::UpdateSubscriptions => vec![Span::styled(
                         tr!("{}↻ {} · Ctrl-R", indent, t("Update subscriptions")),
-                        Style::default().fg(Color::Cyan),
+                        tokens::fg(Role::Accent),
                     )],
                     FlatRow::MigrateSubscriptions => vec![Span::styled(
                         tr!(
@@ -336,9 +335,7 @@ fn render_rows(
                             indent,
                             t("Migrate subscriptions to node files")
                         ),
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
+                        tokens::fg(Role::Warning).add_modifier(Modifier::BOLD),
                     )],
                     FlatRow::SplitInlineNodes => vec![Span::styled(
                         tr!(
@@ -346,9 +343,7 @@ fn render_rows(
                             indent,
                             t("Split inline outbounds to .nodes.toml")
                         ),
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
+                        tokens::fg(Role::Warning).add_modifier(Modifier::BOLD),
                     )],
                     FlatRow::Info { label, .. } => {
                         vec![Span::styled(format!("{indent}{label}"), dim)]
@@ -362,13 +357,13 @@ fn render_rows(
                                 "＋ 新增请求头（Enter）"
                             })
                         ),
-                        Style::default().fg(Color::Cyan),
+                        tokens::fg(Role::Accent),
                     )],
                 };
                 spans.insert(
                     0,
                     if changed {
-                        Span::styled("● ", Style::default().fg(Color::Yellow))
+                        Span::styled("● ", tokens::fg(Role::Warning))
                     } else {
                         Span::raw("  ")
                     },
@@ -382,7 +377,7 @@ fn render_rows(
                             .and_then(Item::as_str)
                             .is_some_and(|tag| editor.form.marked_nodes.iter().any(|marked| marked == tag)))
                 {
-                    spans.insert(0, Span::styled("✓ ", Style::default().fg(Color::Cyan)));
+                    spans.insert(0, Span::styled("✓ ", tokens::fg(Role::Accent)));
                 }
                 ListItem::new(Line::from(spans))
             })
@@ -406,23 +401,23 @@ fn render_rows(
 }
 
 fn render_footer(editor: &Editor, frame: &mut Frame<'_>, area: Rect, rows: &[FlatRow]) {
-    let dim = Style::default().fg(Color::DarkGray);
+    let dim = tokens::fg(Role::TextMuted);
     let first = if let Mode::Search(input) = &editor.form.mode {
         let mut text: Vec<char> = input.text.chars().collect();
         text.insert(input.cursor.min(text.len()), '▏');
         Line::from(vec![
             Span::styled(
                 format!(" / {}", text.iter().collect::<String>()),
-                Style::default().fg(Color::Cyan),
+                tokens::fg(Role::Accent),
             ),
             Span::styled(tr!("   {}", t("Enter jump · Esc cancel")), dim),
         ])
     } else if let Some(notice) = &editor.notice {
-        Line::styled(format!(" {notice}"), Style::default().fg(Color::Green))
+        Line::styled(format!(" {notice}"), tokens::fg(Role::Success))
     } else {
         Line::styled(
             format!(" {}", editor.hint(rows.get(editor.form.selected))),
-            Style::default().fg(Color::Cyan),
+            tokens::fg(Role::Accent),
         )
     };
     let second = Line::styled(
@@ -504,7 +499,7 @@ fn render_popup(
                 let items = options.iter().map(|name| {
                     let item = ListItem::new(format!("[{}] {}", chosen.iter().position(|v| v == name).map(|i| (i+1).to_string()).unwrap_or_else(|| " ".into()), name));
                     // While searching, members that do not match are dimmed rather than hidden.
-                    if query.as_ref().is_some_and(|q| !name.to_lowercase().contains(q)) { item.style(Style::default().fg(Color::DarkGray)) } else { item }
+                    if query.as_ref().is_some_and(|q| !name.to_lowercase().contains(q)) { item.style(tokens::fg(Role::TextMuted)) } else { item }
                 });
                 let title = match find {
                     Some(query) => format!("{} · /{}▏", t("Group members"), query),
@@ -541,7 +536,7 @@ fn render_popup(
                 let help = spec.as_ref().map(|s| s.help.as_str()).filter(|help| !Editor::generic_help(help)).unwrap_or("");
                 let mut lines = vec![Line::from(first)];
                 if let Some(error) = error {
-                    lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)));
+                    lines.push(Line::styled(error.clone(), tokens::fg(Role::Danger)));
                 }
                 lines.extend([choices, help.into(), hint.into()].into_iter().filter(|line| !line.is_empty()).flat_map(|text| text.lines().map(|line| Line::raw(line.to_owned())).collect::<Vec<_>>()));
                 let paragraph = Paragraph::new(lines).wrap(Wrap{trim:false});
@@ -550,14 +545,14 @@ fn render_popup(
                 popup.height = (paragraph.line_count(popup.width.saturating_sub(2).max(1)) as u16 + 2).min(area.height);
                 popup.y = popup.y.min(area.bottom().saturating_sub(popup.height));
                 frame.render_widget(Clear, popup);
-                frame.render_widget(paragraph.block(Block::default().title(spec.as_ref().map(|s|s.label.as_str()).unwrap_or(key)).borders(Borders::ALL).style(Style::default().fg(Color::Cyan))),popup);
+                frame.render_widget(paragraph.block(Block::default().title(spec.as_ref().map(|s|s.label.as_str()).unwrap_or(key)).borders(Borders::ALL).border_style(tokens::fg(Role::Accent))),popup);
             }
             Mode::NewOutbound(selected) => {
                 let mut state = ListState::default().with_selected(Some(*selected));
                 frame.render_stateful_widget(List::new(OUTBOUND_KINDS.iter().map(|s|ListItem::new(*s))).highlight_symbol("› ").highlight_style(crate::theme::selected()).block(Block::default().title(t("新增出站节点 · ↑↓ 选择 · Enter 确认 · Esc 取消")).borders(Borders::ALL)),popup,&mut state);
             }
             Mode::Header(input) => frame.render_widget(Paragraph::new(if last_key(&editor.form.path)==Some("process_bindings"){format!("可执行文件绝对路径：{}▏",input.text)} else if last_key(&editor.form.path)==Some("subscriptions") {tr!("Subscription name: {}▏\nEnter confirm · Esc cancel", input.text)} else if last_key(&editor.form.path)==Some("proxy_groups") {tr!("Proxy group name: {}▏\nEnter confirm · Esc cancel", input.text)} else if editor.form.rename_rule_set.is_some() {tr!("Rename rule set: {}▏\nEnter confirm · Esc cancel",input.text)}else if last_key(&editor.form.path)==Some("rule_sets") {tr!("规则集名称：{}▏\nEnter 创建 · Esc 取消",input.text)}else{tr!("请求头名称：{}▏\nEnter 继续设置值 · Esc 取消",input.text)}).block(Block::default().title(if last_key(&editor.form.path)==Some("process_bindings"){t("添加应用绑定")}else if last_key(&editor.form.path)==Some("subscriptions") {t("Subscriptions")} else if last_key(&editor.form.path)==Some("proxy_groups") {t("Proxy groups")}else if last_key(&editor.form.path)==Some("rule_sets"){t("规则集")}else{t("新增请求头")}).borders(Borders::ALL)),popup),
-            Mode::Delete{..} => frame.render_widget(Paragraph::new(t("删除所选条目/分组？\n只修改草稿，Ctrl-S 后写入配置。\ny 确认删除 · n / Esc 取消")).wrap(Wrap{trim:false}).block(Block::default().title(t("确认删除")).borders(Borders::ALL).style(Style::default().fg(Color::Yellow))),popup),
+            Mode::Delete{..} => frame.render_widget(Paragraph::new(t("删除所选条目/分组？\n只修改草稿，Ctrl-S 后写入配置。\ny 确认删除 · n / Esc 取消")).wrap(Wrap{trim:false}).block(Block::default().title(t("确认删除")).borders(Borders::ALL).border_style(tokens::fg(Role::Warning))),popup),
             Mode::Browse | Mode::Search(_) => {}
         }
     }

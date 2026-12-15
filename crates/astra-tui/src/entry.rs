@@ -25,7 +25,7 @@ pub(crate) fn is_manager_invocation(args: &[std::ffi::OsString]) -> bool {
             ) => return true,
             Some(
                 "--endpoint" | "--lang" | "--state-dir" | "--config-dir" | "--bin-dir"
-                | "--view" | "--instance" | "--core",
+                | "--view" | "--instance" | "--core" | "--core-socket",
             ) => {
                 iter.next();
             }
@@ -210,14 +210,33 @@ async fn run_inner(silent: &mut bool) -> Result<()> {
         #[cfg(not(windows))]
         println!("--here: run the TUI in the current terminal instead of opening a terminal window (automatic over SSH)");
         println!("--endpoint PATH: connect to a trusted local manager IPC endpoint");
+        println!("--core-socket PATH: connect directly to a standalone core control socket (Direct Core mode)");
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         println!("--silent: start the manager and configured auto-start instances without opening the TUI; errors are saved to STATE_DIR/startup.log");
-        println!("--view overview|proxies|activity|rules|doctor|profiles|settings|dns|logs|tui-log [--instance NAME]");
+        println!("--view overview|proxies|connections|dns|rules|profiles|logs|monitor|diagnostics|settings|tui-log [--instance NAME]");
 
         return Ok(());
     }
     astra_platform::storage::private_dir(&home)?;
     home = std::fs::canonicalize(home)?;
+    if let Some(core_socket) = launch.core_socket.clone() {
+        anyhow::ensure!(!daemon, "--core-socket cannot start a manager");
+        anyhow::ensure!(!shutdown, "--core-socket cannot shut down a manager");
+        let core_socket = std::path::absolute(core_socket)?;
+        let context = windows::Context {
+            executable,
+            home,
+            config: std::path::absolute(config_home)?,
+            bin: std::path::absolute(bin)?,
+            language: i18n::language(),
+        };
+        if launch_terminal(&context, &launch, terminal_child, terminal_native, here).await? {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        prepare_interactive_console(native_console, terminal_child, &launch)?;
+        return ui::run(core_socket, context, launch).await;
+    }
     if let Some(endpoint) = endpoint {
         anyhow::ensure!(!daemon, "--endpoint cannot start a manager");
         let endpoint = std::fs::canonicalize(endpoint)

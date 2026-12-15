@@ -244,6 +244,14 @@ impl ActivePalette {
         st
     }
 
+    pub fn has_canvas_bg(&self) -> bool {
+        self.canvas != Color::Reset
+    }
+
+    pub fn has_surface_bg(&self) -> bool {
+        self.surface != Color::Reset
+    }
+
     pub fn raised_style(&self) -> Style {
         let mut st = Style::default();
         if self.text != Color::Reset {

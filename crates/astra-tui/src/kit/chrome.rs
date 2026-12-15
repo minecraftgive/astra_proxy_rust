@@ -224,7 +224,7 @@ pub fn render_header(f: &mut Frame<'_>, area: Rect, m: &HeaderModel<'_>) {
                 .filter(|(i, _)| active_flags[*i])
                 .map(|(_, s)| spans_w(&s.spans))
                 .sum::<usize>();
-        if total + 1 <= max_w {
+        if total < max_w {
             break;
         }
         let worst = segs
@@ -339,7 +339,7 @@ pub fn render_tab_bar(
                     text::width(&make_label(s, sm)) + 2
                 })
                 .unwrap_or(0);
-            main_w + set_w + 1 <= area.width as usize
+            main_w + set_w < area.width as usize
         })
         .unwrap_or(Mode::Num);
 

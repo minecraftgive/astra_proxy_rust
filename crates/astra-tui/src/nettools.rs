@@ -1,48 +1,47 @@
 pub use crate::client::nettools::*;
+use crate::kit::tokens::{self, Role};
 use crate::{i18n::t, tr};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Wrap},
     Frame,
 };
+
 fn result_style(tone: OutputTone) -> Style {
-    Style::default().fg(match tone {
-        OutputTone::Success => Color::Green,
-        OutputTone::Warning => Color::Yellow,
-        OutputTone::Error => Color::Red,
-        OutputTone::Info => Color::Cyan,
-        OutputTone::Muted => crate::theme::MUTED,
+    tokens::fg(match tone {
+        OutputTone::Success => Role::Success,
+        OutputTone::Warning => Role::Warning,
+        OutputTone::Error => Role::Danger,
+        OutputTone::Info => Role::Info,
+        OutputTone::Muted => Role::TextMuted,
     })
 }
+
 fn chain_line(chain: &LiveChain) -> Line<'static> {
     let mut spans = vec![Span::styled(
-        "链路 ",
-        Style::default().fg(crate::theme::MUTED),
+        format!("{} ", t("Chain")),
+        tokens::fg(Role::TextMuted),
     )];
     for (index, (label, tone)) in chain.steps().into_iter().enumerate() {
         if index > 0 {
-            spans.push(Span::styled(
-                " › ",
-                Style::default().fg(crate::theme::MUTED),
-            ));
+            spans.push(Span::styled(" › ", tokens::fg(Role::TextFaint)));
         }
         spans.push(Span::styled(
             clean(&label),
             match tone {
-                "warning" => Style::default().fg(Color::Yellow),
-                "muted" => Style::default().fg(crate::theme::MUTED),
-                _ => Style::default().add_modifier(Modifier::BOLD),
+                "warning" => tokens::fg(Role::Warning),
+                "muted" => tokens::fg(Role::TextMuted),
+                _ => tokens::fg(Role::Text).add_modifier(Modifier::BOLD),
             },
         ));
     }
     Line::from(spans)
 }
+
 pub(crate) fn render(view: &View, frame: &mut Frame<'_>, area: Rect) {
     let mut fields = view.fields();
-    // Preserve result space in short terminals. Field navigation still uses
-    // the full shared form, showing the newly focused field on each key.
     if !fields.is_empty() && area.height < fields.len() as u16 + 10 {
         fields = vec![fields
             .iter()
@@ -65,7 +64,11 @@ pub(crate) fn render(view: &View, frame: &mut Frame<'_>, area: Rect) {
             chain_line(&view.live_chain()),
         ])
         .wrap(Wrap { trim: true })
-        .block(Block::default().borders(Borders::BOTTOM)),
+        .block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(tokens::fg(Role::Line)),
+        ),
         parts[0],
     );
     let lines: Vec<Line> = fields
@@ -99,20 +102,23 @@ pub(crate) fn render(view: &View, frame: &mut Frame<'_>, area: Rect) {
         .collect();
     frame.render_widget(Paragraph::new(lines), parts[1]);
 
-    let block = Block::default().borders(Borders::ALL).title(t("Result"));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(tokens::fg(Role::Line))
+        .title(t("Result"));
     let inner = block.inner(parts[2]);
     let width = inner.width.max(1) as usize;
     let mut rows: Vec<Line> = vec![];
     for strip in view.path_strips() {
         for row in &strip.rows {
             for text in wrap_lines(vec![row.text()], width) {
-                rows.push(Line::styled(text, Style::default().fg(Color::Cyan)));
+                rows.push(Line::styled(text, tokens::fg(Role::Info)));
             }
         }
         for attachment in &strip.attachments {
             rows.push(Line::styled(
-                format!("旁注：{}", clean(attachment)),
-                Style::default().fg(crate::theme::MUTED),
+                format!("{}: {}", t("Note"), clean(attachment)),
+                tokens::fg(Role::TextMuted),
             ));
         }
     }
@@ -133,10 +139,9 @@ pub(crate) fn render(view: &View, frame: &mut Frame<'_>, area: Rect) {
         inner,
     );
     frame.render_widget(
-        Paragraph::new(t(
-            "Enter 运行/取消 · ←→ 切换 · Ctrl+Y 复制 · Ctrl+E JSON · Ctrl+↑/↓ 滚动 · Esc 返回",
-        ))
-        .style(Style::default().fg(crate::theme::MUTED)),
+        Paragraph::new(Line::from(crate::kit::theme::key_hints(t(
+            "Enter run/cancel · ←→ switch · Ctrl-Y copy · Ctrl-E JSON · Ctrl-↑/↓ scroll · Esc back",
+        )))),
         parts[3],
     );
 }

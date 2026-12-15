@@ -19,6 +19,7 @@ mod nettools;
 use client::protocol;
 use client::terminals;
 mod theme;
+#[cfg(test)]
 use astra_platform::tui_log;
 mod ui;
 mod windows;

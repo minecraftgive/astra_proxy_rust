@@ -518,6 +518,78 @@ impl Client {
             self.rule_editor = None;
         }
     }
+    pub fn notify_info(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.overlays.operation_failed = false;
+        self.message = message.clone();
+        self.tasks.notice_result(&self.message, false);
+        self.push_event(UiEventLevel::Info, message);
+    }
+
+    pub fn page_id(&self) -> crate::client::layout::PageId {
+        crate::client::layout::PageId::from_sub_page(self.page)
+    }
+
+    pub fn rule_text_hash(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let ed = self.rule_editor.as_ref()?;
+        if !ed.is_dirty() {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        ed.text().hash(&mut h);
+        Some(h.finish())
+    }
+
+    pub fn set_mode_with_undo(&mut self, next_mode: astra_model::runtime::Mode) -> Input {
+        use astra_model::runtime::{Command, Mode};
+        let Some(snapshot) = self.live() else {
+            return Input::Idle;
+        };
+        let previous_mode = snapshot.mode;
+        if previous_mode == next_mode {
+            return Input::Idle;
+        }
+        let instance = self.runtime.instance.clone();
+        if !instance.is_empty() {
+            self.record_transient_undo(
+                format!(
+                    "{}: {}",
+                    t("Routing mode"),
+                    match next_mode {
+                        Mode::Rule => t("Rule"),
+                        Mode::Global => t("Global"),
+                        Mode::Direct => t("Direct"),
+                    }
+                ),
+                crate::client::undo::InverseRuntimeOp::SetMode {
+                    instance,
+                    previous_mode,
+                },
+            );
+        }
+        self.runtime_action(Command::SetMode(next_mode))
+    }
+
+    pub fn add_quick_rule_for_connection(
+        &mut self,
+        conn: &astra_model::runtime::Connection,
+        action: crate::client::activity::QuickRuleAction,
+    ) -> Input {
+        match crate::client::activity::quick_rule_spec(
+            conn,
+            self.activity.inspected.as_ref(),
+            self.activity.quick_rule_dimension,
+            action,
+        ) {
+            Ok(rule) => self.atomic_add_rule(rule, Some(0)),
+            Err(err) => {
+                self.notify_error(err);
+                Input::Idle
+            }
+        }
+    }
+
     pub fn notify_error(&mut self, message: impl Into<String>) {
         let message = message.into();
         self.overlays.operation_failed = true;
@@ -891,6 +963,7 @@ impl Client {
         let Some(core_name) = self.active_core().map(|row| row.instance.name.clone()) else {
             return;
         };
+        #[allow(clippy::type_complexity)]
         let mut live_tags: Vec<(&str, Option<PathBuf>, Vec<String>, Vec<String>)> = Vec::new();
         let collect_tags = |kind: &str, editor: &Editor| -> (Vec<String>, Vec<String>) {
             let orig_tags = match kind {
@@ -1821,7 +1894,7 @@ impl Client {
                         return Input::Idle;
                     }
                 }
-                return self.ctrl_z_rollback();
+                self.ctrl_z_rollback()
             }
             Id::Redo => {
                 if let Some(editor) = self.active_editor_mut().filter(|editor| editor.browsing()) {

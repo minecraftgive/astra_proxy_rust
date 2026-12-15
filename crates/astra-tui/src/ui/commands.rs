@@ -1,5 +1,6 @@
-//! Shared global command descriptions, dispatch, palette and help bindings.
+//! Global command dispatch and shortcut handling (DESIGN.md §2.2).
 use super::*;
+use crate::client::layout::PageId;
 
 pub use crate::client::commands::*;
 
@@ -12,23 +13,22 @@ impl Ui {
                 && self.wizard.step == crate::client::wizard::WizardStep::ImportSource
                 && self.wizard.method != crate::client::wizard::WizardImportMethod::SkipManual)
             || (self.page == shell::PROXIES && self.proxies.filtering)
-            || (self.page == shell::PROFILES && self.profiles.filtering)
+            || (self.page == shell::CONNECTIONS && self.live_state.connection_filtering)
+            || (self.page == shell::DNS
+                && (self.dns_state.filtering
+                    || self.dns_state.query_open
+                    || self.dns_state.fakeip_editing))
             || (self.page == shell::RULES && self.rule_sim_focus)
-            || (self.page == shell::ACTIVITY
-                && ((self.activity.subview
-                    == crate::client::activity::ActivitySubview::Connections
-                    && self.live_state.connection_filtering)
-                    || (self.activity.subview == crate::client::activity::ActivitySubview::Dns
-                        && (self.dns_state.filtering || self.dns_state.query_open))))
+            || (self.page == shell::PROFILES && self.profiles.filtering)
             || self.editor.as_ref().is_some_and(Editor::accepts_text_input)
-            || ((self.page == shell::PROXIES
-                && self.proxies.subview == crate::client::proxies::ProxiesSubview::Sources)
+            || (self.page == shell::PROXIES
+                && self.proxies.subview == crate::client::proxies::ProxiesSubview::Nodes
                 && self
                     .node_editor
                     .as_ref()
                     .is_some_and(Editor::accepts_text_input))
-            || ((self.page == shell::RULES
-                && self.rules.subview == crate::client::rules::RulesSubview::Toml)
+            || (self.page == shell::RULES
+                && self.rules.subview == crate::client::rules::RulesSubview::Toml
                 && self
                     .rule_editor
                     .as_ref()
@@ -40,11 +40,9 @@ impl Ui {
             || self.palette.is_some()
     }
 
+    #[allow(dead_code)]
     pub(super) fn repeat_text_input_active(&self) -> bool {
-        if self.overlays.monitor.is_some()
-            || self.client.tasks.showing_details()
-            || self.help_scroll.is_some()
-        {
+        if self.client.tasks.showing_details() || self.help_scroll.is_some() {
             return false;
         }
         if let Some(viewer) = &self.tui_viewer {
@@ -88,25 +86,25 @@ impl Ui {
                 self.client.tasks.details = (!was_open).then_some(0);
             }
             Id::Logs => {
-                let was_open = self.tui_viewer.is_some();
+                // F7 jumps to Logs page with TUI log source (DESIGN.md §2.2).
                 self.close_replaceable_overlays();
-                if !was_open {
-                    return Input::Run(Action::Logs("@tui".into()), None);
-                }
+                self.log_source_override = Some("@tui".into());
+                return self.open_logs("@tui".into());
             }
             Id::Monitor => {
-                let was_open = self.overlays.monitor.is_some();
+                // F9 jumps to Monitor page (DESIGN.md §1.2 & §2.2).
                 self.close_replaceable_overlays();
-                if !was_open {
-                    self.client.open_monitor();
-                }
+                return self.navigate_top_page_ui(PageId::Monitor);
             }
             Id::Settings => {
                 self.close_replaceable_overlays();
-                return self.navigate_top_page(crate::client::layout::PageId::Settings);
+                return self.navigate_top_page_ui(PageId::Settings);
             }
             Id::CreateCore => {
                 self.prompt(Prompt::AddName);
+            }
+            Id::ConnectDirect => {
+                self.prompt(Prompt::DirectCoreSocket);
             }
             Id::Restart => {
                 return if self.page == shell::PROFILES {
@@ -118,6 +116,7 @@ impl Ui {
             Id::Quit => {
                 self.client.remember_draft();
                 if !self.quit_confirmed
+                    && self.client.preferences.confirm_quit_drafts
                     && self.has_unsaved_drafts()
                     && !matches!(self.prompt, Some(Prompt::QuitUnsaved))
                 {
@@ -143,7 +142,6 @@ impl Ui {
         self.set_help_scroll(None);
         self.client.tasks.details = None;
         self.tui_viewer = None;
-        self.overlays.monitor = None;
     }
 
     pub(super) fn command_key(&mut self, key: event::KeyEvent) -> Option<Input> {
@@ -151,32 +149,15 @@ impl Ui {
         if ctrl && key.code == KeyCode::Char('c') {
             return Some(self.run_command(Id::Quit));
         }
-        if key.code == KeyCode::F(2)
-            && key.modifiers.is_empty()
-            && self.palette.is_none()
-            && self.help_scroll.is_none()
-            && !self.client.tasks.showing_details()
-            && self.tui_viewer.is_none()
-            && self.overlays.monitor.is_none()
-            && self.prompt.is_none()
-            && self
-                .active_editor()
-                .is_some_and(|e| matches!(e.form.mode, crate::editor::Mode::Field { .. }))
-        {
-            return None;
-        }
         if let Some(id @ (Id::Help | Id::Palette | Id::Tasks | Id::Logs | Id::Monitor)) =
             shortcut(key)
         {
             return Some(self.run_command(id));
         }
-        // Only global view commands cross overlays. Editing shortcuts belong to
-        // the visible editor, never a draft underneath a palette or task drawer.
         if self.palette.is_some()
             || self.help_scroll.is_some()
             || self.client.tasks.showing_details()
             || self.tui_viewer.is_some()
-            || self.overlays.monitor.is_some()
             || self
                 .prompt
                 .as_ref()
@@ -187,39 +168,29 @@ impl Ui {
         if let Some(id) = shortcut(key) {
             return Some(self.run_command(id));
         }
-        if self.text_input_active()
-            || self.overlays.diagnostics.is_some()
-            || self.overlays.explanation.is_some()
-        {
+        if self.text_input_active() || self.overlays.explanation.is_some() {
             return None;
         }
         if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
             match key.code {
-                KeyCode::Char(c @ '1'..='6') => {
-                    self.suspend_editor();
-                    self.focus = Default::default();
-                    return Some(self.navigate_number_key((c as u8 - b'1') as usize));
+                KeyCode::Char(':') => {
+                    return Some(self.run_command(Id::Palette));
                 }
-                KeyCode::Char(',') => {
-                    self.suspend_editor();
-                    self.focus = Default::default();
-                    return Some(self.navigate_top_page(crate::client::layout::PageId::Settings));
+                KeyCode::Char('?') => {
+                    return Some(self.run_command(Id::Help));
                 }
-                KeyCode::Char('q') => return Some(self.run_command(Id::Quit)),
-                KeyCode::Char('Q') => return Some(self.run_command(Id::Shutdown)),
-                KeyCode::Char('u') => return Some(self.run_command(Id::TransientUndo)),
-                KeyCode::Char('H') if self.page == shell::RULES => {
+                KeyCode::Char('q') => {
+                    return Some(self.run_command(Id::Quit));
+                }
+                KeyCode::Char('R') => {
+                    return Some(self.run_command(Id::Restart));
+                }
+                KeyCode::Char('H') if !self.is_direct_core() => {
                     return Some(self.run_command(Id::History));
                 }
-                KeyCode::Char('?') => return Some(self.run_command(Id::Help)),
-                KeyCode::Char(':') => return Some(self.run_command(Id::Palette)),
                 _ => {}
             }
         }
         None
     }
 }
-
-#[cfg(test)]
-#[path = "../test/ui_commands_test.rs"]
-mod tests;

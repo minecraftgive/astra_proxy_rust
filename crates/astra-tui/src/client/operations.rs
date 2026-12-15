@@ -330,6 +330,7 @@ pub fn metadata_target(ui: &Client) -> Option<MetadataTarget> {
     })
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum JobResult {
     Done {
         message: String,
@@ -2426,9 +2427,9 @@ pub fn apply_operation<H: OperationHost>(
             if let Some(sources) = sources {
                 if ui
                     .active_core()
-                    .is_some_and(|r| r.instance.name == value_target_name(&action))
+                    .is_some_and(|r| r.instance.name == value_target_name(action))
                 {
-                    let name = value_target_name(&action);
+                    let name = value_target_name(action);
                     ui.node_sources_instance = Some(name.to_owned());
                     ui.node_sources = sources;
                     ui.node_drafts.retain(|_, d| {

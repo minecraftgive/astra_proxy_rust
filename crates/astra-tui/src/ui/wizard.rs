@@ -5,7 +5,7 @@
 use super::layers::Handled;
 use super::*;
 use crate::client::wizard::{WizardImportMethod, WizardStep};
-use crate::kit::theme::Tone;
+use crate::kit::tokens::{self, Role};
 
 impl Ui {
     pub(super) fn key_wizard_layer(&mut self, key: event::KeyEvent) -> Handled {
@@ -79,7 +79,7 @@ impl Ui {
                         if self.wizard.preview.is_none() && !self.wizard.preview_loading {
                             if self.wizard.source_input.trim().is_empty() {
                                 self.wizard.preview_error =
-                                    Some("请输入订阅 URL 或本地配置文件路径".into());
+                                    Some(t("Enter a subscription URL or local config file path").into());
                                 return Handled::Consumed(Input::Idle);
                             }
                             return Handled::Consumed(self.client.wizard_preview_import());
@@ -132,7 +132,7 @@ impl Ui {
             WizardStep::InboundTakeover => 2,
             WizardStep::Complete => 3,
         };
-        let title = format!(" Astra 初始化引导 · 步骤 {step_num} / 3 ");
+        let title = format!(" {} · {} {step_num} / 3 ", t("Astra Setup"), t("Step"));
         let area = f.area();
         let popup = crate::kit::layout::popup(
             area,
@@ -141,11 +141,11 @@ impl Ui {
             crate::kit::layout::Anchor::Center,
         );
         crate::kit::layout::clear_popup(f, popup);
-        let footer = match self.wizard.step {
-            WizardStep::ImportSource => "[Tab] 预览节点 · [Enter] 确认导入并继续 · [Esc] 跳过引导",
-            WizardStep::InboundTakeover => "[Space] 切换 · [Enter] 下一步 · [Backspace] 上一步 · [Esc] 跳过引导",
-            WizardStep::Complete => "[Enter] 确认导入并连接 · [Backspace] 上一步 · [Esc] 跳过引导",
-        };
+        let footer = t(match self.wizard.step {
+            WizardStep::ImportSource => "Tab preview · Enter continue · Esc skip",
+            WizardStep::InboundTakeover => "Space toggle · Enter next · Backspace back · Esc skip",
+            WizardStep::Complete => "Enter import & connect · Backspace back · Esc skip",
+        });
         let block = crate::kit::Panel::new(title)
             .focused(true)
             .hints(Line::from(crate::theme::key_hints_fit(
@@ -160,66 +160,71 @@ impl Ui {
             return;
         }
 
+        let active_step = tokens::fg(Role::Accent).add_modifier(Modifier::BOLD);
         let step_bar = Line::from(vec![
             Span::styled(
                 if step_num == 1 {
-                    " [1 导入节点] "
+                    format!(" [1 {}] ", t("Import nodes"))
                 } else {
-                    "  1 导入节点  "
+                    format!("  1 {}  ", t("Import nodes"))
                 },
                 if step_num == 1 {
-                    Style::default()
-                        .fg(crate::kit::theme::FOCUS)
-                        .add_modifier(ratatui::style::Modifier::BOLD)
+                    active_step
                 } else {
-                    crate::kit::theme::label()
+                    tokens::fg(Role::TextMuted)
                 },
             ),
-            Span::styled(" ── ", crate::kit::theme::separator()),
+            Span::styled(" ── ", tokens::fg(Role::TextFaint)),
             Span::styled(
                 if step_num == 2 {
-                    " [2 配置入站接管] "
+                    format!(" [2 {}] ", t("Inbound takeover"))
                 } else {
-                    "  2 配置入站接管  "
+                    format!("  2 {}  ", t("Inbound takeover"))
                 },
                 if step_num == 2 {
-                    Style::default()
-                        .fg(crate::kit::theme::FOCUS)
-                        .add_modifier(ratatui::style::Modifier::BOLD)
+                    active_step
                 } else {
-                    crate::kit::theme::label()
+                    tokens::fg(Role::TextMuted)
                 },
             ),
-            Span::styled(" ── ", crate::kit::theme::separator()),
+            Span::styled(" ── ", tokens::fg(Role::TextFaint)),
             Span::styled(
                 if step_num == 3 {
-                    " [3 完成初始化] "
+                    format!(" [3 {}] ", t("Finish"))
                 } else {
-                    "  3 完成初始化  "
+                    format!("  3 {}  ", t("Finish"))
                 },
                 if step_num == 3 {
-                    Style::default()
-                        .fg(crate::kit::theme::FOCUS)
-                        .add_modifier(ratatui::style::Modifier::BOLD)
+                    active_step
                 } else {
-                    crate::kit::theme::label()
+                    tokens::fg(Role::TextMuted)
                 },
             ),
         ]);
 
-        let mut lines = vec![step_bar, Line::styled("─".repeat(inner.width as usize), crate::kit::theme::separator())];
+        let g = tokens::glyphs();
+        let mut lines = vec![
+            step_bar,
+            Line::styled(
+                g.hbar.repeat(inner.width as usize),
+                tokens::fg(Role::Line),
+            ),
+        ];
+        let radio = |on: bool| {
+            Span::styled(
+                if on { "  (●) " } else { "  ( ) " },
+                tokens::fg(if on { Role::Accent } else { Role::TextMuted }),
+            )
+        };
         match self.wizard.step {
             WizardStep::ImportSource => {
-                lines.push(Line::raw(" 请选择节点导入方式："));
+                lines.push(Line::raw(format!(" {}", t("Choose how to import nodes:"))));
                 let url_on = self.wizard.method == WizardImportMethod::SubscriptionUrl;
                 let file_on = self.wizard.method == WizardImportMethod::LocalFile;
                 let skip_on = self.wizard.method == WizardImportMethod::SkipManual;
                 lines.push(Line::from(vec![
-                    Span::styled(
-                        if url_on { "  (●) " } else { "  ( ) " },
-                        Style::default().fg(if url_on { Color::Cyan } else { dashboard::MUTED }),
-                    ),
-                    Span::raw("通过订阅链接 (URL) 导入"),
+                    radio(url_on),
+                    Span::raw(t("Import from subscription URL")),
                 ]));
                 if url_on {
                     lines.push(Line::from(vec![
@@ -230,17 +235,14 @@ impl Ui {
                             } else {
                                 format!("{}▏", self.wizard.source_input)
                             },
-                            Style::default().fg(Color::Cyan),
+                            tokens::fg(Role::Accent),
                         ),
                         Span::raw(" ]"),
                     ]));
                 }
                 lines.push(Line::from(vec![
-                    Span::styled(
-                        if file_on { "  (●) " } else { "  ( ) " },
-                        Style::default().fg(if file_on { Color::Cyan } else { dashboard::MUTED }),
-                    ),
-                    Span::raw("从本地配置文件导入"),
+                    radio(file_on),
+                    Span::raw(t("Import from local file")),
                 ]));
                 if file_on {
                     lines.push(Line::from(vec![
@@ -251,23 +253,20 @@ impl Ui {
                             } else {
                                 format!("{}▏", self.wizard.source_input)
                             },
-                            Style::default().fg(Color::Cyan),
+                            tokens::fg(Role::Accent),
                         ),
                         Span::raw(" ]"),
                     ]));
                 }
                 lines.push(Line::from(vec![
-                    Span::styled(
-                        if skip_on { "  (●) " } else { "  ( ) " },
-                        Style::default().fg(if skip_on { Color::Cyan } else { dashboard::MUTED }),
-                    ),
-                    Span::raw("暂不导入，稍后手动配置"),
+                    radio(skip_on),
+                    Span::raw(t("Skip for now, configure manually later")),
                 ]));
                 lines.push(Line::raw(""));
                 if self.wizard.preview_loading {
                     lines.push(Line::styled(
-                        format!("  导入预检   {} 正在解析节点…", self.spinner()),
-                        Style::default().fg(Tone::Warning.color()),
+                        format!("  {}   {} {}", t("Preview"), self.spinner(), t("Parsing nodes…")),
+                        tokens::fg(Role::Warning),
                     ));
                 } else if let Some(preview) = &self.wizard.preview {
                     let regions = preview
@@ -282,39 +281,49 @@ impl Ui {
                         format!(" ({regions})")
                     };
                     lines.push(Line::from(vec![
-                        Span::styled("  导入预检   ", crate::kit::theme::label()),
+                        Span::styled(format!("  {}   ", t("Preview")), tokens::fg(Role::TextMuted)),
                         Span::styled(
-                            format!("✓ 解析出 {} 个有效节点{region_suffix}", preview.valid_count),
-                            Style::default().fg(Tone::Success.color()),
+                            format!(
+                                "{} {} {}{region_suffix}",
+                                g.ok,
+                                preview.valid_count,
+                                t("valid nodes")
+                            ),
+                            tokens::fg(Role::Success),
                         ),
                     ]));
                     if preview.invalid_count > 0 {
                         lines.push(Line::styled(
                             format!(
-                                "             ⚠ {} 个节点格式无效，导入时将自动忽略",
-                                preview.invalid_count
+                                "             {} {} {}",
+                                g.warn,
+                                preview.invalid_count,
+                                t("invalid nodes will be skipped")
                             ),
-                            Style::default().fg(Tone::Warning.color()),
+                            tokens::fg(Role::Warning),
                         ));
                     }
                 } else if let Some(err) = &self.wizard.preview_error {
                     lines.push(Line::styled(
-                        format!("  导入预检   ✕ {err}"),
-                        Style::default().fg(Tone::Danger.color()),
+                        format!("  {}   {} {err}", t("Preview"), g.fail),
+                        tokens::fg(Role::Danger),
                     ));
                 }
             }
             WizardStep::InboundTakeover => {
-                lines.push(Line::raw(" 请选择连接后自动接管的入站模式："));
+                lines.push(Line::raw(format!(
+                    " {}",
+                    t("Select inbound modes enabled after connecting:")
+                )));
                 lines.push(Line::raw(""));
                 let items = [
-                    ("系统代理 (System Proxy)", self.wizard.takeover.system_proxy),
-                    ("TUN 模式 (虚拟网卡接管)", self.wizard.takeover.tun),
-                    ("允许局域网连接 (Allow LAN)", self.wizard.takeover.allow_lan),
+                    (t("System proxy"), self.wizard.takeover.system_proxy),
+                    (t("TUN mode"), self.wizard.takeover.tun),
+                    (t("Allow LAN"), self.wizard.takeover.allow_lan),
                 ];
                 for (idx, (label, checked)) in items.iter().enumerate() {
                     let selected = idx == self.wizard_takeover_cursor;
-                    let prefix = if selected { "▸" } else { " " };
+                    let prefix = if selected { g.chevron_r } else { " " };
                     let mark = if *checked { "[x]" } else { "[ ]" };
                     lines.push(Line::styled(
                         format!("  {prefix} {mark} {label}"),
@@ -327,44 +336,47 @@ impl Ui {
                 }
             }
             WizardStep::Complete => {
-                lines.push(Line::raw(" 确认初始化配置："));
+                lines.push(Line::raw(format!(" {}", t("Confirm initial configuration:"))));
                 lines.push(Line::raw(""));
                 lines.push(Line::from(vec![
-                    Span::styled("  目标配置档: ", crate::kit::theme::label()),
+                    Span::styled(format!("  {}: ", t("Profile")), tokens::fg(Role::TextMuted)),
                     Span::raw(self.wizard.target_profile.clone()),
                 ]));
                 let node_summary = self
                     .wizard
                     .preview
                     .as_ref()
-                    .map(|p| format!("{} 个有效节点", p.valid_count))
-                    .unwrap_or_else(|| "待导入".into());
+                    .map(|p| format!("{} {}", p.valid_count, t("valid nodes")))
+                    .unwrap_or_else(|| t("Pending").to_owned());
                 lines.push(Line::from(vec![
-                    Span::styled("  导入节点  : ", crate::kit::theme::label()),
+                    Span::styled(format!("  {}: ", t("Nodes")), tokens::fg(Role::TextMuted)),
                     Span::raw(format!("{node_summary} ({})", self.wizard.source_input.trim())),
                 ]));
                 let mut takeovers = Vec::new();
                 if self.wizard.takeover.system_proxy {
-                    takeovers.push("系统代理");
+                    takeovers.push(t("System proxy"));
                 }
                 if self.wizard.takeover.tun {
-                    takeovers.push("TUN");
+                    takeovers.push(t("TUN"));
                 }
                 if self.wizard.takeover.allow_lan {
-                    takeovers.push("允许局域网");
+                    takeovers.push(t("Allow LAN"));
                 }
                 lines.push(Line::from(vec![
-                    Span::styled("  入站接管  : ", crate::kit::theme::label()),
+                    Span::styled(
+                        format!("  {}: ", t("Inbound takeover")),
+                        tokens::fg(Role::TextMuted),
+                    ),
                     Span::raw(if takeovers.is_empty() {
-                        "仅本地监听".to_owned()
+                        t("Local listeners only").to_owned()
                     } else {
                         takeovers.join(" + ")
                     }),
                 ]));
                 if self.wizard.submitting {
                     lines.push(Line::styled(
-                        format!("  {} 正在写入节点并启动连接…", self.spinner()),
-                        Style::default().fg(Tone::Warning.color()),
+                        format!("  {} {}", self.spinner(), t("Writing nodes and connecting…")),
+                        tokens::fg(Role::Warning),
                     ));
                 }
             }

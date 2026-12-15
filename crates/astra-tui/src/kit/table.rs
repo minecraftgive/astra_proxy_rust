@@ -221,12 +221,10 @@ pub fn resolve_columns(cols: &[Column], total_width: u16) -> Vec<(usize, u16)> {
         .map(|&i| match cols[i].width {
             ColumnWidth::Fixed(w) => w,
             ColumnWidth::Flex { weight, min } => {
-                if flex_weight_sum == 0 {
-                    min
-                } else {
-                    let alloc = ((u32::from(free) * u32::from(weight.max(1))) / flex_weight_sum) as u16;
-                    alloc.max(min)
-                }
+                let alloc = (u32::from(free) * u32::from(weight.max(1)))
+                    .checked_div(flex_weight_sum)
+                    .unwrap_or(0) as u16;
+                alloc.max(min)
             }
         })
         .collect();

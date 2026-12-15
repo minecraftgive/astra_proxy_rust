@@ -3,7 +3,7 @@ use crate::kit::text;
 use crate::kit::tokens::{self, Role};
 use ratatui::{
     layout::Rect,
-    style::{Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
     widgets::Paragraph,
     Frame,
@@ -164,9 +164,8 @@ impl<'a> Card<'a> {
 
         if comfy {
             // Fill card surface if non-transparent.
-            let surf_bg = pal.surface;
-            if surf_bg != ratatui::style::Color::Reset {
-                let surf = Style::default().bg(surf_bg);
+            if pal.has_surface_bg() {
+                let surf = pal.bg(Role::Surface);
                 let buf = f.buffer_mut();
                 for y in area.y..area.bottom() {
                     for x in area.x..area.right() {

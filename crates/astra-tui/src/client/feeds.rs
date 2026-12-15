@@ -536,18 +536,16 @@ impl Feed<astra_model::runtime::TelemetryFrame> {
                             biased;
                             _ = task_nudge.notified() => {
                                 // Pull an immediate view on local nudge so UI updates without waiting for the next tick.
-                                if let Ok(frame_res) = tokio::time::timeout(
+                                if let Ok(Ok(view)) = tokio::time::timeout(
                                     Duration::from_secs(2),
                                     crate::client::core_link::runtime_view(socket, expected_pid, &boot_id),
                                 ).await {
-                                    if let Ok(view) = frame_res {
-                                        let mut frame = previous.clone().unwrap_or_default();
-                                        frame.view = view;
-                                        if !previous.as_ref().is_some_and(|old| telemetry_frame_eq(old, &frame)) {
-                                            previous = Some(frame.clone());
-                                            sender.send_replace(Some(Ok(frame)));
-                                            notify.notify_one();
-                                        }
+                                    let mut frame = previous.clone().unwrap_or_default();
+                                    frame.view = view;
+                                    if !previous.as_ref().is_some_and(|old| telemetry_frame_eq(old, &frame)) {
+                                        previous = Some(frame.clone());
+                                        sender.send_replace(Some(Ok(frame)));
+                                        notify.notify_one();
                                     }
                                 }
                             }

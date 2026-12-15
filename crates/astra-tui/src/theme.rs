@@ -1,11 +1,11 @@
-//! Application state mapping; visual styles live in `crate::kit::theme`.
+//! Application semantic state mapping; all visual tokens live in `crate::kit::tokens`.
 pub use crate::kit::theme::{
-    key_hints, key_hints_fit, mark_matches, matched, selected, selected_inactive,
-    selected_keep_colors, Tone, BLUE, MUTED,
+    key_hints, key_hints_fit, mark_matches, selected, selected_keep_colors, Tone,
 };
-use crate::kit::theme::{FRESH_BG, FRESH_SELECTED_BG};
+use crate::kit::tokens::{self, Role};
 use ratatui::style::{Color, Modifier, Style};
 
+#[allow(dead_code)]
 pub fn state_tone(state: &str) -> Tone {
     if state == "Running" {
         Tone::Success
@@ -19,11 +19,13 @@ pub fn state_tone(state: &str) -> Tone {
     }
 }
 
+#[allow(dead_code)]
 pub fn state_color(state: &str) -> Color {
     state_tone(state).color()
 }
 
 /// Tone of an operation message: failures danger, in-progress warning, finished success, else info.
+#[allow(dead_code)]
 pub fn outcome_tone(message: &str) -> Tone {
     let lower = message.to_lowercase();
     let any = |words: &[&str]| words.iter().any(|w| lower.contains(w));
@@ -71,47 +73,51 @@ pub fn outcome_tone(message: &str) -> Tone {
     }
 }
 
-/// Color of an operation message, derived from `outcome_tone`.
-#[allow(dead_code)]
-pub fn outcome_color(message: &str) -> Color {
-    outcome_tone(message).color()
-}
 /// Where a connection leaves: direct, rejected or through a proxy node/group.
-pub fn exit_color(outbound: &str) -> Color {
+pub fn exit_role(outbound: &str) -> Role {
     match outbound {
-        "DIRECT" => Color::Green,
-        "REJECT" => Color::Red,
-        _ => BLUE,
+        "DIRECT" => Role::TextMuted,
+        "REJECT" => Role::Danger,
+        _ => Role::Accent,
     }
 }
+
+#[allow(dead_code)]
+pub fn exit_color(outbound: &str) -> Color {
+    tokens::color(exit_role(outbound))
+}
+
+#[allow(dead_code)]
 pub fn network_color(network: &str) -> Color {
     if network.eq_ignore_ascii_case("udp") {
-        Color::Magenta
+        tokens::color(Role::Upload)
     } else {
-        Color::Cyan
+        tokens::color(Role::Download)
     }
 }
-/// Newly observed connections use teal while retaining route and status colors.
-pub fn connection_row_style(selected: bool, fresh: bool) -> Style {
-    match (selected, fresh) {
+
+#[allow(dead_code)]
+pub fn connection_row_style(is_selected: bool, fresh: bool) -> Style {
+    match (is_selected, fresh) {
         (false, false) => Style::default(),
         (true, false) => selected_keep_colors(),
-        (false, true) => Style::default().bg(FRESH_BG),
-        (true, true) => Style::default()
-            .bg(FRESH_SELECTED_BG)
+        (false, true) => tokens::bg(Role::SelSubtle),
+        (true, true) => tokens::bg(Role::SelSubtle)
             .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
     }
 }
-/// Byte counters: idle flows fade, heavy ones stand out.
+
+#[allow(dead_code)]
 pub fn volume_style(bytes: u64) -> Style {
     if bytes < 1024 {
-        Style::default().fg(MUTED)
+        tokens::fg(Role::TextMuted)
     } else if bytes >= 1024 * 1024 {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
         Style::default()
     }
 }
+
 #[cfg(test)]
 #[path = "test/theme_test.rs"]
 mod tests;

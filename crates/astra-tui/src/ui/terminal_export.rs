@@ -5,10 +5,7 @@ impl Ui {
         self.copy_terminal_commands_with(crate::clipboard::copy)
     }
     fn copy_terminal_commands_with(&mut self, copy: impl FnOnce(&str) -> Result<()>) -> Input {
-        let input = self.client.copy_terminal_commands_with(copy);
-        self.operation_steps.clear();
-        self.operation_result = None;
-        input
+        self.client.copy_terminal_commands_with(copy)
     }
 }
 #[cfg(test)]

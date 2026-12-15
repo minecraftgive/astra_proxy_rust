@@ -194,47 +194,6 @@ pub fn content_popup(area: Rect, text: &str) -> Rect {
     popup(area, content_width, content_height, Anchor::Center)
 }
 
-/// Splits `area` into `(left, right)` according to the responsive dual-pane breakpoints:
-/// - `>= 110 cols`: 34% / 66%
-/// - `85..=109 cols`: 40% / 60%
-/// - `< 85 cols`: single-pane collapsed view showing only the focused pane
-pub fn split_dual_pane(
-    area: Rect,
-    focus_left: bool,
-) -> (
-    Option<Rect>,
-    Option<Rect>,
-    crate::client::navigation::ResponsiveLayout,
-) {
-    use crate::client::navigation::{responsive_layout, ResponsiveLayout};
-    use ratatui::layout::{Constraint, Layout};
-    let layout = responsive_layout(area.width);
-    match layout {
-        ResponsiveLayout::Wide {
-            left_percent,
-            right_percent,
-        }
-        | ResponsiveLayout::Compact {
-            left_percent,
-            right_percent,
-        } => {
-            let chunks = Layout::horizontal([
-                Constraint::Percentage(left_percent),
-                Constraint::Percentage(right_percent),
-            ])
-            .split(area);
-            (Some(chunks[0]), Some(chunks[1]), layout)
-        }
-        ResponsiveLayout::SinglePane => {
-            if focus_left {
-                (Some(area), None, layout)
-            } else {
-                (None, Some(area), layout)
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 #[path = "test/layout_test.rs"]
 mod tests;

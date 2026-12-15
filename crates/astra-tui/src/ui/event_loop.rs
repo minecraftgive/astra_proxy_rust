@@ -9,14 +9,23 @@ pub(super) async fn run_local(
     let mut ui = Box::new(Ui::new());
     ui.client.state_dir = context.home.clone();
     // Preferences are per user, shared by every launch and remote target.
-    ui.load_preferences(context.home.join(settings::FILE));
+    ui.load_preferences(context.home.join(crate::client::preferences::FILE));
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     ui.load_startup_context(&context);
     let mut startup = startup::Instances::new();
     ui.client.page = ui.client.preferences.start_page.page();
+    if let Some(sock) = launch.core_socket.clone() {
+        ui.client.direct_core = Some(sock);
+        if !ui.page_id().allowed_in_direct_core() {
+            ui.client.page = shell::OVERVIEW;
+        }
+    }
     if let Some(view) = launch.view {
         if let Some(page) = view.page() {
             ui.client.page = page;
+            if ui.client.is_direct_core() && !ui.page_id().allowed_in_direct_core() {
+                ui.client.page = shell::OVERVIEW;
+            }
         }
     }
     if let Some(home) = socket.parent() {
@@ -31,8 +40,12 @@ pub(super) async fn run_local(
     let mut terminal = crate::kit::frame::screen()?;
     let mut jobs = background::Jobs::new(&socket, ui.notify.clone());
     let mut feeds = background::Feeds::new(&socket, ui.notify.clone());
-    if let Some(name) = ui.active_log.clone() {
-        jobs.start(&mut ui, Action::Logs(name), None);
+    let mut direct_identity: Option<(PathBuf, u32, String)> = None;
+    let mut direct_last_poll = Instant::now() - Duration::from_secs(10);
+    if ui.client.direct_core.is_none() {
+        if let Some(name) = ui.active_log.clone() {
+            jobs.start(&mut ui, Action::Logs(name), None);
+        }
     }
     let mut events = Some(event::EventStream::new());
     let mut refresh_interval = tokio::time::interval(crate::UI_REFRESH_INTERVAL);
@@ -51,21 +64,28 @@ pub(super) async fn run_local(
     let outcome = 'ui: loop {
         if refresh {
             redraw |= ui.poll_terminal_scan().await;
-            redraw |= feeds.poll(&mut ui).await;
-            redraw |= ui.client.poll_dns_query(&socket);
-            if feeds.ready {
-                if let Some(launch) = initial.take() {
-                    if let Some(action) = ui.apply_launch(&launch) {
-                        match &action {
-                            Action::ReadNodes { name, path } => {
-                                attempted_nodes = Some((name.clone(), path.clone()));
+            if let Some(core_sock) = ui.client.direct_core.clone() {
+                if direct_last_poll.elapsed() >= crate::UI_REFRESH_INTERVAL {
+                    direct_last_poll = Instant::now();
+                    redraw |= poll_direct_core(&mut ui, &core_sock, &mut direct_identity).await;
+                }
+            } else {
+                redraw |= feeds.poll(&mut ui).await;
+                redraw |= ui.client.poll_dns_query(&socket);
+                if feeds.ready {
+                    if let Some(launch) = initial.take() {
+                        if let Some(action) = ui.apply_launch(&launch) {
+                            match &action {
+                                Action::ReadNodes { name, path } => {
+                                    attempted_nodes = Some((name.clone(), path.clone()));
+                                }
+                                Action::ReadRouting(name) => {
+                                    attempted_routing = Some(name.clone());
+                                }
+                                _ => {}
                             }
-                            Action::ReadRouting(name) => {
-                                attempted_routing = Some(name.clone());
-                            }
-                            _ => {}
+                            jobs.start(&mut ui, action, None);
                         }
-                        jobs.start(&mut ui, action, None);
                     }
                 }
             }
@@ -102,14 +122,14 @@ pub(super) async fn run_local(
                     }
                 }
             }
-            if !quit {
+            if ui.client.direct_core.is_none() && !quit {
                 if let Some(action) = startup.poll(&mut ui, &socket, feeds.ready).await {
                     jobs.start(&mut ui, action, None);
                     redraw = true;
                 }
             }
             if ui.page != shell::PROXIES
-                || ui.proxies.subview != crate::client::proxies::ProxiesSubview::Sources
+                || ui.proxies.subview != crate::client::proxies::ProxiesSubview::Nodes
             {
                 attempted_nodes = None;
             } else if let Some(editor) = &ui.node_editor {
@@ -117,8 +137,9 @@ pub(super) async fn run_local(
                     attempted_nodes = Some((editor.name.clone(), editor.source_path.clone()));
                 }
             }
-            if ui.page == shell::PROXIES
-                && ui.proxies.subview == crate::client::proxies::ProxiesSubview::Sources
+            if ui.client.direct_core.is_none()
+                && ui.page == shell::PROXIES
+                && ui.proxies.subview == crate::client::proxies::ProxiesSubview::Nodes
                 && ui.node_editor.is_none()
                 && feeds.ready
                 && ui.editor.is_none()
@@ -135,7 +156,7 @@ pub(super) async fn run_local(
                     }
                 }
             }
-            if ui.page != shell::RULES {
+            if ui.client.direct_core.is_some() || ui.page != shell::RULES {
                 attempted_routing = None;
             } else if let Some(editor) = &ui.rule_editor {
                 attempted_routing = Some(editor.name.clone());
@@ -289,7 +310,9 @@ pub(super) async fn run_local(
                 }
             }
             Input::Run(action, origin) => {
-                if let Action::PrepareElevation { name, expected_pid } = action {
+                if let Some(core_sock) = ui.client.direct_core.clone() {
+                    run_direct_core_action(&mut ui, &core_sock, &direct_identity, action).await;
+                } else if let Action::PrepareElevation { name, expected_pid } = action {
                     // sudo needs the real terminal, so this step cannot run as a
                     // background job; the wait for the new core can.
                     drop(events.take());
@@ -355,5 +378,113 @@ pub(super) async fn run_local(
         (Err(error), Ok(())) => Err(error),
         (Ok(()), Err(restore)) => Err(restore.into()),
         (Err(error), Err(restore)) => Err(anyhow::anyhow!("{error:#}; terminal restore: {restore:#}")),
+    }
+}
+
+async fn poll_direct_core(
+    ui: &mut Ui,
+    sock: &std::path::Path,
+    cached_id: &mut Option<(PathBuf, u32, String)>,
+) -> bool {
+    let name = sock
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("direct-core")
+        .to_owned();
+    let id = match cached_id.as_ref().filter(|(p, _, _)| p == sock) {
+        Some((_, pid, boot)) => (*pid, boot.clone()),
+        None => match tokio::time::timeout(
+            Duration::from_secs(2),
+            astra_ipc::control::identity(sock),
+        )
+        .await
+        {
+            Ok(Ok(id)) => {
+                *cached_id = Some((sock.to_path_buf(), id.process.pid, id.boot_id.clone()));
+                (id.process.pid, id.boot_id)
+            }
+            Ok(Err(err)) => {
+                ui.client.runtime_disconnected(format!("{err}"));
+                return true;
+            }
+            Err(_) => {
+                ui.client.runtime_disconnected(t("Core socket timed out").into());
+                return true;
+            }
+        },
+    };
+    let (pid, boot_id) = id;
+    if ui.client.rows.is_empty() || ui.client.rows[0].instance.name != name {
+        ui.client.rows = vec![Row {
+            instance: Instance {
+                name: name.clone(),
+                config: sock.to_path_buf(),
+            },
+            pid: Some(pid),
+            state: "running".into(),
+            uptime: 0,
+            changed: false,
+        }];
+        ui.client.selected_profile = 0;
+    }
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        astra_ipc::instance::runtime_view(sock, pid, &boot_id),
+    )
+    .await
+    {
+        Ok(Ok(view)) => {
+            ui.client.accept_runtime_view(name.clone(), view);
+            if ui.page == shell::MONITOR || ui.page == shell::OVERVIEW {
+                if let Ok(Ok(snap)) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    astra_ipc::instance::monitor_snapshot(&name, Some(pid), Some(&boot_id), Some(sock)),
+                )
+                .await
+                {
+                    let mon = ui
+                        .overlays
+                        .monitor
+                        .get_or_insert_with(|| crate::client::monitor::View::new(name.clone()));
+                    mon.accept(snap);
+                }
+            }
+            true
+        }
+        Ok(Err(err)) => {
+            *cached_id = None;
+            ui.client.runtime_disconnected(format!("{err:#}"));
+            true
+        }
+        Err(_) => {
+            ui.client.runtime_disconnected(t("Core socket timed out").into());
+            true
+        }
+    }
+}
+
+async fn run_direct_core_action(
+    ui: &mut Ui,
+    sock: &std::path::Path,
+    cached_id: &Option<(PathBuf, u32, String)>,
+    action: Action,
+) {
+    let Some((_, pid, boot_id)) = cached_id.as_ref().filter(|(p, _, _)| p == sock) else {
+        ui.client.notify_error(t("Direct Core socket not connected"));
+        return;
+    };
+    match action {
+        Action::Runtime { name, command, .. } => {
+            match astra_ipc::instance::runtime_cmd(sock, *pid, boot_id, command).await {
+                Ok(snapshot) => {
+                    ui.client.accept_runtime(name, snapshot);
+                }
+                Err(err) => ui.client.notify_error(format!("{err:#}")),
+            }
+        }
+        _ => {
+            ui.client.notify_error(t("Requires the manager"));
+        }
     }
 }

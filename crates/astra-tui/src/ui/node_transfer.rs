@@ -3,10 +3,14 @@ use super::*;
 #[cfg(test)]
 use crate::client::node_transfer::export_path;
 use crate::client::node_transfer::TransferAction;
+use crate::kit::tokens::{self, Role};
+use ratatui::widgets::{Block, Borders, List, ListState};
+
 impl Ui {
     pub(super) fn key_node_transfer(&mut self, key: event::KeyEvent) -> Option<Input> {
         self.key_node_transfer_with(key, crate::clipboard::copy)
     }
+
     fn key_node_transfer_with(
         &mut self,
         key: event::KeyEvent,
@@ -39,6 +43,7 @@ impl Ui {
         };
         self.client.node_transfer_with(action, copy)
     }
+
     pub(super) fn render_node_transfer(&self, frame: &mut Frame<'_>) {
         use crate::client::node_transfer::{picker, Picker, PickerKind};
         let Some(Picker {
@@ -65,8 +70,9 @@ impl Ui {
         crate::kit::layout::clear_popup(frame, popup);
         let block = Block::default()
             .borders(Borders::ALL)
+            .border_style(tokens::fg(Role::Accent))
             .title(title)
-            .title_bottom(footer);
+            .title_bottom(Line::from(crate::kit::theme::key_hints(footer)));
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
         let chunks = Layout::vertical([
@@ -76,7 +82,7 @@ impl Ui {
         .split(inner);
         let list = List::new(items)
             .highlight_symbol("› ")
-            .highlight_style(Style::default().fg(Color::Cyan));
+            .highlight_style(crate::theme::selected());
         frame.render_stateful_widget(
             list,
             chunks[0],
@@ -86,7 +92,7 @@ impl Ui {
             frame.render_widget(
                 Paragraph::new(warnings)
                     .wrap(Wrap { trim: false })
-                    .style(Style::default().fg(Color::Yellow)),
+                    .style(tokens::fg(Role::Warning)),
                 chunks[1],
             );
         }

@@ -79,7 +79,7 @@ impl DoctorState {
             .filter(|item| !self.ignored_ids.contains(&item.id))
             .collect();
         // Sort most severe first (Error -> Warn -> Ok).
-        items.sort_by(|a, b| b.severity.cmp(&a.severity));
+        items.sort_by_key(|a| std::cmp::Reverse(a.severity));
         items
     }
 

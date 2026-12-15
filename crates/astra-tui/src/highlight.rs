@@ -1,36 +1,32 @@
-//! Lexical highlighting for single field values: lists, addresses, URLs, rule
-//! matchers and actions. It never validates; half-typed input still colors sensibly.
+//! Lexical highlighting for single field values using semantic design tokens.
 #[cfg(test)]
 use crate::client::highlight::flavor;
 pub use crate::client::highlight::Flavor;
+use crate::kit::tokens::{self, Role};
+#[cfg(test)]
+use ratatui::style::Color;
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::Span,
 };
-const PUNCT: Color = Color::Gray;
-const NUMBER: Color = Color::Yellow;
-const ADDRESS: Color = Color::Cyan;
-const MARK: Color = Color::Magenta;
-fn render(tokens: Vec<crate::client::highlight::Token>) -> Vec<Span<'static>> {
+
+fn render(tokens_in: Vec<crate::client::highlight::Token>) -> Vec<Span<'static>> {
     use crate::client::highlight::TokenKind;
-    tokens
+    tokens_in
         .into_iter()
         .map(|token| {
-            let color = match token.style.kind {
+            let role = match token.style.kind {
                 TokenKind::Plain => None,
-                TokenKind::Punctuation => Some(PUNCT),
-                TokenKind::Number => Some(NUMBER),
-                TokenKind::Address => Some(ADDRESS),
-                TokenKind::Mark => Some(MARK),
-                TokenKind::Comment => Some(Color::DarkGray),
-                TokenKind::Direct => Some(Color::Green),
-                TokenKind::Block => Some(Color::Red),
-                TokenKind::Proxy => Some(Color::LightBlue),
+                TokenKind::Punctuation => Some(Role::TextMuted),
+                TokenKind::Number => Some(Role::Warning),
+                TokenKind::Address => Some(Role::Info),
+                TokenKind::Mark => Some(Role::Upload),
+                TokenKind::Comment => Some(Role::TextFaint),
+                TokenKind::Direct => Some(Role::Success),
+                TokenKind::Block => Some(Role::Danger),
+                TokenKind::Proxy => Some(Role::Accent),
             };
-            let mut style = Style::default();
-            if let Some(color) = color {
-                style = style.fg(color);
-            }
+            let mut style = role.map(tokens::fg).unwrap_or_else(Style::default);
             if token.style.strong {
                 style = style.add_modifier(Modifier::BOLD);
             }
@@ -38,25 +34,31 @@ fn render(tokens: Vec<crate::client::highlight::Token>) -> Vec<Span<'static>> {
         })
         .collect()
 }
+
 pub fn spans(text: &str, flavor: Flavor) -> Vec<Span<'static>> {
     render(crate::client::highlight::spans(text, flavor))
 }
+
 #[cfg(test)]
 pub fn item(text: &str, flavor: Flavor) -> Vec<Span<'static>> {
     render(crate::client::highlight::item(text, flavor))
 }
+
 #[cfg(test)]
 fn action(text: &str) -> Vec<Span<'static>> {
     render(crate::client::highlight::action(text))
 }
+
 #[cfg(test)]
 fn geosite(text: &str) -> Vec<Span<'static>> {
     render(crate::client::highlight::geosite(text))
 }
+
 #[cfg(test)]
 fn regex(text: &str) -> Vec<Span<'static>> {
     render(crate::client::highlight::regex(text))
 }
+
 #[cfg(test)]
 fn marks(text: &str, chars: &[char], _: Color) -> Vec<Span<'static>> {
     render(crate::client::highlight::marks(
@@ -65,6 +67,7 @@ fn marks(text: &str, chars: &[char], _: Color) -> Vec<Span<'static>> {
         crate::client::highlight::TokenKind::Mark,
     ))
 }
+
 /// Inserts the text cursor `▏` before the `cursor`-th character.
 pub fn with_cursor(spans: Vec<Span<'static>>, cursor: usize) -> Vec<Span<'static>> {
     let mut out = Vec::with_capacity(spans.len() + 2);
@@ -81,7 +84,7 @@ pub fn with_cursor(spans: Vec<Span<'static>>, cursor: usize) -> Vec<Span<'static
             if !before.is_empty() {
                 out.push(Span::styled(before, span.style));
             }
-            out.push(Span::raw("▏"));
+            out.push(Span::styled("▏", tokens::fg(Role::Accent)));
             if !after.is_empty() {
                 out.push(Span::styled(after, span.style));
             }
@@ -92,7 +95,7 @@ pub fn with_cursor(spans: Vec<Span<'static>>, cursor: usize) -> Vec<Span<'static
         seen += count;
     }
     if !placed {
-        out.push(Span::raw("▏"));
+        out.push(Span::styled("▏", tokens::fg(Role::Accent)));
     }
     out
 }

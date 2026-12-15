@@ -1,26 +1,52 @@
-//! Shared frame matching the GUI: status bar, page bar, hint line and command palette.
-//! Every page except Profiles follows the active profile, the selected proxy instance.
-use super::dashboard::{Target, BLUE, MUTED};
+//! Shared responsive shell frame: AppHeader, TabBar/Sidebar, Banner, StatusBar, Palette, and Mouse HitMap (DESIGN.md §4 & §5.1).
 use super::*;
-
+use crate::client::layout::PageId;
+use crate::client::live::ConnNetFilter;
+use crate::client::palette::Entry;
+use crate::client::preferences::NavStyle;
+use crate::kit::chrome::{
+    render_banner, render_header, render_sidebar, render_status_bar, render_tab_bar, HeaderModel,
+    MiniProfileStatus, NavItem, StatusLeft,
+};
+use crate::kit::layout::Width;
+use crate::kit::overlay::{palette_rect, render_overlay_box};
+use crate::kit::text;
+use crate::kit::theme::Tone;
+use crate::kit::tokens::{self, Role};
+use astra_model::runtime::Mode;
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{layout::Rect, style::Modifier};
 
 pub use crate::client::navigation::{
-    ACTIVITY, CONNECTIONS, DNS, DOCTOR, HOME, LOGS, NODES, OVERVIEW, PROFILES, PROXIES, RULES,
-    SETTINGS,
+    CONNECTIONS, DIAGNOSTICS, DNS, LOGS, MONITOR, OVERVIEW, PROFILES, PROXIES, RULES, SETTINGS,
 };
 
-pub(super) fn page_tab_name(id: crate::client::layout::PageId) -> &'static str {
-    use crate::client::layout::PageId;
-    match id {
-        PageId::Home => "概览",
-        PageId::Proxies => "节点",
-        PageId::Activity => "活动",
-        PageId::Rules => "规则",
-        PageId::Doctor => "诊断",
-        PageId::Profiles => "配置档",
-        PageId::Settings => "设置",
-    }
+/// Clickable UI hit target registered per frame in `Ui::hits`.
+#[derive(Clone, Debug)]
+pub(super) enum Target {
+    TopPage(PageId),
+    Segment(usize),
+    OverviewGroup(usize),
+    OverviewMode(Mode),
+    OverviewToggle(u8), // 0=sys, 1=tun, 2=lan
+    ProxyGroup(usize),
+    ProxyMember(usize),
+    ProxySource(usize),
+    ConnectionRow(usize),
+    ConnNetChip(ConnNetFilter),
+    CloseAllConns,
+    DnsRow(usize),
+    RuleRow(usize),
+    ProfileRow(usize),
+    HealthRow(usize),
+    NetToolPick(usize),
+    SettingsCategory(usize),
+    SettingsRow(usize),
+    Palette(usize),
+    DialogCancel,
+    DialogConfirm,
+    TaskDetails,
+    Back,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -52,6 +78,17 @@ impl Default for Palette {
 }
 
 impl Palette {
+    pub(super) fn with_prefix(prefix: &str) -> Self {
+        let len = prefix.chars().count();
+        Self {
+            query: prefix.to_owned(),
+            cursor: len,
+            selected: 0,
+            focus: PaletteFocus::Search,
+            viewport_height: std::cell::Cell::new(1),
+        }
+    }
+
     fn byte(&self) -> usize {
         self.query
             .char_indices()
@@ -59,75 +96,53 @@ impl Palette {
             .map_or(self.query.len(), |(index, _)| index)
     }
 
-    pub(super) fn insert(&mut self, text: &str) {
+    pub(super) fn insert(&mut self, text_in: &str) {
         self.focus = PaletteFocus::Search;
-        let text: String = text.chars().filter(|c| !c.is_control()).collect();
-        self.query.insert_str(self.byte(), &text);
-        self.cursor += text.chars().count();
+        let clean: String = text_in.chars().filter(|c| !c.is_control()).collect();
+        self.query.insert_str(self.byte(), &clean);
+        self.cursor += clean.chars().count();
         self.selected = 0;
     }
 }
 
-use crate::client::palette::Entry;
+pub(super) fn mode_label(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Rule => t("Rule"),
+        Mode::Global => t("Global"),
+        Mode::Direct => t("Direct"),
+    }
+}
 
-pub use crate::client::format::duration;
+pub(super) fn state_label(state: &str) -> &'static str {
+    if state == "Running" {
+        t("Running")
+    } else if state == "Starting" {
+        t("Starting")
+    } else if state == "Stopping" {
+        t("Stopping")
+    } else if state == "Unresponsive" || state.starts_with("Exited") || state.starts_with("Failed")
+    {
+        t("Error")
+    } else {
+        t("Stopped")
+    }
+}
 
 impl Ui {
-    fn palette_entries_in(&self, language: crate::i18n::Language) -> Vec<Entry> {
-        self.client.palette_entries_in(language)
+    pub(super) fn hit(&self, area: Rect, target: Target) {
+        self.hits.borrow_mut().insert(area, target);
     }
 
     fn palette_matches(&self) -> Vec<Entry> {
-        use crate::client::i18n::{language, Language};
         let query = self.palette.as_ref().map_or("", |p| p.query.as_str());
-        let current = language();
-        let entries = self.palette_entries_in(current);
-        if query.trim().is_empty() {
-            return entries;
-        }
-        let english_entries = self.palette_entries_in(Language::English);
-        crate::client::palette::filter_and_rank_entries(entries, english_entries, current, query)
+        self.client.palette_matches_for_page(query, self.page)
     }
 
-    pub(super) fn command_help(&self) -> String {
-        let mut text = commands::help();
-        text.push_str(&format!(
-            "\n{}\n",
-            t("Page and profile actions · F2 / Ctrl-K opens these commands")
-        ));
-        for entry in self
-            .palette_entries_in(crate::i18n::language())
-            .into_iter()
-            .filter(|entry| entry.scope != "General")
-        {
-            text.push_str(&format!(
-                "{}  {}{}\n",
-                entry.key,
-                entry.label,
-                entry
-                    .unavailable
-                    .map(|reason| format!(" ({})", t(reason)))
-                    .unwrap_or_default()
-            ));
-        }
-        if self.tui_viewer.is_some()
-            || (self.page == ACTIVITY
-                && self.activity.subview == crate::client::activity::ActivitySubview::Logs
-                && self.viewer.is_some())
-        {
-            text.push('\n');
-            text.push_str(t(logs::KEY_HELP));
-            text.push('\n');
-        }
-        text
-    }
-
-    pub(super) fn visible_main_pages(&self) -> Vec<crate::client::layout::PageId> {
-        self.preferences
-            .layout
+    pub(super) fn visible_main_pages(&self) -> Vec<PageId> {
+        self.client
             .visible_pages()
             .into_iter()
-            .filter(|&p| p != crate::client::layout::PageId::Settings)
+            .filter(|&p| p != PageId::Settings)
             .collect()
     }
 
@@ -141,16 +156,17 @@ impl Ui {
         self.palette = None;
         self.focus = Default::default();
         let prev_page = self.page;
+        let prev_prefs = self.client.preferences.clone();
         let input = match self.client.run_palette_entry(entry) {
             Input::Frontend(id) => self.run_command(id),
             input => input,
         };
+        self.apply_preferences(Some(&prev_prefs));
         if prev_page != self.page && self.page == SETTINGS {
             self.previous_page = prev_page;
         }
         if prev_page != self.page {
             self.rule_sim_focus = false;
-            self.sync_overview_cursor(None);
         }
         input
     }
@@ -163,28 +179,52 @@ impl Ui {
             && !self.wizard.open
             && !self.proxies.chain_editor.open
             && !self.persistent_rollback.picker_open
-            && self.overlays.diagnostics.is_none()
             && self.overlays.explanation.is_none()
             && self.help_scroll.is_none()
             && self.palette.is_none()
-            && self.overlays.monitor.is_none()
+    }
+
+    pub(super) fn navigate_number_key(&mut self, zero_based: usize) -> Input {
+        let pages = self.visible_main_pages();
+        if let Some(&page_id) = pages.get(zero_based) {
+            self.navigate_top_page_ui(page_id)
+        } else {
+            Input::Idle
+        }
+    }
+
+    pub(super) fn navigate_top_page_ui(&mut self, page_id: PageId) -> Input {
+        let prev = self.page;
+        let input = self.client.navigate_top_page(page_id);
+        if prev != self.page && self.page == SETTINGS {
+            self.previous_page = prev;
+        }
+        if prev != self.page {
+            self.rule_sim_focus = false;
+            self.focus = Default::default();
+        }
+        input
     }
 
     /// Keys shared by every page; `None` lets the page handle the key.
     pub(super) fn page_key(&mut self, key: event::KeyEvent) -> Option<Input> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        if key.code == KeyCode::Char('/') && !control && !key.modifiers.contains(KeyModifiers::ALT)
-        {
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if key.code == KeyCode::Char('/') && !control && !alt {
             match self.page {
                 PROXIES => {
-                    if self.proxies.subview == crate::client::proxies::ProxiesSubview::Sources {
+                    if self.proxies.subview == crate::client::proxies::ProxiesSubview::Nodes {
                         return Some(self.node_search());
                     }
                     self.proxies.filtering = true;
                     return Some(Input::Idle);
                 }
-                PROFILES => {
-                    self.profiles.filtering = true;
+                CONNECTIONS => {
+                    self.live_state.connection_filtering = true;
+                    return Some(Input::Idle);
+                }
+                DNS => {
+                    self.dns_state.filtering = true;
                     return Some(Input::Idle);
                 }
                 RULES => {
@@ -194,60 +234,142 @@ impl Ui {
                     self.rule_sim_focus = true;
                     return Some(Input::Idle);
                 }
-                ACTIVITY => {
-                    match self.activity.subview {
-                        crate::client::activity::ActivitySubview::Connections => {
-                            self.live_state.connection_filtering = true;
-                        }
-                        crate::client::activity::ActivitySubview::Dns => {
-                            self.dns_state.filtering = true;
-                        }
-                        crate::client::activity::ActivitySubview::Logs => {
-                            if let Some(viewer) = self.viewer.as_mut() {
-                                let cmd = viewer.key(key);
-                                return Some(self.client.log_command(cmd));
-                            }
-                        }
+                PROFILES => {
+                    self.profiles.filtering = true;
+                    return Some(Input::Idle);
+                }
+                LOGS => {
+                    if let Some(viewer) = self.viewer.as_mut() {
+                        let cmd = viewer.key(key);
+                        return Some(self.client.log_command(cmd));
                     }
                     return Some(Input::Idle);
                 }
                 _ => {}
             }
         }
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
+        if control || alt {
             return None;
         }
-        if let KeyCode::Char(c @ '1'..='6') = key.code {
+        // Global numeric navigation `1`–`9` and `,` Settings.
+        if let KeyCode::Char(c @ '1'..='9') = key.code {
             return Some(self.navigate_number_key(c as usize - '1' as usize));
         }
         if key.code == KeyCode::Char(',') {
-            return Some(self.navigate_top_page(crate::client::layout::PageId::Settings));
+            return Some(self.navigate_top_page_ui(PageId::Settings));
         }
-        if self.viewer.is_some()
-            && self.page == ACTIVITY
-            && self.activity.subview == crate::client::activity::ActivitySubview::Logs
+        // Global runtime keys (DESIGN.md §2.2) outside pages that override them.
+        if key.code == KeyCode::Char('m') && !matches!(self.page, LOGS | SETTINGS) {
+            return Some(self.client.cycle_mode());
+        }
+        if key.code == KeyCode::Char('u')
+            && self.client.transient_undo.is_some()
+            && !matches!(self.page, PROXIES | LOGS)
         {
-            return None;
+            return Some(self.client.trigger_transient_undo());
         }
-        match self.page {
-            HOME => self.home_key(key),
-            PROXIES => self.proxies_key(key),
-            ACTIVITY => self.activity_key(key),
-            RULES => self.rules_key(key),
-            DOCTOR => self.doctor_key(key),
-            PROFILES => None,
-            SETTINGS => None,
-            _ => None,
+        if key.code == KeyCode::Char('s') && !matches!(self.page, LOGS | PROFILES) {
+            return Some(self.toggle_active());
         }
+        if key.code == KeyCode::Char('p') {
+            match self.page {
+                CONNECTIONS => return Some(self.toggle_live_pause()),
+                DNS => {
+                    self.client.toggle_dns_pause();
+                    return Some(Input::Idle);
+                }
+                MONITOR => {
+                    if let Some(m) = &mut self.overlays.monitor {
+                        m.paused = !m.paused;
+                    }
+                    return Some(Input::Idle);
+                }
+                _ => {
+                    self.palette = Some(Palette::with_prefix("@"));
+                    return Some(Input::Idle);
+                }
+            }
+        }
+        if key.code == KeyCode::Char('[') || key.code == KeyCode::Char(']') {
+            let forward = key.code == KeyCode::Char(']');
+            match self.page {
+                PROXIES => {
+                    if !self.is_direct_core() {
+                        self.client.toggle_proxies_subview();
+                        if self.proxies.subview == crate::client::proxies::ProxiesSubview::Nodes {
+                            return Some(self.ensure_node_editor());
+                        }
+                    }
+                    return Some(Input::Idle);
+                }
+                DNS => {
+                    self.dns_state.side_tab = if forward {
+                        self.dns_state.side_tab.next()
+                    } else {
+                        self.dns_state.side_tab.prev()
+                    };
+                    return Some(Input::Idle);
+                }
+                RULES => {
+                    if !self.is_direct_core() {
+                        self.rules.subview = if forward {
+                            self.rules.subview.next()
+                        } else {
+                            self.rules.subview.prev()
+                        };
+                    }
+                    return Some(Input::Idle);
+                }
+                PROFILES => {
+                    self.profiles.subview = if forward {
+                        self.profiles.subview.next()
+                    } else {
+                        self.profiles.subview.prev()
+                    };
+                    if self.profiles.subview == crate::client::profiles::ProfilesSubview::Editor
+                        && self.editor.is_none()
+                    {
+                        return Some(self.operation(Operation::Edit));
+                    }
+                    return Some(Input::Idle);
+                }
+                MONITOR => {
+                    if let Some(m) = &mut self.overlays.monitor {
+                        m.range = if forward {
+                            m.range.next()
+                        } else {
+                            m.range.prev()
+                        };
+                    }
+                    return Some(Input::Idle);
+                }
+                DIAGNOSTICS => {
+                    self.doctor.subview = if forward {
+                        self.doctor.subview.next()
+                    } else {
+                        self.doctor.subview.prev()
+                    };
+                    if self.doctor.subview == crate::client::doctor::DoctorSubview::NodeTest
+                        && self.overlays.diagnostics.is_none()
+                    {
+                        return Some(self.active_operation(Operation::Diagnostics));
+                    }
+                    if self.doctor.subview == crate::client::doctor::DoctorSubview::NetTools
+                        && self.overlays.diagnostics.is_none()
+                    {
+                        return Some(self.active_operation(Operation::NetTools));
+                    }
+                    return Some(Input::Idle);
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
-    /// `[` / `]` / `w` and page numbers while a log is open on the Activity Logs subview.
+    /// Global keys allowed while browsing the Logs page viewer.
     pub(super) fn viewer_page_key(&mut self, key: event::KeyEvent) -> Option<Input> {
-        if self.page != ACTIVITY
-            || self.activity.subview != crate::client::activity::ActivitySubview::Logs
+        if self.page != LOGS
             || !self.viewer.as_ref().is_some_and(logs::Viewer::browsing)
             || key
                 .modifiers
@@ -256,25 +378,17 @@ impl Ui {
             return None;
         }
         match key.code {
-            KeyCode::Char('[') => Some(self.client.cycle_visible_activity_subview(-1)),
-            KeyCode::Char(']') | KeyCode::Char('w') => {
-                Some(self.client.cycle_visible_activity_subview(1))
+            KeyCode::Char(c @ '1'..='9') => Some(self.navigate_number_key(c as usize - '1' as usize)),
+            KeyCode::Char(',') => Some(self.navigate_top_page_ui(PageId::Settings)),
+            KeyCode::Char(':') => {
+                self.palette = Some(Palette::default());
+                Some(Input::Idle)
             }
-            KeyCode::Char('L') => {
-                if let Some(viewer) = self.viewer.as_mut() {
-                    let mut k = key;
-                    k.code = KeyCode::Char('v');
-                    let cmd = viewer.key(k);
-                    return Some(self.client.log_command(cmd));
-                }
-                None
+            KeyCode::Char('?') => {
+                self.set_help_scroll(Some(0));
+                Some(Input::Idle)
             }
-            KeyCode::Char(c @ '1'..='6') => {
-                Some(self.navigate_number_key(c as usize - '1' as usize))
-            }
-            KeyCode::Char(',') => {
-                Some(self.navigate_top_page(crate::client::layout::PageId::Settings))
-            }
+            KeyCode::Char('q') => Some(self.run_command(commands::Id::Quit)),
             _ => None,
         }
     }
@@ -295,11 +409,17 @@ impl Ui {
         match key.code {
             KeyCode::Esc => self.palette = None,
             KeyCode::Char('k') if ctrl => self.palette = None,
-            KeyCode::Down => palette.selected = (palette.selected + 1).min(count.saturating_sub(1)),
+            KeyCode::Down => {
+                palette.selected = (palette.selected + 1).min(count.saturating_sub(1))
+            }
+            KeyCode::Char('n') if ctrl => {
+                palette.selected = (palette.selected + 1).min(count.saturating_sub(1))
+            }
             KeyCode::Char('j') if list_mode && key.modifiers.is_empty() => {
                 palette.selected = (palette.selected + 1).min(count.saturating_sub(1))
             }
             KeyCode::Up => palette.selected = palette.selected.saturating_sub(1),
+            KeyCode::Char('p') if ctrl => palette.selected = palette.selected.saturating_sub(1),
             KeyCode::Char('k') if list_mode && key.modifiers.is_empty() => {
                 palette.selected = palette.selected.saturating_sub(1)
             }
@@ -355,502 +475,689 @@ impl Ui {
         Input::Idle
     }
 
-    /// Top header, navigation tabs, content area, contextual hints, and bottom toast/status line.
+    fn build_nav_items(&self) -> (Vec<NavItem>, Option<NavItem>) {
+        let visible_main = self.visible_main_pages();
+        let active_page = self.client.top_page();
+        let live_conns = self.live().map(|s| s.connections.len());
+        let diag_fails = self.doctor.counts().2;
+        let rules_dirty = self.rule_editor.as_ref().is_some_and(Editor::is_dirty)
+            || self.routing_drafts.values().any(|d| d.editor.is_dirty());
+        let nodes_dirty = self.node_editor.as_ref().is_some_and(Editor::is_dirty)
+            || self.node_drafts.values().any(|d| d.editor.is_dirty());
+
+        let main_items: Vec<NavItem> = visible_main
+            .into_iter()
+            .enumerate()
+            .map(|(idx, id)| NavItem {
+                id,
+                key: (idx + 1).to_string(),
+                full_label: t(id.title_key()).to_owned(),
+                short_label: t(id.short_title_key()).to_owned(),
+                active: id == active_page,
+                dirty: !self.is_direct_core()
+                    && ((id == PageId::Rules && rules_dirty)
+                        || (id == PageId::Proxies && nodes_dirty)),
+                badge_count: (id == PageId::Connections).then_some(live_conns).flatten(),
+                fail_count: if id == PageId::Diagnostics {
+                    diag_fails
+                } else {
+                    0
+                },
+                group: t(id.group_key()),
+            })
+            .collect();
+
+        let settings_item = NavItem {
+            id: PageId::Settings,
+            key: ",".into(),
+            full_label: t(PageId::Settings.title_key()).to_owned(),
+            short_label: t(PageId::Settings.short_title_key()).to_owned(),
+            active: active_page == PageId::Settings,
+            dirty: false,
+            badge_count: None,
+            fail_count: 0,
+            group: t(PageId::Settings.group_key()),
+        };
+
+        (main_items, Some(settings_item))
+    }
+
+    /// Render the responsive shell chrome (DESIGN.md §4 & §5.1) and return the inner content Rect.
     pub(super) fn render_frame(&self, f: &mut Frame<'_>) -> Rect {
         let area = f.area();
-        let rows = Layout::vertical([
-            Constraint::Length(1), // Top border header: ╭─ Astra Client ─── ● <ActiveProfile> │ <State> ─╮
-            Constraint::Length(1), // Nav tabs: 1:概览  2:节点 ... ,:设置  ?:帮助
-            Constraint::Length(1), // Separator: ├────────────────────────┤
-            Constraint::Min(0),    // Main content
-            Constraint::Length(1), // Contextual hints / DryRun impact bar
-            Constraint::Length(1), // Bottom Toast / status line (rendered by render_background)
-        ])
-        .split(area);
-        self.render_status_bar(f, rows[0]);
-        self.render_page_bar(f, rows[1]);
-        if rows[2].width > 0 && rows[2].height > 0 {
-            let line = if rows[2].width >= 2 {
-                format!("├{}┤", "─".repeat(rows[2].width as usize - 2))
-            } else {
-                "─".repeat(rows[2].width as usize)
-            };
-            f.render_widget(
-                Paragraph::new(Span::styled(line, crate::kit::theme::separator())),
-                rows[2],
-            );
-        }
-        let (content, hint) = (rows[3], rows[4]);
-        if self.page == RULES && self.rules.dry_run.outcome.is_some() {
-            self.render_rules_impact_bar(f, hint);
-        } else {
-            let global = Line::from(crate::theme::key_hints(t(":命令面板  ?:帮助")));
-            let global_width = global.width() as u16;
-            let hints = if hint.width >= global_width + 20 {
-                f.render_widget(
-                    Paragraph::new(global),
-                    Rect::new(
-                        hint.right() - global_width,
-                        hint.y,
-                        global_width,
-                        hint.height,
-                    ),
-                );
-                Rect::new(hint.x, hint.y, hint.width - global_width - 2, hint.height)
-            } else {
-                hint
-            };
-            let chip = [
-                Span::styled("[", crate::kit::theme::separator()),
-                Span::styled(self.focus_label(), crate::kit::theme::label()),
-                Span::styled("]", crate::kit::theme::separator()),
-                Span::raw(" "),
-            ];
-            let chip_width: usize = chip.iter().map(Span::width).sum();
-            let switch_label = if crate::i18n::language() == crate::i18n::Language::English {
-                "Tab / h / l switch pane"
-            } else {
-                "Tab / h / l 切换分栏"
-            };
-            let page_hints = format!("{switch_label} · {}", self.hint().trim_start());
-            let mut spans = Vec::new();
-            if (hints.width as usize) > chip_width {
-                spans.extend(chip);
-                let remaining = (hints.width as usize).saturating_sub(chip_width);
-                spans.extend(crate::theme::key_hints_fit(
-                    &page_hints,
-                    remaining,
-                    t("? 更多"),
-                ));
-            } else {
-                spans.extend(crate::theme::key_hints_fit(
-                    &page_hints,
-                    hints.width as usize,
-                    t("? 更多"),
-                ));
-            }
-            f.render_widget(Paragraph::new(Line::from(spans)), hints);
-        }
-        content
-    }
+        let pal = tokens::active();
+        let bp = Width::of(area.width);
 
-    fn render_rules_impact_bar(&self, f: &mut Frame<'_>, area: Rect) {
-        use astra_ipc::management::v2::EffectKind;
-        let Some(outcome) = &self.rules.dry_run.outcome else {
-            return;
-        };
-        let (tone_color, summary) = match outcome.effect {
-            EffectKind::Applied => (
-                Color::Green,
-                "变更影响评估: 保存后立即热重载 · 无需重启 Core · 0 连接中断".to_owned(),
-            ),
-            EffectKind::NextStart => (
-                Color::Yellow,
-                "变更影响评估: 需要重启 Core 后生效".to_owned(),
-            ),
-            EffectKind::Rejected => (
-                Color::Red,
-                format!("变更校验失败: {}", outcome.message),
-            ),
-        };
-        let right = Line::from(crate::theme::key_hints("Ctrl-S 保存  Ctrl-Z 还原"));
-        let right_w = right.width() as u16;
-        let left_w = area.width.saturating_sub(right_w + 1);
-        let text = crate::kit::text::truncate_cells(&format!(" {summary}"), left_w as usize, "…");
-        f.render_widget(
-            Paragraph::new(Span::styled(text, Style::default().fg(tone_color))),
-            Rect::new(area.x, area.y, left_w, 1),
-        );
-        if area.width > right_w {
-            f.render_widget(
-                Paragraph::new(right),
-                Rect::new(area.right() - right_w, area.y, right_w, 1),
-            );
-        }
-    }
-
-    /// Top header: `╭─ Astra Client ─── ● <ActiveProfile> │ <RunningState / ↑Rate ↓Rate> ─╮`
-    fn render_status_bar(&self, f: &mut Frame<'_>, area: Rect) {
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-        let bold = Style::default().add_modifier(Modifier::BOLD);
-        let dark = crate::kit::theme::separator();
-        let left_brand = vec![
-            Span::styled("╭─ ", dark),
-            Span::styled("Astra Client", bold.fg(BLUE)),
-            Span::styled(" ", dark),
-        ];
-
-        let mut right: Vec<Span<'static>> = Vec::new();
-        if let Some(row) = self.active_core() {
-            let failed = row.state.starts_with("Exited")
-                || row.state.starts_with("Unresponsive")
-                || row.state.starts_with("Failed");
-            let (dot, color, state_label) = if failed {
-                ("●", Color::Red, t("Failed"))
-            } else if row.pid.is_some() {
-                ("●", Color::Green, "运行中")
-            } else {
-                ("○", MUTED, "已停止")
-            };
-            right.push(Span::raw(" "));
-            right.push(Span::styled(format!("{dot} "), Style::default().fg(color)));
-            right.push(Span::styled(row.instance.name.clone(), bold));
-            right.push(Span::styled(" │ ", dark));
-
-            // Contextual status badge on the right of the header.
-            if self.page == DOCTOR && self.doctor.is_incomplete() {
-                right.push(Span::styled(
-                    "⚠ 检测未完整执行",
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-                ));
-            } else if self.page == RULES && self.rule_editor.as_ref().is_some_and(Editor::is_dirty)
-            {
-                right.push(Span::styled("1 项未保存", Style::default().fg(Color::Yellow)));
-            } else if self.page == PROFILES {
-                right.push(Span::styled(
-                    format!("共 {} 项", self.rows().len()),
-                    Style::default().fg(MUTED),
-                ));
-            } else if self.page == SETTINGS {
-                right.push(Span::styled(
-                    format!("v{}", env!("CARGO_PKG_VERSION")),
-                    Style::default().fg(MUTED),
-                ));
-            } else if !self.runtime.error.is_empty() {
-                let text = if self.live_state.frozen.is_some() {
-                    format!("{} · {}", t("RECONNECTING"), t("PAUSED"))
-                } else {
-                    t("RECONNECTING").into()
-                };
-                right.push(Span::styled(text, Style::default().fg(Color::Yellow)));
-            } else if !self.runtime.manager_error.is_empty() {
-                let text = if self.runtime_rates_available() && area.width >= 90 {
-                    let up = live::rate_value(Some(self.runtime.rates[0]), true);
-                    let down = live::rate_value(Some(self.runtime.rates[1]), true);
-                    format!("管理重连中 · ↑{} ↓{}", up.trim(), down.trim())
-                } else {
-                    "管理重连中".into()
-                };
-                right.push(Span::styled(text, Style::default().fg(Color::Yellow)));
-            } else if self.live_state.frozen.is_some() {
-                right.push(Span::styled(
-                    format!("{state_label} · {}", t("PAUSED")),
-                    Style::default().fg(Color::Yellow),
-                ));
-            } else if self.runtime_rates_available() && area.width >= 90 {
-                let up = live::rate_value(Some(self.runtime.rates[0]), true);
-                let down = live::rate_value(Some(self.runtime.rates[1]), true);
-                right.push(Span::styled(
-                    format!("{state_label} · ↑{} ↓{}", up.trim(), down.trim()),
-                    Style::default().fg(color),
-                ));
-            } else {
-                right.push(Span::styled(state_label.to_owned(), Style::default().fg(color)));
-            }
-            right.push(Span::styled(" ─╮", dark));
-        } else {
-            right.push(Span::styled(" ○ 无配置档 ─╮", Style::default().fg(MUTED)));
-        }
-
-        let left_w: usize = left_brand.iter().map(Span::width).sum();
-        let right_w: usize = right.iter().map(Span::width).sum();
-        let fill = (area.width as usize).saturating_sub(left_w + right_w);
-        let mut spans = left_brand;
-        if fill > 0 {
-            spans.push(Span::styled("─".repeat(fill), dark));
-        }
-        spans.extend(right);
-        f.render_widget(Paragraph::new(Line::from(spans)), area);
-    }
-
-    fn render_page_bar(&self, f: &mut Frame<'_>, area: Rect) {
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-        let help_label = " ?:帮助 ";
-        let help_w = crate::kit::text::width(help_label) as u16;
-        let settings_label = if self.page == SETTINGS {
-            "[,:设置]"
-        } else {
-            " ,:设置 "
-        };
-        let settings_w = crate::kit::text::width(settings_label) as u16;
-        let show_right = area.width >= help_w + settings_w + 16;
-        let left_limit = if show_right {
-            area.right().saturating_sub(help_w + settings_w + 2)
-        } else {
-            area.right()
-        };
-
-        let main_pages = self.visible_main_pages();
-        let active_top = self.client.top_page();
-        let mut x = area.x + 1;
-        let full_width: usize = main_pages
-            .iter()
-            .enumerate()
-            .map(|(idx, &page_id)| {
-                let title = format!("{}:{}", idx + 1, page_tab_name(page_id));
-                let text = if page_id == active_top {
-                    format!("[{title}]")
-                } else {
-                    format!(" {title} ")
-                };
-                crate::kit::text::width(&text) + 1
-            })
-            .sum();
-        let use_compact = full_width + 2 > left_limit.saturating_sub(area.x) as usize;
-        for (idx, page_id) in main_pages.into_iter().enumerate() {
-            if x >= left_limit {
-                break;
-            }
-            let title = format!("{}:{}", idx + 1, page_tab_name(page_id));
-            let is_active = page_id == active_top;
-            let label = if !use_compact {
-                if is_active {
-                    format!("[{title}]")
-                } else {
-                    format!(" {title} ")
+        // Paint non-transparent canvas background across full viewport.
+        if pal.has_canvas_bg() {
+            let canvas_st = pal.canvas_style();
+            let buf = f.buffer_mut();
+            for y in area.y..area.bottom() {
+                for x in area.x..area.right() {
+                    if let Some(cell) = buf.cell_mut((x, y)) {
+                        cell.set_style(canvas_st);
+                    }
                 }
-            } else if is_active {
-                format!("[{title}]")
-            } else {
-                format!(" {} ", idx + 1)
-            };
-            let width = crate::kit::text::width(&label) as u16;
-            let rect = Rect::new(x, area.y, width, 1).intersection(area);
-            f.render_widget(
-                Paragraph::new(label).style(crate::kit::theme::tab(is_active)),
-                rect,
-            );
-            self.hit(rect, Target::TopPage(page_id));
-            x = x.saturating_add(width + 1);
-        }
-        if show_right {
-            let settings_rect = Rect::new(
-                area.right().saturating_sub(help_w + settings_w + 1),
-                area.y,
-                settings_w,
-                1,
-            );
-            f.render_widget(
-                Paragraph::new(settings_label).style(crate::kit::theme::tab(self.page == SETTINGS)),
-                settings_rect,
-            );
-            self.hit(
-                settings_rect,
-                Target::TopPage(crate::client::layout::PageId::Settings),
-            );
-
-            let help_rect = Rect::new(area.right().saturating_sub(help_w), area.y, help_w, 1);
-            f.render_widget(
-                Paragraph::new(help_label).style(crate::kit::theme::tab(self.help_scroll.is_some())),
-                help_rect,
-            );
-        }
-    }
-
-    fn hint(&self) -> String {
-        if let Some(prompt) = self.prompt.as_ref().filter(|p| p.confirmation()) {
-            return format!(" {}", Self::confirm_footer(prompt));
-        }
-        let text = if self.palette.is_some() {
-            "↑↓选择  Enter执行  Esc关闭  输入过滤"
-        } else if self.prompt.as_ref().is_some_and(Prompt::allows_multiline_input) {
-            "Enter确认  Shift/Alt+Enter换行  Esc取消  Ctrl-U清空"
-        } else if self.prompt.is_some() {
-            "Enter确认  Esc取消  Ctrl-U清空"
-        } else if self.editor.is_some() {
-            "Enter编辑  Space切换  c连接/断开  Ctrl-S保存  Ctrl-Z/Y撤销  Esc返回"
-        } else if self.viewer.is_some() {
-            "[ / ]或w切换  /搜索  f过滤  L日志级  Space暂停  Esc关闭"
-        } else {
-            match self.page {
-                HOME => "↑↓/jk移动  c连接/断开  Space切换入站项  p双出口探测  m切换模式  u撤销",
-                PROXIES => "w切换节点/订阅源  Enter选用节点  t单节点测速  T整组测速  s排序  U更新订阅  E链式编排",
-                ACTIVITY => "[/]或w切换连接/DNS/日志  /过滤  Space暂停  m维度  p代理  o直连  b拦截  x断开  e定位规则",
-                RULES => "e切换结构/TOML/Diff  n新增  d删除  J/K调优先级  H历史回滚  Ctrl-S保存  Ctrl-E外部编辑",
-                DOCTOR => "Enter应用修复  x忽略此项  d展开详情  r重检  a切换A/B对照  Ctrl-Z回滚配置",
-                PROFILES => "Enter平滑切换并激活  n新建引导  i导入  y克隆  a自启  F接管异常  d移除",
-                SETTINGS => "Enter修改当前项  K清理诊断锁  q仅退出界面  Q停止服务并退出  Esc返回",
-                _ => "↑↓/jk移动  Tab/hl切换分栏  :命令面板",
             }
+        }
+
+        let use_sidebar = match self.preferences.nav_style {
+            NavStyle::Sidebar => bp != Width::Narrow,
+            NavStyle::Tabs => false,
+            NavStyle::Auto => bp == Width::Wide,
         };
-        format!(" {text}")
+        let use_tabs = !use_sidebar && bp != Width::Narrow;
+
+        // 1. Header row (row 0)
+        let active = self.active_core();
+        let live_snap = self.live();
+        let (exit_node, exit_latency_ms) = if let Some(snap) = live_snap {
+            let (chain, delay, _) = crate::client::live::exit_chain(snap);
+            (chain.last().cloned(), delay)
+        } else {
+            (None, None)
+        };
+        let visible_all = self.client.visible_pages();
+        let cur_page_id = self.client.top_page();
+        let compact_page = if bp == Width::Narrow {
+            let pos = visible_all
+                .iter()
+                .position(|&p| p == cur_page_id)
+                .unwrap_or(0);
+            Some((pos + 1, visible_all.len().max(1), t(cur_page_id.title_key())))
+        } else {
+            None
+        };
+        let direct_str = self
+            .client
+            .direct_core
+            .as_ref()
+            .map(|p| p.display().to_string());
+        let header_model = HeaderModel {
+            profile_name: active.map(|r| r.instance.name.as_str()),
+            state: active.map(|r| r.state.as_str()),
+            state_label: active
+                .map(|r| state_label(&r.state))
+                .unwrap_or_else(|| t("Stopped")),
+            uptime_secs: active.filter(|r| r.pid.is_some()).map(|r| r.uptime),
+            mode_label: live_snap.map(|s| mode_label(s.mode)),
+            sys_proxy: live_snap.is_some_and(|s| s.system_proxy),
+            tun: live_snap.is_some_and(|s| s.tun),
+            allow_lan: live_snap.is_some_and(|s| s.allow_lan),
+            live: live_snap.is_some(),
+            up_rate: self.runtime.rates[0],
+            down_rate: self.runtime.rates[1],
+            active_conns: live_snap.map_or(0, |s| s.connections.len()),
+            exit_node: exit_node.as_deref(),
+            exit_latency_ms,
+            paused: (self.page == CONNECTIONS && self.live_state.frozen.is_some())
+                || (self.page == DNS && self.dns_state.frozen.is_some())
+                || (self.page == MONITOR
+                    && self.overlays.monitor.as_ref().is_some_and(|m| m.paused)),
+            direct_socket: direct_str.as_deref(),
+            compact_page,
+        };
+        render_header(f, Rect::new(area.x, area.y, area.width, 1), &header_model);
+
+        let mut content_y = area.y + 1;
+        let (main_items, settings_item) = self.build_nav_items();
+
+        // 2. Optional TabBar row (80–119 or forced tabs)
+        if use_tabs && content_y < area.bottom().saturating_sub(1) {
+            let tab_area = Rect::new(area.x, content_y, area.width, 1);
+            for (rect, id) in render_tab_bar(f, tab_area, &main_items, settings_item.as_ref()) {
+                self.hit(rect, Target::TopPage(id));
+            }
+            content_y += 1;
+        }
+
+        // 3. Optional Sidebar (20 cols on left at >=120 or forced sidebar)
+        let body_bottom = area.bottom().saturating_sub(1);
+        let mut content_x = area.x;
+        if use_sidebar && area.width >= 40 && body_bottom > content_y {
+            let sb_w = 20u16;
+            let sb_area = Rect::new(area.x, content_y, sb_w, body_bottom - content_y);
+            let takeover_tag = match (
+                live_snap.is_some_and(|s| s.tun),
+                live_snap.is_some_and(|s| s.system_proxy),
+            ) {
+                (true, _) => "TUN",
+                (false, true) => "SYS",
+                _ => "",
+            };
+            let mini = active.map(|row| MiniProfileStatus {
+                name: &row.instance.name,
+                state: &row.state,
+                state_label: state_label(&row.state),
+                uptime_secs: (row.pid.is_some()).then_some(row.uptime),
+                mode_label: live_snap.map_or("—", |s| mode_label(s.mode)),
+                takeover_tag,
+            });
+            for (rect, id) in
+                render_sidebar(f, sb_area, &main_items, settings_item.as_ref(), mini.as_ref())
+            {
+                self.hit(rect, Target::TopPage(id));
+            }
+            content_x = area.x + sb_w + u16::from(pal.density.is_comfortable());
+        }
+
+        let content_w = area.right().saturating_sub(content_x);
+
+        // 4. Optional 1-row Banner under header (manager offline / runtime error)
+        let banner_msg: Option<(Tone, String)> = if !self.runtime.manager_error.is_empty() {
+            Some((
+                Tone::Warning,
+                format!("{} — {}", t("Manager disconnected"), self.runtime.manager_error),
+            ))
+        } else if !self.runtime.error.is_empty() && active.is_some_and(|r| r.pid.is_some()) {
+            Some((
+                Tone::Warning,
+                format!("{} — {}", t("Reconnecting"), self.runtime.error),
+            ))
+        } else {
+            None
+        };
+        if let Some((tone, msg)) = banner_msg {
+            if content_y < body_bottom && content_w > 4 {
+                render_banner(
+                    f,
+                    Rect::new(content_x, content_y, content_w, 1),
+                    tone,
+                    &msg,
+                    Some(&format!("r {}", t("Retry"))),
+                );
+                content_y += 1;
+            }
+        }
+
+        // 5. Bottom 1-row StatusBar
+        if area.height >= 2 {
+            let status_area = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+            let running_tasks = self
+                .client
+                .tasks
+                .records
+                .iter()
+                .filter(|r| r.finished.is_none())
+                .count();
+            let spinner = self.spinner();
+            let focus = self.focus_label();
+            let hints = self.page_hints();
+            let more = t("? more");
+
+            let filter_query = self.active_inline_filter();
+            let impact = self.rules_impact_info();
+            let left = if let Some(q) = filter_query {
+                StatusLeft::Filter { query: q }
+            } else if let Some((tone, msg, undo)) = self.active_toast_info() {
+                StatusLeft::Toast {
+                    tone,
+                    message: msg,
+                    undo,
+                }
+            } else if let Some((tone, ref msg, keys)) = impact {
+                StatusLeft::Impact {
+                    tone,
+                    message: msg,
+                    keys,
+                }
+            } else {
+                StatusLeft::Hints {
+                    focus: &focus,
+                    hints: &hints,
+                    more,
+                }
+            };
+            if let Some(task_rect) =
+                render_status_bar(f, status_area, left, running_tasks, spinner)
+            {
+                self.hit(task_rect, Target::TaskDetails);
+            }
+        }
+
+        Rect::new(
+            content_x,
+            content_y,
+            content_w,
+            body_bottom.saturating_sub(content_y),
+        )
     }
 
+    fn active_inline_filter(&self) -> Option<&str> {
+        if self.page == PROXIES && self.proxies.filtering {
+            Some(&self.proxies.filter)
+        } else if self.page == CONNECTIONS && self.live_state.connection_filtering {
+            Some(&self.live_state.connection_filter)
+        } else if self.page == DNS && self.dns_state.filtering {
+            Some(&self.dns_state.filter)
+        } else if self.page == PROFILES && self.profiles.filtering {
+            Some(&self.profiles.filter)
+        } else {
+            None
+        }
+    }
+
+    fn active_toast_info(&self) -> Option<(Tone, &str, bool)> {
+        use crate::client::undo::ToastKind;
+        let toast = self.client.toast.as_ref()?;
+        if toast.expires_at.is_some_and(|at| Instant::now() >= at) {
+            return None;
+        }
+        let tone = match toast.kind {
+            ToastKind::Info => Tone::Info,
+            ToastKind::Success | ToastKind::TransientUndo | ToastKind::PersistentRollback => {
+                Tone::Success
+            }
+            ToastKind::Warning => Tone::Warning,
+            ToastKind::Error => Tone::Danger,
+        };
+        let undo = toast.kind == ToastKind::TransientUndo && self.client.transient_undo.is_some();
+        Some((tone, &toast.message, undo))
+    }
+
+    fn rules_impact_info(&self) -> Option<(Role, String, &'static str)> {
+        use astra_ipc::management::v2::EffectKind;
+        if self.page != RULES || self.is_direct_core() {
+            return None;
+        }
+        let dirty = self.rule_editor.as_ref().is_some_and(Editor::is_dirty);
+        if let Some(outcome) = &self.rules.dry_run.outcome {
+            let g = tokens::glyphs();
+            let (role, msg) = match outcome.effect {
+                EffectKind::Applied => (
+                    Role::Success,
+                    format!(
+                        "{} {} · {}",
+                        g.running,
+                        t("Unsaved"),
+                        t("will hot-reload · no restart · 0 connections dropped")
+                    ),
+                ),
+                EffectKind::NextStart => (
+                    Role::Warning,
+                    format!(
+                        "{} {} · {}",
+                        g.running,
+                        t("Unsaved"),
+                        t("requires core restart to apply")
+                    ),
+                ),
+                EffectKind::Rejected => (
+                    Role::Danger,
+                    format!("{} {}: {}", g.fail, t("Validation failed"), outcome.message),
+                ),
+            };
+            return Some((role, msg, "Ctrl-S save · Ctrl-Z revert"));
+        }
+        if dirty {
+            return Some((
+                Role::Warning,
+                format!("{} {}", tokens::glyphs().running, t("Unsaved routing draft")),
+                "Ctrl-S save · Ctrl-Z revert",
+            ));
+        }
+        None
+    }
+
+    fn page_hints(&self) -> String {
+        if self.palette.is_some() {
+            return t("↑↓ select · Enter run · Tab focus · Esc close").to_owned();
+        }
+        if self.editor.is_some() {
+            return t("Enter edit · Space toggle · Ctrl-S save · Ctrl-Z undo · Esc back").to_owned();
+        }
+        let raw = match self.page {
+            OVERVIEW => "Tab pane · Enter open · m mode · s start/stop · Space toggle",
+            PROXIES => "Tab pane · Enter select · t test · T test all · f fastest · o sort · c chain · [ ] segment",
+            CONNECTIONS => "Enter detail · x close · X close all · p pause · / filter · r explain · a quick rule",
+            DNS => "Enter detail · q lookup · i Fake-IP · p pause · / filter · [ ] tab",
+            RULES => "Space toggle · a add · e edit · Alt-↑↓ move · Ctrl-S save · [ ] segment",
+            PROFILES => "Enter activate · s start/stop · R restart · l reload · n new · i import · [ ] segment",
+            LOGS => "f follow · / search · ←→ level · w wrap · y copy · s source",
+            MONITOR => "[ ] range · p pause",
+            DIAGNOSTICS => "Enter run · F fix · x ignore · r recheck · [ ] segment",
+            SETTINGS => "Tab pane · Enter change · ←→ value · Alt-↑↓ reorder",
+            _ => "Tab pane · : commands · ? help",
+        };
+        t(raw).to_owned()
+    }
+
+    /// Render the prefix-aware grouped Command Palette overlay (DESIGN.md §2.2 & §4).
     pub(super) fn render_palette(&self, f: &mut Frame<'_>) {
         let Some(palette) = &self.palette else {
             return;
         };
         let entries = self.palette_matches();
         let area = f.area();
-        let content_height = (entries.len() as u16 + 2).clamp(4, 20);
-        let popup = crate::kit::layout::popup(
-            area,
-            72,
-            content_height,
-            crate::kit::layout::Anchor::UpperThird,
-        );
-        crate::kit::layout::clear_popup(f, popup);
-        let mut bottom_spans = vec![Span::raw(" ")];
-        bottom_spans.extend(crate::theme::key_hints_fit(
-            t("↑↓ select · Enter run · Tab list · Esc close"),
-            popup.width.saturating_sub(4) as usize,
-            t("F1 more"),
-        ));
-        bottom_spans.push(Span::raw(" "));
-        let inner = crate::kit::Panel::new(format!(" {} · {} ", t("Commands"), entries.len()))
-            .focused(true)
-            .hints(Line::from(bottom_spans))
-            .render(f, popup);
-        let rows = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ])
-        .split(inner);
-        palette.viewport_height.set(rows[2].height);
-        let cursor = palette.byte();
-        f.render_widget(
-            Paragraph::new(format!(
-                "› {}{}{}",
-                &palette.query[..cursor],
-                if palette.focus == PaletteFocus::Search {
-                    "▏"
-                } else {
-                    ""
-                },
-                &palette.query[cursor..]
-            ))
-            .style(if palette.focus == PaletteFocus::Search {
-                Style::default().fg(crate::kit::theme::FOCUS)
-            } else {
-                Style::default()
-            }),
-            rows[0],
-        );
-        let show_columns = inner.width >= 40;
-        let content_width = rows[2].width.saturating_sub(2) as usize;
-        let scope_width = if show_columns { 9 } else { 0 };
-        let key_width = if show_columns {
-            let max_key = entries
-                .iter()
-                .map(|e| crate::kit::text::width(e.key))
-                .max()
-                .unwrap_or(0);
-            if max_key > 0 {
-                max_key.max(crate::kit::text::width(t("Key"))).min(18)
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        let label_width =
-            content_width.saturating_sub(scope_width + key_width + usize::from(key_width > 0));
-        let items: Vec<_> = entries
-            .iter()
-            .map(|e| {
-                let style = if e.unavailable.is_some() {
-                    Style::default().fg(crate::kit::theme::FAINT)
-                } else {
-                    Style::default()
-                };
-                let mut label = e.label.clone();
-                if let Some(reason) = e.unavailable {
-                    label = format!("{label} · {}", t(reason));
-                }
-                let fitted_label = palette_column(&label, label_width);
-                let mut row_spans = Vec::new();
-                if scope_width > 0 {
-                    row_spans.push(Span::styled(
-                        palette_column(t(e.scope), scope_width),
-                        crate::kit::theme::label(),
-                    ));
-                }
-                row_spans.extend(highlight_query(&fitted_label, &palette.query, style));
-                if key_width > 0 {
-                    row_spans.push(Span::raw(" "));
-                    row_spans.push(Span::styled(
-                        palette_column(e.key, key_width),
-                        Style::default().fg(crate::kit::theme::FOCUS),
-                    ));
-                }
-                ListItem::new(Line::from(row_spans))
-            })
-            .collect();
-        let empty = items.is_empty();
-        if let Some(reason) = entries
-            .get(palette.selected)
-            .and_then(|entry| entry.unavailable)
-        {
-            f.render_widget(
-                Paragraph::new(palette_column(t(reason), rows[1].width as usize))
-                    .style(Style::default().fg(crate::kit::theme::Tone::Warning.color())),
-                rows[1],
-            );
-        } else if show_columns && !empty {
-            let mut header = vec![
-                Span::raw("  "),
-                Span::styled(
-                    palette_column(t("Scope"), scope_width),
-                    crate::kit::theme::label(),
-                ),
-                Span::styled(
-                    palette_column(t("Command"), label_width),
-                    crate::kit::theme::label(),
-                ),
-            ];
-            if key_width > 0 {
-                header.push(Span::raw(" "));
-                header.push(Span::styled(
-                    palette_column(t("Key"), key_width),
-                    crate::kit::theme::label(),
-                ));
-            }
-            f.render_widget(Paragraph::new(Line::from(header)), rows[1]);
+
+        enum RowKind<'a> {
+            Header(&'static str),
+            Item(usize, &'a Entry),
         }
-        let mut state = ListState::default().with_selected(
-            (!empty).then_some(palette.selected.min(entries.len().saturating_sub(1))),
-        );
-        let geometry = crate::kit::SelectableList::render(
+        let mut display_rows: Vec<RowKind<'_>> = Vec::new();
+        let mut last_scope: Option<&'static str> = None;
+        for (i, entry) in entries.iter().enumerate() {
+            if last_scope != Some(entry.scope) {
+                display_rows.push(RowKind::Header(entry.scope));
+                last_scope = Some(entry.scope);
+            }
+            display_rows.push(RowKind::Item(i, entry));
+        }
+
+        let popup = palette_rect(area, display_rows.len().max(1));
+        let pal = tokens::active();
+        let raised = pal.raised_style();
+        let g = pal.glyphs();
+
+        let footer = Line::from(crate::theme::key_hints(&format!(
+            "> {} · @ {} · # {} · ? {}",
+            t("actions"),
+            t("profiles"),
+            t("nodes"),
+            t("help")
+        )));
+        let inner = render_overlay_box(
             f,
-            List::new(items)
-                .highlight_style(crate::theme::selected())
-                .highlight_symbol(if palette.focus == PaletteFocus::List {
-                    "› "
-                } else {
-                    "  "
-                }),
-            rows[2],
-            rows[2],
-            &mut state,
-            entries.len(),
-            1,
+            popup,
+            &format!("{} · {}", t("Commands"), entries.len()),
+            Role::Accent,
+            Some(footer),
         );
-        if empty {
-            crate::kit::widgets::empty_state(
-                f,
-                rows[2],
-                t("No matching command"),
-                Some(t("Ctrl-U clear")),
-            );
+        if inner.width < 10 || inner.height < 2 {
+            return;
         }
+
+        let input_area = Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), 1);
+        let list_area = Rect::new(
+            inner.x,
+            inner.y + 1,
+            inner.width,
+            inner.height.saturating_sub(1),
+        );
+        palette.viewport_height.set(list_area.height.max(1));
+
+        // Search input row
+        let cursor = palette.byte();
+        let mut q_spans = vec![Span::styled(
+            format!("{} ", g.chevron_r),
+            raised.patch(pal.fg(Role::Accent)).add_modifier(Modifier::BOLD),
+        )];
+        if palette.query.is_empty() {
+            q_spans.push(Span::styled("▏", raised.patch(pal.fg(Role::Accent))));
+            q_spans.push(Span::styled(
+                t("Type a command or search…"),
+                raised.patch(pal.fg(Role::TextFaint)),
+            ));
+        } else {
+            q_spans.push(Span::styled(
+                palette.query[..cursor].to_owned(),
+                raised.add_modifier(Modifier::BOLD),
+            ));
+            if palette.focus == PaletteFocus::Search {
+                q_spans.push(Span::styled("▏", raised.patch(pal.fg(Role::Accent))));
+            }
+            q_spans.push(Span::styled(
+                palette.query[cursor..].to_owned(),
+                raised.add_modifier(Modifier::BOLD),
+            ));
+        }
+        f.render_widget(Paragraph::new(Line::from(q_spans)), input_area);
+
+        if entries.is_empty() {
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    format!("  {}", t("No results")),
+                    raised.patch(pal.fg(Role::TextFaint)),
+                )),
+                Rect::new(list_area.x, list_area.y, list_area.width, 1),
+            );
+            return;
+        }
+
+        let selected_idx = palette.selected.min(entries.len().saturating_sub(1));
+        let sel_display_row = display_rows
+            .iter()
+            .position(|r| matches!(r, RowKind::Item(i, _) if *i == selected_idx))
+            .unwrap_or(0);
+        let body_h = list_area.height as usize;
+        let start = sel_display_row
+            .saturating_sub(body_h / 2)
+            .min(display_rows.len().saturating_sub(body_h));
+
+        let sel_st = pal
+            .style(Role::OnAccent, Role::AccentBg)
+            .add_modifier(Modifier::BOLD);
         self.hits.borrow_mut().clear();
-        self.hits.borrow_mut().bind_rows(&geometry, Target::Palette);
+
+        for (offset, row) in display_rows.iter().skip(start).take(body_h).enumerate() {
+            let y = list_area.y + offset as u16;
+            let row_rect = Rect::new(list_area.x, y, list_area.width, 1);
+            match row {
+                RowKind::Header(scope) => {
+                    f.render_widget(
+                        Paragraph::new(Span::styled(
+                            format!(" {}", t(scope)),
+                            raised
+                                .patch(pal.fg(Role::TextFaint))
+                                .add_modifier(Modifier::BOLD),
+                        )),
+                        row_rect,
+                    );
+                }
+                RowKind::Item(idx, entry) => {
+                    let is_sel = *idx == selected_idx;
+                    let base_st = if is_sel {
+                        sel_st
+                    } else if entry.unavailable.is_some() {
+                        raised.patch(pal.fg(Role::TextFaint))
+                    } else {
+                        raised
+                    };
+                    if is_sel {
+                        f.render_widget(
+                            Paragraph::new(" ".repeat(row_rect.width as usize)).style(sel_st),
+                            row_rect,
+                        );
+                    }
+                    let key_w = text::width(entry.key) as u16;
+                    let label_budget = row_rect.width.saturating_sub(key_w + 5) as usize;
+                    let full_label = if let Some(reason) = entry.unavailable {
+                        format!("{}  {} {}", entry.label, g.dash, t(reason))
+                    } else {
+                        entry.label.clone()
+                    };
+                    let fitted = text::truncate_cells(&full_label, label_budget, g.ellipsis);
+                    let (_, raw_q) = crate::client::palette::parse_prefix(&palette.query);
+                    let mut spans = vec![Span::styled(
+                        if is_sel {
+                            format!(" {} ", g.chevron_r)
+                        } else {
+                            "   ".to_owned()
+                        },
+                        base_st,
+                    )];
+                    if !raw_q.is_empty() && !is_sel {
+                        spans.extend(highlight_query(&fitted, raw_q, base_st));
+                    } else {
+                        spans.push(Span::styled(fitted, base_st));
+                    }
+                    f.render_widget(
+                        Paragraph::new(Line::from(spans)),
+                        Rect::new(row_rect.x, y, row_rect.width.saturating_sub(key_w + 2), 1),
+                    );
+                    if key_w > 0 && key_w + 2 < row_rect.width {
+                        let kst = if is_sel {
+                            sel_st
+                        } else {
+                            raised
+                                .patch(pal.fg(Role::Accent))
+                                .add_modifier(Modifier::BOLD)
+                        };
+                        f.render_widget(
+                            Paragraph::new(Span::styled(entry.key, kst)),
+                            Rect::new(row_rect.right().saturating_sub(key_w + 1), y, key_w, 1),
+                        );
+                    }
+                    self.hit(row_rect, Target::Palette(*idx));
+                }
+            }
+        }
+    }
+
+    /// Unified mouse click & scroll handler using `Ui::hits` (DESIGN.md §0.4).
+    pub(super) fn mouse(&mut self, mouse: MouseEvent) -> Input {
+        let (x, y) = (mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                return self.key(event::KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+            }
+            MouseEventKind::ScrollDown => {
+                return self.key(event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            }
+            MouseEventKind::Down(MouseButton::Left) => {}
+            _ => return Input::Idle,
+        }
+        let target = self.hits.borrow().hit(x, y).cloned();
+        let Some(target) = target else {
+            return Input::Idle;
+        };
+        match target {
+            Target::TopPage(id) => self.navigate_top_page_ui(id),
+            Target::Segment(idx) => self.select_page_segment(idx),
+            Target::OverviewGroup(idx) => {
+                self.live_state.group_selection = idx;
+                self.proxies.subview = crate::client::proxies::ProxiesSubview::Groups;
+                self.navigate_top_page_ui(PageId::Proxies)
+            }
+            Target::OverviewMode(mode) => self.client.set_mode_with_undo(mode),
+            Target::OverviewToggle(which) => match which {
+                0 => self.client.toggle_inbound_system_proxy(),
+                1 => self.client.toggle_inbound_tun(),
+                _ => self.client.toggle_inbound_allow_lan(),
+            },
+            Target::ProxyGroup(idx) => {
+                self.live_state.group_selection = idx;
+                self.proxies.member_selection = 0;
+                self.client.pane_focus = crate::client::navigation::PaneFocus::Left;
+                Input::Idle
+            }
+            Target::ProxyMember(idx) => {
+                self.proxies.member_selection = idx;
+                self.client.pane_focus = crate::client::navigation::PaneFocus::Right;
+                self.select_current_proxy_member()
+            }
+            Target::ProxySource(idx) => {
+                self.proxies.source_selection = idx;
+                Input::Idle
+            }
+            Target::ConnectionRow(idx) => {
+                self.select_connection(idx);
+                self.client.pane_focus = crate::client::navigation::PaneFocus::Left;
+                Input::Idle
+            }
+            Target::ConnNetChip(filter) => {
+                self.live_state.conn_net_filter = filter;
+                self.live_state.connection_selection = 0;
+                Input::Idle
+            }
+            Target::CloseAllConns => self.close_all_connections(),
+            Target::DnsRow(idx) => {
+                self.client.select_dns(idx);
+                Input::Idle
+            }
+            Target::RuleRow(idx) => {
+                self.rules.selected_rule_index = Some(idx);
+                Input::Idle
+            }
+            Target::ProfileRow(idx) => self.client.select_profile_index(idx),
+            Target::HealthRow(idx) => {
+                self.doctor.selected = idx;
+                Input::Idle
+            }
+            Target::NetToolPick(idx) => {
+                self.nettool_index = idx;
+                Input::Idle
+            }
+            Target::SettingsCategory(idx) => {
+                self.settings_category = idx.min(crate::client::settings::SETTINGS_CATEGORIES.len() - 1);
+                self.settings_cursor = 0;
+                self.client.pane_focus = crate::client::navigation::PaneFocus::Left;
+                Input::Idle
+            }
+            Target::SettingsRow(idx) => {
+                self.settings_cursor = idx;
+                self.client.pane_focus = crate::client::navigation::PaneFocus::Right;
+                self.activate_current_setting(1)
+            }
+            Target::Palette(idx) => self.palette_run(idx),
+            Target::DialogCancel => {
+                self.prompt = None;
+                self.prompt_error = None;
+                Input::Idle
+            }
+            Target::DialogConfirm => self.submit_prompt("yes".into()),
+            Target::TaskDetails => self.run_command(commands::Id::Tasks),
+            Target::Back => {
+                self.client.tasks.details = None;
+                Input::Idle
+            }
+        }
+    }
+
+    fn select_page_segment(&mut self, idx: usize) -> Input {
+        match self.page {
+            PROXIES => {
+                if !self.is_direct_core() {
+                    self.proxies.subview =
+                        crate::client::proxies::ProxiesSubview::from_index(idx);
+                    if self.proxies.subview == crate::client::proxies::ProxiesSubview::Nodes {
+                        return self.ensure_node_editor();
+                    }
+                }
+            }
+            DNS => {
+                self.dns_state.side_tab = crate::client::dns::DnsSideTab::from_index(idx);
+            }
+            RULES => {
+                if !self.is_direct_core() {
+                    self.rules.subview = crate::client::rules::RulesSubview::from_index(idx);
+                }
+            }
+            PROFILES => {
+                self.profiles.subview = crate::client::profiles::ProfilesSubview::from_index(idx);
+                if self.profiles.subview == crate::client::profiles::ProfilesSubview::Editor
+                    && self.editor.is_none()
+                {
+                    return self.operation(Operation::Edit);
+                }
+            }
+            DIAGNOSTICS => {
+                self.doctor.subview = crate::client::doctor::DoctorSubview::from_index(idx);
+                if self.doctor.subview == crate::client::doctor::DoctorSubview::NodeTest
+                    && self.overlays.diagnostics.is_none()
+                {
+                    return self.active_operation(Operation::Diagnostics);
+                }
+                if self.doctor.subview == crate::client::doctor::DoctorSubview::NetTools
+                    && self.overlays.diagnostics.is_none()
+                {
+                    return self.active_operation(Operation::NetTools);
+                }
+            }
+            _ => {}
+        }
+        Input::Idle
     }
 }
 
 /// Highlights every whitespace-separated query token in `text` while keeping total display width intact.
-fn highlight_query(text: &str, query: &str, base: Style) -> Vec<Span<'static>> {
-    let tokens: Vec<&str> = query.split_whitespace().collect();
-    if tokens.is_empty() {
-        return vec![Span::styled(text.to_owned(), base)];
+fn highlight_query(text_in: &str, query: &str, base: Style) -> Vec<Span<'static>> {
+    let tokens_q: Vec<&str> = query.split_whitespace().collect();
+    if tokens_q.is_empty() {
+        return vec![Span::styled(text_in.to_owned(), base)];
     }
-    let mut spans = vec![Span::styled(text.to_owned(), base)];
-    for token in tokens {
+    let mut spans = vec![Span::styled(text_in.to_owned(), base)];
+    for token in tokens_q {
         let mut next = Vec::with_capacity(spans.len());
         for span in spans {
             if span.style == base {
@@ -863,12 +1170,3 @@ fn highlight_query(text: &str, query: &str, base: Style) -> Vec<Span<'static>> {
     }
     spans
 }
-
-/// Pad terminal columns rather than Unicode scalar count (Chinese scopes are double width).
-fn palette_column(text: &str, width: usize) -> String {
-    crate::kit::text::fit_column(text, width)
-}
-
-#[cfg(test)]
-#[path = "../test/ui_shell_palette_layout_test.rs"]
-mod palette_layout_tests;

@@ -1,5 +1,6 @@
 //! One startup pass per primary window, using the normal asynchronous start path.
 use super::*;
+use std::collections::HashMap;
 use std::collections::VecDeque;
 
 pub(super) struct Instances {

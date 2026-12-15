@@ -2,10 +2,10 @@ use super::{
     layout::RenderedRows,
     text,
     theme::{self, Tone},
+    tokens::{self, Role},
 };
 use ratatui::{
     layout::{Margin, Rect},
-    style::Style,
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, List, ListState, Paragraph, Wrap},
     Frame,
@@ -28,7 +28,8 @@ impl<'a> Panel<'a> {
         }
     }
     pub fn pane(title: &str, focused: bool) -> Self {
-        let badge = if focused { "●" } else { "○" };
+        let g = tokens::glyphs();
+        let badge = if focused { g.running } else { g.stopped };
         let label = if title.is_empty() {
             format!(" {badge} ")
         } else {
@@ -50,7 +51,7 @@ impl<'a> Panel<'a> {
     }
     pub fn block(self) -> Block<'a> {
         let border_style = match self.tone {
-            Some(tone) => Style::default().fg(tone.color()),
+            Some(tone) => tokens::fg(tone.role()),
             None => theme::border(self.focused),
         };
         let border_type = if self.focused || self.tone.is_some() {
@@ -123,7 +124,7 @@ pub fn meter(value: usize, min: usize, max: usize, cells: usize) -> Span<'static
     };
     Span::styled(
         format!("{}{}", "█".repeat(filled), "░".repeat(cells - filled)),
-        Style::default().fg(theme::FAINT),
+        tokens::fg(Role::TextFaint),
     )
 }
 
