@@ -98,14 +98,6 @@ pub const PROTOCOLS: &[&str] = &[
     "tuic",
 ];
 
-fn auto_start(t: fn(&str) -> &str) -> Spec {
-    Spec {
-        kind: Type::Boolean,
-        help: t("Start this instance when TUI or silent startup runs.").into(),
-        ..Spec::text("auto_start", t("Auto-start this instance"), "false", false)
-    }
-}
-
 pub fn rows_for(
     doc: &DocumentMut,
     path: &[Part],
@@ -404,7 +396,6 @@ pub fn rows(
     let text = Spec::text;
     let number = Spec::number;
     let choice = Spec::choice;
-    let max = u32::MAX as i64;
     let auto_group = matches!(get("mode"), "auto" | "url-test" | "url_test");
     let probing_group =
         auto_group || matches!(get("mode"), "fallback" | "load_balance" | "load-balance");
@@ -419,53 +410,6 @@ pub fn rows(
                 kind: Type::StringList,
                 ..text("authentication", t("Inbound authentication"), "[]", false)
             },
-            number("connect_timeout_secs", t("连接超时（秒）"), 8, 1, i64::MAX),
-            number(
-                "diagnostic_connect_timeout_secs",
-                t("诊断 TCP/代理连接超时（秒）"),
-                3,
-                1,
-                astra_model::diagnostics::MAX_CONNECT_TIMEOUT_SECS as i64,
-            ),
-            number(
-                "shutdown_timeout_secs",
-                t("停止等待时间（秒）"),
-                2,
-                0,
-                i64::MAX,
-            ),
-            number("max_connections", t("最大连接数"), 4096, 1, max),
-            number(
-                "decision_cache_ttl_secs",
-                t("决策缓存时间（秒，0 禁用）"),
-                5,
-                0,
-                i64::MAX,
-            ),
-            number("max_udp_flows", t("最大 UDP 流数"), 512, 1, 65536),
-            number(
-                "udp_targets_per_association",
-                t("每个 UDP 关联的目标数"),
-                32,
-                1,
-                65536,
-            ),
-            Spec {
-                kind: Type::Boolean,
-                ..text(
-                    "watch_config",
-                    t("自动监测配置文件并热重载"),
-                    "false",
-                    false,
-                )
-            },
-            number(
-                "udp_idle_timeout_secs",
-                t("UDP 空闲超时（秒）"),
-                120,
-                1,
-                i64::MAX,
-            ),
             Spec {
                 kind: Type::StringList,
                 ..text("lan_allowed_ips", t("Allowed source CIDRs"), "[]", false)
@@ -492,7 +436,6 @@ pub fn rows(
                     false,
                 )
             },
-            auto_start(t),
         ]
     } else if matches!(path, [Part::Key(root), Part::Key(_)] if root == "process_bindings") {
         let mut fields = vec![choice(
@@ -1022,9 +965,6 @@ pub fn rows(
             field.required = true;
         }
         field.help = match field.key.as_str() {
-            "auto_start" if path.is_empty() => {
-                t("Start this instance when TUI or silent startup runs.").into()
-            }
             "node_files" if path.is_empty() => {
                 t("TOML list of external node files relative to this profile; companion <name>.nodes.toml is loaded automatically").into()
             }

@@ -18,34 +18,36 @@ fn diagnostic_connect_timeout_defaults_and_rejects_invalid_values() {
     }
 }
 
-fn roundtrip_auto_start(text: &str) -> (bool, String) {
+fn legacy_auto_start(text: &str) -> (bool, String) {
     let config: astra_model::config::proxy::ProxyConfig = toml::from_str(text).unwrap();
     let serialized = toml::to_string(&config).unwrap();
-    let restored: astra_model::config::proxy::ProxyConfig = toml::from_str(&serialized).unwrap();
-    assert_eq!(config.auto_start, restored.auto_start);
-    (restored.auto_start, serialized)
+    (config.auto_start, serialized)
 }
 
 #[test]
-fn instance_auto_start_is_opt_in_and_roundtrips() {
+fn legacy_auto_start_is_read_but_not_exported() {
     let template = Document::template();
     assert_eq!(
-        toml::from_str::<toml::Value>(&template).unwrap()["auto_start"].as_bool(),
-        Some(false)
+        toml::from_str::<toml::Value>(&template)
+            .unwrap()
+            .get("auto_start"),
+        None
     );
     let legacy = template.replace("auto_start = false\n", "");
-    assert!(!roundtrip_auto_start(&legacy).0);
+    assert!(!legacy_auto_start(&legacy).0);
     for enabled in [false, true] {
         let text = format!("auto_start = {enabled}\n{legacy}");
         Document::parse(&text)
             .unwrap()
             .validate_structure()
             .unwrap();
-        let (restored, serialized) = roundtrip_auto_start(&text);
+        let (restored, serialized) = legacy_auto_start(&text);
         assert_eq!(restored, enabled);
         assert_eq!(
-            toml::from_str::<toml::Value>(&serialized).unwrap()["auto_start"].as_bool(),
-            Some(enabled)
+            toml::from_str::<toml::Value>(&serialized)
+                .unwrap()
+                .get("auto_start"),
+            None
         );
     }
     for invalid in ["'true'", "1", "[]"] {

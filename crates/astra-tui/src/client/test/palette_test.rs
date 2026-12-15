@@ -88,7 +88,10 @@ fn palette_searches_current_language_and_english() {
                 ui.palette.as_mut().unwrap().query = query;
                 let entries = ui.palette_matches();
                 assert_eq!(entries.len(), 1);
-                assert!(matches!(entries[0].run, Intent::Page(OVERVIEW)));
+                assert!(matches!(
+                    entries[0].run,
+                    Intent::TopPage(crate::client::layout::PageId::Home)
+                ));
             }
             ui.palette.as_mut().unwrap().query = "ctrl-k".into();
             assert_eq!(ui.palette_matches().len(), 1);
@@ -201,9 +204,10 @@ fn palette_supports_multi_token_bilingual_queries_and_ranks_available_first() {
 
         ui.palette.as_mut().unwrap().query = "设置".into();
         let settings_entries = ui.palette_matches();
-        assert!(settings_entries
-            .iter()
-            .any(|entry| matches!(entry.run, Intent::Page(SETTINGS))));
+        assert!(settings_entries.iter().any(|entry| matches!(
+            entry.run,
+            Intent::TopPage(crate::client::layout::PageId::Settings)
+        )));
     });
 }
 

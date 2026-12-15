@@ -56,46 +56,22 @@ fn path(keys: &[&str]) -> Path {
 }
 
 #[test]
-fn instance_auto_start_can_be_toggled_saved_and_reset_in_config_editor() {
-    let legacy = crate::app::Document::template().replace("auto_start = false\n", "");
-    let source = format!("# Keep the instance comment\n{legacy}");
-    let mut editor = Editor::new("instance".into(), source.clone());
+fn migrated_runtime_settings_are_not_in_config_editor_schema() {
+    let source = crate::app::Document::template();
+    let editor = Editor::new("instance".into(), source);
     let doc = editor.document().unwrap();
-    editor.focus_field(&doc, &[], "auto_start");
-    assert!(
-        matches!(editor.visible_rows(&doc).get(editor.form.selected),
-        Some(FlatRow::Field { path, spec }) if path.is_empty()
-            && spec.key == "auto_start" && matches!(spec.kind, Type::Boolean)
-            && spec.default == "false")
-    );
-    press(&mut editor, KeyCode::Enter);
-    assert!(matches!(editor.form.mode, Mode::Browse));
-    assert_eq!(
-        editor.document().unwrap()["auto_start"].as_bool(),
-        Some(true)
-    );
-    crate::app::Document::parse(&editor.text())
-        .unwrap()
-        .validate_structure()
-        .unwrap();
-    assert!(editor.text().contains("# Keep the instance comment"));
-
-    let mut saved = Editor::new("instance".into(), editor.text());
-    let doc = saved.document().unwrap();
-    saved.focus_field(&doc, &[], "auto_start");
-    press(&mut saved, KeyCode::Char(' '));
-    assert_eq!(
-        saved.document().unwrap()["auto_start"].as_bool(),
-        Some(false)
-    );
-    press(&mut saved, KeyCode::Char('d'));
-    assert!(saved.document().unwrap().get("auto_start").is_none());
-    crate::app::Document::parse(&saved.text())
-        .unwrap()
-        .validate_structure()
-        .unwrap();
-    press(&mut editor, KeyCode::Char('u'));
-    assert_eq!(editor.text(), source);
+    for key in [
+        "auto_start",
+        "watch_config",
+        "max_connections",
+        "connect_timeout_secs",
+    ] {
+        assert!(doc.get(key).is_none());
+        assert!(!editor
+            .schema_rows(&doc, &[])
+            .iter()
+            .any(|r| matches!(r, Row::Field(spec) if spec.key == key)));
+    }
 }
 #[test]
 fn legacy_subscription_opens_as_named_with_cached_group_identity() {
@@ -734,7 +710,6 @@ fn each_proxy_group_saves_its_own_adapter_without_changing_tun() {
 #[test]
 fn proxy_modes_and_route_lists_keep_toml_types() {
     let mut e = native();
-    field(&mut e, "watch_config", "true");
     e.form.path = path(&["tun"]);
     field(&mut e, "routes", "[\"0.0.0.0/1\", \"128.0.0.0/1\"]");
     e.form.path = path(&["egress"]);
@@ -749,7 +724,7 @@ fn proxy_modes_and_route_lists_keep_toml_types() {
         field(&mut e, "services", "[\"Wi-Fi\"]");
     }
     let parsed: toml::Value = toml::from_str(&e.text()).unwrap();
-    assert_eq!(parsed["watch_config"].as_bool(), Some(true));
+    assert!(parsed.get("watch_config").is_none());
     assert_eq!(parsed["tun"]["routes"].as_array().unwrap().len(), 2);
     assert_eq!(parsed["egress"]["interface"].as_str(), Some(interface.as_str()));
     #[cfg(target_os = "macos")]
@@ -807,7 +782,6 @@ fn hidden_platform_fields_are_preserved_and_not_reintroduced() {
             .any(|row| matches!(row, Row::Field(spec) if spec.key == "services")),
         platform.option(Some("system_proxy"), "services")
     );
-    field(&mut e, "watch_config", "true");
     let saved = e.prepare_save().unwrap();
     let parsed: toml::Value = toml::from_str(&saved).unwrap();
     assert_eq!(parsed["tproxy"]["listen"].as_str(), Some("127.0.0.1:7893"));
@@ -823,7 +797,7 @@ fn hidden_platform_fields_are_preserved_and_not_reintroduced() {
 }
 #[test]
 fn core_schema_excludes_legacy_routing_fields() {
-    let mut e = Editor::new("custom".into(), "socks5_listen = '127.0.0.1:1080'\n".into());
+    let e = Editor::new("custom".into(), "socks5_listen = '127.0.0.1:1080'\n".into());
     let doc = e.document().unwrap();
     assert!(e.is_core(&doc));
     let rows = e.schema_rows(&doc, &[]);
@@ -833,9 +807,8 @@ fn core_schema_excludes_legacy_routing_fields() {
     assert!(!rows
         .iter()
         .any(|r| matches!(r, Row::Group { key, .. } if key == "routing")));
-    field(&mut e, "auto_start", "true");
     let parsed: toml::Value = toml::from_str(&e.text()).unwrap();
-    assert_eq!(parsed["auto_start"].as_bool(), Some(true));
+    assert!(parsed.get("auto_start").is_none());
     assert!(parsed.get("rule_socket").is_none());
 }
 #[test]
@@ -952,22 +925,17 @@ fn strings_are_escaped_and_comments_are_preserved() {
 }
 #[test]
 fn typed_numbers_reject_invalid_values_and_keep_pending_input_for_retry() {
-    let mut e = Editor::new(
-        "proxy".into(),
-        "socks5_listen = '127.0.0.1:1080'\nmax_connections = 8\n".into(),
-    );
+    let mut e = native();
+    let mut config_path = node_path();
+    config_path.extend(path(&["config"]));
     let doc = e.document().unwrap();
-    e.form.selected = e
-        .rows(&doc)
-        .iter()
-        .position(|r| matches!(r,Row::Field(s) if s.key == "max_connections"))
-        .unwrap();
+    e.focus_field(&doc, &config_path, "port");
     press(&mut e, KeyCode::Enter);
     e.paste("0");
     assert!(e.key(key(KeyCode::Enter)).is_ok());
     assert_eq!(
-        e.document().unwrap()["max_connections"].as_integer(),
-        Some(8)
+        e.document().unwrap()["outbounds"][0]["config"]["port"].as_integer(),
+        Some(443)
     );
     assert!(matches!(
         &e.form.mode,
@@ -990,7 +958,7 @@ fn typed_numbers_reject_invalid_values_and_keep_pending_input_for_retry() {
     e.paste("16");
     press(&mut e, KeyCode::Enter);
     assert_eq!(
-        e.document().unwrap()["max_connections"].as_integer(),
+        e.document().unwrap()["outbounds"][0]["config"]["port"].as_integer(),
         Some(16)
     );
 }

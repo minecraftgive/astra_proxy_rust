@@ -74,11 +74,18 @@ pub(super) fn snapshot(current: &Current) -> Snapshot {
 }
 
 pub(super) fn app_snapshot(app: &App) -> Snapshot {
-    let mut snapshot = app.metrics.snapshot();
+    scoped_snapshot(app, true, true)
+}
+
+pub(super) fn scoped_snapshot(app: &App, connections: bool, groups: bool) -> Snapshot {
+    let mut snapshot = app.metrics.sample(connections);
     snapshot.mode = app.overrides.load().mode;
     snapshot.system_proxy = app.config.system_proxy.is_some();
     snapshot.tun = app.config.tun.is_some();
     snapshot.allow_lan = app.lan_enabled();
+    if !groups {
+        return snapshot;
+    }
     snapshot.groups = app.groups.snapshot(&app);
     snapshot.truncated |= snapshot.groups.len() < app.config.proxy_groups.len()
         || snapshot

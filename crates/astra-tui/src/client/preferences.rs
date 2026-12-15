@@ -139,6 +139,15 @@ pub struct Preferences {
     pub exit_interval: u16,
     /// Let the manager keep the probe core loaded and idle between rounds.
     pub exit_keep_alive: bool,
+    /// Modular page & module/segment layout customization.
+    #[serde(default)]
+    pub layout: crate::client::layout::UiLayout,
+}
+
+impl Preferences {
+    pub fn reset_layout(&mut self) {
+        self.layout.reset();
+    }
 }
 
 /// A preference adjusted in steps rather than picked from named choices.
@@ -194,14 +203,18 @@ impl Default for Preferences {
             exit_latency: true,
             exit_interval: EXIT_INTERVAL.default,
             exit_keep_alive: true,
+            layout: crate::client::layout::UiLayout::default(),
         }
     }
 }
 
 pub fn load(path: &std::path::Path) -> (Preferences, Option<String>) {
     match std::fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(preferences) => (preferences, None),
+        Ok(bytes) => match serde_json::from_slice::<Preferences>(&bytes) {
+            Ok(mut preferences) => {
+                preferences.layout.normalize();
+                (preferences, None)
+            }
             Err(error) => (
                 Preferences::default(),
                 Some(tr!(
@@ -218,5 +231,44 @@ pub fn load(path: &std::path::Path) -> (Preferences, Option<String>) {
                 error.to_string()
             )),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::layout::{ModuleId, PageId};
+
+    #[test]
+    fn legacy_preferences_without_layout_falls_back_to_default() {
+        let dir =
+            std::env::temp_dir().join(format!("astra-tui-prefs-legacy-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(FILE);
+        std::fs::write(&path, br#"{"accent":"teal","mouse":false}"#).unwrap();
+
+        let (prefs, err) = load(&path);
+        assert!(err.is_none());
+        assert_eq!(prefs.accent, Accent::Teal);
+        assert!(!prefs.mouse);
+        assert_eq!(prefs.layout, crate::client::layout::UiLayout::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_layout_roundtrips_through_preferences_json() {
+        let mut prefs = Preferences::default();
+        prefs.layout.move_page(PageId::Activity, -1);
+        prefs
+            .layout
+            .toggle_module_visible(PageId::Home, ModuleId::Monitor);
+        let json = serde_json::to_string(&prefs).unwrap();
+        let mut decoded: Preferences = serde_json::from_str(&json).unwrap();
+        decoded.layout.normalize();
+        assert_eq!(decoded.layout, prefs.layout);
+
+        decoded.reset_layout();
+        assert_eq!(decoded.layout, crate::client::layout::UiLayout::default());
     }
 }

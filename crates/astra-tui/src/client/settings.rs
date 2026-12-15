@@ -442,7 +442,9 @@ impl Client {
         let Some(path) = &self.overlays.preferences_path else {
             return Ok(());
         };
-        let data = serde_json::to_vec_pretty(&self.preferences)?;
+        let mut prefs = self.preferences.clone();
+        prefs.layout.normalize();
+        let data = serde_json::to_vec_pretty(&prefs)?;
         astra_platform::storage::atomic_write_default(path, &data)?;
         Ok(())
     }

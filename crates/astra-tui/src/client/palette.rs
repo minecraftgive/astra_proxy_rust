@@ -12,6 +12,7 @@ use astra_model::runtime::{Command, Mode};
 #[derive(Clone)]
 pub enum Intent {
     Page(usize),
+    TopPage(crate::client::layout::PageId),
     TestSelectedGroup,
     CloseAllConnections,
     ExplainRoute,
@@ -131,15 +132,20 @@ impl Client {
                 unavailable: None,
             });
         }
-        let page_labels = [
-            "Overview", "Proxies", "Activity", "Rules", "Doctor", "Profiles", "Settings",
-        ];
-        for (index, (page_id, _)) in PAGES.iter().enumerate() {
+        for (index, page_id) in self.visible_pages().into_iter().enumerate() {
+            let key = if page_id == crate::client::layout::PageId::Settings {
+                ","
+            } else {
+                ["1", "2", "3", "4", "5", "6"]
+                    .get(index)
+                    .copied()
+                    .unwrap_or("")
+            };
             entries.push(Entry {
                 scope: "Go to",
-                label: translate(page_labels[index], language).into(),
-                key: ["1", "2", "3", "4", "5", "6", ","][index],
-                run: Intent::Page(*page_id),
+                label: translate(page_id.title_key(), language).into(),
+                key,
+                run: Intent::TopPage(page_id),
                 unavailable: None,
             });
         }
@@ -505,6 +511,10 @@ impl Client {
             Intent::Page(page) => {
                 self.suspend_editor();
                 self.navigate(page)
+            }
+            Intent::TopPage(page_id) => {
+                self.suspend_editor();
+                self.navigate_top_page(page_id)
             }
             Intent::TestSelectedGroup => {
                 self.navigate(PROXIES);

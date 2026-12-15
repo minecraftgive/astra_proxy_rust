@@ -112,7 +112,37 @@ impl Metrics {
         })
     }
 
+    pub(crate) fn top_hosts(&self) -> Vec<(String, usize, u64, u64)> {
+        // Drop the index lock before allocating labels and ranking targets.
+        let live: Vec<_> = self.flows().values().filter_map(Weak::upgrade).collect();
+        let mut hosts = BTreeMap::new();
+        for flow in live {
+            let name = flow.target.host.trim();
+            let key = if name.is_empty() {
+                format!("port:{}", flow.target.port)
+            } else {
+                name.chars().take(253).collect()
+            };
+            let entry = hosts.entry(key).or_insert((0usize, 0u64, 0u64));
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(flow.up.load(Ordering::Relaxed));
+            entry.2 = entry.2.saturating_add(flow.down.load(Ordering::Relaxed));
+        }
+        let mut ranked: Vec<_> = hosts
+            .into_iter()
+            .map(|(k, (n, u, d))| (k, n, u, d))
+            .collect();
+        ranked.sort_by_key(|r| std::cmp::Reverse(r.2.saturating_add(r.3)));
+        ranked.truncate(5);
+        ranked
+    }
+
+    #[cfg(test)]
     pub fn snapshot(&self) -> astra_model::runtime::Snapshot {
+        self.sample(true)
+    }
+
+    pub fn sample(&self, include_connections: bool) -> astra_model::runtime::Snapshot {
         let flows = self.flows();
         let mut snapshot = astra_model::runtime::Snapshot {
             pid: std::process::id(),
@@ -125,11 +155,19 @@ impl Metrics {
             truncated: flows.len() > 128,
             ..Default::default()
         };
-        snapshot.connections = flows
+        if !include_connections {
+            snapshot.truncated = false;
+            return snapshot;
+        }
+        let recent: Vec<_> = flows
             .values()
             .rev()
             .filter_map(Weak::upgrade)
             .take(128)
+            .collect();
+        drop(flows);
+        snapshot.connections = recent
+            .into_iter()
             .map(|flow| flow.to_connection())
             .collect();
         snapshot
@@ -494,3 +532,50 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Stream<S> {
 #[cfg(test)]
 #[path = "../test/proxy_traffic_test.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn stream_ten_thousand_live_flows() {
+    let metrics = Arc::new(Metrics::default());
+    let flows: Vec<_> = (0..10_000)
+        .map(|i| {
+            let target = Target {
+                host: format!("host-{}.example", i % 10),
+                port: 443,
+            };
+            let flow = Traffic::new(
+                &metrics,
+                None,
+                &target,
+                Inbound::Socks5,
+                Network::Tcp,
+                &RouteAction::Direct,
+            )
+            .unwrap();
+            flow.upload(i % 10);
+            flow
+        })
+        .collect();
+    let mut sampler = astra_platform::monitor::Sampler::default();
+    for round in 0..101 {
+        let summary = metrics.sample(false);
+        assert_eq!(summary.active, 10000);
+        assert!(summary.connections.is_empty());
+        let rows = metrics.sample(true);
+        assert!(rows.truncated);
+        assert_eq!(rows.connections.len(), 128);
+        let ranked = metrics.top_hosts();
+        assert_eq!(ranked.len(), 5);
+        assert_eq!(ranked[0], ("host-9.example".into(), 1000, 9000, 0));
+        if round % 20 == 0 {
+            if let Ok(p) = sampler.sample(std::process::id()) {
+                println!(
+                    "round={round} memory_bytes={} cpu={:?}",
+                    p.memory_bytes, p.cpu_percent
+                );
+            }
+        }
+    }
+    drop(flows);
+    assert_eq!(metrics.sample(false).active, 0);
+}

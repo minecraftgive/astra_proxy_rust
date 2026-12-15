@@ -2,9 +2,8 @@
 use crate::client::protocol::*;
 use anyhow::Result;
 use std::{
-    collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, Weak},
     time::Duration,
 };
 use tokio::{
@@ -31,10 +30,22 @@ impl<T> Feed<T> {
     pub fn nudge(&self) {
         self.nudge.notify_one();
     }
+
+    pub(crate) fn nudge_weak(&self) -> Weak<Notify> {
+        Arc::downgrade(&self.nudge)
+    }
 }
 
 #[cfg(test)]
 impl<T: Clone + Send + Sync + 'static> Feed<T> {
+    pub(crate) fn from_test_receiver(receiver: watch::Receiver<Option<Result<T, String>>>) -> Self {
+        Self {
+            receiver,
+            nudge: Arc::new(Notify::new()),
+            handle: tokio::spawn(std::future::pending()),
+        }
+    }
+
     fn spawn(
         socket: PathBuf,
         label: &'static str,
@@ -590,8 +601,7 @@ impl Feed<astra_model::runtime::TelemetryFrame> {
     }
 }
 
-use crate::client::{i18n::t, operations};
-use std::time::Instant;
+pub(crate) use crate::client::data_layer::nudge;
 
 #[derive(Default)]
 pub struct PollUpdate {
@@ -601,377 +611,49 @@ pub struct PollUpdate {
     pub runtime_updated: bool,
 }
 
-type RuntimeKey = (String, u32, Option<PathBuf>, Option<String>);
-
-#[derive(Default)]
-struct NudgeTargets {
-    list: Weak<Notify>,
-    runtime: Option<Weak<Notify>>,
-}
-
-impl NudgeTargets {
-    fn notify_all(&self) {
-        let list = self.list.upgrade();
-        let runtime = self.runtime.as_ref().and_then(Weak::upgrade);
-        if let Some(nudge) = list {
-            nudge.notify_one();
-        }
-        if let Some(nudge) = runtime {
-            nudge.notify_one();
-        }
-    }
-}
-
-type NudgeRegistry = Mutex<HashMap<usize, Vec<Weak<Mutex<NudgeTargets>>>>>;
-
-fn nudge_registry() -> &'static NudgeRegistry {
-    static REGISTRY: OnceLock<NudgeRegistry> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub(crate) fn nudge(notify: &Arc<Notify>) {
-    let key = Arc::as_ptr(notify) as usize;
-    let targets: Vec<Arc<Mutex<NudgeTargets>>> = {
-        let mut map = nudge_registry().lock().unwrap();
-        let Some(entries) = map.get_mut(&key) else {
-            return;
-        };
-        entries.retain(|entry| entry.strong_count() > 0);
-        let active: Vec<_> = entries.iter().filter_map(Weak::upgrade).collect();
-        if entries.is_empty() {
-            map.remove(&key);
-        }
-        active
-    };
-    for target in targets {
-        target.lock().unwrap().notify_all();
-    }
-}
-
+/// Backward-compatible wrapper delegating to [`crate::client::data_layer::DataLayer`].
 pub struct Feeds {
     pub ready: bool,
-    socket: PathBuf,
-    list: Feed<RowsSnapshot>,
-    events_rx: tokio::sync::mpsc::UnboundedReceiver<v2::Event>,
-    runtime: Option<(RuntimeKey, Feed<astra_model::runtime::TelemetryFrame>)>,
-    metadata: Option<(String, JoinHandle<operations::Metadata>)>,
-    metadata_time: Instant,
-    program_info: Option<JoinHandle<Result<v2::ProgramInfo, String>>>,
-    local_info: Option<JoinHandle<Result<v2::ProgramInfo, String>>>,
-    list_online: bool,
-    notify: Arc<Notify>,
-    targets: Arc<Mutex<NudgeTargets>>,
-    local_build: astra_platform::program_info::BuildInfo,
-}
-
-impl Drop for Feeds {
-    fn drop(&mut self) {
-        let key = Arc::as_ptr(&self.notify) as usize;
-        if let Ok(mut map) = nudge_registry().lock() {
-            if let Some(entries) = map.get_mut(&key) {
-                entries.retain(|entry| {
-                    entry
-                        .upgrade()
-                        .is_some_and(|arc| !Arc::ptr_eq(&arc, &self.targets))
-                });
-                if entries.is_empty() {
-                    map.remove(&key);
-                }
-            }
-        }
-        if let Some((_, task)) = &self.metadata {
-            task.abort();
-        }
-        if let Some(task) = &self.program_info {
-            task.abort();
-        }
-        if let Some(task) = &self.local_info {
-            task.abort();
-        }
-    }
+    layer: crate::client::data_layer::DataLayer,
 }
 
 impl Feeds {
     pub fn new(socket: &std::path::Path, notify: Arc<Notify>) -> Self {
-        let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
-        let list = Feed::instances_with_events(socket.into(), notify.clone(), Some(events_tx));
-        let targets = Arc::new(Mutex::new(NudgeTargets {
-            list: Arc::downgrade(&list.nudge),
-            runtime: None,
-        }));
-        let key = Arc::as_ptr(&notify) as usize;
-        {
-            let mut map = nudge_registry().lock().unwrap();
-            let entries = map.entry(key).or_default();
-            entries.retain(|entry| entry.strong_count() > 0);
-            entries.push(Arc::downgrade(&targets));
-        }
         Self {
-            socket: socket.into(),
-            list,
-            events_rx,
-            notify,
-            targets,
-            local_build: astra_platform::build_info!(),
             ready: false,
-            runtime: None,
-            metadata: None,
-            metadata_time: Instant::now() - Duration::from_secs(3),
-            program_info: None,
-            local_info: None,
-            list_online: false,
+            layer: crate::client::data_layer::DataLayer::new(socket, notify),
         }
     }
 
     pub fn nudge(&self) {
-        self.list.nudge();
-        if let Some((_, feed)) = &self.runtime {
-            feed.nudge();
-        }
+        self.layer.nudge();
     }
 
     pub fn with_local_build_info(mut self, build: astra_platform::program_info::BuildInfo) -> Self {
-        self.local_build = build;
+        self.layer = self.layer.with_local_build_info(build);
         self
     }
 
-    pub async fn poll(&mut self, ui: &mut crate::client::state::Client) -> PollUpdate {
-        let mut update = PollUpdate::default();
-        if let Some(result) = self.list.take() {
-            update.changed = true;
-            match result {
-                Ok(snapshot) => {
-                    let was_offline = !self.list_online;
-                    self.ready = true;
-                    if !self.list_online {
-                        ui.refresh_program_info();
-                    }
-                    self.list_online = true;
-                    ui.runtime.manager_error.clear();
-                    ui.update_rows(snapshot);
-                    if was_offline && ui.active_core().and_then(|r| r.pid).is_none() {
-                        ui.runtime.error.clear();
-                    }
-                }
-                Err(error) => {
-                    self.list_online = false;
-                    // Cached platform information must not imply the manager
-                    // is still reachable after its state subscription fails.
-                    if ui.program_info.data.is_some() {
-                        ui.program_info.error = Some(error.clone());
-                    }
-                    ui.runtime.manager_error = error.clone();
-                    if ui.active_core().and_then(|r| r.pid).is_none() {
-                        ui.runtime.error = error;
-                    }
-                }
-            }
-        }
-        while let Ok(event) = self.events_rx.try_recv() {
-            update.changed = true;
-            if let Some(payload) = event.payload {
-                match payload {
-                    v2::EventPayload::DualExit(status) => {
-                        if ui.active_core().is_some_and(|r| r.instance.name == status.instance) {
-                            ui.runtime.dual_exit = Some(status);
-                        }
-                    }
-                    v2::EventPayload::TaskProgress { message, .. } => {
-                        ui.tasks.notice_message(&message);
-                    }
-                    v2::EventPayload::SubscriptionSynced { instance, count } => {
-                        ui.tasks.notice_message(&crate::client::tr!(
-                            "Subscription synced for {} ({} nodes)",
-                            instance,
-                            count
-                        ));
-                    }
-                    v2::EventPayload::HealthChanged { instance } => {
-                        if ui.active_core().is_some_and(|r| r.instance.name == instance) {
-                            ui.doctor.error = None;
-                        }
-                    }
-                    v2::EventPayload::ProfileState { .. }
-                    | v2::EventPayload::Diagnostics(_) => {}
-                }
-            }
-        }
-        update.changed |= self.poll_program_info(ui).await;
-        // Runtime data always follows the active profile, whatever Profiles shows.
-        let key = ui.active_core().and_then(|r| {
-            r.pid.map(|pid| {
-                let details = ui.details.get(&r.instance.name);
-                (
-                    r.instance.name.clone(),
-                    pid,
-                    details.and_then(|d| d.control_socket.clone()),
-                    details.and_then(|d| d.boot_id.clone()),
-                )
-            })
-        });
-        if key.as_ref() != self.runtime.as_ref().map(|(key, _)| key) {
-            if self.runtime.as_ref().zip(key.as_ref()).is_some_and(
-                |(((old_name, old_pid, _, old_boot), _), (new_name, new_pid, _, new_boot))| {
-                    old_name == new_name && (old_pid != new_pid || old_boot != new_boot)
-                },
-            ) {
-                update.host_restarted = true;
-            }
-            self.runtime = key.map(|key| {
-                let (_, pid, ref control_socket, ref boot_id) = key;
-                let feed = Feed::telemetry(
-                    self.socket.clone(),
-                    control_socket.clone(),
-                    pid,
-                    boot_id.clone(),
-                    crate::client::bootstrap::UI_REFRESH_INTERVAL.as_millis() as u64,
-                    self.notify.clone(),
-                );
-                (key, feed)
-            });
-            self.targets.lock().unwrap().runtime = self
-                .runtime
-                .as_ref()
-                .map(|(_, feed)| Arc::downgrade(&feed.nudge));
-            // This is a profile/host PID transition, not a reconnect of the same Feed.
-            // Clear identity before the old Snapshot is lost, including legacy peers.
-            ui.reset_runtime_identity();
-            update.live_reset = true;
-        }
-        if let Some(((name, pid, _, _), feed)) = &mut self.runtime {
-            if let Some(result) = feed.take() {
-                update.changed = true;
-                match result {
-                    Ok(frame) if frame.view.snapshot.pid == *pid => {
-                        ui.accept_telemetry_frame(name.clone(), frame);
-                        update.runtime_updated = true;
-                    }
-                    Ok(_) => ui.runtime_disconnected(t("Runtime identity changed").into()),
-                    Err(error) => ui.runtime_disconnected(error),
-                }
-            }
-        }
-        if self
-            .metadata
-            .as_ref()
-            .is_some_and(|(_, task)| task.is_finished())
-        {
-            let (name, task) = self.metadata.take().unwrap();
-            update.changed = true;
-            if let Ok(metadata) = task.await {
-                if ui.editor.as_ref().is_some_and(|e| e.name == name)
-                    || ui.node_editor.as_ref().is_some_and(|e| e.name == name)
-                    || ui.rule_editor.as_ref().is_some_and(|e| e.name == name)
-                {
-                    metadata.apply(ui);
-                }
-            }
-        }
-        if self.metadata.is_none() && self.metadata_time.elapsed() > Duration::from_secs(2) {
-            if let Some(target) = operations::metadata_target(ui) {
-                let name = target.name.clone();
-                let socket = self.socket.clone();
-                let notify = self.notify.clone();
-                self.metadata = Some((
-                    name,
-                    tokio::task::spawn_local(async move {
-                        let result = operations::metadata(&socket, target).await;
-                        notify.notify_one();
-                        result
-                    }),
-                ));
-                self.metadata_time = Instant::now();
-            }
-        }
-        update
+    pub fn layer(&self) -> &crate::client::data_layer::DataLayer {
+        &self.layer
     }
 
-    async fn poll_program_info(&mut self, ui: &mut crate::client::state::Client) -> bool {
-        let mut changed = false;
-        if self
-            .local_info
-            .as_ref()
-            .is_some_and(|task| task.is_finished())
-        {
-            let result = self.local_info.take().unwrap().await;
-            match result {
-                Ok(Ok(info)) => {
-                    ui.program_info.local = Some(info);
-                    ui.program_info.local_error = None;
-                }
-                Ok(Err(error)) => ui.program_info.local_error = Some(error),
-                Err(error) => ui.program_info.local_error = Some(error.to_string()),
-            }
-            changed = true;
-        }
-        if self
-            .program_info
-            .as_ref()
-            .is_some_and(|task| task.is_finished())
-        {
-            let result = self.program_info.take().unwrap().await;
-            ui.program_info.loading = false;
-            match result {
-                Ok(Ok(info)) => {
-                    ui.program_info.data = Some(info);
-                    ui.program_info.error = None;
-                }
-                Ok(Err(error)) => ui.program_info.error = Some(error),
-                Err(error) => ui.program_info.error = Some(error.to_string()),
-            }
-            changed = true;
-        }
-        if ui.page != crate::client::navigation::SETTINGS {
-            return changed;
-        }
-        if self.local_info.is_none()
-            && ui.program_info.local.is_none()
-            && (ui.program_info.local_error.is_none() || ui.program_info.refresh)
-        {
-            ui.program_info.local_error = None;
-            let notify = self.notify.clone();
-            let build = self.local_build.clone();
-            self.local_info = Some(tokio::spawn(async move {
-                let result =
-                    tokio::task::spawn_blocking(move || v2::ProgramInfo::collect(build, vec![]))
-                        .await
-                        .map_err(|error| error.to_string());
-                notify.notify_one();
-                result
-            }));
-            changed = true;
-        }
-        if ui.program_info.refresh {
-            ui.program_info.refresh = false;
-            ui.program_info.loading = true;
-            ui.program_info.error = None;
-            if let Some(task) = self.program_info.take() {
-                task.abort();
-            }
-            let socket = self.socket.clone();
-            let notify = self.notify.clone();
-            self.program_info = Some(tokio::spawn(async move {
-                use v2::{Query, RequestBody, ResponseBody};
-                let result = async {
-                    let response = tokio::time::timeout(
-                        Duration::from_secs(3),
-                        request(&socket, RequestBody::Query(Query::ProgramInfo)),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .map_err(|error| format!("{error:#}"))?;
-                    match response {
-                        ResponseBody::ProgramInfo(info) => Ok(info),
-                        _ => Err("Manager did not return program information".to_owned()),
-                    }
-                }
-                .await;
-                notify.notify_one();
-                result
-            }));
-            changed = true;
-        }
-        changed
+    pub fn layer_mut(&mut self) -> &mut crate::client::data_layer::DataLayer {
+        &mut self.layer
+    }
+
+    pub async fn poll(&mut self, ui: &mut crate::client::state::Client) -> PollUpdate {
+        let demand = crate::client::data_layer::DataDemand::for_view(
+            ui.page,
+            ui.activity.subview,
+            ui.overlays.monitor.is_some(),
+            crate::client::bootstrap::UI_REFRESH_INTERVAL.as_millis() as u64,
+            ui.overlays.refresh_paused,
+        );
+        self.layer.set_demand(demand);
+        let update = self.layer.poll(ui).await;
+        self.ready = self.layer.ready;
+        update
     }
 }
 
@@ -979,6 +661,7 @@ impl Feeds {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
     #[tokio::test]
     async fn feed_nudge_wakes_sleeping_poll_immediately() {
@@ -1069,40 +752,28 @@ mod tests {
 
     #[tokio::test]
     async fn manager_feed_error_does_not_strobe_core_runtime_error_when_active_core_running() {
-        use astra_model::runtime::{ProcessMetrics, RuntimeTelemetry, RuntimeView, Snapshot, TelemetryFrame};
+        use astra_model::{
+            control::TelemetryBaseline,
+            runtime::{ProcessMetrics, RuntimeTelemetry, RuntimeView, Snapshot},
+        };
 
         let (list_tx, list_rx) = watch::channel(None);
         let (rt_tx, rt_rx) = watch::channel(None);
-        let (_events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
         let notify = Arc::new(Notify::new());
         let list_feed = Feed {
             receiver: list_rx,
             nudge: Arc::new(Notify::new()),
             handle: tokio::spawn(std::future::pending()),
         };
-        let rt_feed = Feed {
-            receiver: rt_rx,
-            nudge: Arc::new(Notify::new()),
-            handle: tokio::spawn(std::future::pending()),
-        };
 
         let mut feeds = Feeds {
-            socket: PathBuf::from("/unused-manager-test.sock"),
-            list: list_feed,
-            events_rx,
-            notify: notify.clone(),
-            targets: Arc::new(Mutex::new(NudgeTargets {
-                list: Weak::new(),
-                runtime: None,
-            })),
-            local_build: astra_platform::build_info!(),
             ready: false,
-            runtime: Some((("proxy".into(), 42, None, None), rt_feed)),
-            metadata: None,
-            metadata_time: Instant::now(),
-            program_info: None,
-            local_info: None,
-            list_online: true,
+            layer: crate::client::data_layer::DataLayer::for_test(
+                list_feed,
+                rt_rx,
+                ("proxy".into(), 42),
+                notify.clone(),
+            ),
         };
 
         let mut ui = crate::client::state::Client::new();
@@ -1122,15 +793,13 @@ mod tests {
         ui.update_rows(snapshot.clone());
         ui.active_profile = Some("proxy".into());
 
-        // Prevent `Feeds::poll` from replacing `self.runtime` or polling `program_info` on the unused socket.
-        feeds.program_info = Some(tokio::spawn(std::future::pending()));
-        feeds.local_info = Some(tokio::spawn(std::future::pending()));
-
-        let frame = || TelemetryFrame {
+        let frame = || TelemetryBaseline {
             sampled_at_ms: 1000,
             process: ProcessMetrics::default(),
             upload_bps: 10,
             download_bps: 20,
+            applied: None,
+            internal: None,
             view: RuntimeView {
                 snapshot: Snapshot {
                     pid: 42,
@@ -1152,7 +821,6 @@ mod tests {
 
         tokio::task::LocalSet::new()
             .run_until(async move {
-                feeds.metadata = Some(("proxy".into(), tokio::task::spawn_local(std::future::pending())));
                 feeds.poll(&mut ui).await;
                 assert!(ui.runtime.error.is_empty());
                 assert_eq!(ui.runtime.manager_error, err_msg);

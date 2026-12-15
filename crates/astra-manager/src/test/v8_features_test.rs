@@ -32,13 +32,16 @@ fn temp_agent(root: &Path) -> Arc<AgentService> {
     let state_dir = root.join("state");
     let config_dir = root.join("config");
     let bin_dir = root.join("bin");
+    let runtime_dir = root.join("runtime");
     crate::private_dir(&state_dir).unwrap();
     crate::private_dir(&config_dir).unwrap();
+    crate::private_dir(&runtime_dir).unwrap();
     install_stub_core(&bin_dir);
     AgentService::new(ManagerConfig {
         state_dir,
         config_dir,
         bin_dir,
+        runtime_dir: Some(runtime_dir),
         ..Default::default()
     })
     .unwrap()
@@ -328,7 +331,8 @@ async fn inspect_connect_activate_autostart_and_port_conflict_remedy() {
     // Third-party listener still owns the occupied port.
     assert!(TcpListener::bind(format!("127.0.0.1:{occupied_port}")).is_err());
 
-    // SetAutoStart persists to TOML.
+    // SetAutoStart persists to runtime instance_settings without modifying static profile TOML.
+    let before_auto = std::fs::read_to_string(&cfg_path).unwrap();
     let auto = agent
         .handle(execute_req(
             "set-auto",
@@ -340,7 +344,50 @@ async fn inspect_connect_activate_autostart_and_port_conflict_remedy() {
         .await;
     assert!(auto.result.is_ok(), "{auto:?}");
     let after_auto = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(after_auto.contains("auto_start = true"), "{after_auto}");
+    assert_eq!(
+        after_auto, before_auto,
+        "SetAutoStart must not modify the static profile TOML"
+    );
+    let runtime_dir = std::fs::canonicalize(root.path().join("runtime")).unwrap();
+    let settings_path = astra_platform::instance_settings::path_in(&runtime_dir, &cfg_path).unwrap();
+    assert!(
+        settings_path.exists(),
+        "expected runtime settings file at {}",
+        settings_path.display()
+    );
+    assert!(
+        std::fs::read_to_string(&settings_path)
+            .unwrap()
+            .contains("auto_start = true"),
+        "expected auto_start = true in {}",
+        settings_path.display()
+    );
+    let inspect_after = agent
+        .handle(query_req(
+            "inspect-after-auto",
+            Query::InspectProfile {
+                instance: "alpha".into(),
+            },
+        ))
+        .await;
+    let ResponseBody::ProfileInspection(info_after) = inspect_after.result.unwrap() else {
+        panic!("expected ProfileInspection");
+    };
+    assert!(info_after.auto_start);
+    let list_after = agent.handle(query_req("list-after-auto", Query::Instances)).await;
+    let ResponseBody::Instances(rows_after) = list_after.result.unwrap() else {
+        panic!("expected Instances");
+    };
+    assert!(
+        rows_after
+            .iter()
+            .find(|r| r.name == "alpha")
+            .unwrap()
+            .details
+            .as_ref()
+            .unwrap()
+            .auto_start
+    );
 
     // Apply port reallocation fix, then verify Health + ActivateProfile persistence.
     let fix = agent
@@ -882,4 +929,102 @@ async fn health_apply_fix_dual_exit_log_chunk_and_clear_latch() {
         .await;
     assert!(clear.result.is_ok(), "{clear:?}");
     assert!(agent.diagnostics.legacy_permit().await.is_ok());
+}
+
+#[tokio::test]
+async fn events_long_poll_wakes_on_instance_state_transitions_and_removal() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = temp_agent(root.path());
+    agent.start_native().await.unwrap();
+
+    async fn wait_for_profile_state(
+        agent: &AgentService,
+        mut cursor: u64,
+        expected_instance: &str,
+        expected_state: &str,
+    ) -> u64 {
+        let mut seen = Vec::new();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let resp = agent
+                    .handle(query_req(
+                        &format!("poll-{cursor}"),
+                        Query::Events {
+                            cursor,
+                            wait_ms: 10_000,
+                        },
+                    ))
+                    .await;
+                let ResponseBody::Events(batch) = resp.result.unwrap() else {
+                    panic!("expected Events");
+                };
+                cursor = batch.cursor;
+                if batch.events.iter().any(|e| matches!(
+                    &e.payload,
+                    Some(EventPayload::ProfileState { instance, state })
+                        if instance == expected_instance && state == expected_state
+                )) {
+                    return cursor;
+                }
+                seen.extend(batch.events);
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for ProfileState({expected_instance}, {expected_state}); seen={seen:?}"
+            )
+        })
+    }
+
+    // Seed initial cursor.
+    let seed = agent
+        .handle(query_req(
+            "seed",
+            Query::Events {
+                cursor: 0,
+                wait_ms: 0,
+            },
+        ))
+        .await;
+    let ResponseBody::Events(seed_batch) = seed.result.unwrap() else {
+        panic!("expected Events");
+    };
+    let cursor = seed_batch.cursor;
+
+    // 1. Long-poll wakes promptly when an instance is added (state transition to Stopped).
+    let poll_add = tokio::spawn({
+        let agent = agent.clone();
+        async move { wait_for_profile_state(&agent, cursor, "ephemeral", "Stopped").await }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let create = agent
+        .handle(execute_req(
+            "create-ephemeral",
+            Command::Create {
+                name: "ephemeral".into(),
+            },
+        ))
+        .await;
+    assert!(create.result.is_ok(), "{create:?}");
+    let cursor_after_add = poll_add.await.unwrap();
+
+    // 2. Long-poll wakes promptly when the instance is removed (state == "removed").
+    let poll_remove = tokio::spawn({
+        let agent = agent.clone();
+        async move {
+            wait_for_profile_state(&agent, cursor_after_add, "ephemeral", "removed").await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let remove = agent
+        .handle(execute_req(
+            "remove-ephemeral",
+            Command::Remove {
+                instance: "ephemeral".into(),
+            },
+        ))
+        .await;
+    assert!(remove.result.is_ok(), "{remove:?}");
+    let _ = poll_remove.await.unwrap();
 }

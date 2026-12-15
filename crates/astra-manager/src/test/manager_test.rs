@@ -714,11 +714,40 @@ async fn auto_start_summary_requires_an_explicit_top_level_boolean_in_readable_t
         assert_eq!(details.auto_start, expected, "{text}");
         assert_eq!(details.config_unavailable, unavailable, "{text}");
         assert_eq!(
-            read_config_auto_start(&instance.config).ok(),
+            read_config_auto_start(&manager.runtime_dir, &instance.config).ok(),
             (!unavailable).then_some(expected),
             "{text}"
         );
     }
+    // Runtime instance_settings overrides legacy profile TOML auto_start.
+    fs::write(&instance.config, "auto_start = false\n").unwrap();
+    let settings_path = astra_platform::instance_settings::Client::set_auto_start(
+        &manager.runtime_dir,
+        &instance.config,
+        true,
+    )
+    .unwrap();
+    assert!(settings_path.exists());
+    assert_eq!(fs::read_to_string(&instance.config).unwrap(), "auto_start = false\n");
+    assert!(manager.details(&instance).auto_start);
+    assert_eq!(
+        read_config_auto_start(&manager.runtime_dir, &instance.config).unwrap(),
+        true
+    );
+    fs::write(&instance.config, "auto_start = true\n").unwrap();
+    astra_platform::instance_settings::Client::set_auto_start(
+        &manager.runtime_dir,
+        &instance.config,
+        false,
+    )
+    .unwrap();
+    assert!(!manager.details(&instance).auto_start);
+    assert_eq!(
+        read_config_auto_start(&manager.runtime_dir, &instance.config).unwrap(),
+        false
+    );
+    fs::remove_file(&settings_path).unwrap();
+
     fs::remove_file(&instance.config).unwrap();
     let details = manager.details(&instance);
     assert!(!details.auto_start);

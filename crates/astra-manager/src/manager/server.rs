@@ -138,8 +138,15 @@ impl Hub {
             let mut last = self.last_states.lock().unwrap();
             let current_names: HashSet<&str> =
                 transitions.iter().map(|(n, _)| n.as_str()).collect();
-            last.retain(|name, _| current_names.contains(name.as_str()));
             let mut changed = Vec::new();
+            last.retain(|name, _| {
+                if current_names.contains(name.as_str()) {
+                    true
+                } else {
+                    changed.push((name.clone(), "removed".to_owned()));
+                    false
+                }
+            });
             for (name, state) in transitions {
                 if last.get(&name).map(String::as_str) != Some(state.as_str()) {
                     last.insert(name.clone(), state.clone());
@@ -452,7 +459,8 @@ impl InstanceSupervisor {
                 }
             }
         }
-        tokio::task::spawn_blocking(move || refresh_startup_details(rows))
+        let root = self.hub.runtime_dir.clone();
+        tokio::task::spawn_blocking(move || refresh_startup_details(&root, rows))
             .await
             .unwrap_or_else(|error| Err(error.into()))
     }
@@ -930,9 +938,12 @@ pub(super) async fn run(
     outcome
 }
 
-fn refresh_startup_details(mut rows: Vec<SupervisedRow>) -> Result<Vec<SupervisedRow>> {
+fn refresh_startup_details(
+    runtime_dir: &Path,
+    mut rows: Vec<SupervisedRow>,
+) -> Result<Vec<SupervisedRow>> {
     for row in &mut rows {
-        let auto_start = read_config_auto_start(&row.instance.config);
+        let auto_start = read_config_auto_start(runtime_dir, &row.instance.config);
         row.details.config_unavailable = auto_start.is_err();
         row.details.auto_start = auto_start.unwrap_or(false);
     }

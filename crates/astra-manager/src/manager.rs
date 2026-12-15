@@ -844,11 +844,17 @@ fn read_effective_config(path: &Path) -> Result<String> {
     Ok(text)
 }
 
-fn config_auto_start(config: &toml::Value) -> bool {
-    config
+fn config_auto_start(runtime_dir: &Path, path: &Path, config: &toml::Value) -> Result<bool> {
+    let legacy = config
         .get("auto_start")
         .and_then(toml::Value::as_bool)
-        .unwrap_or(false)
+        .unwrap_or(false);
+    astra_platform::instance_settings::auto_start(
+        runtime_dir,
+        path,
+        astra_platform::instance_settings::InstanceKind::Client,
+        legacy,
+    )
 }
 
 fn validation_warnings(output: &std::process::Output) -> String {
@@ -866,9 +872,9 @@ fn validation_warnings(output: &std::process::Output) -> String {
     warnings
 }
 
-pub(crate) fn read_config_auto_start(path: &Path) -> Result<bool> {
+pub(crate) fn read_config_auto_start(runtime_dir: &Path, path: &Path) -> Result<bool> {
     let config: toml::Value = toml::from_str(&read_effective_config(path)?)?;
-    Ok(config_auto_start(&config))
+    config_auto_start(runtime_dir, path, &config)
 }
 
 pub(crate) fn read_config_outbound_hint(path: &Path) -> Option<String> {
@@ -3348,7 +3354,13 @@ impl Manager {
             details.config_unavailable = true;
             return details;
         };
-        details.auto_start = config_auto_start(&config);
+        match config_auto_start(&self.runtime_dir, &instance.config, &config) {
+            Ok(auto_start) => details.auto_start = auto_start,
+            Err(_) => {
+                details.config_unavailable = true;
+                details.auto_start = false;
+            }
+        }
         let self_routed = toml::from_str::<astra_model::config::proxy::ProxyConfig>(&config_text)
             .is_ok_and(|parsed| parsed.self_routed_inbounds());
         details

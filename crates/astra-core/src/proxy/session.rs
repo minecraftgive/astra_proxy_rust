@@ -255,7 +255,26 @@ impl App {
             issue: None,
         }
     }
+    #[cfg(test)]
     pub(crate) fn chain_telemetry(&self) -> astra_model::runtime::ChainTelemetry {
+        self.scoped_chains(true, true)
+    }
+    pub(crate) fn scoped_chains(
+        &self,
+        paths: bool,
+        groups: bool,
+    ) -> astra_model::runtime::ChainTelemetry {
+        let connections = if paths {
+            self.metrics.chain_paths()
+        } else {
+            Default::default()
+        };
+        if !groups {
+            return astra_model::runtime::ChainTelemetry {
+                connections,
+                ..Default::default()
+            };
+        }
         let previews = self
             .config
             .proxy_groups
@@ -277,7 +296,7 @@ impl App {
             })
             .collect();
         astra_model::runtime::ChainTelemetry {
-            connections: self.metrics.chain_paths(),
+            connections,
             previews,
         }
     }

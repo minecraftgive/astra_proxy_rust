@@ -1,4 +1,5 @@
 use crate::client::activity::ActivitySubview;
+use crate::client::layout::PageId;
 use crate::client::protocol::Action;
 use crate::client::windows::{Launch, View};
 use crate::client::{navigation as shell, state::*, tr};
@@ -140,6 +141,52 @@ impl Client {
                 if self.profiles.inspected_name.as_deref() != Some(name.as_str()) {
                     self.profiles.inspect_loading = true;
                     return Input::Run(Action::InspectProfile(name), None);
+                }
+            }
+        }
+        Input::Idle
+    }
+
+    pub fn visible_pages(&self) -> Vec<PageId> {
+        self.preferences.layout.visible_pages()
+    }
+
+    pub fn top_page(&self) -> PageId {
+        PageId::from_sub_page(self.page)
+    }
+
+    pub fn navigate_top_page(&mut self, id: PageId) -> Input {
+        if id == PageId::Activity {
+            let visible = self.preferences.layout.visible_activity_subviews();
+            if !visible.iter().any(|&(_, sub)| sub == self.activity.subview) {
+                if let Some(&(_, first)) = visible.first() {
+                    self.activity.subview = first;
+                }
+            }
+        }
+        self.navigate(id.default_sub_page())
+    }
+
+    pub fn cycle_visible_activity_subview(&mut self, delta: isize) -> Input {
+        let visible = self.preferences.layout.visible_activity_subviews();
+        if visible.is_empty() {
+            return Input::Idle;
+        }
+        let cur_idx = visible
+            .iter()
+            .position(|&(_, sub)| sub == self.activity.subview)
+            .unwrap_or(0);
+        let len = visible.len() as isize;
+        let next_idx = ((cur_idx as isize + delta).rem_euclid(len)) as usize;
+        let next = visible[next_idx].1;
+        if next != self.activity.subview {
+            if self.activity.subview == ActivitySubview::Logs {
+                self.close_viewer();
+            }
+            self.activity.subview = next;
+            if next == ActivitySubview::Logs && self.viewer.is_none() {
+                if let Some(name) = self.log_source() {
+                    return self.open_logs(name);
                 }
             }
         }

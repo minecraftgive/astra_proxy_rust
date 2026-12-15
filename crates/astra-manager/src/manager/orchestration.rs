@@ -298,7 +298,14 @@ impl Manager {
         let port_conflicts = self.collect_port_conflicts(name, &effective, &handoff_ports);
 
         let parsed_cfg = toml::from_str::<astra_model::config::proxy::ProxyConfig>(&effective).ok();
-        let auto_start = parsed_cfg.as_ref().is_some_and(|c| c.auto_start);
+        let legacy_auto_start = parsed_cfg.as_ref().is_some_and(|c| c.auto_start);
+        let auto_start = astra_platform::instance_settings::auto_start(
+            &self.runtime_dir,
+            &instance.config,
+            astra_platform::instance_settings::InstanceKind::Client,
+            legacy_auto_start,
+        )
+        .unwrap_or(legacy_auto_start);
         let tun_configured =
             stored.inbound_takeover.tun || parsed_cfg.as_ref().is_some_and(|c| c.tun.is_some());
         let requires_elevation = tun_configured && !process_is_elevated();
@@ -520,31 +527,11 @@ impl Manager {
 
     pub(crate) async fn set_auto_start(&mut self, name: &str, enabled: bool) -> Result<String> {
         let instance = self.instance(name)?;
-        let original = read_config(&instance.config)?;
-        let mut doc = original
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|err| crate::error::message(ErrorCode::InvalidRequest, err.to_string()))?;
-        doc.insert("auto_start", toml_edit::value(enabled));
-        let new_text = doc.to_string();
-        anyhow::ensure!(
-            new_text.len() <= CONFIG_LIMIT,
-            crate::error::message(ErrorCode::InvalidRequest, "Configuration exceeds 480 KiB")
-        );
-        let (validation_text, _) = astra_platform::config_migration::core_for_host(&new_text)?;
-        nodes::validate_merged_bundle_in_memory(&instance.config, &validation_text, None)
-            .map_err(|err| crate::error::message(ErrorCode::InvalidRequest, format!("{err:#}")))?;
-
-        history::record_snapshot(
-            &self.home,
-            name,
+        astra_platform::instance_settings::Client::set_auto_start(
+            &self.runtime_dir,
             &instance.config,
-            &format!("SetAutoStart({enabled})"),
-            &[(FileScope::Config, instance.config.clone())],
+            enabled,
         )?;
-        atomic_write(&instance.config, new_text.as_bytes())?;
-        if let Some(run) = self.running.get_mut(name) {
-            run.config = new_text;
-        }
         self.notify();
         let _ = self.state.emit_event(
             None,

@@ -1025,58 +1025,62 @@ async fn run_inner(
                 .collect()
         }
     });
-    let build_runtime_view = {
+    let control = {
         let current = current.clone();
         let generation_counter = generation_counter.clone();
         let started = std::time::Instant::now();
         let sequence = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        move || {
+        control.with_topic_telemetry(move |mask| {
+            use astra_model::control::topics::*;
             use astra_model::runtime::{
                 Coverage, DnsResolverStatus, RuntimeTelemetry, RuntimeView,
             };
             let app = current.load_full();
-            RuntimeView {
-                snapshot: controls::app_snapshot(&app),
+            let generation = generation_counter.load(std::sync::atomic::Ordering::Acquire);
+            let view = RuntimeView {
+                snapshot: controls::scoped_snapshot(
+                    &app,
+                    mask & CONNECTIONS != 0,
+                    mask & (GROUPS | OVERVIEW) != 0,
+                ),
                 telemetry: Some(RuntimeTelemetry {
                     host_boot_id: astra_platform::lifecycle::boot_id().into(),
-                    active_generation: Some(
-                        generation_counter.load(std::sync::atomic::Ordering::Acquire),
-                    ),
+                    active_generation: Some(generation),
                     sample_sequence: sequence
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                         + 1,
                     sample_elapsed_ms: started.elapsed().as_millis() as u64,
                     coverage: Coverage::Complete,
-                    dns: Some(Box::new(
-                        app.dns
-                            .as_ref()
-                            .map(|dns| dns.query_log())
-                            .unwrap_or_default(),
-                    )),
-                    chains: Some(Box::new(app.chain_telemetry())),
-                    dns_resolver: Some(Box::new(DnsResolverStatus::from_config(
-                        app.config.dns.as_ref(),
-                    ))),
-                    egress: Some(Box::new(crate::egress::to_status(
-                        &app.config.egress,
-                        app.config.tun.is_some(),
-                    ))),
+                    dns: (mask & DNS != 0).then(|| {
+                        Box::new(
+                            app.dns
+                                .as_ref()
+                                .map(|dns| dns.query_log())
+                                .unwrap_or_default(),
+                        )
+                    }),
+                    top_hosts: if mask & OVERVIEW != 0 {
+                        app.metrics.top_hosts()
+                    } else {
+                        Vec::new()
+                    },
+                    chains: (mask & (GROUPS | OVERVIEW | CONNECTIONS) != 0).then(|| {
+                        Box::new(app.scoped_chains(
+                            mask & CONNECTIONS != 0,
+                            mask & (GROUPS | OVERVIEW) != 0,
+                        ))
+                    }),
+                    dns_resolver: (mask & DNS != 0)
+                        .then(|| Box::new(DnsResolverStatus::from_config(app.config.dns.as_ref()))),
+                    egress: (mask & OVERVIEW != 0).then(|| {
+                        Box::new(crate::egress::to_status(
+                            &app.config.egress,
+                            app.config.tun.is_some(),
+                        ))
+                    }),
                     ..Default::default()
                 }),
-            }
-        }
-    };
-    let control = {
-        let build_view = build_runtime_view.clone();
-        control.with_runtime_telemetry(move || {
-            let view = build_view();
-            async move { serde_json::to_string(&view).map_err(|error| error.to_string()) }
-        })
-    };
-    let control = {
-        let build_view = build_runtime_view;
-        control.with_telemetry_view(move || {
-            let view = build_view();
+            };
             async move { Ok(view) }
         })
     };

@@ -468,6 +468,11 @@ impl App {
             eprintln!("WARN {warning}");
         }
         let mut config: ProxyConfig = toml::from_str(&effective)?;
+        astra_platform::instance_settings::Client::apply(
+            &astra_platform::storage::runtime_root()?,
+            path,
+            &mut config,
+        )?;
         config.validate_local()?;
         let base_system_proxy = config.system_proxy.clone();
         let base_tun = config.tun.clone();
