@@ -25,6 +25,109 @@ impl LanguageChoice {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemeId {
+    #[default]
+    Auto,
+    Dark,
+    Light,
+    Midnight,
+    Contrast,
+    #[serde(alias = "contrast_light")]
+    ContrastLight,
+    Nord,
+}
+impl ThemeId {
+    pub const ALL: [Self; 7] = [
+        Self::Auto,
+        Self::Dark,
+        Self::Light,
+        Self::Midnight,
+        Self::Contrast,
+        Self::ContrastLight,
+        Self::Nord,
+    ];
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::Midnight => "midnight",
+            Self::Contrast => "contrast",
+            Self::ContrastLight => "contrast-light",
+            Self::Nord => "nord",
+        }
+    }
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::Midnight => "Midnight",
+            Self::Contrast => "High contrast",
+            Self::ContrastLight => "High contrast light",
+            Self::Nord => "Nord",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Density {
+    #[default]
+    Auto,
+    Compact,
+    Comfortable,
+}
+impl Density {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Compact, Self::Comfortable];
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Compact => "compact",
+            Self::Comfortable => "comfortable",
+        }
+    }
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Compact => "Compact",
+            Self::Comfortable => "Comfortable",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavStyle {
+    #[default]
+    Auto,
+    Tabs,
+    Sidebar,
+}
+impl NavStyle {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Tabs, Self::Sidebar];
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Tabs => "tabs",
+            Self::Sidebar => "sidebar",
+        }
+    }
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Tabs => "Tabs",
+            Self::Sidebar => "Sidebar",
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Accent {
     #[default]
@@ -117,10 +220,17 @@ pub enum MotionMode {
 #[serde(default)]
 pub struct Preferences {
     pub language: LanguageChoice,
+    pub theme: ThemeId,
     pub accent: Accent,
+    pub density: Density,
+    #[serde(default = "default_true")]
+    pub transparent_background: bool,
     pub colors: ColorDepth,
+    pub nav_style: NavStyle,
     pub motion: MotionMode,
     pub mouse: bool,
+    #[serde(default = "default_true")]
+    pub confirm_quit_drafts: bool,
     pub start_page: StartPage,
     pub terminal: String,
     /// The generated OS startup file is authoritative, not these preferences.
@@ -187,10 +297,15 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             language: LanguageChoice::System,
+            theme: ThemeId::Auto,
             accent: Accent::Indigo,
+            density: Density::Auto,
+            transparent_background: true,
             colors: ColorDepth::Auto,
+            nav_style: NavStyle::Auto,
             motion: MotionMode::Normal,
             mouse: true,
+            confirm_quit_drafts: true,
             start_page: StartPage::Overview,
             terminal: "auto".into(),
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]

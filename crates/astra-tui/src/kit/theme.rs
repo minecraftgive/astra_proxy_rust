@@ -24,122 +24,128 @@ pub enum Tone {
 }
 
 impl Tone {
-    pub fn color(self) -> Color {
+    pub fn role(self) -> crate::kit::tokens::Role {
+        use crate::kit::tokens::Role;
         match self {
-            Self::Neutral => MUTED,
-            Self::Info => Color::Cyan,
-            Self::Success => Color::Green,
-            Self::Warning => Color::Yellow,
-            Self::Danger => Color::Red,
-            Self::Accent => BLUE,
+            Self::Neutral => Role::TextMuted,
+            Self::Info => Role::Info,
+            Self::Success => Role::Success,
+            Self::Warning => Role::Warning,
+            Self::Danger => Role::Danger,
+            Self::Accent => Role::Accent,
         }
+    }
+
+    pub fn color(self) -> Color {
+        crate::kit::tokens::color(self.role())
     }
 
     pub fn icon(self) -> &'static str {
+        let g = crate::kit::tokens::glyphs();
         match self {
-            Self::Neutral => "•",
-            Self::Info => "•",
-            Self::Success => "✓",
-            Self::Warning => "!",
-            Self::Danger => "✗",
-            Self::Accent => "›",
+            Self::Neutral | Self::Info => "•",
+            Self::Success => g.ok,
+            Self::Warning => g.warn,
+            Self::Danger => g.fail,
+            Self::Accent => g.chevron_r,
         }
     }
 }
 
-/// The row, tab or choice under the cursor; white on blue reads on every background.
+/// The row, tab or choice under the cursor; white on accent reads on every background.
 pub fn selected() -> Style {
-    Style::default().bg(BLUE).fg(Color::White)
+    let pal = crate::kit::tokens::active();
+    let mut st = pal.style(crate::kit::tokens::Role::OnAccent, crate::kit::tokens::Role::AccentBg);
+    if pal.high_contrast {
+        st = st.add_modifier(Modifier::BOLD);
+    }
+    st
 }
 /// Cursor row whose spans carry meaning in their colors (highlighted values).
-/// A neutral background keeps blue proxy labels distinct from the selection.
 /// Leave the foreground unset: list highlights are applied after span styles.
 pub fn selected_keep_colors() -> Style {
-    Style::default().bg(SUBTLE_BG)
+    crate::kit::tokens::bg(crate::kit::tokens::Role::SelSubtle)
 }
 /// A focused pane's cursor when keyboard focus has moved to a neighbouring pane.
 pub fn selected_inactive() -> Style {
-    Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    crate::kit::tokens::bg(crate::kit::tokens::Role::SelSubtle)
 }
 /// Text matching the current search or filter.
 pub fn matched() -> Style {
-    Style::default().bg(Color::Yellow).fg(Color::Black)
+    crate::kit::tokens::style(
+        crate::kit::tokens::Role::OnToneDark,
+        crate::kit::tokens::Role::Match,
+    )
 }
-/// Panel title: bold default foreground when focused, muted otherwise.
+/// Panel title: bold primary text when focused, muted otherwise.
 pub fn panel_title(focused: bool) -> Style {
     if focused {
-        Style::default().add_modifier(Modifier::BOLD)
+        crate::kit::tokens::fg(crate::kit::tokens::Role::Text).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(MUTED)
+        crate::kit::tokens::fg(crate::kit::tokens::Role::TextMuted)
     }
 }
-/// Panel border: focus highlight when focused, faint otherwise.
+/// Panel border: accent highlight when focused, line otherwise.
 pub fn border(focused: bool) -> Style {
-    Style::default().fg(if focused { FOCUS } else { FAINT })
+    crate::kit::tokens::fg(if focused {
+        crate::kit::tokens::Role::Accent
+    } else {
+        crate::kit::tokens::Role::Line
+    })
 }
 /// Key cap style in hint lines.
 pub fn key() -> Style {
-    Style::default().fg(FOCUS).add_modifier(Modifier::BOLD)
+    crate::kit::tokens::fg(crate::kit::tokens::Role::Accent).add_modifier(Modifier::BOLD)
 }
 /// Secondary description text in hint lines and empty states.
 pub fn description() -> Style {
-    Style::default().fg(MUTED)
+    crate::kit::tokens::fg(crate::kit::tokens::Role::TextMuted)
 }
 /// Separator glyph style (`·`, `│`).
 pub fn separator() -> Style {
-    Style::default().fg(FAINT)
+    crate::kit::tokens::fg(crate::kit::tokens::Role::TextFaint)
 }
 /// Field label style.
 pub fn label() -> Style {
-    Style::default().fg(MUTED)
+    crate::kit::tokens::fg(crate::kit::tokens::Role::TextMuted)
 }
 /// Page tab style.
 pub fn tab(active: bool) -> Style {
     if active {
-        Style::default()
-            .bg(BLUE)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD)
+        selected().add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(MUTED)
+        crate::kit::tokens::fg(crate::kit::tokens::Role::TextMuted)
     }
 }
 /// Toggle/choice chip style.
 pub fn chip(active: bool, emphasized: bool) -> Style {
     if active {
-        Style::default()
-            .bg(BLUE)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD)
+        selected().add_modifier(Modifier::BOLD)
     } else if emphasized {
-        Style::default()
+        crate::kit::tokens::fg(crate::kit::tokens::Role::Text)
     } else {
-        Style::default().fg(MUTED)
+        crate::kit::tokens::fg(crate::kit::tokens::Role::TextMuted)
     }
 }
 /// Action button style.
 pub fn button(enabled: bool, focused: bool) -> Style {
     if !enabled {
-        Style::default().bg(Color::DarkGray).fg(MUTED)
+        crate::kit::tokens::style(
+            crate::kit::tokens::Role::TextMuted,
+            crate::kit::tokens::Role::SelSubtle,
+        )
     } else if focused {
-        Style::default()
-            .bg(BLUE)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        selected().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
     } else {
-        Style::default().bg(BLUE).fg(Color::White)
+        selected()
     }
 }
 /// Inline status badge style.
 pub fn badge(tone: Tone) -> Style {
-    let fg = match tone {
-        Tone::Accent | Tone::Danger => Color::White,
-        Tone::Neutral | Tone::Info | Tone::Success | Tone::Warning => Color::Black,
-    };
-    Style::default()
-        .fg(fg)
-        .bg(tone.color())
-        .add_modifier(Modifier::BOLD)
+    let pal = crate::kit::tokens::active();
+    let bg_role = tone.role();
+    let fg_role = crate::kit::tokens::ActivePalette::on_tone_role(bg_role);
+    pal.style(fg_role, bg_role).add_modifier(Modifier::BOLD)
 }
 
 /// Terminal color capability tier for post-render palette degradation.
