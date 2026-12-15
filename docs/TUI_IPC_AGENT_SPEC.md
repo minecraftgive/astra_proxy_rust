@@ -38,8 +38,8 @@
 > **协议演进摘要（相比早期 v6/v7 规范）**：
 > 1. `astra-ipc::management::v2::VERSION = 8`（`AMV2` + 4B 大端长度 + UTF-8 JSON），**所有计数器与修订号均改为原生 JSON `u64` 整数**（不再使用十进制字符串编码）。
 > 2. `astra-ipc::API_VERSION = 7`（Control IPC），新增 `Command::Capabilities`、`Command::WatchTelemetryStream(Subscription)`（强类型增量遥测流，`TYPED_STREAM_VERSION = 2`）、`WatchTelemetry { interval_ms }`、`InspectConnection { connection_id }`、`runtime::Command::{TestNode, SelectFastest}`。
-> 3. Management `v2` 新增事件长轮询 `Query::Events { cursor, wait_ms }`（服务端采用 3 信号量池隔离：`short_permits` / `long_permits` / `stream_permits`）、配置修订与回滚 `Query::ConfigHistory` / `Command::{DryRunSave, Rollback}`、首次引导导入 `Query::PreviewImport` / `Command::Import`、配置档接管检查 `Query::InspectProfile` / `Command::ActivateProfile`、健康诊断与自动修复 `Query::Health` / `Command::ApplyFix`、双出口探测 `Query::DualExitProbe`、增量化日志分片 `Query::LogChunk`、实时规则原子增删改移 `Command::{AddRule, UpdateRule, DeleteRule, MoveRule}`、以及结构化错误修复建议 `ApiError.remedy: Option<Remedy>` 与 `Command::ClearLatch`。
-> 4. 运行时实例设置（`auto_start`、`[experimental]` 等）已剥离至独立的 `astra_platform::instance_settings`（`<state_dir>/instance-settings/<name>.toml`），不再修改静态代理配置 TOML；客户端侧通过声明式 `DataLayer` / `DataDemand` 统一封装 `Query::Events` 与强类型增量遥测流，并支持可持久化的 `UiLayout` 页面/模块显隐与重排。
+> 3. Management `v2` 新增事件长轮询 `Query::Events { cursor, wait_ms }`（服务端采用 3 信号量池隔离：`capacity` / `events_capacity` / `overflow`；Core Control 服务端使用独立 `stream_permits` 隔离遥测流）、配置修订与回滚 `Query::ConfigHistory` / `Command::{DryRunSave, Rollback}`、首次引导导入 `Query::PreviewImport` / `Command::Import`、配置档接管检查 `Query::InspectProfile` / `Command::ActivateProfile`、健康诊断与自动修复 `Query::Health` / `Command::ApplyFix`、双出口探测 `Query::DualExitProbe`、增量化日志分片 `Query::LogChunk`、实时规则原子增删改移 `Command::{AddRule, UpdateRule, DeleteRule, MoveRule}`、以及结构化错误修复建议 `ApiError.remedy: Option<Remedy>` 与 `Command::ClearLatch`。
+> 4. 运行时实例设置（`auto_start`、`[experimental]` 等）已剥离至独立的 `astra_platform::instance_settings`（`<runtime_root>/settings/<配置路径哈希>.toml`，见 `docs/INSTANCE_SETTINGS.md`），不再修改静态代理配置 TOML；客户端侧通过声明式 `DataLayer` / `DataDemand` 统一封装 `Query::Events` 与强类型增量遥测流，并支持可持久化的 `UiLayout` 页面/模块显隐与重排。
 
 ---
 
@@ -73,8 +73,8 @@
 
 - **Management 逻辑握手**：连接建立前无 socket 握手；客户端发 `Query::Hello`，校验返回 `Hello { version: 8, role: "agent", epoch, build_id }`。`astra-client` 强制 **`hello.version == 8 && hello.role == "agent" && hello.build_id == CARGO_PKG_VERSION`**（严格单版本匹配，不降级；版本不匹配时提示 `--shutdown` 重启旧后台）。
 - **实例与 Control Socket 发现**：前端不硬编码 `<name>.sock`，而是调 `Query::Instances` 读取 `Instance.details.control_socket`、`Instance.pid` 与 `Instance.details.boot_id`。
-- **Management 服务端连接池隔离**（`crates/astra-manager/src/service.rs`）：采用三信号量隔离并发许可——`short_permits`（短查询/快速操作）、`long_permits`（重型写/诊断操作）与 `stream_permits`（`Query::Events` 长轮询等长挂起连接），确保事件长轮询永不耗尽短查询与写操作槽位。
-- **实例运行时配置（`instance_settings`）**（`crates/astra-platform/src/instance_settings.rs`）：`Command::SetAutoStart`、健康/恢复实验开关等实例级运行时偏好持久化在 `<state_dir>/instance-settings/`，与静态代理配置 TOML 解耦，避免变更 `auto_start` 触发配置脏检测或重写用户 TOML。
+- **Management 服务端连接池隔离**（`crates/astra-manager/src/service.rs`）：采用三信号量隔离并发许可——`capacity`（常规请求）、`events_capacity`（`Query::Events` 长轮询）与 `overflow`（高优/溢出通道），同时 Core Control 服务端（`crates/astra-ipc/src/control/server.rs`）使用独立 `stream_permits` 隔离遥测流连接，确保长挂起连接永不耗尽短查询与写操作槽位。
+- **实例运行时配置（`instance_settings`）**（`crates/astra-platform/src/instance_settings.rs`）：`Command::SetAutoStart`、健康/恢复实验开关等实例级运行时偏好通过 `astra_platform::instance_settings::path_in` 持久化在 `<runtime_root>/settings/<配置路径哈希>.toml`（见 `docs/INSTANCE_SETTINGS.md`），与静态代理配置 TOML 解耦，避免变更 `auto_start` 触发配置脏检测或重写用户 TOML。
 
 ### 2.3 启动附着（Attach / Auto-Start）、超时与重连策略
 
