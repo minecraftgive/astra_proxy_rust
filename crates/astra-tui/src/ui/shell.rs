@@ -268,7 +268,10 @@ impl Ui {
         {
             return Some(self.client.trigger_transient_undo());
         }
-        if key.code == KeyCode::Char('s') && !matches!(self.page, LOGS | PROFILES) {
+        if key.code == KeyCode::Char('s')
+            && !self.is_direct_core()
+            && !matches!(self.page, LOGS | PROFILES)
+        {
             return Some(self.toggle_active());
         }
         if key.code == KeyCode::Char('p') {
@@ -690,7 +693,7 @@ impl Ui {
             let more = t("? more");
 
             let filter_query = self.active_inline_filter();
-            let impact = self.rules_impact_info();
+            let impact = self.rules_impact_info(status_area.width);
             let left = if let Some(q) = filter_query {
                 StatusLeft::Filter { query: q }
             } else if let Some((tone, msg, undo)) = self.active_toast_info() {
@@ -759,12 +762,13 @@ impl Ui {
         Some((tone, &toast.message, undo))
     }
 
-    fn rules_impact_info(&self) -> Option<(Role, String, &'static str)> {
+    fn rules_impact_info(&self, width: u16) -> Option<(Role, String, &'static str)> {
         use astra_ipc::management::v2::EffectKind;
         if self.page != RULES || self.is_direct_core() {
             return None;
         }
         let dirty = self.rule_editor.as_ref().is_some_and(Editor::is_dirty);
+        let narrow = width < 100;
         if let Some(outcome) = &self.rules.dry_run.outcome {
             let g = tokens::glyphs();
             let (role, msg) = match outcome.effect {
@@ -774,7 +778,11 @@ impl Ui {
                         "{} {} · {}",
                         g.running,
                         t("Unsaved"),
-                        t("will hot-reload · no restart · 0 connections dropped")
+                        if narrow {
+                            t("hot-reload · 0 dropped")
+                        } else {
+                            t("will hot-reload · no restart · 0 connections dropped")
+                        }
                     ),
                 ),
                 EffectKind::NextStart => (
@@ -783,7 +791,11 @@ impl Ui {
                         "{} {} · {}",
                         g.running,
                         t("Unsaved"),
-                        t("requires core restart to apply")
+                        if narrow {
+                            t("needs core restart")
+                        } else {
+                            t("requires core restart to apply")
+                        }
                     ),
                 ),
                 EffectKind::Rejected => (
@@ -811,8 +823,15 @@ impl Ui {
             return t("Enter edit · Space toggle · Ctrl-S save · Ctrl-Z undo · Esc back").to_owned();
         }
         let raw = match self.page {
+            OVERVIEW if self.is_direct_core() => "Tab pane · Enter open · m mode · Space toggle",
             OVERVIEW => "Tab pane · Enter open · m mode · s start/stop · Space toggle",
+            PROXIES if self.is_direct_core() => {
+                "Tab pane · Enter select · t test · T test all · f fastest · o sort · c chain"
+            }
             PROXIES => "Tab pane · Enter select · t test · T test all · f fastest · o sort · c chain · [ ] segment",
+            CONNECTIONS if self.is_direct_core() => {
+                "Enter detail · x close · X close all · p pause · / filter · r explain"
+            }
             CONNECTIONS => "Enter detail · x close · X close all · p pause · / filter · r explain · a quick rule",
             DNS => "Enter detail · q lookup · i Fake-IP · p pause · / filter · [ ] tab",
             RULES if self.is_direct_core() => "Enter edit query · Enter run",

@@ -784,14 +784,50 @@ fn capture_all_pages_and_verify_redesign_invariants() {
         );
     }
 
-    // 3. Verify Rules dry-run impact bar (EffectKind::Applied -> hot-reload).
+    // 3. Verify Rules dry-run impact bar (EffectKind::Applied -> hot-reload) and 80×24 polish.
     {
         let mut ui = populated_ui();
         ui.client.page = PageId::Rules.default_sub_page();
-        let txt = buffer_to_text(&render_to_buffer(&mut ui, 120, 40));
+        let txt120 = buffer_to_text(&render_to_buffer(&mut ui, 120, 40));
         assert!(
-            txt.contains("hot-reload"),
-            "Rules missing dry-run hot-reload impact bar:\n{txt}"
+            txt120.contains("will hot-reload") && !txt120.lines().last().unwrap_or("").contains(": Commands"),
+            "Rules 120x40 impact bar must drop global hint:\n{txt120}"
+        );
+        let txt80 = buffer_to_text(&render_to_buffer(&mut ui, 80, 24));
+        let status80 = txt80.lines().last().unwrap_or("");
+        assert!(
+            status80.contains("hot-reload · 0 dropped")
+                && status80.contains("Ctrl-S save")
+                && status80.contains("Ctrl-Z revert")
+                && !status80.contains(": Commands")
+                && !status80.contains('…'),
+            "Rules 80x24 impact bar must use short whole-entry form without mid-phrase truncation:\n{status80}"
+        );
+        assert!(
+            txt80.contains("proxy:Streaming"),
+            "Rules 80x24 Target column must fit proxy:Streaming without truncation:\n{txt80}"
+        );
+    }
+
+    // 3b. Verify Overview 80x24 & Monitor 80x24 byte formatting and non-truncated labels.
+    {
+        let mut ui = populated_ui();
+        ui.client.page = PageId::Overview.default_sub_page();
+        let ov80 = buffer_to_text(&render_to_buffer(&mut ui, 80, 24));
+        assert!(
+            ov80.contains("460 MB") && ov80.contains("3.2 GB"),
+            "Overview byte formatting must follow §3.6 (460 MB / 3.2 GB):\n{ov80}"
+        );
+        assert!(
+            !ov80.contains("Active connectio…"),
+            "Overview KPI label must use short 'Connections' on narrow cell:\n{ov80}"
+        );
+
+        ui.client.page = PageId::Monitor.default_sub_page();
+        let mon80 = buffer_to_text(&render_to_buffer(&mut ui, 80, 24));
+        assert!(
+            !mon80.contains("Active connecti…"),
+            "Monitor MetricCard label must use short 'Connections' on narrow cell:\n{mon80}"
         );
     }
 
@@ -863,7 +899,7 @@ fn capture_all_pages_and_verify_redesign_invariants() {
     }
 
     // 6. Direct Core mode: shows DIRECT pill, hides Profiles/Logs/Diagnostics, keeps Settings,
-    //    and Rules shows read-only Route test without dirty dot or Unsaved bar.
+    //    unbinds 's' disconnect (hints omit s start/stop), and Rules shows read-only Route test.
     {
         let mut ui = populated_ui();
         ui.client.direct_core = Some(PathBuf::from("/tmp/astra-core.sock"));
@@ -873,6 +909,16 @@ fn capture_all_pages_and_verify_redesign_invariants() {
         assert!(
             !txt.contains("Profiles") && !txt.contains("Diagnostics"),
             "Direct Core must hide manager-only pages:\n{txt}"
+        );
+        assert!(
+            !txt.contains("s start/stop"),
+            "Direct Core Overview hint must not advertise s start/stop:\n{txt}"
+        );
+        // Pressing 's' in Direct Core mode must NOT disconnect the socket.
+        let _ = ui.key(event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(
+            ui.client.direct_core.is_some(),
+            "'s' must be unbound in Direct Core mode"
         );
         write_snapshot("overview-direct-120x40", &txt);
 

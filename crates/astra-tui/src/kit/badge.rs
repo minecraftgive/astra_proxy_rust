@@ -137,45 +137,31 @@ pub fn toggle_indicator(label: &str, on: bool) -> Span<'static> {
     Span::styled(label.to_owned(), style)
 }
 
-/// Format byte sizes per DESIGN.md §3.6 (`1.2 MB` or compact `1.2M`).
+/// Format byte sizes per DESIGN.md §3.6: one decimal below 100, none from 100 up
+/// (e.g. `460 MB`, `3.2 GB`, compact `460M`, `3.2G`).
 pub fn format_bytes(bytes: u64, compact: bool) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = KIB * 1024.0;
     const GIB: f64 = MIB * 1024.0;
     const TIB: f64 = GIB * 1024.0;
+
+    fn fmt_unit(val: f64, unit: &str) -> String {
+        if val >= 100.0 {
+            format!("{val:.0}{unit}")
+        } else {
+            format!("{val:.1}{unit}")
+        }
+    }
+
     let b = bytes as f64;
     if b >= TIB {
-        if compact {
-            format!("{:.1}T", b / TIB)
-        } else {
-            format!("{:.2} TB", b / TIB)
-        }
+        fmt_unit(b / TIB, if compact { "T" } else { " TB" })
     } else if b >= GIB {
-        if compact {
-            if b >= 100.0 * GIB {
-                format!("{:.0}G", b / GIB)
-            } else {
-                format!("{:.1}G", b / GIB)
-            }
-        } else {
-            format!("{:.2} GB", b / GIB)
-        }
+        fmt_unit(b / GIB, if compact { "G" } else { " GB" })
     } else if b >= MIB {
-        if compact {
-            if b >= 100.0 * MIB {
-                format!("{:.0}M", b / MIB)
-            } else {
-                format!("{:.1}M", b / MIB)
-            }
-        } else {
-            format!("{:.1} MB", b / MIB)
-        }
+        fmt_unit(b / MIB, if compact { "M" } else { " MB" })
     } else if b >= KIB {
-        if compact {
-            format!("{:.0}K", b / KIB)
-        } else {
-            format!("{:.1} KB", b / KIB)
-        }
+        fmt_unit(b / KIB, if compact { "K" } else { " KB" })
     } else if compact {
         format!("{bytes}B")
     } else {

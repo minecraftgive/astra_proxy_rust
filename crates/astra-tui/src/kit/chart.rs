@@ -48,6 +48,17 @@ pub fn render_block_area(
     role: Role,
     max_override: Option<u64>,
 ) {
+    render_block_area_scaled(f, area, samples, role, max_override.map(|m| (0, m)));
+}
+
+/// Multi-row block-element area chart with explicit `(min, max)` Y-axis range.
+pub fn render_block_area_scaled(
+    f: &mut Frame<'_>,
+    area: Rect,
+    samples: &[u64],
+    role: Role,
+    range: Option<(u64, u64)>,
+) {
     if area.width == 0 || area.height == 0 || samples.is_empty() {
         return;
     }
@@ -61,15 +72,23 @@ pub fn render_block_area(
         let idx = (i * samples.len()) / w;
         resampled.push(samples[idx.min(samples.len() - 1)]);
     }
-    let max_v = max_override
-        .unwrap_or_else(|| resampled.iter().copied().max().unwrap_or(1))
-        .max(1);
+    let (min_v, max_v) = match range {
+        Some((lo, hi)) => (lo, hi.max(lo.saturating_add(1))),
+        None => (
+            0,
+            resampled.iter().copied().max().unwrap_or(1).max(1),
+        ),
+    };
+    let span = (max_v - min_v) as f64;
     let style = pal.fg(role);
     let buf = f.buffer_mut();
 
     for (col, &v) in resampled.iter().enumerate() {
-        let mut units =
-            (((v as f64 / max_v as f64) * (h * 8) as f64).round() as usize).min(h * 8);
+        let ratio = ((v.saturating_sub(min_v) as f64) / span).clamp(0.0, 1.0);
+        let mut units = ((ratio * (h * 8) as f64).round() as usize).min(h * 8);
+        if v > min_v && units == 0 {
+            units = 1;
+        }
         for row_rev in 0..h {
             if units == 0 {
                 break;

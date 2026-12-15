@@ -693,6 +693,7 @@ pub fn render_status_bar(
     let pal = tokens::active();
     let g = pal.glyphs();
 
+    let hide_global = matches!(left, StatusLeft::Impact { .. });
     let mut right_spans: Vec<Span<'static>> = Vec::new();
     let tasks_w = if running_tasks > 0 {
         let txt = format!("{spinner} {running_tasks} ");
@@ -702,16 +703,18 @@ pub fn render_status_bar(
     } else {
         0
     };
-    let global_hint = format!(
-        ": {}  ? {} ",
-        crate::i18n::t("Commands"),
-        crate::i18n::t("Help")
-    );
-    right_spans.extend(key_hints(&global_hint));
+    if !hide_global {
+        let global_hint = format!(
+            ": {}  ? {} ",
+            crate::i18n::t("Commands"),
+            crate::i18n::t("Help")
+        );
+        right_spans.extend(key_hints(&global_hint));
+    }
     let right_line = Line::from(right_spans);
     let rw = right_line.width() as u16;
 
-    let show_right = area.width > rw + 24;
+    let show_right = rw > 0 && area.width > rw + 24;
     let task_hit = if show_right {
         let rx = area.right().saturating_sub(rw);
         f.render_widget(Paragraph::new(right_line), Rect::new(rx, area.y, rw, 1));
@@ -775,16 +778,44 @@ pub fn render_status_bar(
             message,
             keys,
         } => {
-            let keys_spans = key_hints(keys);
-            let kw: usize = keys_spans.iter().map(Span::width).sum();
-            let msg_w = (lw as usize).saturating_sub(kw + 3);
-            let mut spans = vec![Span::styled(
-                text::truncate_cells(message, msg_w, g.ellipsis),
-                pal.fg(tone).add_modifier(Modifier::BOLD),
-            )];
-            if kw > 0 && msg_w > 12 {
+            let max_w = lw as usize;
+            let sep_w = 3usize; // " · "
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut used = 0usize;
+
+            // Fit whole message entries (" · "-separated); never cut inside an entry unless the very first exceeds max_w.
+            let msg_parts: Vec<&str> = message.split(" · ").collect();
+            for (idx, part) in msg_parts.iter().enumerate() {
+                let pw = text::width(part);
+                let needed = if idx == 0 { pw } else { sep_w + pw };
+                if idx > 0 && used + needed > max_w {
+                    break;
+                }
+                if idx > 0 {
+                    spans.push(Span::styled(" · ", pal.fg(Role::TextFaint)));
+                    used += sep_w;
+                }
+                let txt = if idx == 0 && pw > max_w {
+                    text::truncate_cells(part, max_w, g.ellipsis)
+                } else {
+                    (*part).to_owned()
+                };
+                used += text::width(&txt);
+                spans.push(Span::styled(
+                    txt,
+                    pal.fg(tone).add_modifier(Modifier::BOLD),
+                ));
+            }
+
+            // Append whole key-hint entries while they fit cleanly.
+            for entry in keys.split(" · ").filter(|s| !s.is_empty()) {
+                let ew = text::width(entry);
+                if used + sep_w + ew > max_w {
+                    break;
+                }
                 spans.push(Span::styled(" · ", pal.fg(Role::TextFaint)));
-                spans.extend(keys_spans);
+                spans.extend(key_hints(entry));
+                used += sep_w + ew;
             }
             f.render_widget(Paragraph::new(Line::from(spans)), left_area);
         }

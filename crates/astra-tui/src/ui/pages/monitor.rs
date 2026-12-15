@@ -4,7 +4,7 @@ use super::{draw_vdivider, split_lr};
 use crate::client::monitor::MonitorRange;
 use crate::kit::badge::{format_bytes, format_count, format_duration, kv_line};
 use crate::kit::card::{Card, MetricCard};
-use crate::kit::chart::{render_block_area, render_dual_traffic};
+use crate::kit::chart::{render_block_area_scaled, render_dual_traffic};
 use crate::kit::layout::Width;
 use crate::kit::table::{render_table, Align, CellVal, Column, TableOptions};
 use crate::kit::text;
@@ -123,6 +123,12 @@ impl Ui {
             String::new()
         };
 
+        let conn_label = if (cw as usize) < text::width(t("Active connections")) + 5 {
+            t("Connections")
+        } else {
+            t("Active connections")
+        };
+
         let metrics = [
             MetricCard {
                 label: "CPU",
@@ -145,7 +151,7 @@ impl Ui {
                 spark: (!mem_series.is_empty()).then_some((&mem_series, Role::Info)),
             },
             MetricCard {
-                label: t("Active connections"),
+                label: conn_label,
                 value: snap.active.max(snap.connections.len()).to_string(),
                 value_role: Role::Text,
                 sub: format!("{} {}", format_count(snap.total), t("total")),
@@ -230,12 +236,14 @@ impl Ui {
                 )),
                 Rect::new(p2.x + 1, p2.y, 11, 1),
             );
-            render_block_area(
+            let cpu_peak = cpu_series.iter().copied().max().unwrap_or(0);
+            let cpu_hi = ((cpu_peak.saturating_mul(12)) / 10).max(50);
+            render_block_area_scaled(
                 f,
                 Rect::new(p2.x + 12, p2.y, p2.width.saturating_sub(13), hh),
                 &cpu_series,
                 Role::Accent,
-                None,
+                Some((0, cpu_hi)),
             );
             f.render_widget(
                 Paragraph::new(Span::styled(
@@ -249,7 +257,11 @@ impl Ui {
                 )),
                 Rect::new(p2.x + 1, p2.y + hh, 11, 1),
             );
-            render_block_area(
+            let mem_min = mem_series.iter().copied().min().unwrap_or(0);
+            let mem_max = mem_series.iter().copied().max().unwrap_or(1);
+            let mem_lo = (mem_min.saturating_mul(9)) / 10;
+            let mem_hi = ((mem_max.saturating_mul(11)) / 10).max(mem_lo.saturating_add(1));
+            render_block_area_scaled(
                 f,
                 Rect::new(
                     p2.x + 12,
@@ -259,7 +271,7 @@ impl Ui {
                 ),
                 &mem_series,
                 Role::Info,
-                None,
+                Some((mem_lo, mem_hi)),
             );
         }
 

@@ -230,11 +230,18 @@ impl Ui {
 
         match subview {
             RulesSubview::Rules => {
+                let target_w = rules
+                    .iter()
+                    .map(|r| text::width(&r.target))
+                    .max()
+                    .unwrap_or(8)
+                    .max(text::width(t("Target")))
+                    .clamp(10, 20) as u16;
                 let cols = vec![
                     Column::fixed("#", 3).priority(2).align(Align::Right),
                     Column::fixed(t("Type"), 14),
                     Column::flex(t("Payload"), 14, 10),
-                    Column::fixed(t("Target"), 13),
+                    Column::fixed(t("Target"), target_w),
                     Column::fixed(t("Options"), 10).priority(3),
                 ];
                 let rows: Vec<Vec<CellVal>> = rules

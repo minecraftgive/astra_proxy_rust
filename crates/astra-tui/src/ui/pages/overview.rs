@@ -529,9 +529,18 @@ impl Ui {
         )
         .role();
 
+        let cols = if r.width >= 76 && r.height < 4 { 4 } else { 2 };
+        let cw = r.width / cols as u16;
+        let cell_w = cw.saturating_sub(2) as usize;
+        let conn_label = if cell_w < text::width(t("Active connections")) {
+            t("Connections")
+        } else {
+            t("Active connections")
+        };
+
         let items = [
             (
-                t("Active connections"),
+                conn_label,
                 snap.map_or_else(
                     || g.dash.to_owned(),
                     |s| s.active.max(s.connections.len()).to_string(),
@@ -588,8 +597,6 @@ impl Ui {
             ),
         ];
 
-        let cols = if r.width >= 76 && r.height < 4 { 4 } else { 2 };
-        let cw = r.width / cols as u16;
         for (i, (label, val, sub, val_role)) in items.into_iter().enumerate() {
             let col = i % cols;
             let row = i / cols;
@@ -598,7 +605,6 @@ impl Ui {
             if cy >= r.bottom() {
                 continue;
             }
-            let cell_w = cw.saturating_sub(2) as usize;
             f.render_widget(
                 Paragraph::new(Span::styled(
                     text::truncate_cells(label, cell_w, g.ellipsis),

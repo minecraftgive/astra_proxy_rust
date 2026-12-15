@@ -211,7 +211,7 @@ impl Client {
                 add(
                     "Actions",
                     translate("Disconnect direct core", language).into(),
-                    "s",
+                    "",
                     Intent::DisconnectDirect,
                     None,
                 );
