@@ -239,7 +239,7 @@ impl crate::client::state::Client {
             self.message = "当前连接未命中显式规则（使用默认兜底规则）".into();
             return crate::client::state::Input::Idle;
         };
-        self.rules.subview = crate::client::rules::RulesSubview::Structured;
+        self.rules.subview = crate::client::rules::RulesSubview::Rules;
         self.rules.selected_rule_index = Some(number.saturating_sub(1));
         self.navigate(crate::client::navigation::RULES)
     }

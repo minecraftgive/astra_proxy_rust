@@ -14,6 +14,7 @@ pub enum View {
     Rules,
     Doctor,
     Logs,
+    Monitor,
     Profiles,
     Settings,
     TuiLog,
@@ -23,14 +24,16 @@ impl View {
     pub fn parse(value: &str) -> Result<Self> {
         Ok(match value {
             "overview" | "dashboard" | "home" => Self::Dashboard,
-            "proxies" | "nodes" => Self::Proxies,
+            "proxies" => Self::Proxies,
+            "nodes" => Self::Nodes,
             "activity" => Self::Activity,
             "connections" => Self::Connections,
             "dns" => Self::Dns,
-            // Tools were split into Rules (route queries) and Doctor (diagnostics).
             "rules" | "tools" => Self::Rules,
-            "doctor" | "health" | "diagnostics" => Self::Doctor,
+            "doctor" | "health" => Self::Doctor,
+            "diagnostics" => Self::Diagnostics,
             "logs" => Self::Logs,
+            "monitor" => Self::Monitor,
             "profiles" => Self::Profiles,
             "settings" => Self::Settings,
             "tui-log" => Self::TuiLog,
@@ -41,31 +44,34 @@ impl View {
         match self {
             Self::Dashboard => "overview",
             Self::Proxies => "proxies",
-            Self::Activity => "activity",
+            Self::Activity => "connections",
             Self::Connections => "connections",
             Self::Dns => "dns",
             Self::Nodes => "nodes",
             Self::Rules => "rules",
-            Self::Doctor => "doctor",
+            Self::Doctor => "diagnostics",
             Self::Logs => "logs",
+            Self::Monitor => "monitor",
             Self::Profiles => "profiles",
             Self::Settings => "settings",
             Self::TuiLog => "tui-log",
             Self::Diagnostics => "diagnostics",
         }
     }
-    /// Page index shared by the page bar (`1`–`6`, `,`).
+    /// Page index shared by the navigation bar (`1`–`9`, `,`).
     pub fn page(self) -> Option<usize> {
         use crate::client::navigation;
         match self {
-            Self::Dashboard => Some(navigation::HOME),
+            Self::Dashboard => Some(navigation::OVERVIEW),
             Self::Proxies | Self::Nodes => Some(navigation::PROXIES),
-            Self::Activity | Self::Connections | Self::Dns | Self::Logs => Some(navigation::ACTIVITY),
+            Self::Activity | Self::Connections => Some(navigation::CONNECTIONS),
+            Self::Dns => Some(navigation::DNS),
             Self::Rules => Some(navigation::RULES),
-            Self::Doctor | Self::Diagnostics => Some(navigation::DOCTOR),
             Self::Profiles => Some(navigation::PROFILES),
+            Self::Logs | Self::TuiLog => Some(navigation::LOGS),
+            Self::Monitor => Some(navigation::MONITOR),
+            Self::Doctor | Self::Diagnostics => Some(navigation::DIAGNOSTICS),
             Self::Settings => Some(navigation::SETTINGS),
-            Self::TuiLog => None,
         }
     }
 }
@@ -73,6 +79,7 @@ impl View {
 pub struct Launch {
     pub view: Option<View>,
     pub instance: Option<String>,
+    pub core_socket: Option<PathBuf>,
 }
 #[derive(Clone)]
 pub struct Context {
@@ -107,6 +114,9 @@ impl Context {
         }
         if let Some(instance) = &launch.instance {
             args.extend(["--instance".into(), instance.into()]);
+        }
+        if let Some(socket) = &launch.core_socket {
+            args.extend(["--core-socket".into(), socket.clone().into_os_string()]);
         }
         args
     }

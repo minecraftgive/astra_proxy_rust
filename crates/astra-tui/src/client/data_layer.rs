@@ -67,24 +67,27 @@ impl DataDemand {
         paused: bool,
     ) -> Self {
         let (mut telemetry_topics, telemetry_interval_ms) = match page {
-            navigation::HOME => (
-                topics::OVERVIEW | topics::GROUPS | topics::PROCESS,
+            navigation::OVERVIEW => (
+                topics::OVERVIEW | topics::GROUPS | topics::CONNECTIONS | topics::PROCESS,
                 base_interval_ms,
             ),
             navigation::PROXIES => (topics::GROUPS | topics::OVERVIEW, base_interval_ms),
-            navigation::ACTIVITY => match activity_subview {
-                ActivitySubview::Connections => (
-                    topics::CONNECTIONS | topics::OVERVIEW | topics::PROCESS,
-                    (base_interval_ms / 2).max(500),
-                ),
-                ActivitySubview::Dns => (
-                    topics::DNS | topics::OVERVIEW,
-                    (base_interval_ms / 2).max(500),
-                ),
-                ActivitySubview::Logs => (topics::OVERVIEW, base_interval_ms.max(2000)),
-            },
+            navigation::CONNECTIONS => (
+                topics::CONNECTIONS | topics::OVERVIEW | topics::PROCESS,
+                (base_interval_ms / 2).max(500),
+            ),
+            navigation::DNS => (
+                topics::DNS | topics::OVERVIEW,
+                (base_interval_ms / 2).max(500),
+            ),
+            navigation::MONITOR => (
+                topics::OVERVIEW | topics::PROCESS | topics::MONITOR | topics::CONNECTIONS,
+                base_interval_ms,
+            ),
+            navigation::LOGS => (topics::OVERVIEW, base_interval_ms.max(2000)),
             _ => (topics::OVERVIEW, base_interval_ms.max(2000)),
         };
+        let _ = activity_subview;
         if monitor_open {
             telemetry_topics |= topics::MONITOR;
         }

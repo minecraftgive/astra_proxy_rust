@@ -21,6 +21,46 @@ pub enum BadgeKind {
     Partial,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConnNetFilter {
+    #[default]
+    All,
+    Tcp,
+    Udp,
+}
+
+impl ConnNetFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Tcp,
+            Self::Tcp => Self::Udp,
+            Self::Udp => Self::All,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConnSortField {
+    #[default]
+    Newest,
+    Download,
+    Upload,
+    Host,
+    Duration,
+}
+
+impl ConnSortField {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Newest => Self::Download,
+            Self::Download => Self::Upload,
+            Self::Upload => Self::Host,
+            Self::Host => Self::Duration,
+            Self::Duration => Self::Newest,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     pub selected: Option<u64>,
@@ -36,6 +76,9 @@ pub struct State {
     pub connection_selection: usize,
     pub connection_filter: String,
     pub connection_filtering: bool,
+    pub conn_net_filter: ConnNetFilter,
+    pub conn_sort: ConnSortField,
+    pub conn_sort_asc: bool,
     pub traffic_expanded: bool,
     pub traffic_period: crate::client::traffic::Period,
 }
@@ -622,10 +665,15 @@ impl Client {
         self.visible_connections_at(self.page)
     }
     pub fn visible_connections_at(&self, page: usize) -> Vec<&astra_model::runtime::Connection> {
-        let filter = if page == crate::client::navigation::ACTIVITY {
+        let filter = if page == crate::client::navigation::CONNECTIONS {
             self.live_state.connection_filter.to_lowercase()
         } else {
             String::new()
+        };
+        let net_filter = if page == crate::client::navigation::CONNECTIONS {
+            self.live_state.conn_net_filter
+        } else {
+            ConnNetFilter::All
         };
         let mut connections: Vec<_> = self
             .connection_snapshot()
@@ -633,16 +681,22 @@ impl Client {
                 s.connections
                     .iter()
                     .filter(|c| {
-                        filter.is_empty()
-                            || format!(
-                                "{} {} {} {}",
-                                c.host,
-                                c.outbound,
-                                c.network,
-                                c.source.as_deref().unwrap_or_default()
-                            )
-                            .to_lowercase()
-                            .contains(&filter)
+                        let net_ok = match net_filter {
+                            ConnNetFilter::All => true,
+                            ConnNetFilter::Tcp => c.network.eq_ignore_ascii_case("tcp"),
+                            ConnNetFilter::Udp => c.network.eq_ignore_ascii_case("udp"),
+                        };
+                        net_ok
+                            && (filter.is_empty()
+                                || format!(
+                                    "{} {} {} {}",
+                                    c.host,
+                                    c.outbound,
+                                    c.network,
+                                    c.source.as_deref().unwrap_or_default()
+                                )
+                                .to_lowercase()
+                                .contains(&filter))
                     })
                     .collect()
             })

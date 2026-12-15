@@ -164,8 +164,7 @@ impl Client {
         self.active_log = None;
     }
     pub fn open_logs(&mut self, name: String) -> Input {
-        self.page = ACTIVITY;
-        self.activity.subview = crate::client::activity::ActivitySubview::Logs;
+        self.page = LOGS;
         if self.viewer.as_ref().is_some_and(|v| v.name == name) {
             return Input::Idle;
         }
@@ -173,23 +172,39 @@ impl Client {
         Input::Run(Action::Logs(name), None)
     }
     pub fn toggle_active(&mut self) -> Input {
+        if self.is_direct_core() {
+            self.direct_core = None;
+            self.runtime.snapshot = None;
+            self.message = t("Disconnected from direct core").into();
+            return Input::Idle;
+        }
         let Some(row) = self.active_core() else {
             self.message = t("No profile yet · 6 then n to create one").into();
             return Input::Idle;
         };
         let name = row.instance.name.clone();
+        if row.pid.is_some() {
+            let active_conns = self
+                .live()
+                .map(|s| s.connections.len())
+                .unwrap_or(0);
+            if active_conns > 0 {
+                self.prompt(Prompt::StopActive {
+                    name,
+                    active_connections: active_conns,
+                });
+                return Input::Idle;
+            }
+            return Input::Run(Action::Disconnect(name), None);
+        }
         Input::Run(
-            if row.pid.is_some() {
-                Action::Disconnect(name)
-            } else {
-                Action::Connect {
-                    name: name.clone(),
-                    takeover: self
-                        .details
-                        .get(&name)
-                        .and_then(|d| d.inbound_takeover),
-                    force: false,
-                }
+            Action::Connect {
+                name: name.clone(),
+                takeover: self
+                    .details
+                    .get(&name)
+                    .and_then(|d| d.inbound_takeover),
+                force: false,
             },
             None,
         )
@@ -229,7 +244,7 @@ impl Client {
             return Input::Idle;
         }
         self.suspend_editor();
-        self.proxies.subview = crate::client::proxies::ProxiesSubview::Sources;
+        self.proxies.subview = crate::client::proxies::ProxiesSubview::Nodes;
         self.navigate(PROXIES)
     }
     pub fn node_search(&mut self) -> Input {
@@ -238,7 +253,7 @@ impl Client {
             return Input::Idle;
         }
         self.suspend_editor();
-        self.proxies.subview = crate::client::proxies::ProxiesSubview::Sources;
+        self.proxies.subview = crate::client::proxies::ProxiesSubview::Nodes;
         if self.page == PROXIES && self.editor.is_none() {
             if let Some(editor) = self.node_editor.as_mut() {
                 editor.begin_search();
@@ -362,14 +377,16 @@ impl Client {
         self.active_profile = Some(name.clone());
         self.runtime_picker = None;
         self.activity.clear_inspection();
-        if self.page == ACTIVITY && self.activity.subview == crate::client::activity::ActivitySubview::Logs {
+        if self.page == LOGS {
             self.close_viewer();
         }
-        if self.page == PROXIES {
+        if self.page == PROXIES
+            && self.proxies.subview == crate::client::proxies::ProxiesSubview::Nodes
+        {
             self.ensure_node_editor()
         } else if self.page == RULES {
             self.ensure_rule_editor()
-        } else if self.page == DOCTOR {
+        } else if self.page == DIAGNOSTICS {
             self.recheck_health()
         } else {
             Input::Run(Action::ActivateProfile { name, force: false }, None)
@@ -437,16 +454,20 @@ impl Client {
         self.page = page;
         match id {
             Id::Search => {
-                if page == ACTIVITY && self.activity.subview == crate::client::activity::ActivitySubview::Logs {
+                if page == LOGS {
                     if let Some(viewer) = &mut self.viewer {
                         viewer.begin_search();
                     }
-                } else if matches!(page, HOME | ACTIVITY) {
-                    self.page = ACTIVITY;
-                    self.activity.subview = crate::client::activity::ActivitySubview::Connections;
+                } else if page == DNS {
+                    self.dns_state.filtering = true;
+                } else if matches!(page, OVERVIEW | CONNECTIONS) {
+                    self.page = CONNECTIONS;
                     self.live_state.connection_filtering = true;
                 } else if page == PROXIES {
-                    return self.node_search();
+                    if self.proxies.subview == crate::client::proxies::ProxiesSubview::Nodes {
+                        return self.node_search();
+                    }
+                    self.proxies.filtering = true;
                 } else if page == RULES {
                     return self.rule_search();
                 } else {
@@ -458,13 +479,13 @@ impl Client {
                 let backwards = id == Id::PreviousMatch;
                 if let Some(editor) = self.active_editor_mut().filter(|e| e.browsing()) {
                     let _ = editor.find_again(backwards);
-                } else if page == ACTIVITY && self.activity.subview == crate::client::activity::ActivitySubview::Logs {
+                } else if page == LOGS {
                     if let Some(viewer) = &mut self.viewer {
                         if viewer.browsing() {
                             viewer.find_again(backwards);
                         }
                     }
-                } else if page == ACTIVITY && !self.live_state.connection_filter.is_empty() {
+                } else if page == CONNECTIONS && !self.live_state.connection_filter.is_empty() {
                     let count = self.connection_rows().len();
                     if count > 0 {
                         let current = self.live_state.connection_selection.min(count - 1);
@@ -483,13 +504,18 @@ impl Client {
                 Input::Idle
             }
             Id::Pause => {
-                if page == ACTIVITY && self.activity.subview == crate::client::activity::ActivitySubview::Logs {
+                if page == LOGS {
                     if let Some(viewer) = &mut self.viewer {
                         viewer.toggle_pause();
                     }
                     Input::Idle
-                } else if page == ACTIVITY && self.activity.subview == crate::client::activity::ActivitySubview::Dns {
+                } else if page == DNS {
                     self.toggle_dns_pause();
+                    Input::Idle
+                } else if page == MONITOR {
+                    if let Some(mon) = &mut self.overlays.monitor {
+                        mon.paused = !mon.paused;
+                    }
                     Input::Idle
                 } else {
                     self.toggle_live_pause()
@@ -503,19 +529,19 @@ impl Client {
             editor.begin_search();
         } else if let Some(viewer) = &mut self.viewer {
             viewer.begin_search();
-        } else if matches!(self.page, HOME | ACTIVITY) {
-            if self.page == ACTIVITY && self.activity.subview == crate::client::activity::ActivitySubview::Dns {
-                self.dns_state.filtering = true;
-                self.dns_state.query_open = false;
-                self.dns_state.status_open = false;
-                self.dns_state.detail = false;
-            } else {
-                self.page = ACTIVITY;
-                self.activity.subview = crate::client::activity::ActivitySubview::Connections;
-                self.live_state.connection_filtering = true;
-            }
+        } else if self.page == DNS {
+            self.dns_state.filtering = true;
+            self.dns_state.query_open = false;
+            self.dns_state.status_open = false;
+            self.dns_state.detail = false;
+        } else if matches!(self.page, OVERVIEW | CONNECTIONS) {
+            self.page = CONNECTIONS;
+            self.live_state.connection_filtering = true;
         } else if self.page == PROXIES {
-            return self.node_search();
+            if self.proxies.subview == crate::client::proxies::ProxiesSubview::Nodes {
+                return self.node_search();
+            }
+            self.proxies.filtering = true;
         } else if self.page == RULES {
             return self.rule_search();
         } else {
@@ -532,7 +558,7 @@ impl Client {
             if viewer.browsing() {
                 viewer.find_again(backwards);
             }
-        } else if self.page == ACTIVITY && !self.live_state.connection_filter.is_empty() {
+        } else if self.page == CONNECTIONS && !self.live_state.connection_filter.is_empty() {
             let count = self.connection_rows().len();
             if count > 0 {
                 let current = self.live_state.connection_selection.min(count - 1);

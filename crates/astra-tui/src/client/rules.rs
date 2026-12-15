@@ -9,17 +9,43 @@ pub const DRY_RUN_DEBOUNCE: Duration = Duration::from_millis(300);
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RulesSubview {
     #[default]
-    Structured,
+    Rules,
     Toml,
     Diff,
+    RouteTest,
 }
 
 impl RulesSubview {
     pub fn next(self) -> Self {
         match self {
-            Self::Structured => Self::Toml,
+            Self::Rules => Self::Toml,
             Self::Toml => Self::Diff,
-            Self::Diff => Self::Structured,
+            Self::Diff => Self::RouteTest,
+            Self::RouteTest => Self::Rules,
+        }
+    }
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Rules => Self::RouteTest,
+            Self::Toml => Self::Rules,
+            Self::Diff => Self::Toml,
+            Self::RouteTest => Self::Diff,
+        }
+    }
+    pub fn index(self) -> usize {
+        match self {
+            Self::Rules => 0,
+            Self::Toml => 1,
+            Self::Diff => 2,
+            Self::RouteTest => 3,
+        }
+    }
+    pub fn from_index(idx: usize) -> Self {
+        match idx % 4 {
+            0 => Self::Rules,
+            1 => Self::Toml,
+            2 => Self::Diff,
+            _ => Self::RouteTest,
         }
     }
 }

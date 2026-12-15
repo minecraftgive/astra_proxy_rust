@@ -32,12 +32,14 @@ fn startup_selects_instance_after_state_arrives_and_does_not_act_on_a_replacemen
     let launch = Launch {
         view: Some(View::Logs),
         instance: Some("other".into()),
+        ..Default::default()
     };
     assert!(matches!(ui.apply_launch(&launch),Some(Action::Logs(name))if name=="other"));
     assert_eq!(ui.selected().unwrap().instance.name, "other");
     let missing = Launch {
         view: Some(View::Diagnostics),
         instance: Some("removed".into()),
+        ..Default::default()
     };
     assert!(ui.apply_launch(&missing).is_none());
     assert!(ui.message.contains("removed"));
@@ -55,6 +57,7 @@ fn navigation_retains_draft_and_does_not_push_history_when_returning() {
         .unwrap()
         .import("auto_start=false\n".into())
         .unwrap();
+    client.proxies.subview = crate::client::proxies::ProxiesSubview::Nodes;
     assert!(matches!(
         client.navigate(crate::client::navigation::PROXIES),
         Input::Run(Action::ReadNodes { .. }, None)
@@ -62,10 +65,10 @@ fn navigation_retains_draft_and_does_not_push_history_when_returning() {
     assert!(client.editor.is_none());
     assert_eq!(client.drafts.len(), 1);
     assert!(matches!(
-        client.navigate(crate::client::navigation::ACTIVITY),
+        client.navigate(crate::client::navigation::CONNECTIONS),
         Input::Idle
     ));
-    assert_eq!(client.page, crate::client::navigation::ACTIVITY);
+    assert_eq!(client.page, crate::client::navigation::CONNECTIONS);
     assert!(matches!(client.navigate(99), Input::Idle));
     assert_eq!(client.page, crate::client::navigation::SETTINGS);
 }
@@ -101,6 +104,7 @@ fn rules_page_stashes_routing_drafts_detects_conflicts_and_applies_metadata() {
         .unwrap()
         .import(edited.into())
         .unwrap();
+    client.proxies.subview = crate::client::proxies::ProxiesSubview::Nodes;
     // Leaving Rules stashes the dirty routing draft separately from core.toml drafts.
     assert!(matches!(
         client.navigate(crate::client::navigation::PROXIES),
@@ -161,8 +165,13 @@ fn rules_page_stashes_routing_drafts_detects_conflicts_and_applies_metadata() {
 }
 
 #[test]
-fn page_short_names_align_with_pages() {
-    assert_eq!(PAGE_SHORT_NAMES.len(), PAGES.len());
-    assert_eq!(PAGE_SHORT_NAMES[ACTIVITY], "3:活动");
-    assert_eq!(PAGE_SHORT_NAMES[SETTINGS], ",:设置");
+fn ten_pages_follow_unified_ia_order() {
+    assert_eq!(PageId::ALL.len(), 10);
+    assert_eq!(PageId::Overview.default_sub_page(), OVERVIEW);
+    assert_eq!(PageId::Connections.default_sub_page(), CONNECTIONS);
+    assert_eq!(PageId::Dns.default_sub_page(), DNS);
+    assert_eq!(PageId::Logs.default_sub_page(), LOGS);
+    assert_eq!(PageId::Monitor.default_sub_page(), MONITOR);
+    assert_eq!(PageId::Diagnostics.default_sub_page(), DIAGNOSTICS);
+    assert_eq!(PageId::Settings.default_sub_page(), SETTINGS);
 }

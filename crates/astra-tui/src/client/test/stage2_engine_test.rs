@@ -1,6 +1,6 @@
 use crate::client::{
     activity::{extract_domain_suffix, quick_rule_spec, QuickRuleAction, QuickRuleDimension},
-    navigation::{self, responsive_layout, ResponsiveLayout},
+    navigation,
     protocol::{events, log_chunk, Action, Instance, Remedy, Row},
     proxies::{validate_chain_hops, ProxySortOrder},
     rules::DRY_RUN_DEBOUNCE,
@@ -475,28 +475,12 @@ fn doctor_sorts_by_severity_tracks_incomplete_and_ignores_findings() {
 
 #[test]
 fn settings_and_navigation_layout_meet_spec_contracts() {
-    assert_eq!(SETTINGS_CATEGORIES.len(), 5);
+    assert_eq!(SETTINGS_CATEGORIES.len(), 7);
     assert_eq!(UNIX_SOCKET_MAX_BYTES, 104);
     let ok = PathBuf::from("/tmp/astra.sock");
     assert_eq!(socket_path_byte_check(&ok), (15, 104, true));
     let long = PathBuf::from(format!("/tmp/{}.sock", "a".repeat(100)));
     assert!(!socket_path_byte_check(&long).2);
-
-    assert!(matches!(
-        responsive_layout(120),
-        ResponsiveLayout::Wide {
-            left_percent: 34,
-            right_percent: 66
-        }
-    ));
-    assert!(matches!(
-        responsive_layout(95),
-        ResponsiveLayout::Compact {
-            left_percent: 40,
-            right_percent: 60
-        }
-    ));
-    assert!(matches!(responsive_layout(72), ResponsiveLayout::SinglePane));
 }
 
 #[test]

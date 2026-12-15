@@ -1,8 +1,48 @@
 //! View model for `6:配置档 (Profiles)`: auto-fetching `Query::InspectProfile` on selection.
 use astra_ipc::management::v2::ProfileInspection;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProfilesSubview {
+    #[default]
+    Summary,
+    Editor,
+    History,
+}
+
+impl ProfilesSubview {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Summary => Self::Editor,
+            Self::Editor => Self::History,
+            Self::History => Self::Summary,
+        }
+    }
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Summary => Self::History,
+            Self::Editor => Self::Summary,
+            Self::History => Self::Editor,
+        }
+    }
+    pub fn index(self) -> usize {
+        match self {
+            Self::Summary => 0,
+            Self::Editor => 1,
+            Self::History => 2,
+        }
+    }
+    pub fn from_index(idx: usize) -> Self {
+        match idx % 3 {
+            0 => Self::Summary,
+            1 => Self::Editor,
+            _ => Self::History,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProfilesState {
+    pub subview: ProfilesSubview,
     pub inspected_name: Option<String>,
     pub inspection: Option<ProfileInspection>,
     pub inspect_loading: bool,

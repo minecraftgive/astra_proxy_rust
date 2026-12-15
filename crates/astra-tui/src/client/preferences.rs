@@ -164,39 +164,51 @@ pub enum ColorDepth {
 #[serde(rename_all = "snake_case")]
 pub enum StartPage {
     #[default]
+    #[serde(alias = "home")]
     Overview,
+    #[serde(alias = "nodes")]
     Proxies,
-    Activity,
+    #[serde(alias = "activity")]
     Connections,
     Dns,
-    Nodes,
     Rules,
-    Doctor,
-    Logs,
     Profiles,
+    Logs,
+    Monitor,
+    #[serde(alias = "doctor")]
+    Diagnostics,
     Settings,
 }
 impl StartPage {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
         Self::Overview,
         Self::Proxies,
-        Self::Activity,
+        Self::Connections,
+        Self::Dns,
         Self::Rules,
-        Self::Doctor,
         Self::Profiles,
+        Self::Logs,
+        Self::Monitor,
+        Self::Diagnostics,
         Self::Settings,
     ];
     pub fn page(self) -> usize {
         use crate::client::navigation;
         match self {
-            Self::Overview => navigation::HOME,
-            Self::Proxies | Self::Nodes => navigation::PROXIES,
-            Self::Activity | Self::Connections | Self::Dns | Self::Logs => navigation::ACTIVITY,
+            Self::Overview => navigation::OVERVIEW,
+            Self::Proxies => navigation::PROXIES,
+            Self::Connections => navigation::CONNECTIONS,
+            Self::Dns => navigation::DNS,
             Self::Rules => navigation::RULES,
-            Self::Doctor => navigation::DOCTOR,
             Self::Profiles => navigation::PROFILES,
+            Self::Logs => navigation::LOGS,
+            Self::Monitor => navigation::MONITOR,
+            Self::Diagnostics => navigation::DIAGNOSTICS,
             Self::Settings => navigation::SETTINGS,
         }
+    }
+    pub fn label(self) -> &'static str {
+        crate::client::layout::PageId::from_sub_page(self.page()).title_key()
     }
     pub fn choice_index(self) -> usize {
         let target = self.page();
@@ -374,10 +386,10 @@ mod tests {
     #[test]
     fn custom_layout_roundtrips_through_preferences_json() {
         let mut prefs = Preferences::default();
-        prefs.layout.move_page(PageId::Activity, -1);
+        prefs.layout.move_page(PageId::Connections, -1);
         prefs
             .layout
-            .toggle_module_visible(PageId::Home, ModuleId::Monitor);
+            .toggle_module_visible(PageId::Overview, ModuleId::Monitor);
         let json = serde_json::to_string(&prefs).unwrap();
         let mut decoded: Preferences = serde_json::from_str(&json).unwrap();
         decoded.layout.normalize();

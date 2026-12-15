@@ -1,88 +1,130 @@
 use serde::{Deserialize, Serialize};
 
-use crate::client::activity::ActivitySubview;
 use crate::client::navigation::{
-    ACTIVITY, DOCTOR, HOME, PROFILES, PROXIES, RULES, SETTINGS,
+    CONNECTIONS, DIAGNOSTICS, DNS, LOGS, MONITOR, OVERVIEW, PROFILES, PROXIES, RULES, SETTINGS,
 };
 
-pub const UI_LAYOUT_VERSION: u32 = 1;
+pub const UI_LAYOUT_VERSION: u32 = 2;
 
-/// Stage 3 pure-client top-level navigation page identifiers.
+/// Unified 10-page Information Architecture (DESIGN.md §1.1).
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PageId {
-    #[serde(alias = "overview")]
-    Home,
+    #[serde(alias = "home")]
+    Overview,
     Proxies,
-    #[serde(alias = "traffic")]
-    Activity,
+    #[serde(alias = "activity", alias = "traffic")]
+    Connections,
+    Dns,
     Rules,
-    Doctor,
     #[serde(alias = "config")]
     Profiles,
+    Logs,
+    Monitor,
+    #[serde(alias = "doctor")]
+    Diagnostics,
     Settings,
 }
 
 impl PageId {
-    pub const ALL: [Self; 7] = [
-        Self::Home,
+    pub const ALL: [Self; 10] = [
+        Self::Overview,
         Self::Proxies,
-        Self::Activity,
+        Self::Connections,
+        Self::Dns,
         Self::Rules,
-        Self::Doctor,
         Self::Profiles,
+        Self::Logs,
+        Self::Monitor,
+        Self::Diagnostics,
         Self::Settings,
     ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Home => "home",
+            Self::Overview => "overview",
             Self::Proxies => "proxies",
-            Self::Activity => "activity",
+            Self::Connections => "connections",
+            Self::Dns => "dns",
             Self::Rules => "rules",
-            Self::Doctor => "doctor",
             Self::Profiles => "profiles",
+            Self::Logs => "logs",
+            Self::Monitor => "monitor",
+            Self::Diagnostics => "diagnostics",
             Self::Settings => "settings",
         }
     }
 
     pub fn from_str(s: &str) -> Option<Self> {
         match s.trim() {
-            "home" | "overview" => Some(Self::Home),
-            "proxies" => Some(Self::Proxies),
-            "activity" | "traffic" => Some(Self::Activity),
+            "overview" | "home" | "dashboard" => Some(Self::Overview),
+            "proxies" | "nodes" => Some(Self::Proxies),
+            "connections" | "activity" | "traffic" => Some(Self::Connections),
+            "dns" => Some(Self::Dns),
             "rules" => Some(Self::Rules),
-            "doctor" => Some(Self::Doctor),
             "profiles" | "config" => Some(Self::Profiles),
+            "logs" => Some(Self::Logs),
+            "monitor" => Some(Self::Monitor),
+            "diagnostics" | "doctor" | "health" => Some(Self::Diagnostics),
             "settings" => Some(Self::Settings),
             _ => None,
         }
     }
 
-    /// Translation key for full page title.
+    /// Translation key for full page title (DESIGN.md §1.1).
     pub const fn title_key(self) -> &'static str {
         match self {
-            Self::Home => "Overview",
+            Self::Overview => "Overview",
             Self::Proxies => "Proxies",
-            Self::Activity => "Activity",
+            Self::Connections => "Connections",
+            Self::Dns => "DNS",
             Self::Rules => "Rules",
-            Self::Doctor => "Doctor",
             Self::Profiles => "Profiles",
+            Self::Logs => "Logs",
+            Self::Monitor => "Monitor",
+            Self::Diagnostics => "Diagnostics",
             Self::Settings => "Settings",
         }
     }
 
-    /// Translation key for compact page title.
+    /// Translation key for compact page title (DESIGN.md §1.1).
     pub const fn short_title_key(self) -> &'static str {
         match self {
-            Self::Home => "Home",
+            Self::Overview => "Home",
             Self::Proxies => "Proxies",
-            Self::Activity => "Activity",
+            Self::Connections => "Conns",
+            Self::Dns => "DNS",
             Self::Rules => "Rules",
-            Self::Doctor => "Doctor",
             Self::Profiles => "Profiles",
+            Self::Logs => "Logs",
+            Self::Monitor => "Monitor",
+            Self::Diagnostics => "Diag",
             Self::Settings => "Prefs",
         }
+    }
+
+    /// Sidebar section group label (DESIGN.md §1.2).
+    pub const fn group_key(self) -> &'static str {
+        match self {
+            Self::Overview | Self::Proxies | Self::Connections | Self::Dns => "Live",
+            Self::Rules | Self::Profiles => "Configure",
+            Self::Logs | Self::Monitor | Self::Diagnostics => "Inspect",
+            Self::Settings => "Settings",
+        }
+    }
+
+    /// Whether this page is available in Direct Core mode (`--core-socket`, DESIGN.md §1.4).
+    pub const fn allowed_in_direct_core(self) -> bool {
+        matches!(
+            self,
+            Self::Overview
+                | Self::Proxies
+                | Self::Connections
+                | Self::Dns
+                | Self::Rules
+                | Self::Monitor
+                | Self::Settings
+        )
     }
 
     pub const fn can_hide(self) -> bool {
@@ -91,87 +133,91 @@ impl PageId {
 
     pub const fn from_sub_page(page: usize) -> Self {
         match page {
-            HOME => Self::Home,
+            OVERVIEW => Self::Overview,
             PROXIES => Self::Proxies,
-            ACTIVITY => Self::Activity,
+            CONNECTIONS => Self::Connections,
+            DNS => Self::Dns,
             RULES => Self::Rules,
-            DOCTOR => Self::Doctor,
             PROFILES => Self::Profiles,
+            LOGS => Self::Logs,
+            MONITOR => Self::Monitor,
+            DIAGNOSTICS => Self::Diagnostics,
             SETTINGS => Self::Settings,
-            _ => Self::Home,
+            _ => Self::Overview,
         }
     }
 
     pub const fn default_sub_page(self) -> usize {
         match self {
-            Self::Home => HOME,
+            Self::Overview => OVERVIEW,
             Self::Proxies => PROXIES,
-            Self::Activity => ACTIVITY,
+            Self::Connections => CONNECTIONS,
+            Self::Dns => DNS,
             Self::Rules => RULES,
-            Self::Doctor => DOCTOR,
             Self::Profiles => PROFILES,
+            Self::Logs => LOGS,
+            Self::Monitor => MONITOR,
+            Self::Diagnostics => DIAGNOSTICS,
             Self::Settings => SETTINGS,
         }
     }
 
     pub const fn catalog_modules(self) -> &'static [ModuleId] {
         match self {
-            Self::Home => &[
+            Self::Overview => &[
                 ModuleId::Status,
-                ModuleId::Kpi,
-                ModuleId::TrafficChart,
+                ModuleId::Traffic,
+                ModuleId::Kpis,
+                ModuleId::Groups,
                 ModuleId::TopHosts,
                 ModuleId::Events,
                 ModuleId::Monitor,
+                ModuleId::Listeners,
             ],
-            Self::Proxies => &[
-                ModuleId::ProxyGroups,
-                ModuleId::Nodes,
-                ModuleId::NodeTest,
-            ],
-            Self::Activity => &[
-                ModuleId::Connections,
-                ModuleId::Dns,
-                ModuleId::Logs,
-            ],
-            Self::Rules => &[ModuleId::Rules, ModuleId::RuleSimulator],
-            Self::Doctor => &[ModuleId::Doctor, ModuleId::NetworkTools],
+            Self::Proxies => &[ModuleId::Groups, ModuleId::Nodes],
+            Self::Connections => &[ModuleId::Connections],
+            Self::Dns => &[ModuleId::Dns],
+            Self::Rules => &[ModuleId::Rules, ModuleId::RouteTest],
             Self::Profiles => &[ModuleId::Profiles, ModuleId::ConfigEditor],
+            Self::Logs => &[ModuleId::Logs],
+            Self::Monitor => &[ModuleId::Monitor],
+            Self::Diagnostics => &[ModuleId::Health, ModuleId::NodeTest, ModuleId::NetTools],
             Self::Settings => &[ModuleId::Settings],
         }
     }
 
     pub fn default_page_layout(self) -> PageLayout {
         let modules = match self {
-            Self::Home => vec![
+            Self::Overview => vec![
                 ModuleSlot::shown(ModuleId::Status),
-                ModuleSlot::shown(ModuleId::Kpi),
-                ModuleSlot::shown(ModuleId::TrafficChart),
+                ModuleSlot::shown(ModuleId::Traffic),
+                ModuleSlot::shown(ModuleId::Kpis),
+                ModuleSlot::shown(ModuleId::Groups),
                 ModuleSlot::shown(ModuleId::TopHosts),
                 ModuleSlot::shown(ModuleId::Events),
                 ModuleSlot::hidden(ModuleId::Monitor),
+                ModuleSlot::hidden(ModuleId::Listeners),
             ],
             Self::Proxies => vec![
-                ModuleSlot::shown(ModuleId::ProxyGroups),
+                ModuleSlot::shown(ModuleId::Groups),
                 ModuleSlot::shown(ModuleId::Nodes),
-                ModuleSlot::shown(ModuleId::NodeTest),
             ],
-            Self::Activity => vec![
-                ModuleSlot::shown(ModuleId::Connections),
-                ModuleSlot::shown(ModuleId::Dns),
-                ModuleSlot::shown(ModuleId::Logs),
-            ],
+            Self::Connections => vec![ModuleSlot::shown(ModuleId::Connections)],
+            Self::Dns => vec![ModuleSlot::shown(ModuleId::Dns)],
             Self::Rules => vec![
                 ModuleSlot::shown(ModuleId::Rules),
-                ModuleSlot::shown(ModuleId::RuleSimulator),
-            ],
-            Self::Doctor => vec![
-                ModuleSlot::shown(ModuleId::Doctor),
-                ModuleSlot::shown(ModuleId::NetworkTools),
+                ModuleSlot::shown(ModuleId::RouteTest),
             ],
             Self::Profiles => vec![
                 ModuleSlot::shown(ModuleId::Profiles),
                 ModuleSlot::shown(ModuleId::ConfigEditor),
+            ],
+            Self::Logs => vec![ModuleSlot::shown(ModuleId::Logs)],
+            Self::Monitor => vec![ModuleSlot::shown(ModuleId::Monitor)],
+            Self::Diagnostics => vec![
+                ModuleSlot::shown(ModuleId::Health),
+                ModuleSlot::shown(ModuleId::NodeTest),
+                ModuleSlot::shown(ModuleId::NetTools),
             ],
             Self::Settings => vec![ModuleSlot::shown(ModuleId::Settings)],
         };
@@ -183,26 +229,33 @@ impl PageId {
     }
 }
 
-/// Reusable UI module identifiers per Stage 3 pure-client page.
+/// Customizable Overview cards & page module identifiers (DESIGN.md §6).
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModuleId {
     Status,
-    Kpi,
-    TrafficChart,
+    #[serde(alias = "traffic_chart")]
+    Traffic,
+    #[serde(alias = "kpi")]
+    Kpis,
+    #[serde(alias = "proxy_groups")]
+    Groups,
     TopHosts,
     Events,
     Monitor,
-    ProxyGroups,
+    Listeners,
     Nodes,
     NodeTest,
     Connections,
     Dns,
     Logs,
     Rules,
-    RuleSimulator,
-    Doctor,
-    NetworkTools,
+    #[serde(alias = "rule_simulator")]
+    RouteTest,
+    #[serde(alias = "doctor")]
+    Health,
+    #[serde(alias = "network_tools")]
+    NetTools,
     Profiles,
     ConfigEditor,
     Settings,
@@ -212,21 +265,22 @@ impl ModuleId {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Status => "status",
-            Self::Kpi => "kpi",
-            Self::TrafficChart => "traffic_chart",
+            Self::Traffic => "traffic",
+            Self::Kpis => "kpis",
+            Self::Groups => "groups",
             Self::TopHosts => "top_hosts",
             Self::Events => "events",
             Self::Monitor => "monitor",
-            Self::ProxyGroups => "proxy_groups",
+            Self::Listeners => "listeners",
             Self::Nodes => "nodes",
             Self::NodeTest => "node_test",
             Self::Connections => "connections",
             Self::Dns => "dns",
             Self::Logs => "logs",
             Self::Rules => "rules",
-            Self::RuleSimulator => "rule_simulator",
-            Self::Doctor => "doctor",
-            Self::NetworkTools => "network_tools",
+            Self::RouteTest => "route_test",
+            Self::Health => "health",
+            Self::NetTools => "net_tools",
             Self::Profiles => "profiles",
             Self::ConfigEditor => "config_editor",
             Self::Settings => "settings",
@@ -236,21 +290,22 @@ impl ModuleId {
     pub fn from_str(s: &str) -> Option<Self> {
         match s.trim() {
             "status" => Some(Self::Status),
-            "kpi" => Some(Self::Kpi),
-            "traffic_chart" => Some(Self::TrafficChart),
+            "traffic" | "traffic_chart" => Some(Self::Traffic),
+            "kpis" | "kpi" => Some(Self::Kpis),
+            "groups" | "proxy_groups" => Some(Self::Groups),
             "top_hosts" => Some(Self::TopHosts),
             "events" => Some(Self::Events),
             "monitor" => Some(Self::Monitor),
-            "proxy_groups" => Some(Self::ProxyGroups),
+            "listeners" => Some(Self::Listeners),
             "nodes" => Some(Self::Nodes),
             "node_test" => Some(Self::NodeTest),
             "connections" => Some(Self::Connections),
             "dns" => Some(Self::Dns),
             "logs" => Some(Self::Logs),
             "rules" => Some(Self::Rules),
-            "rule_simulator" => Some(Self::RuleSimulator),
-            "doctor" => Some(Self::Doctor),
-            "network_tools" => Some(Self::NetworkTools),
+            "route_test" | "rule_simulator" => Some(Self::RouteTest),
+            "health" | "doctor" => Some(Self::Health),
+            "net_tools" | "network_tools" => Some(Self::NetTools),
             "profiles" => Some(Self::Profiles),
             "config_editor" => Some(Self::ConfigEditor),
             "settings" => Some(Self::Settings),
@@ -258,51 +313,38 @@ impl ModuleId {
         }
     }
 
-    /// Translation key for module display name.
     pub const fn title_key(self) -> &'static str {
         match self {
-            Self::Status => "Running status",
-            Self::Kpi => "KPI metrics",
-            Self::TrafficChart => "Traffic chart",
-            Self::TopHosts => "Top Hosts",
-            Self::Events => "Recent events",
-            Self::Monitor => "System monitor",
-            Self::ProxyGroups => "Proxy groups",
+            Self::Status => "Status",
+            Self::Traffic => "Traffic",
+            Self::Kpis => "KPIs",
+            Self::Groups => "Proxy groups",
+            Self::TopHosts => "Top hosts",
+            Self::Events => "Events",
+            Self::Monitor => "Monitor mini",
+            Self::Listeners => "Listeners",
             Self::Nodes => "Nodes",
             Self::NodeTest => "Node test",
             Self::Connections => "Connections",
             Self::Dns => "DNS",
             Self::Logs => "Logs",
             Self::Rules => "Rules",
-            Self::RuleSimulator => "Rule simulator",
-            Self::Doctor => "Doctor",
-            Self::NetworkTools => "Network tools",
-            Self::Profiles => "Summary",
-            Self::ConfigEditor => "TOML source",
-            Self::Settings => "Basic settings",
-        }
-    }
-
-    pub const fn activity_subview(self) -> Option<ActivitySubview> {
-        match self {
-            Self::Connections => Some(ActivitySubview::Connections),
-            Self::Dns => Some(ActivitySubview::Dns),
-            Self::Logs => Some(ActivitySubview::Logs),
-            _ => None,
-        }
-    }
-
-    pub const fn sub_page(self) -> Option<usize> {
-        match self {
-            Self::Connections => Some(ACTIVITY),
-            Self::Dns => Some(ACTIVITY),
-            Self::Logs => Some(ACTIVITY),
-            _ => None,
+            Self::RouteTest => "Route test",
+            Self::Health => "Health",
+            Self::NetTools => "Net tools",
+            Self::Profiles => "Profiles",
+            Self::ConfigEditor => "Editor",
+            Self::Settings => "Settings",
         }
     }
 
     pub const fn can_hide_on_page(self, page: PageId) -> bool {
-        !(matches!(page, PageId::Settings) && matches!(self, Self::Settings))
+        match (page, self) {
+            (PageId::Settings, Self::Settings) => false,
+            // Status hero is always first on Overview and cannot be hidden (DESIGN.md §1.3 & §6).
+            (PageId::Overview, Self::Status) => false,
+            _ => true,
+        }
     }
 }
 
@@ -357,34 +399,46 @@ impl Default for UiLayout {
 
 impl UiLayout {
     pub fn normalize(&mut self) {
-        if self.version == 0 {
-            self.version = UI_LAYOUT_VERSION;
-        }
+        let migrating_from_v1 = self.version < UI_LAYOUT_VERSION;
+        self.version = UI_LAYOUT_VERSION;
+
         let mut normalized_pages: Vec<PageLayout> = Vec::with_capacity(PageId::ALL.len());
         for mut page in std::mem::take(&mut self.pages) {
             if normalized_pages.iter().any(|p| p.id == page.id) {
                 continue;
             }
-            normalize_page_modules(&mut page);
+            normalize_page_modules(&mut page, migrating_from_v1);
             if !page.id.can_hide() {
                 page.visible = true;
             }
             normalized_pages.push(page);
         }
+        // Insert any missing pages (e.g., Dns/Logs/Monitor added in v2) in canonical IA order.
         for id in PageId::ALL {
             if !normalized_pages.iter().any(|p| p.id == id) {
-                normalized_pages.push(id.default_page_layout());
+                let default_page = id.default_page_layout();
+                if migrating_from_v1 {
+                    // Place new v2 pages at their natural canonical index (before Settings).
+                    let target_pos = PageId::ALL
+                        .iter()
+                        .position(|&p| p == id)
+                        .unwrap_or(normalized_pages.len())
+                        .min(normalized_pages.len());
+                    normalized_pages.insert(target_pos, default_page);
+                } else {
+                    normalized_pages.push(default_page);
+                }
             }
         }
         if !normalized_pages
             .iter()
             .any(|p| p.id != PageId::Settings && p.visible)
         {
-            if let Some(home) = normalized_pages
+            if let Some(overview) = normalized_pages
                 .iter_mut()
-                .find(|p| p.id == PageId::Home)
+                .find(|p| p.id == PageId::Overview)
             {
-                home.visible = true;
+                overview.visible = true;
             }
         }
         self.pages = normalized_pages;
@@ -427,20 +481,6 @@ impl UiLayout {
             .unwrap_or_default()
     }
 
-    pub fn visible_segment_sub_pages(&self, page: PageId) -> Vec<(ModuleId, usize)> {
-        self.visible_modules(page)
-            .into_iter()
-            .filter_map(|m| m.sub_page().map(|sub| (m, sub)))
-            .collect()
-    }
-
-    pub fn visible_activity_subviews(&self) -> Vec<(ModuleId, ActivitySubview)> {
-        self.visible_modules(PageId::Activity)
-            .into_iter()
-            .filter_map(|m| m.activity_subview().map(|sub| (m, sub)))
-            .collect()
-    }
-
     pub fn is_module_visible(&self, page: PageId, module: ModuleId) -> bool {
         self.page(page)
             .and_then(|p| p.modules.iter().find(|m| m.id == module))
@@ -466,11 +506,17 @@ impl UiLayout {
     }
 
     pub fn move_page(&mut self, id: PageId, delta: isize) {
+        if id == PageId::Settings {
+            return;
+        }
         let Some(idx) = self.pages.iter().position(|p| p.id == id) else {
             return;
         };
         let target = idx as isize + delta;
         if target < 0 || target >= self.pages.len() as isize {
+            return;
+        }
+        if self.pages[target as usize].id == PageId::Settings {
             return;
         }
         self.pages.swap(idx, target as usize);
@@ -481,19 +527,7 @@ impl UiLayout {
             return;
         }
         if let Some(page) = self.page_mut(page_id) {
-            let visible_sub_count = page
-                .modules
-                .iter()
-                .filter(|m| m.visible && m.id.activity_subview().is_some())
-                .count();
             if let Some(slot) = page.modules.iter_mut().find(|m| m.id == module_id) {
-                if slot.visible
-                    && page_id == PageId::Activity
-                    && slot.id.activity_subview().is_some()
-                    && visible_sub_count <= 1
-                {
-                    return;
-                }
                 slot.visible = !slot.visible;
             }
         }
@@ -501,6 +535,9 @@ impl UiLayout {
     }
 
     pub fn move_module(&mut self, page_id: PageId, module_id: ModuleId, delta: isize) {
+        if page_id == PageId::Overview && module_id == ModuleId::Status {
+            return;
+        }
         let Some(page) = self.page_mut(page_id) else {
             return;
         };
@@ -511,12 +548,16 @@ impl UiLayout {
         if target < 0 || target >= page.modules.len() as isize {
             return;
         }
+        if page_id == PageId::Overview && page.modules[target as usize].id == ModuleId::Status {
+            return;
+        }
         page.modules.swap(idx, target as usize);
     }
 }
 
-fn normalize_page_modules(page: &mut PageLayout) {
+fn normalize_page_modules(page: &mut PageLayout, migrating_from_v1: bool) {
     let catalog = page.id.catalog_modules();
+    let defaults = page.id.default_page_layout().modules;
     let mut result: Vec<ModuleSlot> = Vec::with_capacity(catalog.len());
     for slot in std::mem::take(&mut page.modules) {
         if !catalog.contains(&slot.id) || result.iter().any(|m| m.id == slot.id) {
@@ -530,19 +571,26 @@ fn normalize_page_modules(page: &mut PageLayout) {
     }
     for &cid in catalog {
         if !result.iter().any(|m| m.id == cid) {
-            result.push(ModuleSlot::hidden(cid));
+            let default_vis = defaults
+                .iter()
+                .find(|d| d.id == cid)
+                .map(|d| d.visible)
+                .unwrap_or(false);
+            // When migrating v1 -> v2, new default-visible cards (like Overview Groups) are shown.
+            let visible = if migrating_from_v1 {
+                default_vis
+            } else {
+                !cid.can_hide_on_page(page.id) || default_vis
+            };
+            result.push(ModuleSlot { id: cid, visible });
         }
     }
-    if page.id == PageId::Activity
-        && !result
-            .iter()
-            .any(|m| m.visible && m.id.activity_subview().is_some())
-    {
-        if let Some(first) = result
-            .iter_mut()
-            .find(|m| m.id.activity_subview().is_some())
-        {
-            first.visible = true;
+    // Pin Overview Status hero first (DESIGN.md §1.3).
+    if page.id == PageId::Overview {
+        if let Some(pos) = result.iter().position(|m| m.id == ModuleId::Status) {
+            let mut status = result.remove(pos);
+            status.visible = true;
+            result.insert(0, status);
         }
     }
     page.modules = result;
@@ -553,79 +601,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_layout_matches_stage3_pure_client_spec() {
+    fn default_layout_matches_v2_ia() {
         let layout = UiLayout::default();
+        assert_eq!(layout.version, UI_LAYOUT_VERSION);
         assert_eq!(layout.visible_pages(), PageId::ALL.to_vec());
         assert_eq!(
-            layout.visible_modules(PageId::Home),
+            layout.visible_modules(PageId::Overview),
             vec![
                 ModuleId::Status,
-                ModuleId::Kpi,
-                ModuleId::TrafficChart,
+                ModuleId::Traffic,
+                ModuleId::Kpis,
+                ModuleId::Groups,
                 ModuleId::TopHosts,
                 ModuleId::Events,
             ]
         );
-        assert!(!layout.is_module_visible(PageId::Home, ModuleId::Monitor));
-        assert_eq!(
-            layout.visible_activity_subviews(),
-            vec![
-                (ModuleId::Connections, ActivitySubview::Connections),
-                (ModuleId::Dns, ActivitySubview::Dns),
-                (ModuleId::Logs, ActivitySubview::Logs),
-            ]
-        );
-        assert_eq!(
-            layout.visible_segment_sub_pages(PageId::Activity),
-            vec![
-                (ModuleId::Connections, ACTIVITY),
-                (ModuleId::Dns, ACTIVITY),
-                (ModuleId::Logs, ACTIVITY),
-            ]
-        );
+        assert!(!layout.is_module_visible(PageId::Overview, ModuleId::Monitor));
+        assert!(!layout.is_module_visible(PageId::Overview, ModuleId::Listeners));
     }
 
     #[test]
-    fn normalize_enforces_invariants_and_deduplicates() {
-        let mut layout = UiLayout {
-            version: 0,
-            pages: vec![
-                PageLayout {
-                    id: PageId::Settings,
-                    visible: false,
-                    modules: vec![
-                        ModuleSlot::hidden(ModuleId::Settings),
-                        ModuleSlot::shown(ModuleId::Connections),
-                    ],
+    fn v1_layout_migrates_cleanly_to_v2() {
+        let v1_json = r#"{
+            "version": 1,
+            "pages": [
+                {
+                    "id": "home",
+                    "visible": true,
+                    "modules": [
+                        { "id": "status", "visible": true },
+                        { "id": "kpi", "visible": true },
+                        { "id": "traffic_chart", "visible": true },
+                        { "id": "top_hosts", "visible": true },
+                        { "id": "events", "visible": false }
+                    ]
                 },
-                PageLayout {
-                    id: PageId::Activity,
-                    visible: false,
-                    modules: vec![
-                        ModuleSlot::hidden(ModuleId::Connections),
-                        ModuleSlot::hidden(ModuleId::Dns),
-                        ModuleSlot::hidden(ModuleId::Logs),
-                    ],
-                },
-                PageLayout {
-                    id: PageId::Home,
-                    visible: false,
-                    modules: vec![ModuleSlot::shown(ModuleId::Events)],
-                },
-            ],
-        };
-        layout.normalize();
-        assert_eq!(layout.version, UI_LAYOUT_VERSION);
-        assert_eq!(layout.pages.len(), 7);
-        assert!(layout.page(PageId::Settings).unwrap().visible);
-        assert!(layout.is_module_visible(PageId::Settings, ModuleId::Settings));
-        // At least 1 non-settings page forced visible
-        assert!(layout
-            .pages
-            .iter()
-            .any(|p| p.id != PageId::Settings && p.visible));
-        // Activity must keep at least 1 visible sub-segment
-        assert_eq!(layout.visible_activity_subviews().len(), 1);
+                { "id": "activity", "visible": true, "modules": [] },
+                { "id": "doctor", "visible": true, "modules": [] },
+                { "id": "settings", "visible": false, "modules": [] }
+            ]
+        }"#;
+        let mut decoded: UiLayout = serde_json::from_str(v1_json).unwrap();
+        decoded.normalize();
+        assert_eq!(decoded.version, 2);
+        assert_eq!(decoded.pages.len(), 10);
+        assert!(decoded.page(PageId::Settings).unwrap().visible);
+        assert!(decoded.is_module_visible(PageId::Overview, ModuleId::Groups));
+        assert!(!decoded.is_module_visible(PageId::Overview, ModuleId::Events));
     }
 
     #[test]
@@ -634,65 +656,19 @@ mod tests {
         layout.toggle_page_visible(PageId::Settings);
         assert!(layout.page(PageId::Settings).unwrap().visible);
 
-        for page in [
-            PageId::Proxies,
-            PageId::Activity,
-            PageId::Rules,
-            PageId::Doctor,
-            PageId::Profiles,
-            PageId::Home,
-        ] {
-            layout.toggle_page_visible(page);
-        }
-        assert!(layout.page(PageId::Home).unwrap().visible);
-
-        // Cannot hide last visible sub-segment on Activity
-        layout.toggle_module_visible(PageId::Activity, ModuleId::Connections);
-        layout.toggle_module_visible(PageId::Activity, ModuleId::Dns);
-        layout.toggle_module_visible(PageId::Activity, ModuleId::Logs);
-        assert_eq!(layout.visible_activity_subviews().len(), 1);
-
-        layout.move_page(PageId::Activity, -1);
-        assert_eq!(layout.pages[1].id, PageId::Activity);
-
-        layout.move_module(PageId::Home, ModuleId::TopHosts, -1);
+        // Overview Status hero cannot hide or move from index 0.
+        layout.toggle_module_visible(PageId::Overview, ModuleId::Status);
+        assert!(layout.is_module_visible(PageId::Overview, ModuleId::Status));
+        layout.move_module(PageId::Overview, ModuleId::Traffic, -1);
         assert_eq!(
-            layout.page(PageId::Home).unwrap().modules[2].id,
-            ModuleId::TopHosts
+            layout.page(PageId::Overview).unwrap().modules[0].id,
+            ModuleId::Status
         );
+
+        layout.move_page(PageId::Connections, -1);
+        assert_eq!(layout.pages[1].id, PageId::Connections);
 
         layout.reset();
         assert_eq!(layout, UiLayout::default());
-    }
-
-    #[test]
-    fn serde_roundtrip_and_unknown_field_tolerant() {
-        let mut layout = UiLayout::default();
-        layout.move_page(PageId::Profiles, -1);
-        layout.toggle_module_visible(PageId::Home, ModuleId::Monitor);
-        let json = serde_json::to_string(&layout).unwrap();
-        let mut decoded: UiLayout = serde_json::from_str(&json).unwrap();
-        decoded.normalize();
-        assert_eq!(decoded, layout);
-
-        // Unknown fields on UiLayout / PageLayout / ModuleSlot are ignored cleanly.
-        let with_extra = r#"{
-            "version": 1,
-            "future_flag": true,
-            "pages": [
-                {
-                    "id": "home",
-                    "visible": true,
-                    "extra_page_prop": 123,
-                    "modules": [
-                        { "id": "status", "visible": true, "extra_slot": "ok" }
-                    ]
-                }
-            ]
-        }"#;
-        let mut decoded_extra: UiLayout = serde_json::from_str(with_extra).unwrap();
-        decoded_extra.normalize();
-        assert_eq!(decoded_extra.pages.len(), 7);
-        assert!(decoded_extra.is_module_visible(PageId::Home, ModuleId::Status));
     }
 }

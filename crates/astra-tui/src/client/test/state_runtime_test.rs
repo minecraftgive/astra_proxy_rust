@@ -181,24 +181,17 @@ fn contract_b_drafts_activation_toggle_connect_and_command_specs() {
         None
     );
 
-    // Layout-driven navigation & Activity subview cycling.
-    use crate::client::activity::ActivitySubview;
-    use crate::client::layout::{ModuleId, PageId};
+    // Layout-driven navigation & Direct Core visibility filtering.
+    use crate::client::layout::PageId;
     assert_eq!(client.visible_pages(), PageId::ALL.to_vec());
     client
         .preferences
         .layout
-        .toggle_page_visible(PageId::Doctor);
-    assert!(!client.visible_pages().contains(&PageId::Doctor));
-    client
-        .preferences
-        .layout
-        .toggle_module_visible(PageId::Activity, ModuleId::Dns);
-    let _ = client.navigate_top_page(PageId::Activity);
-    assert_eq!(client.page, navigation::ACTIVITY);
-    assert_eq!(client.activity.subview, ActivitySubview::Connections);
-    let _ = client.cycle_visible_activity_subview(1);
-    assert_eq!(client.activity.subview, ActivitySubview::Logs);
-    let _ = client.cycle_visible_activity_subview(1);
-    assert_eq!(client.activity.subview, ActivitySubview::Connections);
+        .toggle_page_visible(PageId::Diagnostics);
+    assert!(!client.visible_pages().contains(&PageId::Diagnostics));
+    let _ = client.navigate_top_page(PageId::Connections);
+    assert_eq!(client.page, navigation::CONNECTIONS);
+    client.direct_core = Some(std::path::PathBuf::from("/tmp/core.sock"));
+    assert!(!client.visible_pages().contains(&PageId::Profiles));
+    assert!(client.visible_pages().contains(&PageId::Overview));
 }

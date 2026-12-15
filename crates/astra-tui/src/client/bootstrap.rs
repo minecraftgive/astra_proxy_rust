@@ -131,6 +131,12 @@ impl Options {
                 "--instance" => {
                     launch.instance = Some(args.next().context("--instance requires a name")?)
                 }
+                "--core-socket" => {
+                    launch.core_socket = Some(PathBuf::from(
+                        args.next()
+                            .context("--core-socket requires a core control socket path")?,
+                    ))
+                }
                 "--core" => {
                     let value = args.next().context("--core requires core")?;
                     anyhow::ensure!(

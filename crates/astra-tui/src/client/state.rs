@@ -87,6 +87,13 @@ pub enum Prompt {
     },
     /// Find on a list page; Enter jumps to the next match.
     Find(usize),
+    /// Confirm stopping an active core that currently has live connections (DESIGN.md §0.5).
+    StopActive {
+        name: String,
+        active_connections: usize,
+    },
+    /// Prompt for a core control socket path to enter Direct Core mode (DESIGN.md §1.4).
+    DirectCoreSocket,
 }
 impl Prompt {
     pub fn picker(&self) -> bool {
@@ -113,6 +120,7 @@ impl Prompt {
                 | Self::ImportConfirm { .. }
                 | Self::CloseAll { .. }
                 | Self::ElevateTun { .. }
+                | Self::StopActive { .. }
         )
     }
     pub fn title(&self) -> &str {
@@ -152,6 +160,8 @@ impl Prompt {
             }
             Self::CloseAll { .. } => t("Close all current connections?"),
             Self::ElevateTun { .. } => t("Switch running core to administrator privilege?"),
+            Self::StopActive { .. } => t("Stop core with active connections?"),
+            Self::DirectCoreSocket => t("Core control socket path"),
         }
     }
 }
@@ -283,9 +293,28 @@ pub struct OverlayState {
     pub preferences_path: Option<PathBuf>,
 }
 
+/// Recent notable event shown in Overview's Events card (DESIGN.md §1.3).
+#[derive(Clone, Debug)]
+pub struct UiEvent {
+    pub timestamp: String,
+    pub level: UiEventLevel,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiEventLevel {
+    Success,
+    Info,
+    Warning,
+    Danger,
+}
+
 pub struct Client {
     pub selected_profile: usize,
     pub active_profile: Option<String>,
+    pub direct_core: Option<PathBuf>,
+    pub log_source_override: Option<String>,
+    pub ui_events: std::collections::VecDeque<UiEvent>,
     pub pane_focus: crate::client::navigation::PaneFocus,
     pub editor: Option<Editor>,
     pub node_editor: Option<Editor>,
@@ -349,6 +378,9 @@ impl Client {
         Self {
             selected_profile: 0,
             active_profile: None,
+            direct_core: None,
+            log_source_override: None,
+            ui_events: Default::default(),
             pane_focus: Default::default(),
             editor: None,
             node_editor: None,
@@ -405,6 +437,25 @@ impl Client {
     }
     pub fn rows(&self) -> &[Row] {
         &self.rows
+    }
+    pub fn is_direct_core(&self) -> bool {
+        self.direct_core.is_some()
+    }
+    pub fn effective_log_source(&self) -> Option<String> {
+        self.log_source_override
+            .clone()
+            .or_else(|| self.log_source())
+    }
+    pub fn push_event(&mut self, level: UiEventLevel, message: impl Into<String>) {
+        let ts = chrono::Local::now().format("%H:%M:%S").to_string();
+        if self.ui_events.len() >= 32 {
+            self.ui_events.pop_back();
+        }
+        self.ui_events.push_front(UiEvent {
+            timestamp: ts,
+            level,
+            message: message.into(),
+        });
     }
     pub fn selected(&self) -> Option<&Row> {
         self.rows.get(self.selected_profile)
@@ -1336,10 +1387,14 @@ impl Client {
         if scope == Scope::Live
             && !matches!(
                 self.page,
-                crate::client::navigation::HOME | crate::client::navigation::ACTIVITY
+                crate::client::navigation::OVERVIEW
+                    | crate::client::navigation::PROXIES
+                    | crate::client::navigation::CONNECTIONS
+                    | crate::client::navigation::DNS
+                    | crate::client::navigation::MONITOR
             )
         {
-            return Some("Open home or activity view first");
+            return Some("Open a live view first");
         }
         match id {
             Id::CopyTerminal if self.prompt.is_some() => {
@@ -1827,12 +1882,20 @@ impl Client {
             Id::CopyTerminal => self.copy_terminal_commands(),
             Id::Search => self.search_current(),
             Id::NextMatch | Id::PreviousMatch => self.find_next(id == Id::PreviousMatch),
+            Id::ConnectDirect => {
+                self.prompt(Prompt::DirectCoreSocket);
+                Input::Idle
+            }
             Id::Pause => {
-                if self.page == crate::client::navigation::ACTIVITY && self.viewer.is_none() {
-                    if self.activity.subview == crate::client::activity::ActivitySubview::Dns {
-                        self.toggle_dns_pause();
-                        return Input::Idle;
+                if self.page == crate::client::navigation::DNS {
+                    self.toggle_dns_pause();
+                    return Input::Idle;
+                }
+                if self.page == crate::client::navigation::MONITOR {
+                    if let Some(mon) = &mut self.overlays.monitor {
+                        mon.paused = !mon.paused;
                     }
+                    return Input::Idle;
                 }
                 if let Some(viewer) = &mut self.viewer {
                     viewer.toggle_pause();

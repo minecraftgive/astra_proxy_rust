@@ -18,6 +18,45 @@ pub struct Sample {
     pub rates: [Option<f64>; 2],
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MonitorRange {
+    #[default]
+    Sec60,
+    Min5,
+    Hour1,
+}
+
+impl MonitorRange {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Sec60 => Self::Min5,
+            Self::Min5 => Self::Hour1,
+            Self::Hour1 => Self::Sec60,
+        }
+    }
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Sec60 => Self::Hour1,
+            Self::Min5 => Self::Sec60,
+            Self::Hour1 => Self::Min5,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sec60 => "60s",
+            Self::Min5 => "5m",
+            Self::Hour1 => "1h",
+        }
+    }
+    pub fn sample_limit(self) -> usize {
+        match self {
+            Self::Sec60 => 60,
+            Self::Min5 => 300,
+            Self::Hour1 => 3600,
+        }
+    }
+}
+
 pub struct View {
     pub notify: std::sync::Arc<tokio::sync::Notify>,
     pub name: String,
@@ -29,6 +68,7 @@ pub struct View {
     pub pending: Option<JoinHandle<Result<MonitorSnapshot>>>,
     pub next: Instant,
     pub paused: bool,
+    pub range: MonitorRange,
     pub error: Option<String>,
     pub scroll: u16,
     pub max_scroll: u16,
@@ -70,6 +110,7 @@ impl View {
             pending: None,
             next: Instant::now(),
             paused: false,
+            range: MonitorRange::Sec60,
             error: None,
             scroll: 0,
             max_scroll: 0,

@@ -22,7 +22,7 @@ fn data_demand_for_view_exact_masks_and_cadences() {
     assert!(home.instances);
     assert_eq!(
         home.telemetry_topics,
-        topics::OVERVIEW | topics::GROUPS | topics::PROCESS
+        topics::OVERVIEW | topics::GROUPS | topics::CONNECTIONS | topics::PROCESS
     );
     assert_eq!(home.telemetry_interval_ms, 1000);
     assert!(!home.paused);
@@ -36,7 +36,7 @@ fn data_demand_for_view_exact_masks_and_cadences() {
     );
     assert_eq!(
         home_mon.telemetry_topics,
-        topics::OVERVIEW | topics::GROUPS | topics::PROCESS | topics::MONITOR
+        topics::OVERVIEW | topics::GROUPS | topics::CONNECTIONS | topics::PROCESS | topics::MONITOR
     );
     assert_eq!(home_mon.telemetry_interval_ms, 1000);
 
@@ -51,7 +51,7 @@ fn data_demand_for_view_exact_masks_and_cadences() {
     assert_eq!(proxies.telemetry_interval_ms, 1000);
 
     let act_conn = DataDemand::for_view(
-        navigation::ACTIVITY,
+        navigation::CONNECTIONS,
         ActivitySubview::Connections,
         false,
         2000,
@@ -65,7 +65,7 @@ fn data_demand_for_view_exact_masks_and_cadences() {
 
     // Minimum floor of 500ms for Connections & DNS.
     let act_conn_fast = DataDemand::for_view(
-        navigation::ACTIVITY,
+        navigation::CONNECTIONS,
         ActivitySubview::Connections,
         false,
         500,
@@ -74,7 +74,7 @@ fn data_demand_for_view_exact_masks_and_cadences() {
     assert_eq!(act_conn_fast.telemetry_interval_ms, 500);
 
     let act_dns = DataDemand::for_view(
-        navigation::ACTIVITY,
+        navigation::DNS,
         ActivitySubview::Dns,
         false,
         1600,
@@ -85,7 +85,7 @@ fn data_demand_for_view_exact_masks_and_cadences() {
     assert!(act_dns.paused);
 
     let act_logs = DataDemand::for_view(
-        navigation::ACTIVITY,
+        navigation::LOGS,
         ActivitySubview::Logs,
         false,
         500,

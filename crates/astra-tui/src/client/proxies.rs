@@ -4,8 +4,33 @@ use astra_model::runtime::{Group, Member};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ProxiesSubview {
     #[default]
-    NodeSelect,
-    Sources,
+    Groups,
+    Nodes,
+}
+
+impl ProxiesSubview {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Groups => Self::Nodes,
+            Self::Nodes => Self::Groups,
+        }
+    }
+    pub fn prev(self) -> Self {
+        self.next()
+    }
+    pub fn index(self) -> usize {
+        match self {
+            Self::Groups => 0,
+            Self::Nodes => 1,
+        }
+    }
+    pub fn from_index(idx: usize) -> Self {
+        if idx == 1 {
+            Self::Nodes
+        } else {
+            Self::Groups
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -127,10 +152,7 @@ pub struct ProxiesState {
 
 impl ProxiesState {
     pub fn toggle_subview(&mut self) {
-        self.subview = match self.subview {
-            ProxiesSubview::NodeSelect => ProxiesSubview::Sources,
-            ProxiesSubview::Sources => ProxiesSubview::NodeSelect,
-        };
+        self.subview = self.subview.next();
     }
 
     pub fn cycle_sort(&mut self) {

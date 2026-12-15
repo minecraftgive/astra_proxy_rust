@@ -12,15 +12,27 @@ use std::path::PathBuf;
 
 /// Frontends consume these effects with their own rendering and input systems.
 pub struct PreferenceEffects {
-    pub palette: Option<(Accent, ColorDepth)>,
+    pub palette: Option<(ThemeId, Accent, Density, bool, ColorDepth)>,
     pub motion: Option<MotionMode>,
     pub mouse: Option<bool>,
 }
 pub fn effects(previous: Option<&Preferences>, p: &Preferences) -> PreferenceEffects {
     PreferenceEffects {
         palette: previous
-            .is_none_or(|old| old.accent != p.accent || old.colors != p.colors)
-            .then_some((p.accent, p.colors)),
+            .is_none_or(|old| {
+                old.theme != p.theme
+                    || old.accent != p.accent
+                    || old.density != p.density
+                    || old.transparent_background != p.transparent_background
+                    || old.colors != p.colors
+            })
+            .then_some((
+                p.theme,
+                p.accent,
+                p.density,
+                p.transparent_background,
+                p.colors,
+            )),
         motion: previous
             .is_none_or(|old| old.motion != p.motion)
             .then_some(p.motion),
@@ -32,32 +44,38 @@ pub fn effects(previous: Option<&Preferences>, p: &Preferences) -> PreferenceEff
 
 pub const UNIX_SOCKET_MAX_BYTES: usize = 104;
 
-/// 5 global settings categories for `,:设置 (Settings)`.
+/// 7 global settings categories per DESIGN.md §1.3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsCategory {
-    ProxyBypassAndTun,
-    SilentAutoStart,
-    LanguageThemeAndLayout,
-    ExternalEditor,
-    StorageAndAuditTrail,
+    General,
+    Appearance,
+    Layout,
+    Network,
+    EditorAndTerminal,
+    StorageAndAudit,
+    About,
 }
 
-pub const SETTINGS_CATEGORIES: [SettingsCategory; 5] = [
-    SettingsCategory::ProxyBypassAndTun,
-    SettingsCategory::SilentAutoStart,
-    SettingsCategory::LanguageThemeAndLayout,
-    SettingsCategory::ExternalEditor,
-    SettingsCategory::StorageAndAuditTrail,
+pub const SETTINGS_CATEGORIES: [SettingsCategory; 7] = [
+    SettingsCategory::General,
+    SettingsCategory::Appearance,
+    SettingsCategory::Layout,
+    SettingsCategory::Network,
+    SettingsCategory::EditorAndTerminal,
+    SettingsCategory::StorageAndAudit,
+    SettingsCategory::About,
 ];
 
 impl SettingsCategory {
     pub fn label(self) -> &'static str {
         match self {
-            Self::ProxyBypassAndTun => "1. 系统代理绕过与 TUN 服务",
-            Self::SilentAutoStart => "2. 开机静默自启 (免提权弹窗)",
-            Self::LanguageThemeAndLayout => "3. 语言、主题与响应式断点",
-            Self::ExternalEditor => "4. 外部编辑器",
-            Self::StorageAndAuditTrail => "5. 存储目录与历史操作记录",
+            Self::General => "General",
+            Self::Appearance => "Appearance",
+            Self::Layout => "Layout",
+            Self::Network => "Network",
+            Self::EditorAndTerminal => "Editor & Terminal",
+            Self::StorageAndAudit => "Storage & Audit",
+            Self::About => "About",
         }
     }
 }
@@ -80,10 +98,15 @@ pub fn socket_path_byte_check(path: &std::path::Path) -> (usize, usize, bool) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
     Language,
+    Theme,
     Accent,
+    Density,
+    TransparentBackground,
     Colors,
+    NavStyle,
     Motion,
     Mouse,
+    ConfirmQuitDrafts,
     StartPage,
     ExitIp,
     ExitLatency,
@@ -99,10 +122,15 @@ pub enum Field {
 }
 pub const ALL_FIELDS: &[Field] = &[
     Field::Language,
+    Field::Theme,
     Field::Accent,
+    Field::Density,
+    Field::TransparentBackground,
     Field::Colors,
+    Field::NavStyle,
     Field::Motion,
     Field::Mouse,
+    Field::ConfirmQuitDrafts,
     Field::StartPage,
     Field::ExitIp,
     Field::ExitLatency,
@@ -117,20 +145,25 @@ pub const ALL_FIELDS: &[Field] = &[
     Field::WindowsService,
 ];
 pub const SECTIONS: [(&str, std::ops::Range<usize>); 4] = [
-    ("Appearance", 0..4),
-    ("Interaction", 4..6),
-    ("Exit probe", 6..10),
-    ("Startup", 10..ALL_FIELDS.len()),
+    ("Appearance", 0..8),
+    ("Interaction", 8..11),
+    ("Exit probe", 11..15),
+    ("Startup", 15..ALL_FIELDS.len()),
 ];
 
 impl Field {
     pub fn label(self) -> &'static str {
         match self {
             Self::Language => "Language",
+            Self::Theme => "Theme",
             Self::Accent => "Accent color",
-            Self::Colors => "Colors",
+            Self::Density => "Density",
+            Self::TransparentBackground => "Transparent background",
+            Self::Colors => "Color depth",
+            Self::NavStyle => "Nav style",
             Self::Motion => "Motion",
             Self::Mouse => "Mouse",
+            Self::ConfirmQuitDrafts => "Confirm quit with drafts",
             Self::StartPage => "Start page",
             Self::ExitIp => "Exit IP",
             Self::ExitLatency => "Exit TCP latency",
@@ -156,38 +189,54 @@ impl Field {
     pub fn description(self) -> &'static str {
         match self {
             Self::Language => "Interface language. System follows ASTRA_LANG, LANG and the OS locale; --lang on the command line wins for that run.",
-            Self::Accent => "Color of the active page tab, key badges and selections.",
+            Self::Theme => "Color theme preset: auto, dark, light, midnight, high contrast, high contrast light, or nord.",
+            Self::Accent => "Color of active tabs, focused borders, key caps and selections.",
+            Self::Density => "Auto uses compact borderless panels below 120 cols and comfortable rounded cards at 120+ cols.",
+            Self::TransparentBackground => "On uses your terminal's own background; off fills the theme canvas and card surfaces.",
             Self::Colors => "Auto uses what the terminal reports. Pick fewer colors if highlights look wrong over SSH or in a basic console.",
-            Self::Motion => "Normal animates overlays opening and closing. Reduced and Off show every change at once.",
+            Self::NavStyle => "Auto shows a 20-col sidebar at 120+ cols and a tab bar at 80–119 cols.",
+            Self::Motion => "Normal animates spinners. Reduced and Off show static indicators.",
             Self::Mouse => "Off returns the mouse to the terminal so you can select and copy text.",
+            Self::ConfirmQuitDrafts => "Prompt to save or discard unsaved configuration drafts before leaving the TUI.",
             Self::StartPage => "Page shown when a window opens without --view.",
-            Self::ExitIp => "Every connect or node switch looks up the exit IP once. On keeps its place in the header and retries a failed lookup; off shows the IP only once found.",
-            Self::ExitLatency => "Every connect or node switch measures the TCP handshake through the exit node once. On repeats it at the interval below and keeps its place in the header.",
+            Self::ExitIp => "Every connect or node switch looks up the exit IP once.",
+            Self::ExitLatency => "Every connect or node switch measures TCP latency through the exit node.",
             Self::ExitInterval => "Seconds between latency rounds, 5–3600. ←→ ±5, Shift ±60.",
-            Self::ExitKeepAlive => "On keeps one probe process loaded and idle between rounds, so each round costs only a handshake. Off starts and ends a probe process every round. An idle probe process exits shortly after probes stop.",
-            Self::Terminal => "Choose the terminal for the next TUI launch and non-silent startup. The current window stays here. Silent startup does not use a terminal. Press r to scan again.",
+            Self::ExitKeepAlive => "Keep one probe process loaded and idle between rounds.",
+            Self::Terminal => "Choose the terminal for the next TUI launch and non-silent startup. Press r to scan again.",
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             Self::StartupRegistration => {
                 if cfg!(target_os = "macos") {
-                    "Open the selected interface at the next macOS login. Silent startup runs in the background. Instance auto_start settings control which instances start. No administrator permission is required."
+                    "Open the selected interface at the next macOS login. Instance auto_start controls which profiles start."
                 } else if cfg!(target_os = "linux") {
-                    "Create or remove a user systemd service file for silent startup. Enable it manually with systemctl. Each instance config controls startup with auto_start. Removing the file does not stop running instances."
+                    "Create or remove a user systemd service file for silent startup."
                 } else {
-                    "Open the selected interface when the current user signs in to Windows, using the current directories and manager target. Instance auto_start settings control which instances start."
+                    "Open the selected interface when signing in to Windows."
                 }
             }
             #[cfg(any(windows, target_os = "macos"))]
-            Self::SilentStartup => "At sign-in, start in the background without an interface window. Instance auto_start settings control which instances start. Open Astra to manage them; failures are recorded in startup.log.",
+            Self::SilentStartup => "At sign-in, start in the background without opening a window.",
             #[cfg(windows)]
-            Self::WindowsService => "Register a local Windows service with one UAC approval so TUN can start silently later. Requires an administrator account. Removing or updating the protected service requires approval again.",
+            Self::WindowsService => "Register a local Windows service with one UAC approval so TUN can start silently.",
         }
     }
     /// Choice names; language names are shown in their own language.
     pub fn choices(self) -> &'static [&'static str] {
         match self {
-            Self::Terminal => &["Auto"], // Dynamic choices are supplied by Ui.
+            Self::Terminal => &["Auto"],
             Self::Language => &["System", "English", "简体中文", "繁體中文"],
+            Self::Theme => &[
+                "Auto",
+                "Dark",
+                "Light",
+                "Midnight",
+                "High contrast",
+                "High contrast light",
+                "Nord",
+            ],
             Self::Accent => &["Indigo", "Teal", "Green", "Violet", "Rose", "Amber"],
+            Self::Density => &["Auto", "Compact", "Comfortable"],
+            Self::TransparentBackground => &["On", "Off"],
             Self::Colors => &[
                 "Auto",
                 "True color",
@@ -195,6 +244,7 @@ impl Field {
                 "16 colors",
                 "Monochrome",
             ],
+            Self::NavStyle => &["Auto", "Tabs", "Sidebar"],
             Self::Motion => &["Normal", "Reduced", "Off"],
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             Self::StartupRegistration => {
@@ -208,28 +258,48 @@ impl Field {
             Self::SilentStartup => &["On", "Off"],
             #[cfg(windows)]
             Self::WindowsService => &["On", "Off"],
-            Self::Mouse | Self::ExitIp | Self::ExitLatency | Self::ExitKeepAlive => &["On", "Off"],
+            Self::Mouse
+            | Self::ConfirmQuitDrafts
+            | Self::ExitIp
+            | Self::ExitLatency
+            | Self::ExitKeepAlive => &["On", "Off"],
             Self::ExitInterval => &[],
-            Self::StartPage => &crate::client::navigation::PAGE_NAMES,
+            Self::StartPage => &[
+                "Overview",
+                "Proxies",
+                "Connections",
+                "DNS",
+                "Rules",
+                "Profiles",
+                "Logs",
+                "Monitor",
+                "Diagnostics",
+                "Settings",
+            ],
         }
     }
     pub fn get(self, p: &Preferences) -> usize {
         match self {
             Self::Language => p.language as usize,
+            Self::Theme => p.theme as usize,
             Self::Accent => p.accent as usize,
+            Self::Density => p.density as usize,
+            Self::TransparentBackground => usize::from(!p.transparent_background),
             Self::Colors => p.colors as usize,
+            Self::NavStyle => p.nav_style as usize,
             Self::Motion => match p.motion {
                 MotionMode::Normal => 0,
                 MotionMode::Reduced => 1,
                 MotionMode::Off => 2,
             },
             Self::Mouse => usize::from(!p.mouse),
+            Self::ConfirmQuitDrafts => usize::from(!p.confirm_quit_drafts),
             Self::StartPage => p.start_page.choice_index(),
             Self::ExitIp => usize::from(!p.exit_ip),
             Self::ExitLatency => usize::from(!p.exit_latency),
             Self::ExitInterval => usize::from(EXIT_INTERVAL.clamp(p.exit_interval)),
             Self::ExitKeepAlive => usize::from(!p.exit_keep_alive),
-            Self::Terminal => 0, // The cached terminal list resolves the saved ID.
+            Self::Terminal => 0,
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             Self::StartupRegistration => usize::from(!p.startup_enabled),
             #[cfg(any(windows, target_os = "macos"))]
@@ -252,7 +322,10 @@ impl Field {
                     LanguageChoice::Traditional,
                 ][index]
             }
+            Self::Theme => p.theme = ThemeId::ALL[index],
             Self::Accent => p.accent = Accent::ALL[index],
+            Self::Density => p.density = Density::ALL[index],
+            Self::TransparentBackground => p.transparent_background = index == 0,
             Self::Colors => {
                 p.colors = [
                     ColorDepth::Auto,
@@ -262,10 +335,12 @@ impl Field {
                     ColorDepth::Monochrome,
                 ][index]
             }
+            Self::NavStyle => p.nav_style = NavStyle::ALL[index],
             Self::Motion => {
                 p.motion = [MotionMode::Normal, MotionMode::Reduced, MotionMode::Off][index]
             }
             Self::Mouse => p.mouse = index == 0,
+            Self::ConfirmQuitDrafts => p.confirm_quit_drafts = index == 0,
             Self::StartPage => p.start_page = StartPage::ALL[index],
             Self::ExitIp => p.exit_ip = index == 0,
             Self::ExitLatency => p.exit_latency = index == 0,

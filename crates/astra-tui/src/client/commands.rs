@@ -1,4 +1,6 @@
-//! Shared global command descriptions, dispatch, palette and help bindings.
+//! Shared global command registry driving Help, Command Palette, and key dispatch (DESIGN.md §2.2).
+use crate::client::i18n::t;
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Id {
@@ -17,6 +19,7 @@ pub enum Id {
     Restart,
     CreateCore,
     Shutdown,
+    ConnectDirect,
     Import,
     ExternalEditor,
     ReadExternal,
@@ -31,17 +34,20 @@ pub enum Id {
     MotionReduced,
     MotionOff,
 }
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     Global,
     Editor,
     Live,
 }
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Repeat {
     Once,
     Navigation,
 }
+
 pub struct Spec {
     pub id: Id,
     pub label: &'static str,
@@ -49,6 +55,7 @@ pub struct Spec {
     pub scope: Scope,
     pub repeat: Repeat,
 }
+
 pub const SPECS: &[Spec] = &[
     Spec {
         id: Id::Palette,
@@ -101,7 +108,7 @@ pub const SPECS: &[Spec] = &[
     },
     Spec {
         id: Id::Tasks,
-        label: "Task details",
+        label: "Tasks drawer",
         key: "F6",
         scope: Scope::Global,
         repeat: Repeat::Once,
@@ -115,14 +122,14 @@ pub const SPECS: &[Spec] = &[
     },
     Spec {
         id: Id::Monitor,
-        label: "Performance / memory / network monitor",
+        label: "Monitor page",
         key: "F9",
         scope: Scope::Global,
         repeat: Repeat::Once,
     },
     Spec {
         id: Id::Quit,
-        label: "Leave interface (cores keep running)",
+        label: "Quit TUI (cores keep running)",
         key: "Ctrl-C / q",
         scope: Scope::Global,
         repeat: Repeat::Once,
@@ -141,10 +148,18 @@ pub const SPECS: &[Spec] = &[
         scope: Scope::Global,
         repeat: Repeat::Once,
     },
+    // DESIGN.md §1.2: Q single-key shutdown removed; palette command only (with confirmation).
     Spec {
         id: Id::Shutdown,
-        label: "Disconnect all and stop manager",
-        key: "Q",
+        label: "Shut down manager and cores…",
+        key: "",
+        scope: Scope::Global,
+        repeat: Repeat::Once,
+    },
+    Spec {
+        id: Id::ConnectDirect,
+        label: "Connect to core socket…",
+        key: "",
         scope: Scope::Global,
         repeat: Repeat::Once,
     },
@@ -158,7 +173,7 @@ pub const SPECS: &[Spec] = &[
     Spec {
         id: Id::ExternalEditor,
         label: "Open external editor",
-        key: "",
+        key: "E",
         scope: Scope::Editor,
         repeat: Repeat::Once,
     },
@@ -199,7 +214,7 @@ pub const SPECS: &[Spec] = &[
     },
     Spec {
         id: Id::TransientUndo,
-        label: "Undo last runtime action (8s)",
+        label: "Undo last runtime action",
         key: "u",
         scope: Scope::Live,
         repeat: Repeat::Once,
@@ -214,7 +229,7 @@ pub const SPECS: &[Spec] = &[
     Spec {
         id: Id::Pause,
         label: "Pause / resume live display",
-        key: "Space",
+        key: "p",
         scope: Scope::Live,
         repeat: Repeat::Once,
     },
@@ -248,8 +263,66 @@ pub const SPECS: &[Spec] = &[
     },
 ];
 
-use crate::client::i18n::t;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+/// Grouped keymap registry driving the Help overlay and palette `?` mode (DESIGN.md §2.2).
+pub struct KeymapGroup {
+    pub title: &'static str,
+    pub bindings: &'static [(&'static str, &'static str)],
+}
+
+pub const KEYMAP_GROUPS: &[KeymapGroup] = &[
+    KeymapGroup {
+        title: "Navigation",
+        bindings: &[
+            ("1–9 ,", "Pages · Settings"),
+            ("[ ]", "Previous / next segment"),
+            ("Tab / S-Tab", "Switch pane focus"),
+            ("h j k l / ↑↓", "Move & switch panes"),
+            ("gg / G", "Top / bottom"),
+            ("PgUp / PgDn", "Scroll page (Ctrl-U / Ctrl-D)"),
+        ],
+    },
+    KeymapGroup {
+        title: "Global",
+        bindings: &[
+            ("Ctrl-K : F2", "Command palette (> @ # ?)"),
+            ("? / F1", "Keyboard help"),
+            ("/", "Filter / search"),
+            ("Esc", "Back / clear"),
+            ("Enter / Space", "Primary action / toggle"),
+        ],
+    },
+    KeymapGroup {
+        title: "Runtime",
+        bindings: &[
+            ("m", "Cycle mode Rule → Global → Direct"),
+            ("s / R", "Start / stop · restart"),
+            ("p", "Switch profile (@) · pause live"),
+            ("u", "Undo last runtime action"),
+            ("F4", "Copy terminal proxy env"),
+        ],
+    },
+    KeymapGroup {
+        title: "Edit",
+        bindings: &[
+            ("Ctrl-S / Ctrl-Z", "Save draft · undo"),
+            ("e / E", "Edit · external editor"),
+            ("y", "Copy"),
+        ],
+    },
+    KeymapGroup {
+        title: "Panels",
+        bindings: &[
+            ("F6", "Tasks drawer"),
+            ("F7", "TUI log"),
+            ("F9", "Monitor page"),
+        ],
+    },
+    KeymapGroup {
+        title: "App",
+        bindings: &[("q / Ctrl-C", "Quit TUI (cores keep running)")],
+    },
+];
+
 pub fn shortcut(key: KeyEvent) -> Option<Id> {
     if key.kind == KeyEventKind::Release {
         return None;
@@ -266,6 +339,7 @@ pub fn shortcut(key: KeyEvent) -> Option<Id> {
             .then_some(spec.id)
     })
 }
+
 pub fn repeatable(key: KeyEvent) -> bool {
     shortcut(key).is_some_and(|id| {
         SPECS
@@ -273,32 +347,18 @@ pub fn repeatable(key: KeyEvent) -> bool {
             .any(|spec| spec.id == id && spec.repeat == Repeat::Navigation)
     })
 }
+
 pub fn help() -> String {
-    let mut text = String::from(t("Tab / h / l  Switch left/right pane focus\n↑↓ / jk / gg / G / Ctrl-D / Ctrl-U  Navigate & scroll\nEnter  Activate / confirm / apply fix\nEsc  Back; configuration drafts are retained\n1–6 / ,  Main views & Settings (outside text input)\n: / Ctrl-K  Command palette\nu  Undo recent runtime switch (8s window)\nCtrl-Z / H  Discard draft or rollback persisted configuration\nq / Q  Quit UI (keep running) / Disconnect all & stop\n\n"));
-    for spec in SPECS.iter().filter(|s| !s.key.is_empty()) {
-        text.push_str(&format!("{}  {}\n", spec.key, t(spec.label)));
+    let mut text = String::new();
+    for group in KEYMAP_GROUPS {
+        text.push_str(t(group.title));
+        text.push('\n');
+        for (keys, desc) in group.bindings {
+            text.push_str(&format!("  {keys:<16} {}\n", t(desc)));
+        }
+        text.push('\n');
     }
-    text.push_str(&format!(
-        "\n{}\n{}\n",
-        t("Proxies"),
-        t("w subview (Nodes / Sources) · Enter select · t test node · T test group · s sort · U update subscriptions · E chain editor")
-    ));
-    text.push_str(&format!(
-        "\n{}\n{}\n",
-        t("Activity"),
-        t("[ / ] / w switch (Connections / DNS / Logs) · / filter · Space pause · m suffix/process · p PROXY · o DIRECT · b REJECT · x close · e jump to rule")
-    ));
-    text.push_str(&format!(
-        "\n{}\n{}\n",
-        t("Rules"),
-        t("e subview (Structured / TOML / Diff) · n add · d delete · J/K move · H history · Ctrl-S save")
-    ));
-    text.push_str(&format!(
-        "\n{}\n{}\n",
-        t("Doctor"),
-        t("a toggle Health / A/B comparison · Enter apply fix · x ignore · d detail · r re-check")
-    ));
-    text.push_str(t("\nAll other actions are in the command palette.\n"));
+    text.push_str(t("All other actions are in the command palette (: / Ctrl-K).\n"));
     text
 }
 

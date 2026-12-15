@@ -2,8 +2,51 @@
 use crate::client::state::Client;
 use astra_model::runtime::{DnsQuery, DnsQueryLog};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DnsSideTab {
+    #[default]
+    Resolvers,
+    Lookup,
+    FakeIp,
+}
+
+impl DnsSideTab {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Resolvers => Self::Lookup,
+            Self::Lookup => Self::FakeIp,
+            Self::FakeIp => Self::Resolvers,
+        }
+    }
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Resolvers => Self::FakeIp,
+            Self::Lookup => Self::Resolvers,
+            Self::FakeIp => Self::Lookup,
+        }
+    }
+    pub fn index(self) -> usize {
+        match self {
+            Self::Resolvers => 0,
+            Self::Lookup => 1,
+            Self::FakeIp => 2,
+        }
+    }
+    pub fn from_index(idx: usize) -> Self {
+        match idx % 3 {
+            0 => Self::Resolvers,
+            1 => Self::Lookup,
+            _ => Self::FakeIp,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct State {
+    pub side_tab: DnsSideTab,
+    pub fakeip_input: String,
+    pub fakeip_editing: bool,
+    pub fakeip_result: Option<String>,
     pub filter: String,
     pub filtering: bool,
     pub selected: Option<(String, u64)>,

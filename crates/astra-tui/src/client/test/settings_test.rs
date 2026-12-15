@@ -1,8 +1,8 @@
 use super::*;
 #[test]
 fn every_field_round_trips_each_choice() {
-    assert_eq!(Field::StartPage.choices().len(), 7);
-    assert_eq!(Field::StartPage.choices()[2], "Activity");
+    assert_eq!(Field::StartPage.choices().len(), 10);
+    assert_eq!(Field::StartPage.choices()[2], "Connections");
     for field in ALL_FIELDS {
         for index in 0..field.choices().len() {
             let mut p = Preferences::default();

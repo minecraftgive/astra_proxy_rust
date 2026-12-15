@@ -7,14 +7,40 @@ use std::collections::BTreeSet;
 pub enum DoctorSubview {
     #[default]
     Health,
-    ABComparison,
+    NodeTest,
+    NetTools,
 }
 
 impl DoctorSubview {
-    pub fn toggle(self) -> Self {
+    pub fn next(self) -> Self {
         match self {
-            Self::Health => Self::ABComparison,
-            Self::ABComparison => Self::Health,
+            Self::Health => Self::NodeTest,
+            Self::NodeTest => Self::NetTools,
+            Self::NetTools => Self::Health,
+        }
+    }
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Health => Self::NetTools,
+            Self::NodeTest => Self::Health,
+            Self::NetTools => Self::NodeTest,
+        }
+    }
+    pub fn toggle(self) -> Self {
+        self.next()
+    }
+    pub fn index(self) -> usize {
+        match self {
+            Self::Health => 0,
+            Self::NodeTest => 1,
+            Self::NetTools => 2,
+        }
+    }
+    pub fn from_index(idx: usize) -> Self {
+        match idx % 3 {
+            0 => Self::Health,
+            1 => Self::NodeTest,
+            _ => Self::NetTools,
         }
     }
 }

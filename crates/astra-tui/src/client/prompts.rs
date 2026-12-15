@@ -121,6 +121,17 @@ impl Client {
                 name,
                 expected_pid: pid,
             }),
+            Prompt::StopActive { name, .. } if input == "yes" => Some(Action::Disconnect(name)),
+            Prompt::DirectCoreSocket => {
+                let path = absolute(&input, &cwd)?;
+                self.direct_core = Some(path.clone());
+                if !crate::client::layout::PageId::from_sub_page(self.page).allowed_in_direct_core()
+                {
+                    self.page = crate::client::navigation::OVERVIEW;
+                }
+                self.message = tr!("Connected to core socket: {}", path.display());
+                None
+            }
             Prompt::Explain(name) => Some(Action::ExplainRoute {
                 name,
                 request: crate::client::explanation::request(&input)?,
