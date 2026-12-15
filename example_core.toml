@@ -10,8 +10,7 @@
 # 运行时按当前平台选择配置，不要一次取消所有可选模式的注释。
 # Direct/Block 是规则 action，不是 [[outbounds]] 的 kind。
 
-# ---------- 全部顶层设置（标出的运行数值为默认值；监听与 socket 需按实例配置） ----------
-watch_config = false              # true：每秒监测当前核心配置、伴随/共享节点文件与对应 .routing.toml，校验/资源准备成功后热重载；支持原子替换
+# 实例运行参数见 docs/INSTANCE_SETTINGS.md
 # node_files = ["configs/nodes/shared.example.toml"] # 可选：附加共享节点库（相对于本文件或绝对路径）；伴随 example_core.nodes.toml 会自动加载，勿重复列入
 socks5_listen = "127.0.0.1:1080"    # TCP CONNECT + UDP ASSOCIATE
 http_listen = "127.0.0.1:8080"      # HTTP CONNECT + 普通 HTTP 流式转发
@@ -22,14 +21,6 @@ lan_disallowed_ips = []            # 拒绝优先于允许，例如 ["192.168.1.
 skip_auth_prefixes = []            # 明确列入的来源 CIDR 可免认证；默认没有例外
 # 可只保留一个监听；也可移除两个监听，仅启用 TUN/TPROXY/REDIRECT 中至少一种。
 # 所有 TCP 监听地址必须不同，端口非零；IPv6 例：[::1]:1080。系统代理额外要求 SOCKS5 loopback 监听。
-connect_timeout_secs = 8           # >0；出站连接/握手期限
-shutdown_timeout_secs = 2          # 停止接受连接后等待会话退出的秒数；0 表示不等待
-max_connections = 4096            # >0；TCP 会话（含 UDP 控制连接）额度
-max_udp_flows = 512                # 1..65536；所有关联共享的 UDP 流额度
-udp_targets_per_association = 32   # 1..max_udp_flows；每个关联最大目标数
-udp_idle_timeout_secs = 120        # >0；UDP 流/关联空闲回收
-# 缓存最多 65536 项；TTL=0 禁用。规则变更后刷新版本，缓存按版本隔离。
-decision_cache_ttl_secs = 5
 
 # ---------- 系统接管参数：启停保存在独立运行目录，通过 TUI S/T 切换；这些表只提供固定参数 ----------
 # 可选表默认全部未启用。取消表头注释时，也只取消所需字段的注释。
@@ -91,7 +82,7 @@ decision_cache_ttl_secs = 5
 # tag = "socks5-plain"
 
 # ---------- 热切换、热重载与运维示例（以下均为操作命令/环境变量，不是 TOML 字段） ----------
-# 自动：将顶层 watch_config 设为 true；无效文件保留旧配置，修正内容后自动重试。
+# 自动：将运行时配置中的 watch_config 设为 true；无效文件保留旧配置，修正内容后自动重试。
 # 信号：kill -HUP <Astra-Core-PID>，重读当前文件；失败写日志并保留旧配置。
 # TUI：Ctrl-S 保存或 c 选择另一配置时热应用；R 手动重载；r 完整重启；e 编辑。
 # 候选先校验和准备新增资源，成功后才切换；解析失败、端口占用、权限不足会拒绝候选。
@@ -104,8 +95,7 @@ decision_cache_ttl_secs = 5
 # --switch 成功后记住新路径，之后的 SIGHUP/文件监测针对新文件；相对 CA 路径相对新配置所在目录。
 # 每个 core 实例使用不同的 ASTRA_CONTROL_SOCKET。
 # 异常退出自动恢复网络设置为实验性功能，默认关闭（不写恢复记录）；开启需重启 core：
-# [experimental]
-# network_recovery = true
+# 运行时配置中设置 experimental.network_recovery = true
 # 开启后系统代理异常退出恢复：确认旧 core 停止后执行：
 # ./target/release/astra-core --restore-system-proxy /absolute/path/to/example_core.system-proxy-state.toml
 # 无管理 socket 时恢复文件在初始配置旁；有管理 socket 时在 socket 旁，将扩展名替换为 .system-proxy-state.toml。

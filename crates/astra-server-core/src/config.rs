@@ -26,6 +26,11 @@ pub fn prepare_text(path: &Path, text: &str) -> Result<Prepared> {
         "server configuration exceeds 1 MiB"
     );
     let mut config: Config = toml::from_str(text)?;
+    astra_platform::instance_settings::Server::apply(
+        &astra_platform::storage::runtime_root()?,
+        path,
+        &mut config,
+    )?;
     config.validate_structure()?;
     let mut tls = vec![];
     for listener in &mut config.listeners {

@@ -7,14 +7,7 @@
 # 随机凭据最小配置：astra-server-core --init server.toml
 # --status / --reload / --stop 管理核心；多实例分别指定 --control PATH。
 # TLS 路径相对本配置目录；公网使用实际域名证书，核心不自动续期。
-auto_start = false
 allow_private_targets = false # 本地互通测试按需改 true
-max_connections = 1024 # 1..65536，含复用子流
-max_udp_flows = 512 # 1..65536
-handshake_timeout_secs = 10 # >0
-connect_timeout_secs = 8 # >0
-idle_timeout_secs = 120 # >0
-shutdown_timeout_secs = 10 # 0..300
 deny_cidrs = ["169.254.0.0/16", "fe80::/10"] # 始终优先拒绝
 
 # 每个 tag 和监听地址唯一，可重复 users 表添加用户。

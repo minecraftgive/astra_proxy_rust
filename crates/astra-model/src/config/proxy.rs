@@ -292,9 +292,10 @@ pub struct ProxyConfig {
     /// Windows only: netfilter2 bindings from absolute executable paths to their egress.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub process_bindings: BTreeMap<String, ProcessEgress>,
-    #[serde(default)]
+    // Read legacy instance settings for migration, never export them into profiles.
+    #[serde(default, skip_serializing)]
     pub auto_start: bool,
-    #[serde(default = "default_shutdown_timeout")]
+    #[serde(default = "default_shutdown_timeout", skip_serializing)]
     pub shutdown_timeout_secs: u64,
     pub socks5_listen: Option<String>,
     pub http_listen: Option<String>,
@@ -307,7 +308,7 @@ pub struct ProxyConfig {
     pub lan_disallowed_ips: Vec<ipnet::IpNet>,
     #[serde(default)]
     pub skip_auth_prefixes: Vec<ipnet::IpNet>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub watch_config: bool,
     #[serde(default)]
     pub subscriptions: BTreeMap<String, super::subscription::Subscription>,
@@ -318,20 +319,20 @@ pub struct ProxyConfig {
     pub dns: Option<super::dns::Config>,
     pub tproxy: Option<Transparent>,
     pub redirect: Option<Transparent>,
-    #[serde(default = "default_connect_timeout")]
+    #[serde(default = "default_connect_timeout", skip_serializing)]
     pub connect_timeout_secs: u64,
     /// TCP/proxy handshake budget for node diagnostics and exit probes.
-    #[serde(default = "default_diagnostic_connect_timeout")]
+    #[serde(default = "default_diagnostic_connect_timeout", skip_serializing)]
     pub diagnostic_connect_timeout_secs: u64,
-    #[serde(default = "default_max_connections")]
+    #[serde(default = "default_max_connections", skip_serializing)]
     pub max_connections: usize,
-    #[serde(default = "default_udp_flows")]
+    #[serde(default = "default_udp_flows", skip_serializing)]
     pub max_udp_flows: usize,
-    #[serde(default = "default_udp_targets")]
+    #[serde(default = "default_udp_targets", skip_serializing)]
     pub udp_targets_per_association: usize,
-    #[serde(default = "default_udp_idle")]
+    #[serde(default = "default_udp_idle", skip_serializing)]
     pub udp_idle_timeout_secs: u64,
-    #[serde(default = "default_cache_ttl")]
+    #[serde(default = "default_cache_ttl", skip_serializing)]
     pub decision_cache_ttl_secs: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub node_files: Vec<String>,
@@ -339,7 +340,7 @@ pub struct ProxyConfig {
     pub outbounds: Vec<OutboundConfig>,
     #[serde(default)]
     pub proxy_groups: BTreeMap<String, crate::groups::Group>,
-    #[serde(default, skip_serializing_if = "Experimental::is_default")]
+    #[serde(default, skip_serializing)]
     pub experimental: Experimental,
 }
 fn default_udp_flows() -> usize {

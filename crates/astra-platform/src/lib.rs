@@ -25,3 +25,4 @@ pub mod recovery;
 pub mod runtime;
 pub mod supervision;
 pub mod tui_log;
+pub mod instance_settings;

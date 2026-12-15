@@ -10,6 +10,8 @@ use std::{
 mod unix;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::sockaddr_ip;
 #[cfg(unix)]
 use unix as os;
 #[cfg(windows)]

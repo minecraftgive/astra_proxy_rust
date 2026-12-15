@@ -77,7 +77,7 @@ pub(crate) fn companion_path_for(config_path: &std::path::Path, suffix: &str) ->
 }
 
 pub fn template() -> String {
-    "auto_start = false\nsocks5_listen = \"127.0.0.1:1080\"\n".into()
+    "socks5_listen = \"127.0.0.1:1080\"\n".into()
 }
 
 pub fn routing_template() -> String {

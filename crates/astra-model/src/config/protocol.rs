@@ -179,23 +179,38 @@ mod tests {
             "#,
         )
         .unwrap();
-        native.resolve_relative_paths(std::path::Path::new("/etc/astra/nodes"));
+        let base = std::env::temp_dir().join("astra").join("nodes");
+        let expected = base.join("certs").join("ca.pem");
+        assert!(expected.is_absolute());
+        native.resolve_relative_paths(&base);
         let OutboundConfig::Native { config, .. } = &native else {
             unreachable!();
         };
         assert_eq!(
-            config.tls.as_ref().unwrap().ca_file.as_deref(),
-            Some("/etc/astra/nodes/certs/ca.pem")
+            config
+                .tls
+                .as_ref()
+                .unwrap()
+                .ca_file
+                .as_deref()
+                .map(std::path::Path::new),
+            Some(expected.as_path())
         );
 
         let mut abs = native.clone();
-        abs.resolve_relative_paths(std::path::Path::new("/other/dir"));
+        abs.resolve_relative_paths(&base.join("other"));
         let OutboundConfig::Native { config, .. } = &abs else {
             unreachable!();
         };
         assert_eq!(
-            config.tls.as_ref().unwrap().ca_file.as_deref(),
-            Some("/etc/astra/nodes/certs/ca.pem")
+            config
+                .tls
+                .as_ref()
+                .unwrap()
+                .ca_file
+                .as_deref()
+                .map(std::path::Path::new),
+            Some(expected.as_path())
         );
     }
 }

@@ -3,22 +3,9 @@ use crate::{progress, session::Event};
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::{
-    sync::{mpsc, oneshot, Semaphore},
+    sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
 };
-
-#[derive(Clone)]
-struct TelemetryHooks {
-    telemetry: Option<
-        std::sync::Arc<
-            dyn Fn() -> std::pin::Pin<
-                    Box<dyn std::future::Future<Output = Result<String, String>> + Send>,
-                > + Send
-                + Sync,
-        >,
-    >,
-    telemetry_view: Option<TelemetryViewFn>,
-}
 
 struct Work {
     command: Command,
@@ -135,6 +122,8 @@ where
     let (sender, mut commands) = mpsc::channel::<Work>(64);
     let (stopped, mut stop) = mpsc::channel::<()>(1);
     let permits = Arc::new(Semaphore::new(64));
+    let stream_permits = Arc::new(Semaphore::new(16));
+    let hub = stream::Hub::new(control.telemetry.clone(), control.started);
     let mut connections = JoinSet::new();
     let mut jobs: FuturesUnordered<Pin<Box<dyn Future<Output = ()> + Send + '_>>> =
         FuturesUnordered::new();
@@ -161,12 +150,15 @@ where
             result = accept => {
                 let (stream, _) = match result { Ok(value)=>value, Err(error) if astra_platform::supervision::transient_io(&error)=>{tokio::time::sleep(Duration::from_millis(100)).await;continue;}, Err(error)=>return Err(error) };
                 if let Ok(permit) = permits.clone().try_acquire_owned() {
-                    let (sender, stopped) = (sender.clone(), stopped.clone());
-                    let hooks = TelemetryHooks {
-                        telemetry: control.telemetry.clone(),
-                        telemetry_view: control.telemetry_view.clone(),
-                    };
-                    connections.spawn(async move { let _permit = permit; let _ = serve(stream, sender, stopped, hooks).await; });
+                    let (sender, stopped, hub, stream_permits) = (
+                        sender.clone(),
+                        stopped.clone(),
+                        hub.clone(),
+                        stream_permits.clone(),
+                    );
+                    connections.spawn(async move {
+                        let _ = serve(stream, sender, stopped, hub, permit, stream_permits).await;
+                    });
                 }
             }
             Some(work) = commands.recv() => {
@@ -207,7 +199,10 @@ where
                             let result = if expected_boot_id != astra_platform::lifecycle::boot_id() {
                                 Err("Core boot changed; refresh runtime identity".into())
                             } else if let Some(sample) = sample {
-                                sample().await
+                                match sample(topics::FULL).await {
+                                    Ok(source) => source.json(),
+                                    Err(error) => Err(error),
+                                }
                             } else {
                                 Err("Runtime telemetry is not supported by this core".into())
                             };
@@ -303,9 +298,12 @@ async fn serve(
     mut stream: astra_platform::platform::LocalStream,
     sender: mpsc::Sender<Work>,
     stopped: mpsc::Sender<()>,
-    telemetry_hooks: TelemetryHooks,
+    hub: stream::Hub,
+    permit: OwnedSemaphorePermit,
+    stream_permits: Arc<Semaphore>,
 ) -> io::Result<()> {
     use tokio::io::AsyncReadExt;
+    let mut control_permit = Some(permit);
     let first: Request = timeout(Duration::from_secs(3), crate::receive(&mut stream))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "management handshake timeout"))??;
@@ -313,6 +311,25 @@ async fn serve(
         return Err(io::Error::other("unsupported management version"));
     }
     verify_boot_id(first.expected_boot_id.as_deref())?;
+    if matches!(first.command, Command::Capabilities) {
+        return send(&mut stream, &hub.version()).await;
+    }
+    if let Command::WatchTelemetryStream { subscription } = first.command {
+        let Ok(_stream_permit) = stream_permits.try_acquire_owned() else {
+            let frame = TypedStreamFrame {
+                version: TYPED_STREAM_VERSION,
+                boot_id: astra_platform::lifecycle::boot_id().into(),
+                subscription: subscription.id,
+                sequence: 1,
+                elapsed_ms: 0,
+                payload: TypedStreamPayload::Error("telemetry stream limit reached".into()),
+            };
+            let _ = send(&mut stream, &frame).await;
+            return Ok(());
+        };
+        drop(control_permit.take());
+        return hub.serve(stream, subscription).await;
+    }
     let session = matches!(first.command, Command::Session);
     let mut next = Some(first);
     if session {
@@ -328,81 +345,36 @@ async fn serve(
             return Err(io::Error::other("unsupported management version"));
         }
         verify_boot_id(request.expected_boot_id.as_deref())?;
+        if matches!(request.command, Command::Capabilities) {
+            return send(&mut stream, &hub.version()).await;
+        }
+        if let Command::WatchTelemetryStream { subscription } = request.command {
+            let Ok(_stream_permit) = stream_permits.try_acquire_owned() else {
+                let frame = TypedStreamFrame {
+                    version: TYPED_STREAM_VERSION,
+                    boot_id: astra_platform::lifecycle::boot_id().into(),
+                    subscription: subscription.id,
+                    sequence: 1,
+                    elapsed_ms: 0,
+                    payload: TypedStreamPayload::Error("telemetry stream limit reached".into()),
+                };
+                let _ = send(&mut stream, &frame).await;
+                return Ok(());
+            };
+            drop(control_permit.take());
+            return hub.serve(stream, subscription).await;
+        }
         if let Command::WatchTelemetry { interval_ms } = request.command {
-            let mut tick =
-                tokio::time::interval(Duration::from_millis(interval_ms.clamp(100, 5000)));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let sampler = Arc::new(std::sync::Mutex::new(
-                astra_platform::monitor::Sampler::default(),
-            ));
-            let mut prev_counters: Option<(Instant, u64, u64)> = None;
-            loop {
-                tokio::select! { _ = tick.tick() => {}, _ = stream.read_u8() => return Ok(()) }
-                let view_result = if let Some(sample) = &telemetry_hooks.telemetry_view {
-                    sample().await
-                } else if let Some(sample) = &telemetry_hooks.telemetry {
-                    match sample().await {
-                        Ok(json) => {
-                            serde_json::from_str::<astra_model::runtime::RuntimeView>(&json)
-                                .map_err(|error| error.to_string())
-                        }
-                        Err(error) => Err(error),
-                    }
-                } else {
-                    Err("Runtime telemetry is not supported by this core".into())
-                };
-                let reply = match view_result {
-                    Ok(view) => {
-                        let sampler_ref = sampler.clone();
-                        let pid = std::process::id();
-                        let process = tokio::task::spawn_blocking(move || {
-                            sampler_ref
-                                .lock()
-                                .ok()
-                                .and_then(|mut s| s.sample(pid).ok())
-                                .map(|sample| astra_model::runtime::ProcessMetrics {
-                                    cpu_percent: sample.cpu_percent,
-                                    rss_bytes: Some(sample.memory_bytes),
-                                    vms_bytes: sample.virtual_memory_bytes,
-                                })
-                                .unwrap_or_default()
-                        })
-                        .await
-                        .unwrap_or_default();
-                        let now = Instant::now();
-                        let (upload_bps, download_bps) =
-                            if let Some((prev_at, prev_up, prev_down)) = prev_counters {
-                                let elapsed = now.duration_since(prev_at).as_secs_f64();
-                                if elapsed > 0.0 {
-                                    (
-                                        ((view.snapshot.upload.saturating_sub(prev_up) as f64)
-                                            / elapsed)
-                                            .round()
-                                            .max(0.0) as u64,
-                                        ((view.snapshot.download.saturating_sub(prev_down) as f64)
-                                            / elapsed)
-                                            .round()
-                                            .max(0.0) as u64,
-                                    )
-                                } else {
-                                    (0, 0)
-                                }
-                            } else {
-                                (0, 0)
-                            };
-                        prev_counters = Some((now, view.snapshot.upload, view.snapshot.download));
-                        Response::Telemetry(Ok(astra_model::runtime::TelemetryFrame {
-                            view,
-                            process,
-                            upload_bps,
-                            download_bps,
-                            sampled_at_ms: crate::progress::now_ms(),
-                        }))
-                    }
-                    Err(error) => Response::Telemetry(Err(error)),
-                };
-                write_response(&mut stream, reply, session).await?;
-            }
+            let Ok(_stream_permit) = stream_permits.try_acquire_owned() else {
+                return write_response(
+                    &mut stream,
+                    Response::Telemetry(Err("telemetry stream limit reached".into())),
+                    session,
+                )
+                .await;
+            };
+            drop(control_permit.take());
+            return hub.serve_legacy(stream, interval_ms, session).await;
         }
         if let Command::WatchRuntime { interval_ms } = request.command {
             let mut tick =
@@ -495,7 +467,7 @@ async fn send(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "slow management subscriber"))?
 }
-async fn write_response(
+pub(super) async fn write_response(
     stream: &mut astra_platform::platform::LocalStream,
     response: Response,
     session: bool,

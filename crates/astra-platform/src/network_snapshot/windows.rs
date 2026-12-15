@@ -1,5 +1,5 @@
 #![cfg_attr(not(windows), allow(dead_code))]
-//! Structured Windows networking cmdlets use the OS CIM networking interfaces.
+//! Read adapter, address and route tables directly with Windows IP Helper.
 //! NRPT failure is independent of adapter DNS and is never reported as no policy.
 use super::*;
 use serde_json::Value;
@@ -34,79 +34,110 @@ fn strings(value: &Value) -> Vec<String> {
         .map(str::to_owned)
         .collect()
 }
+#[cfg(windows)]
 pub(super) async fn network() -> (Vec<Interface>, Vec<Route>, Vec<Issue>) {
-    let (adapters, addresses, routes) = tokio::join!(
-        powershell("$ErrorActionPreference='Stop'; $items=@(Get-NetAdapter -IncludeHidden | Select-Object InterfaceIndex,Name,Status,HardwareInterface,Virtual); ConvertTo-Json -InputObject $items -Compress -Depth 4"),
-        powershell("$ErrorActionPreference='Stop'; $items=@(Get-NetIPAddress | Select-Object InterfaceIndex,IPAddress,PrefixLength); ConvertTo-Json -InputObject $items -Compress -Depth 4"),
-        powershell("$ErrorActionPreference='Stop'; $items=@(Get-NetRoute | Select-Object DestinationPrefix,NextHop,InterfaceIndex,RouteMetric,State); ConvertTo-Json -InputObject $items -Compress -Depth 4"));
-    let mut issues = vec![];
-    let mut interfaces = match adapters {
-        Ok(value) => rows(&value)
-            .iter()
-            .filter_map(|v| {
-                let index = u32::try_from(v["InterfaceIndex"].as_u64()?).ok()?;
-                Some(Interface {
-                    id: index.to_string(),
-                    index,
-                    name: v["Name"].as_str()?.into(),
-                    kind: if v["Virtual"] == true {
-                        InterfaceKind::Virtual
-                    } else if v["HardwareInterface"] == true {
-                        InterfaceKind::Physical
-                    } else {
-                        InterfaceKind::Unknown
-                    },
-                    connected: v["Status"].as_str() == Some("Up"),
-                    addresses: vec![],
-                    source: "Windows Get-NetAdapter CIM".into(),
-                })
-            })
-            .collect::<Vec<_>>(),
-        Err(error) => {
-            issues.push(issue("interfaces", error));
-            vec![]
-        }
+    match tokio::task::spawn_blocking(native_network).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => (vec![], vec![], vec![issue("interfaces", error)]),
+    }
+}
+
+#[cfg(windows)]
+fn native_network() -> (Vec<Interface>, Vec<Route>, Vec<Issue>) {
+    use crate::diagnostic_path::sockaddr_ip;
+    use windows_sys::Win32::{
+        NetworkManagement::{IpHelper::*, Ndis::IfOperStatusUp},
+        Networking::WinSock::AF_UNSPEC,
     };
-    match addresses {
-        Ok(value) => {
-            for v in rows(&value) {
-                if let Some(index) = v["InterfaceIndex"].as_u64() {
-                    if let Some(interface) = interfaces.iter_mut().find(|i| i.index as u64 == index)
-                    {
-                        if let Some(address) = v["IPAddress"].as_str() {
-                            interface.addresses.push(Address {
-                                address: address.into(),
-                                prefix_len: v["PrefixLength"]
-                                    .as_u64()
-                                    .and_then(|v| u8::try_from(v).ok()),
-                            });
-                        }
-                    }
+    struct MibTable(*mut std::ffi::c_void);
+    impl Drop for MibTable {
+        fn drop(&mut self) {
+            // SAFETY: only successful IP Helper allocations acquire this guard.
+            unsafe { FreeMibTable(self.0) };
+        }
+    }
+    let mut issues = Vec::new();
+    // Windows returns variable-length tables with one trailing array. Keep the
+    // allocation alive for the entire loop and copy only owned fields out.
+    macro_rules! visit {
+        ($name:literal, $api:ident($($arg:expr),*), $row:ident, $body:block) => {{
+            let mut ptr = std::ptr::null_mut();
+            let status = unsafe { $api($($arg,)* &mut ptr) };
+            if status != 0 {
+                issues.push(issue($name, io::Error::from_raw_os_error(status as i32)));
+            } else if ptr.is_null() {
+                issues.push(issue($name, "missing IP Helper table"));
+            } else {
+                let _table = MibTable(ptr.cast());
+                // SAFETY: the API provides NumEntries initialized rows at Table.
+                let count = unsafe { (*ptr).NumEntries } as usize;
+                let rows = unsafe {
+                    std::slice::from_raw_parts((*ptr).Table.as_ptr(), count)
+                };
+                for $row in rows $body
+            }
+        }};
+    }
+    let mut interfaces = Vec::new();
+    visit!("interfaces", GetIfTable2(), row, {
+        let end = row
+            .Alias
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(row.Alias.len());
+        let kind = if row.Type == IF_TYPE_SOFTWARE_LOOPBACK {
+            InterfaceKind::Loopback
+        } else if row.InterfaceAndOperStatusFlags._bitfield & 1 != 0 {
+            InterfaceKind::Physical
+        } else {
+            InterfaceKind::Virtual
+        };
+        interfaces.push(Interface {
+            id: row.InterfaceIndex.to_string(),
+            index: row.InterfaceIndex,
+            name: String::from_utf16_lossy(&row.Alias[..end]),
+            kind,
+            connected: row.OperStatus == IfOperStatusUp,
+            addresses: Vec::new(),
+            source: "Windows GetIfTable2".into(),
+        });
+        if interfaces.len() > MAX_INTERFACES {
+            break;
+        }
+    });
+    visit!("addresses", GetUnicastIpAddressTable(AF_UNSPEC), row, {
+        if let Some(interface) = interfaces
+            .iter_mut()
+            .find(|i| i.index == row.InterfaceIndex)
+        {
+            if let Some(ip) = sockaddr_ip(&row.Address) {
+                if interface.addresses.len() <= 64 {
+                    interface.addresses.push(Address {
+                        address: ip.to_string(),
+                        prefix_len: Some(row.OnLinkPrefixLength),
+                    });
                 }
             }
         }
-        Err(error) => issues.push(issue("addresses", error)),
-    }
-    let routes = match routes {
-        Ok(value) => rows(&value)
-            .into_iter()
-            .filter_map(|v| {
-                Some(Route {
-                    destination: v["DestinationPrefix"].as_str()?.into(),
-                    gateway: v["NextHop"].as_str().map(str::to_owned),
-                    interface_id: v["InterfaceIndex"].as_u64().map(|v| v.to_string()),
-                    flags: vec![format!("metric={}", v["RouteMetric"])],
-                    source: "Windows Get-NetRoute CIM".into(),
-                })
-            })
-            .collect(),
-        Err(error) => {
-            issues.push(issue("routes", error));
-            vec![]
+    });
+    let mut routes = Vec::new();
+    visit!("routes", GetIpForwardTable2(AF_UNSPEC), row, {
+        if let Some(ip) = sockaddr_ip(&row.DestinationPrefix.Prefix) {
+            routes.push(Route {
+                destination: format!("{ip}/{}", row.DestinationPrefix.PrefixLength),
+                gateway: sockaddr_ip(&row.NextHop).map(|v| v.to_string()),
+                interface_id: Some(row.InterfaceIndex.to_string()),
+                flags: vec![format!("metric={}", row.Metric)],
+                source: "Windows GetIpForwardTable2".into(),
+            });
+            if routes.len() > MAX_ROUTES {
+                break;
+            }
         }
-    };
+    });
     (interfaces, routes, issues)
 }
+
 pub(super) async fn dns() -> (Vec<Resolver>, Vec<Issue>) {
     #[cfg(windows)]
     {

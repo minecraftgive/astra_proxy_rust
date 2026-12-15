@@ -98,12 +98,20 @@ fn yes() -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    // Read legacy instance settings for migration, never export them into profiles.
+    #[serde(skip_serializing)]
     pub auto_start: bool,
+    #[serde(skip_serializing)]
     pub max_connections: usize,
+    #[serde(skip_serializing)]
     pub max_udp_flows: usize,
+    #[serde(skip_serializing)]
     pub handshake_timeout_secs: u64,
+    #[serde(skip_serializing)]
     pub connect_timeout_secs: u64,
+    #[serde(skip_serializing)]
     pub idle_timeout_secs: u64,
+    #[serde(skip_serializing)]
     pub shutdown_timeout_secs: u64,
     pub allow_private_targets: bool,
     pub deny_cidrs: Vec<ipnet::IpNet>,

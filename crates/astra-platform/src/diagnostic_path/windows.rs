@@ -92,7 +92,7 @@ pub(super) fn inspect(input: &str) -> io::Result<Interface> {
         fingerprint,
     })
 }
-pub(super) fn sockaddr_ip(address: &SOCKADDR_INET) -> Option<IpAddr> {
+pub(crate) fn sockaddr_ip(address: &SOCKADDR_INET) -> Option<IpAddr> {
     unsafe {
         match address.si_family {
             AF_INET => Some(IpAddr::V4(Ipv4Addr::from(

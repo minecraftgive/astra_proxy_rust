@@ -64,7 +64,7 @@ pub enum Command {
     },
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Snapshot {
     pub pid: u32,
@@ -83,7 +83,7 @@ pub struct Snapshot {
     pub groups: Vec<Group>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Connection {
     pub id: u64,
     pub source: Option<String>,
@@ -106,7 +106,7 @@ pub struct ProcessMetrics {
     pub vms_bytes: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TelemetryFrame {
     pub view: RuntimeView,
     pub process: ProcessMetrics,
@@ -115,7 +115,7 @@ pub struct TelemetryFrame {
     pub sampled_at_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {
     pub name: String,
     pub mode: String,
@@ -123,7 +123,7 @@ pub struct Group {
     pub testing: bool,
     pub members: Vec<Member>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     pub name: String,
     pub delay_ms: Option<u64>,
@@ -136,7 +136,7 @@ pub struct Member {
 mod mode_state_tests;
 
 /// Additive JSON telemetry. Flattens `snapshot` for JSON while supporting binary bincode transport.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeView {
     pub snapshot: Snapshot,
     pub telemetry: Option<RuntimeTelemetry>,
@@ -212,7 +212,7 @@ pub enum Coverage {
     Stale,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuntimeTelemetry {
     pub host_boot_id: String,
@@ -235,6 +235,8 @@ pub struct RuntimeTelemetry {
     pub egress: Option<Box<EgressStatus>>,
     /// Actual captured paths and side-effect-free group previews. JSON-only.
     pub chains: Option<Box<ChainTelemetry>>,
+    #[serde(default)]
+    pub top_hosts: Vec<(String, usize, u64, u64)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,7 +312,7 @@ impl DnsResolverStatus {
 
 pub const DNS_QUERY_LIMIT: usize = 128;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DnsQueryLog {
     /// Most recently completed queries first.
@@ -318,7 +320,7 @@ pub struct DnsQueryLog {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DnsQuery {
     /// Resolver lifetime plus sequence: remains unambiguous across reloads.
@@ -336,7 +338,7 @@ pub struct DnsQuery {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrafficTelemetry {
     /// Per resolved outbound, including closed flows. JSON-only extension.
@@ -356,20 +358,20 @@ pub struct NodeTraffic {
     pub persist: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationTelemetry {
     pub generation: u64,
     pub sample_age_ms: Option<u64>,
     pub healthy: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChainTelemetry {
     pub connections: BTreeMap<u64, ChainPath>,
     pub previews: BTreeMap<String, ChainPath>,
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChainPath {
     pub hops: Vec<ChainHop>,
@@ -377,7 +379,7 @@ pub struct ChainPath {
     pub status: String,
     pub issue: Option<String>,
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChainHop {
     pub name: String,

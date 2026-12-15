@@ -15,7 +15,16 @@
 | 路由 | 单进程 `astra-core` 同进程规则引擎（加载伴随 `.routing.toml`）的决策开始/完成/错误/取消、进行中数量、累计耗时，直连/代理/拦截结果，决策缓存命中/未命中/绕过/写入，规则版本与重载统计 |
 | DNS | 应答、真实解析及上游交换的数量/耗时/错误/取消，缓存命中/未命中/过期/驱逐，Fake-IP 应答，限流拒绝与超时 |
 | 服务端 | 接受/拒绝/活跃连接，连接及 UDP 配额剩余量，UDP 缓冲预算，监听器、连接任务和日志缓冲数量，重载统计 |
-| 控制接口 | 控制请求队列、任务及连接数量 |
+| 控制接口 | 控制请求队列、任务及连接数量；遥测流连接数（`ipc.streams`）、活跃订阅数（`ipc.subscriptions`）、集中采样耗时（`ipc.sample_us`）、流发送/接收字节（`ipc.stream_tx_bytes` / `ipc.stream_rx_bytes`）、背压覆盖计数（`ipc.stream_overflow`）及重同步计数（`ipc.resync`） |
+
+## 强类型遥测流与管理事件协议
+
+- **强类型 Bincode 增量流（`TYPED_STREAM_VERSION = 2`）**：核心控制 IPC 通过 `Command::Capabilities` 探测流版本，通过 `Command::WatchTelemetryStream` 建立长连接，传输强类型 `TypedStreamFrame`（`Snapshot` / `Delta` / `Reset` / `Heartbeat` / `Error`）。全链路使用 Bincode 编解码，不在控制管道上传输 `serde_json::Value` 树。
+- **集中采样 `Hub`**：服务端以单实例 `Hub` 在 20ms 时间窗内合并到期订阅，对各订阅的主题掩码求并集后仅调用一次 `Provider(mask)`，并集中计算一次 `ProcessMetrics`（仅在包含 `PROCESS` 主题时通过单 `Sampler` 在 `spawn_blocking` 采样）、吞吐速率（`upload_bps` / `download_bps`）与内部监控快照（`MONITOR` 主题）。旧版 `Command::WatchTelemetry` 也经由同一 `Hub` 订阅 `topics::FULL` 提供服务，零重复采样。
+- **按需主题掩码与动态切换**：`topics` 位掩码支持 `CONNECTIONS (1)`、`DNS (2)`、`GROUPS (4)`、`OVERVIEW (8)`、`MONITOR (16)`、`PROCESS (32)` 与 `FULL (63)`。客户端可随时发送 `StreamCommand::UpdateSubscription` 在不重连的情况下切换订阅主题与采样间隔；服务端在发送前按单连接掩码裁剪（`project`）未请求的字段。
+- **连接耗时归一化与自动 `Reset` 回退**：差量引擎（`KeyedDelta`）按 `sample_elapsed_ms` 归一化连接 `elapsed_ms`（允许 `<= 5ms` 抖动），避免静止连接在每次采样时重复传输。当 `active_generation` 变化、增量编码体积不小于完整基线，或慢消费导致 `watch::channel` 覆盖（`revision != last_revision + 1`，累加 `ipc.stream_overflow`）时，自动回退发送 `Reset` 全量帧。客户端检测到序列号跳变后发送 `StreamCommand::Resync`（累加 `ipc.resync`）并丢弃后续 `Delta` 直至收到 `Reset`。
+- **流资源隔离**：控制服务端为长连接遥测流分配独立的 16 个 `stream_permits` 信号量，与常规控制连接的 64 个 `permits` 隔离。握手识别为遥测流后会立即释放常规控制配额，确保即使遥测流配额打满，常规控制指令（如 `Status` / `Stop` / `Reload`）仍可立即响应。
+- **管理协议 v8 事件长轮询（`Query::Events`）**：管理器对外管理协议（`AMV2 VERSION = 8`）通过 `Query::Events { cursor, wait_ms }` 提供单调游标长轮询，客户端携带上次返回的 `cursor` 等待新事件，避免高频空轮询。
 
 内部指标采用固定名称，不把域名、连接 ID 或请求内容作为标签。指标在对应代码路径首次执行时注册；尚未出现的指标代表没有注册，不能据此推断功能异常。热重载保留进程内累计计数，进程退出后清零；`epoch` 标识统计周期。
 

@@ -1,6 +1,7 @@
 //! Separate, owner-only management socket. Routing IPC remains unchanged.
 mod fake_ip;
 mod server;
+pub mod stream;
 use astra_platform::platform::LocalListener as UnixListener;
 pub use fake_ip::{
     fake_ip_lookup, fake_ip_lookup_verified, FakeIpLookupError, FakeIpLookupErrorKind,
@@ -86,15 +87,6 @@ type FakeLookup = std::sync::Arc<
         > + Send
         + Sync,
 >;
-type TelemetryViewFn = std::sync::Arc<
-    dyn Fn() -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = Result<astra_model::runtime::RuntimeView, String>>
-                    + Send,
-            >,
-        > + Send
-        + Sync,
->;
 type InspectConnectionFn = std::sync::Arc<
     dyn Fn(
             u64,
@@ -108,15 +100,7 @@ pub struct Control {
     listener: Option<UnixListener>,
     started: Instant,
     fake_lookup: Option<FakeLookup>,
-    telemetry: Option<
-        std::sync::Arc<
-            dyn Fn() -> std::pin::Pin<
-                    Box<dyn std::future::Future<Output = Result<String, String>> + Send>,
-                > + Send
-                + Sync,
-        >,
-    >,
-    telemetry_view: Option<TelemetryViewFn>,
+    telemetry: Option<stream::Provider>,
     inspect_connection: Option<InspectConnectionFn>,
 }
 
@@ -126,7 +110,10 @@ impl Control {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
     {
-        self.telemetry = Some(std::sync::Arc::new(move || Box::pin(sample())));
+        self.telemetry = Some(std::sync::Arc::new(move |_| {
+            let fut = sample();
+            Box::pin(async move { fut.await.map(stream::Source::Legacy) })
+        }));
         self
     }
     pub fn with_telemetry_view<F, Fut>(mut self, sample: F) -> Self
@@ -136,7 +123,23 @@ impl Control {
             + Send
             + 'static,
     {
-        self.telemetry_view = Some(std::sync::Arc::new(move || Box::pin(sample())));
+        self.telemetry = Some(std::sync::Arc::new(move |_| {
+            let fut = sample();
+            Box::pin(async move { fut.await.map(stream::Source::View) })
+        }));
+        self
+    }
+    pub fn with_topic_telemetry<F, Fut>(mut self, sample: F) -> Self
+    where
+        F: Fn(u8) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<astra_model::runtime::RuntimeView, String>>
+            + Send
+            + 'static,
+    {
+        self.telemetry = Some(std::sync::Arc::new(move |mask| {
+            let fut = sample(mask);
+            Box::pin(async move { fut.await.map(stream::Source::View) })
+        }));
         self
     }
     pub fn with_inspect_connection<F, Fut>(mut self, inspect: F) -> Self
@@ -181,7 +184,6 @@ impl Control {
             started: Instant::now(),
             fake_lookup: None,
             telemetry: None,
-            telemetry_view: None,
             inspect_connection: None,
         })
     }
@@ -426,6 +428,8 @@ fn validate_control_command(command: &Command) -> io::Result<()> {
             | Command::Session
             | Command::WatchRuntime { .. }
             | Command::WatchTelemetry { .. }
+            | Command::WatchTelemetryStream { .. }
+            | Command::Capabilities
             | Command::InspectConnection { .. }
     ) {
         return Err(io::Error::new(

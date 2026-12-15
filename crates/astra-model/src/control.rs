@@ -40,6 +40,10 @@ pub enum Command {
     InspectConnection {
         connection_id: u64,
     },
+    Capabilities,
+    WatchTelemetryStream {
+        subscription: Subscription,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -141,4 +145,118 @@ pub struct Status {
 pub struct Applied {
     pub path: PathBuf,
     pub digest: u64,
+}
+
+pub const TYPED_STREAM_VERSION: u16 = 2;
+
+pub mod topics {
+    pub const CONNECTIONS: u8 = 1;
+    pub const DNS: u8 = 2;
+    pub const GROUPS: u8 = 4;
+    pub const OVERVIEW: u8 = 8;
+    pub const MONITOR: u8 = 16;
+    pub const PROCESS: u8 = 32;
+    pub const FULL: u8 = 63;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subscription {
+    pub id: u64,
+    pub interval_ms: u64,
+    pub topics: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamCommand {
+    UpdateSubscription(Subscription),
+    Resync,
+    Unsubscribe,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TelemetryBaseline {
+    pub view: crate::runtime::RuntimeView,
+    pub process: crate::runtime::ProcessMetrics,
+    pub upload_bps: u64,
+    pub download_bps: u64,
+    pub sampled_at_ms: u64,
+    pub applied: Option<Applied>,
+    pub internal: Option<crate::monitor::InternalSnapshot>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyedDelta<K, V> {
+    pub order: Option<Vec<K>>,
+    pub upserted: Vec<V>,
+    pub removed: Vec<K>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotDelta {
+    pub pid: Option<u32>,
+    pub mode: Option<crate::runtime::Mode>,
+    pub system_proxy: Option<bool>,
+    pub tun: Option<bool>,
+    pub allow_lan: Option<bool>,
+    pub upload: Option<u64>,
+    pub download: Option<u64>,
+    pub proxy_upload: Option<u64>,
+    pub proxy_download: Option<u64>,
+    pub active: Option<usize>,
+    pub total: Option<u64>,
+    pub truncated: Option<bool>,
+    pub connections: Option<KeyedDelta<u64, crate::runtime::Connection>>,
+    pub groups: Option<KeyedDelta<String, crate::runtime::Group>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryFieldsDelta {
+    pub host_boot_id: Option<String>,
+    pub active_generation: Option<Option<u64>>,
+    pub ingress_paused: Option<bool>,
+    pub sample_sequence: Option<u64>,
+    pub sample_elapsed_ms: Option<u64>,
+    pub sample_age_ms: Option<u64>,
+    pub coverage: Option<crate::runtime::Coverage>,
+    pub generations: Option<Vec<crate::runtime::GenerationTelemetry>>,
+    pub connection_generations: Option<std::collections::BTreeMap<u64, u64>>,
+    pub traffic: Option<Option<Box<crate::runtime::TrafficTelemetry>>>,
+    pub dns_truncated: Option<bool>,
+    pub dns_records: Option<KeyedDelta<(String, u64), crate::runtime::DnsQuery>>,
+    pub dns_cleared: bool,
+    pub dns_resolver: Option<Option<Box<crate::runtime::DnsResolverStatus>>>,
+    pub egress: Option<Option<Box<crate::runtime::EgressStatus>>>,
+    pub chains: Option<Option<Box<crate::runtime::ChainTelemetry>>>,
+    pub top_hosts: Option<Vec<(String, usize, u64, u64)>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TelemetryDelta {
+    pub snapshot: Option<SnapshotDelta>,
+    pub telemetry: Option<TelemetryFieldsDelta>,
+    pub process: Option<crate::runtime::ProcessMetrics>,
+    pub upload_bps: Option<u64>,
+    pub download_bps: Option<u64>,
+    pub sampled_at_ms: u64,
+    pub applied: Option<Option<Applied>>,
+    pub internal: Option<Option<crate::monitor::InternalSnapshot>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum TypedStreamPayload {
+    Snapshot(Box<TelemetryBaseline>),
+    Delta(Box<TelemetryDelta>),
+    Reset(Box<TelemetryBaseline>),
+    Heartbeat,
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TypedStreamFrame {
+    pub version: u16,
+    pub boot_id: String,
+    pub subscription: u64,
+    pub sequence: u64,
+    pub elapsed_ms: u64,
+    pub payload: TypedStreamPayload,
 }
