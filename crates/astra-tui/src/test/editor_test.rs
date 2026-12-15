@@ -821,7 +821,6 @@ mod interaction_tests {
     }
     #[test]
     fn field_values_and_the_input_line_are_highlighted() {
-        use ratatui::style::Color;
         let mut e = Editor::new_routing(
             "core".into(),
             "default_action='direct'\n[[rules]]\nkind='ip_cidr'\nvalue='10.0.0.0/8'\naction='proxy:PROXY'\n".into(),
@@ -855,18 +854,22 @@ mod interaction_tests {
         press(&mut e, KeyCode::Char('/'));
         press(&mut e, KeyCode::Enter);
         // Browsing: address, separator and prefix length use different colors.
+        let info = crate::kit::tokens::color(crate::kit::tokens::Role::Info);
+        let muted = crate::kit::tokens::color(crate::kit::tokens::Role::TextMuted);
+        let warn = crate::kit::tokens::color(crate::kit::tokens::Role::Warning);
+        let accent = crate::kit::tokens::color(crate::kit::tokens::Role::Accent);
         let colors = line_colors(&e, "10.0.0.0/8");
-        assert_eq!(colors[0], Color::Cyan);
-        assert_eq!(colors[8], Color::Gray);
-        assert_eq!(colors[9], Color::Yellow);
+        assert_eq!(colors[0], info);
+        assert_eq!(colors[8], muted);
+        assert_eq!(colors[9], warn);
         let action = line_colors(&e, "proxy:PROXY");
-        assert_eq!(action[0], Color::Gray);
-        assert_eq!(action[6], Color::LightBlue);
+        assert_eq!(action[0], muted);
+        assert_eq!(action[6], accent);
         // Editing: the typed text keeps its colors with the cursor at the end.
         press(&mut e, KeyCode::Enter);
         let colors = line_colors(&e, "> 10.0.0.0/8▏");
-        assert_eq!(colors[2 + 8], Color::Gray);
-        assert_eq!(colors[2 + 9], Color::Yellow);
+        assert_eq!(colors[2 + 8], muted);
+        assert_eq!(colors[2 + 9], warn);
     }
     #[test]
     fn search_reaches_fields_inside_collapsed_entries_and_wraps() {

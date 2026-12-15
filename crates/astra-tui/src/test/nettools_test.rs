@@ -282,12 +282,13 @@ fn wrapped_results_keep_semantic_colors_when_scrolled() {
         let mut terminal = Terminal::new(TestBackend::new(24, 14)).unwrap();
         terminal.draw(|f| render(&view, f, f.area())).unwrap();
         let content = &terminal.backend().buffer().content;
+        let danger = crate::kit::tokens::color(crate::kit::tokens::Role::Danger);
         for cell in content.iter().filter(|cell| cell.symbol() == "错") {
-            assert_eq!(cell.fg, Color::Red);
+            assert_eq!(cell.fg, danger);
         }
         reached_tail |= content
             .iter()
-            .any(|cell| cell.symbol() == "E" && cell.fg == Color::Red);
+            .any(|cell| cell.symbol() == "E" && cell.fg == danger);
     }
     assert!(reached_tail, "wrapped colored text must remain reachable");
 }

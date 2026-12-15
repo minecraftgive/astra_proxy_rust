@@ -33,6 +33,7 @@ fn terminal_handoff_resolves_paths_and_preserves_language_override_intent() {
     let launch = windows::Launch {
         view: Some(windows::View::Logs),
         instance: Some("selected-instance".into()),
+        core_socket: None,
     };
     let args = terminal_arguments(&context, &launch, false).unwrap();
     assert!(!args.iter().any(|arg| arg == "--lang"));
@@ -109,6 +110,7 @@ fn silent_launch_cannot_accidentally_open_a_window() {
     let targeted = windows::Launch {
         view: Some(windows::View::Profiles),
         instance: None,
+        core_socket: None,
     };
     assert!(validate_silent_launch(true, false, false, false, &targeted).is_err());
 }

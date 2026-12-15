@@ -164,7 +164,7 @@ impl Ui {
 
         let body = Rect::new(r.x, r.y + 1, r.width, r.height.saturating_sub(1));
         if let Some(viewer) = &self.viewer {
-            crate::logs::render(viewer, f, body);
+            crate::logs::render_embedded(viewer, f, body);
         } else {
             crate::kit::state::render_empty(
                 f,

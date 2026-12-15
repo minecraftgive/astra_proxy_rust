@@ -676,7 +676,7 @@ impl Ui {
                 ]
             })
             .collect();
-        let sel = (!rows.is_empty()).then_some(self.overview_cursor.min(rows.len() - 1));
+        let sel = (!rows.is_empty()).then_some(self.overview_cursor.min(rows.len().saturating_sub(1)));
         let rendered = render_table(
             f,
             r,

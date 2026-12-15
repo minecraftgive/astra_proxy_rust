@@ -167,8 +167,8 @@ impl Ui {
         }
         let pal = tokens::active();
         let g = pal.glyphs();
-        let bp = Width::of(area.width);
-        let show_side = bp == Width::Wide && area.height >= 20;
+        let bp = Width::of(f.area().width);
+        let show_side = bp == Width::Wide && area.width >= 80 && area.height >= 20;
         let (left_area, right_area, div_x) = if show_side {
             let (l, r, d) = split_lr(area, 64, 44);
             (l, Some(r), d)
@@ -274,7 +274,7 @@ impl Ui {
             })
             .collect();
 
-        let sel = (!rows.is_empty()).then_some(self.dns_selected_index().min(rows.len() - 1));
+        let sel = (!rows.is_empty()).then_some(self.dns_selected_index().min(rows.len().saturating_sub(1)));
         let filter_footer = (!self.dns_state.filter.is_empty())
             .then(|| format!("{} · / \"{}\"", rows.len(), self.dns_state.filter));
         let rendered = render_table(

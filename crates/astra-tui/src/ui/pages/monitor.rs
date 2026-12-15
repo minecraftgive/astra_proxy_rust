@@ -47,7 +47,6 @@ impl Ui {
         }
         let pal = tokens::active();
         let g = pal.glyphs();
-        let bp = Width::of(area.width);
         let comfy = pal.density.is_comfortable();
 
         let snap = self.live().unwrap();
@@ -184,8 +183,8 @@ impl Ui {
             return;
         }
 
-        let (left_area, right_area, div_x) = if bp == Width::Wide {
-            let (l, r, d) = split_lr(rest, 58, 36);
+        let (left_area, right_area, div_x) = if Width::of(f.area().width) == Width::Wide && rest.width >= 80 {
+            let (l, r, d) = split_lr(rest, 56, 36);
             (l, Some(r), d)
         } else {
             (rest, None, None)

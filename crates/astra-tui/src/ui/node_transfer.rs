@@ -17,6 +17,15 @@ impl Ui {
         copy: impl FnOnce(&str) -> Result<()>,
     ) -> Option<Input> {
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        if key.kind == KeyEventKind::Repeat
+            && matches!(key.code, KeyCode::Char(' ' | 'v' | 'a' | 'V'))
+        {
+            return self
+                .prompt
+                .as_ref()
+                .filter(|p| p.picker())
+                .map(|_| Input::Idle);
+        }
         let action = match key.code {
             KeyCode::Tab | KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {
                 TransferAction::SwitchDestination

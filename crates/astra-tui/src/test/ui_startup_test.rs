@@ -350,7 +350,7 @@ async fn silent_start_ignores_ui_preferences_and_session_when_no_instances_opt_i
     let fixture = crate::import::tests::Fixture::new();
     let session = "this saved session is not read in silent mode";
     fixture.write("ui-session.json", session);
-    fixture.write(settings::FILE, "not valid json");
+    fixture.write(crate::client::preferences::FILE, "not valid json");
     let socket = fixture.0.join("management.sock");
     let listener = astra_platform::platform::LocalListener::bind(&socket).unwrap();
     let server = tokio::spawn(async move {
@@ -376,7 +376,7 @@ async fn silent_start_ignores_ui_preferences_and_session_when_no_instances_opt_i
         session
     );
     assert_eq!(
-        std::fs::read_to_string(fixture.0.join(settings::FILE)).unwrap(),
+        std::fs::read_to_string(fixture.0.join(crate::client::preferences::FILE)).unwrap(),
         "not valid json"
     );
     astra_platform::platform::remove_socket(&socket);

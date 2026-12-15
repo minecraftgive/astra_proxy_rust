@@ -25,6 +25,187 @@ pub(crate) fn test_screen(viewer: &Viewer, width: u16, height: u16) -> String {
         .collect::<String>()
 }
 
+/// Borderless embedded log view for rendering inside a `Card` or drawer (no nested borders per DESIGN.md §0.4).
+pub(crate) fn render_embedded(viewer: &Viewer, frame: &mut Frame<'_>, area: Rect) {
+    if area.width < 4 || area.height < 2 {
+        return;
+    }
+    let pal = tokens::active();
+    let g = pal.glyphs();
+    let body_h = area.height.saturating_sub(1);
+    let log_area = Rect::new(area.x, area.y, area.width, body_h);
+    let foot_area = Rect::new(area.x, area.y + body_h, area.width, 1);
+
+    let visible = viewer.visible();
+    let height = body_h as usize;
+    viewer.viewport_height.set(height.max(1));
+    viewer.viewport_width.set(area.width.max(1));
+    let top = if viewer.settings.follow {
+        viewer.display_len().saturating_sub(height)
+    } else {
+        viewer.top.min(viewer.display_len().saturating_sub(1))
+    };
+    let mut skip = 0;
+    let mut offset = top;
+    while skip < visible.len() && offset >= viewer.row_count(visible[skip]) {
+        offset -= viewer.row_count(visible[skip]);
+        skip += 1;
+    }
+    let lines: Vec<Line> = visible
+        .iter()
+        .skip(skip)
+        .take(height)
+        .map(|line| {
+            let role = match line.level {
+                Some(LogLevel::Error) => Role::Danger,
+                Some(LogLevel::Warn) => Role::Warning,
+                Some(LogLevel::Debug | LogLevel::Trace) => Role::TextMuted,
+                Some(LogLevel::Route) => Role::Info,
+                _ => Role::Text,
+            };
+            let mut spans = vec![ratatui::text::Span::raw(" ")];
+            spans.extend(crate::theme::mark_matches(
+                &line.text,
+                &viewer.settings.search,
+                tokens::fg(role),
+            ));
+            Line::from(spans)
+        })
+        .collect();
+
+    let paragraph = Paragraph::new(lines);
+    let paragraph = if viewer.settings.wrap {
+        paragraph
+            .wrap(Wrap { trim: false })
+            .scroll((offset.min(u16::MAX as usize) as u16, 0))
+    } else {
+        paragraph.scroll((0, viewer.horizontal))
+    };
+    frame.render_widget(paragraph, log_area);
+
+    // Compact 1-row footer inside card
+    let wrap_lbl = t(if viewer.settings.wrap { "On" } else { "Off" });
+    let foot_text = format!(
+        " {}/{} · {} {} · {}: {} · {}",
+        visible.len(),
+        viewer.records.len(),
+        viewer.status,
+        if viewer.paused() {
+            format!("· {}", t("Paused"))
+        } else {
+            String::new()
+        },
+        t("Log wrap"),
+        wrap_lbl,
+        viewer.source.display()
+    );
+    frame.render_widget(
+        Paragraph::new(crate::kit::text::truncate_cells(
+            &foot_text,
+            foot_area.width as usize,
+            g.ellipsis,
+        ))
+        .style(pal.fg(Role::TextFaint)),
+        foot_area,
+    );
+
+    render_popups(viewer, frame, area);
+}
+
+fn render_popups(viewer: &Viewer, frame: &mut Frame<'_>, area: Rect) {
+    match &viewer.settings.mode {
+        Mode::Filter(input) | Mode::Search(input) | Mode::MemoryLimit(input) => {
+            let label = match viewer.settings.mode {
+                Mode::Filter(_) => t("过滤：仅显示含关键词的行"),
+                Mode::Search(_) => t("搜索：高亮关键词，n/N 跳转"),
+                _ => t("In-memory log lines · 1–100000"),
+            };
+            let popup = Rect {
+                x: area.x + 1,
+                y: area.y + area.height / 3,
+                width: area.width.saturating_sub(2),
+                height: 5.min(area.height),
+            };
+            frame.render_widget(Clear, popup);
+            frame.render_widget(
+                Paragraph::new(tr!("> {}▏\nEnter 应用 · Esc 取消 · Ctrl-U 清空", input)).block(
+                    Block::default()
+                        .title(label)
+                        .borders(Borders::ALL)
+                        .border_style(tokens::fg(Role::Accent)),
+                ),
+                popup,
+            );
+        }
+        Mode::DisplayLevel(selected) | Mode::CaptureLevel(selected) => {
+            let display = matches!(viewer.settings.mode, Mode::DisplayLevel(_));
+            let mut choices = Vec::new();
+            if display {
+                choices.push(t("全部（包含无级别日志）").to_owned());
+            }
+            choices.extend(LogLevel::ALL.iter().map(|level| {
+                if display {
+                    tr!("{} 及以上", level.as_str().to_uppercase())
+                } else {
+                    level.as_str().to_uppercase()
+                }
+            }));
+            let popup = Rect {
+                x: area.x + 1,
+                y: area.y + area.height.saturating_sub(9) / 2,
+                width: area.width.saturating_sub(2),
+                height: 9.min(area.height),
+            };
+            frame.render_widget(Clear, popup);
+            let mut state = ListState::default().with_selected(Some(*selected));
+            frame.render_stateful_widget(
+                List::new(choices.into_iter().map(ListItem::new))
+                    .highlight_symbol("› ")
+                    .highlight_style(crate::theme::selected())
+                    .block(
+                        Block::default()
+                            .title(if display {
+                                t("显示级别 · ↑↓ 选择 · Enter 应用")
+                            } else {
+                                t("core 记录级别 · 即时生效 · Enter 应用")
+                            })
+                            .borders(Borders::ALL)
+                            .border_style(tokens::fg(Role::Accent)),
+                    ),
+                popup,
+                &mut state,
+            );
+        }
+        Mode::Session(selected) => {
+            let choices = viewer.session_choices();
+            let height = (choices.len() as u16 + 2).clamp(3, 12).min(area.height);
+            let popup = Rect {
+                x: area.x + 1,
+                y: area.y + area.height.saturating_sub(height) / 2,
+                width: area.width.saturating_sub(2),
+                height,
+            };
+            frame.render_widget(Clear, popup);
+            let mut state = ListState::default().with_selected(Some(*selected));
+            frame.render_stateful_widget(
+                List::new(choices.into_iter().map(ListItem::new))
+                    .highlight_symbol("› ")
+                    .highlight_style(crate::theme::selected())
+                    .block(
+                        Block::default()
+                            .title(t("日志会话 · ↑↓ 选择 · Enter 打开 · Esc 取消"))
+                            .borders(Borders::ALL)
+                            .border_style(tokens::fg(Role::Accent)),
+                    ),
+                popup,
+                &mut state,
+            );
+        }
+        Mode::Browse => {}
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn render(viewer: &Viewer, frame: &mut Frame<'_>, area: Rect) {
     let parts = Layout::default()
         .direction(Direction::Vertical)

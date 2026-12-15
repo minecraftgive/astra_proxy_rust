@@ -152,13 +152,21 @@ pub fn format_bytes(bytes: u64, compact: bool) -> String {
         }
     } else if b >= GIB {
         if compact {
-            format!("{:.1}G", b / GIB)
+            if b >= 100.0 * GIB {
+                format!("{:.0}G", b / GIB)
+            } else {
+                format!("{:.1}G", b / GIB)
+            }
         } else {
             format!("{:.2} GB", b / GIB)
         }
     } else if b >= MIB {
         if compact {
-            format!("{:.1}M", b / MIB)
+            if b >= 100.0 * MIB {
+                format!("{:.0}M", b / MIB)
+            } else {
+                format!("{:.1}M", b / MIB)
+            }
         } else {
             format!("{:.1} MB", b / MIB)
         }

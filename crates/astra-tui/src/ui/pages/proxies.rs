@@ -548,7 +548,8 @@ impl Ui {
                 ]
             })
             .collect();
-        let sel = (!rows.is_empty()).then_some(self.proxies.source_selection.min(rows.len() - 1));
+        let sel = (!rows.is_empty())
+            .then_some(self.proxies.source_selection.min(rows.len().saturating_sub(1)));
         let rendered = render_table(
             f,
             area,

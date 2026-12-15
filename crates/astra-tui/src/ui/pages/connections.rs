@@ -193,8 +193,8 @@ impl Ui {
         }
         let pal = tokens::active();
         let g = pal.glyphs();
-        let bp = Width::of(area.width);
-        let wide = bp == Width::Wide;
+        let bp = Width::of(f.area().width);
+        let wide = bp == Width::Wide && area.width >= 84;
         let conns = self.sorted_connections();
         let snap = self.connection_snapshot().unwrap();
 
@@ -294,7 +294,7 @@ impl Ui {
             Column::fixed(g.down, 7).priority(2).align(Align::Right),
             Column::fixed(g.up, 7).priority(3).align(Align::Right),
             Column::fixed(t("Rate"), 8).priority(3).align(Align::Right),
-            Column::fixed(t("Duration"), 7).priority(2).align(Align::Right),
+            Column::fixed(t("Duration"), 8).priority(2).align(Align::Right),
             Column::fixed(t("Net"), 4).priority(4),
             Column::fixed(t("Inbound"), 7).priority(4),
         ];
@@ -326,8 +326,11 @@ impl Ui {
                 ]
             })
             .collect();
-        let sel = (!rows.is_empty())
-            .then_some(self.live_state.connection_selection.min(rows.len() - 1));
+        let sel = (!rows.is_empty()).then_some(
+            self.live_state
+                .connection_selection
+                .min(rows.len().saturating_sub(1)),
+        );
         let sort_col = match self.live_state.conn_sort {
             ConnSortField::Newest => None,
             ConnSortField::Host => Some((0, self.live_state.conn_sort_asc)),
@@ -528,7 +531,11 @@ impl Ui {
             y += 1;
         }
         if area.height >= 4 {
-            let hints = Line::from(key_hints(t("x close · r explain · a quick rule · y copy")));
+            let hints = Line::from(crate::kit::theme::key_hints_fit(
+                t("x close · r explain · a quick rule · y copy"),
+                w as usize,
+                "?",
+            ));
             f.render_widget(
                 Paragraph::new(hints),
                 Rect::new(x, area.bottom() - 1, w, 1),

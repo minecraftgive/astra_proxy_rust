@@ -478,7 +478,7 @@ impl Ui {
     fn build_nav_items(&self) -> (Vec<NavItem>, Option<NavItem>) {
         let visible_main = self.visible_main_pages();
         let active_page = self.client.top_page();
-        let live_conns = self.live().map(|s| s.connections.len());
+        let live_conns = self.live().map(|s| s.active.max(s.connections.len()));
         let diag_fails = self.doctor.counts().2;
         let rules_dirty = self.rule_editor.as_ref().is_some_and(Editor::is_dirty)
             || self.routing_drafts.values().any(|d| d.editor.is_dirty());
@@ -587,7 +587,7 @@ impl Ui {
             live: live_snap.is_some(),
             up_rate: self.runtime.rates[0],
             down_rate: self.runtime.rates[1],
-            active_conns: live_snap.map_or(0, |s| s.connections.len()),
+            active_conns: live_snap.map_or(0, |s| s.active.max(s.connections.len())),
             exit_node: exit_node.as_deref(),
             exit_latency_ms,
             paused: (self.page == CONNECTIONS && self.live_state.frozen.is_some())
@@ -626,7 +626,11 @@ impl Ui {
                 _ => "",
             };
             let mini = active.map(|row| MiniProfileStatus {
-                name: &row.instance.name,
+                name: if self.is_direct_core() {
+                    "DIRECT"
+                } else {
+                    row.instance.name.as_str()
+                },
                 state: &row.state,
                 state_label: state_label(&row.state),
                 uptime_secs: (row.pid.is_some()).then_some(row.uptime),
@@ -811,6 +815,7 @@ impl Ui {
             PROXIES => "Tab pane · Enter select · t test · T test all · f fastest · o sort · c chain · [ ] segment",
             CONNECTIONS => "Enter detail · x close · X close all · p pause · / filter · r explain · a quick rule",
             DNS => "Enter detail · q lookup · i Fake-IP · p pause · / filter · [ ] tab",
+            RULES if self.is_direct_core() => "Enter edit query · Enter run",
             RULES => "Space toggle · a add · e edit · Alt-↑↓ move · Ctrl-S save · [ ] segment",
             PROFILES => "Enter activate · s start/stop · R restart · l reload · n new · i import · [ ] segment",
             LOGS => "f follow · / search · ←→ level · w wrap · y copy · s source",

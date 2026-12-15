@@ -698,5 +698,9 @@ async fn elevate(
 }
 
 #[cfg(test)]
+#[path = "test/ui_test_rpc_test.rs"]
+mod test_rpc;
+
+#[cfg(test)]
 #[path = "test/snapshot_test.rs"]
 mod snapshot_tests;

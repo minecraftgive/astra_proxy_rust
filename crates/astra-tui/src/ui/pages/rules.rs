@@ -178,7 +178,7 @@ impl Ui {
     pub(super) fn render_page_rules(&self, f: &mut Frame<'_>, area: Rect) {
         let pal = tokens::active();
         let g = pal.glyphs();
-        let bp = Width::of(area.width);
+        let bp = Width::of(f.area().width);
         let dirty = self.rule_editor.as_ref().is_some_and(Editor::is_dirty);
 
         let (segs, active_seg) = if self.is_direct_core() {
@@ -280,7 +280,7 @@ impl Ui {
                     self.rules
                         .selected_rule_index
                         .unwrap_or(0)
-                        .min(rows.len() - 1),
+                        .min(rows.len().saturating_sub(1)),
                 );
                 let rendered = render_table(
                     f,

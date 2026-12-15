@@ -224,7 +224,7 @@ impl Ui {
                 Some(Line::from(crate::theme::key_hints(t("Esc close")))),
             );
             if inner.width > 0 && inner.height > 0 {
-                crate::logs::render(viewer, f, inner);
+                crate::logs::render_embedded(viewer, f, inner);
             }
             self.hits.borrow_mut().clear();
         }

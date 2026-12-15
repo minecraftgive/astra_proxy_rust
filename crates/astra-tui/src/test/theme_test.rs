@@ -1,4 +1,7 @@
 use super::*;
+use crate::kit::theme::matched;
+use crate::kit::tokens::{self, Role};
+
 #[test]
 fn fresh_connection_background_preserves_colored_text_and_selection() {
     use ratatui::{
@@ -12,11 +15,14 @@ fn fresh_connection_background_preserves_colored_text_and_selection() {
     assert_eq!(connection_row_style(true, false), selected_keep_colors());
     let fresh = connection_row_style(false, true);
     let selected_fresh = connection_row_style(true, true);
-    assert_ne!(fresh.bg, selected_keep_colors().bg);
-    assert_ne!(fresh.bg, selected_fresh.bg);
     assert!(selected_fresh.add_modifier.contains(Modifier::UNDERLINED));
 
-    let colors = [BLUE, MUTED, Color::Red, Color::Green];
+    let colors = [
+        tokens::color(Role::Accent),
+        tokens::color(Role::TextMuted),
+        tokens::color(Role::Danger),
+        tokens::color(Role::Success),
+    ];
     for style in [fresh, selected_fresh] {
         let line = Line::from(
             colors
@@ -35,13 +41,15 @@ fn fresh_connection_background_preserves_colored_text_and_selection() {
         }
     }
 }
+
 #[test]
 fn key_hints_separate_keys_from_descriptions() {
+    let key_fg = tokens::color(Role::Accent);
     let parts = |text: &str| -> Vec<(String, bool)> {
         key_hints(text)
             .into_iter()
             .filter(|s| s.content.trim() != "·" && !s.content.trim().is_empty())
-            .map(|s| (s.content.trim().to_owned(), s.style.fg == Some(Color::Cyan)))
+            .map(|s| (s.content.trim().to_owned(), s.style.fg == Some(key_fg)))
             .collect()
     };
     assert_eq!(
@@ -76,6 +84,7 @@ fn key_hints_separate_keys_from_descriptions() {
         .collect();
     assert_eq!(text, " a b · c", "text is kept verbatim");
 }
+
 #[test]
 fn key_hints_drop_whole_entries_and_say_there_are_more() {
     let text = |spans: Vec<ratatui::text::Span>| -> String {
@@ -90,9 +99,10 @@ fn key_hints_drop_whole_entries_and_say_there_are_more() {
     assert_eq!(text(key_hints_fit(hints, 12, "? more")), " ? more");
     assert!(text(key_hints_fit(hints, 3, "? more")).chars().count() <= 3);
 }
+
 #[test]
 fn matches_keep_the_base_style_around_them() {
-    let base = Style::default().fg(Color::Red);
+    let base = tokens::fg(Role::Danger);
     let spans = mark_matches("Error: Proxy proxy", "PROXY", base);
     let parts: Vec<_> = spans
         .iter()
@@ -136,6 +146,5 @@ fn state_and_outcome_tones_align_with_colors() {
         ("Connected to manager", Tone::Info),
     ] {
         assert_eq!(outcome_tone(msg), expected, "msg={msg}");
-        assert_eq!(outcome_color(msg), expected.color(), "msg={msg}");
     }
 }

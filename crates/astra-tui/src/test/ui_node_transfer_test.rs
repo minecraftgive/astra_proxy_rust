@@ -1,4 +1,5 @@
 use super::*;
+use ratatui::Terminal;
 
 const NODES: &str = "[[outbounds]]\ntag='first'\nkind='socks5'\nserver='127.0.0.1:1080'\n[[outbounds]]\ntag='second'\nkind='socks5'\nserver='127.0.0.1:1081'\n";
 
@@ -20,7 +21,7 @@ fn ui() -> Ui {
     });
     ui.active_profile = Some("proxy".into());
     ui.page = shell::PROXIES;
-    ui.proxies.subview = crate::client::proxies::ProxiesSubview::Sources;
+    ui.proxies.subview = crate::client::proxies::ProxiesSubview::Nodes;
     let mut editor = Editor::new_nodes("proxy".into(), NODES.into())
         .with_source_path(Some("proxy.nodes.toml".into()));
     for _ in 0..100 {
@@ -303,10 +304,22 @@ fn node_transfer_selection_is_bound_to_config_path_and_ignores_repeat_toggles() 
         .contains("target changed"));
     ui.key(key(KeyCode::Esc));
     crate::i18n::with_language(crate::i18n::Language::English, || {
-        let help = ui.command_help();
-        assert!(help.contains("Import nodes"));
-        assert!(help.contains("Export selected nodes (TOML)"));
-        assert!(help.contains("Export selected nodes (share links)"));
+        let entries: Vec<String> = ui
+            .palette_entries_in(crate::i18n::Language::English)
+            .into_iter()
+            .map(|e| e.label)
+            .collect();
+        assert!(entries.iter().any(|l| l.contains("Import nodes")), "{entries:?}");
+        assert!(
+            entries.iter().any(|l| l.contains("Export selected nodes (TOML)")),
+            "{entries:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|l| l.contains("Export selected nodes (share links)")),
+            "{entries:?}"
+        );
     });
 }
 

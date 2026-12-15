@@ -52,9 +52,9 @@ impl ProxySortOrder {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Default => "默认",
-            Self::LatencyAsc => "延迟",
-            Self::NameAsc => "名称",
+            Self::Default => "Default",
+            Self::LatencyAsc => "Latency",
+            Self::NameAsc => "Name",
         }
     }
 }

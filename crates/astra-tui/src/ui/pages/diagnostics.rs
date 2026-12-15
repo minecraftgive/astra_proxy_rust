@@ -195,7 +195,7 @@ impl Ui {
                 ]
             })
             .collect();
-        let sel = (!rows.is_empty()).then_some(self.doctor.selected.min(rows.len() - 1));
+        let sel = (!rows.is_empty()).then_some(self.doctor.selected.min(rows.len().saturating_sub(1)));
         let rendered = render_table(
             f,
             left_card.inner,

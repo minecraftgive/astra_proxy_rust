@@ -399,12 +399,12 @@ impl Ui {
                     w.saturating_sub(13) as usize,
                 );
                 let listeners = insp
-                    .map(|i| {
-                        if i.listeners.is_empty() {
-                            g.dash.to_owned()
-                        } else {
-                            i.listeners.join(" · ")
-                        }
+                    .filter(|i| !i.listeners.is_empty())
+                    .map(|i| i.listeners.join(" · "))
+                    .or_else(|| {
+                        details
+                            .filter(|d| !d.listeners.is_empty())
+                            .map(|d| d.listeners.join(" · "))
                     })
                     .unwrap_or_else(|| g.dash.to_owned());
                 let counts = details

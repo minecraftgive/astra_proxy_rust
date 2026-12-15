@@ -60,7 +60,7 @@ fn panel_supports_focus_tone_and_bottom_hints_with_same_inner_geometry() {
         .unwrap();
     let buf = terminal.backend().buffer();
     assert_eq!(buf[(0, 0)].symbol(), "╭");
-    assert_eq!(buf[(0, 0)].fg, theme::FOCUS);
+    assert_eq!(buf[(0, 0)].fg, crate::kit::tokens::color(crate::kit::tokens::Role::Accent));
     assert!(buf[(2, 0)]
         .modifier
         .contains(ratatui::style::Modifier::BOLD));
@@ -81,7 +81,7 @@ fn panel_supports_focus_tone_and_bottom_hints_with_same_inner_geometry() {
         .unwrap();
     assert_eq!(
         terminal.backend().buffer()[(0, 0)].fg,
-        ratatui::style::Color::Red
+        crate::kit::tokens::color(crate::kit::tokens::Role::Danger)
     );
 }
 
@@ -108,7 +108,10 @@ fn badge_key_value_empty_state_and_meter_primitives() {
     assert_eq!(meter(150, 0, 100, 10).content.as_ref(), "██████████");
     assert_eq!(meter(5, 10, 100, 10).content.as_ref(), "░░░░░░░░░░");
     assert_eq!(meter(10, 10, 10, 4).content.as_ref(), "░░░░");
-    assert_eq!(meter(50, 0, 100, 10).style.fg, Some(theme::FAINT));
+    assert_eq!(
+        meter(50, 0, 100, 10).style.fg,
+        Some(crate::kit::tokens::color(crate::kit::tokens::Role::TextFaint))
+    );
 
     for (w, h) in [(32, 4), (4, 2), (1, 1)] {
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -127,9 +130,9 @@ fn badge_key_value_empty_state_and_meter_primitives() {
             let row0: String = (0..w).map(|x| buf[(x, 0)].symbol()).collect();
             let row1: String = (0..w).map(|x| buf[(x, 1)].symbol()).collect();
             assert!(row0.starts_with(" No profile yet."));
-            assert_eq!(buf[(1, 0)].fg, theme::MUTED);
+            assert_eq!(buf[(1, 0)].fg, crate::kit::tokens::color(crate::kit::tokens::Role::TextMuted));
             assert!(row1.starts_with(" n new · : commands"));
-            assert_eq!(buf[(1, 1)].fg, theme::FOCUS);
+            assert_eq!(buf[(1, 1)].fg, crate::kit::tokens::color(crate::kit::tokens::Role::Accent));
         }
     }
 }
