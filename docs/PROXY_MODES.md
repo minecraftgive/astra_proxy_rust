@@ -16,7 +16,7 @@
 
 完整字段见 `example_core.toml`，精简模板见 `configs/modes.toml`。
 
-Core 实例配置的顶层 `auto_start = true` 控制打开主 TUI 或静默启动时是否主动启动该实例，缺省为 `false`；可在实例配置编辑器中修改并按 Ctrl-S 保存。此字段不改变系统代理、TUN 等运行开关或平台权限要求；配置与各平台登录启动的设置方法见 [TUI 启动设置](TUI.md)。
+实例自动启动由[独立运行时配置](INSTANCE_SETTINGS.md)中的 `auto_start` 控制，默认关闭。
 
 ## 系统代理
 

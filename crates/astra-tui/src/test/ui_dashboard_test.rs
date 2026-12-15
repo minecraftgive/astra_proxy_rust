@@ -550,7 +550,12 @@ fn mouse_navigation_actions_scrolling_and_modal_capture() {
         .hits
         .borrow()
         .iter()
-        .find(|(_, hit)| matches!(hit, Target::Page(PROFILES)))
+        .find(|(_, hit)| {
+            matches!(
+                hit,
+                Target::TopPage(crate::client::layout::PageId::Profiles)
+            )
+        })
         .unwrap()
         .0;
     ui.mouse(click(rect));
@@ -968,7 +973,13 @@ fn reordered_dns_page_keeps_shortcuts_tabs_and_palette_consistent() {
             .hits
             .borrow()
             .iter()
-            .find_map(|(rect, target)| matches!(target, Target::Page(ACTIVITY)).then_some(*rect))
+            .find_map(|(rect, target)| {
+                matches!(
+                    target,
+                    Target::TopPage(crate::client::layout::PageId::Activity)
+                )
+                .then_some(*rect)
+            })
             .unwrap();
         ui.mouse(click(tab));
         assert_eq!(ui.page, ACTIVITY);

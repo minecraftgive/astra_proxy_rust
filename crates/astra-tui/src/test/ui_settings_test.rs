@@ -337,3 +337,66 @@ fn settings_draws_section_and_description_rules_and_rounded_terminal_picker() {
         });
     }
 }
+
+#[test]
+fn settings_layout_editor_toggles_reorders_resets_and_persists() {
+    use crate::client::layout::{ModuleId, PageId, UiLayout};
+
+    let (mut ui, dir) = settings_ui();
+    let prefs_path = dir.path().join(FILE);
+
+    // Select category 6 (界面布局 / Layout) in the left pane and enter right pane.
+    for _ in 0..LAYOUT_CATEGORY_INDEX {
+        ui.key(event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    assert_eq!(ui.settings_category, LAYOUT_CATEGORY_INDEX);
+    ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(ui.pane_focus, crate::client::navigation::PaneFocus::Right);
+
+    // Render layout editor and verify key sections appear.
+    let mut terminal = Terminal::new(TestBackend::new(130, 36)).unwrap();
+    terminal.draw(|f| ui.render(f)).unwrap();
+    let buf = terminal.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..buf.area.height {
+        let mut x = 0;
+        while x < buf.area.width {
+            let sym = buf[(x, y)].symbol();
+            screen.push_str(sym);
+            x += crate::kit::text::width(sym).max(1) as u16;
+        }
+        screen.push('\n');
+    }
+    assert!(screen.contains("界面布局"), "{screen}");
+    assert!(screen.contains("导航页面"), "{screen}");
+
+    // Move to 2nd page (Proxies) and toggle visibility off with Space.
+    ui.key(event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    ui.key(event::KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(!ui.preferences.layout.page(PageId::Proxies).unwrap().visible);
+
+    // Reorder Proxies up with Alt+Up -> swaps with Home (index 0).
+    ui.key(event::KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    assert_eq!(ui.preferences.layout.pages[0].id, PageId::Proxies);
+    assert_eq!(ui.preferences.layout.pages[1].id, PageId::Home);
+
+    // Reorder Proxies back down with ']'.
+    ui.key(event::KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+    assert_eq!(ui.preferences.layout.pages[0].id, PageId::Home);
+    assert_eq!(ui.preferences.layout.pages[1].id, PageId::Proxies);
+
+    // Verify changes persisted immediately to disk.
+    let (reloaded, _) = load(&prefs_path);
+    assert!(!reloaded.layout.page(PageId::Proxies).unwrap().visible);
+
+    // Toggle TopHosts module off via layout editor cursor (7 pages + 3 Home modules = index 10).
+    ui.settings_view.layout_cursor = 7 + 3; // Status(7), Kpi(8), TrafficChart(9), TopHosts(10)
+    ui.key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!ui.preferences.layout.is_module_visible(PageId::Home, ModuleId::TopHosts));
+
+    // Reset layout to defaults with 'R' and verify persistence.
+    ui.key(event::KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT));
+    assert_eq!(ui.preferences.layout, UiLayout::default());
+    let (reloaded_after_reset, _) = load(&prefs_path);
+    assert_eq!(reloaded_after_reset.layout, UiLayout::default());
+}

@@ -6,16 +6,21 @@ use super::*;
 use ratatui::{layout::Rect, style::Modifier};
 
 pub use crate::client::navigation::{
-    ACTIVITY, CONNECTIONS, DNS, DOCTOR, HOME, LOGS, NODES, OVERVIEW, PAGES, PROFILES, PROXIES,
-    RULES, SETTINGS,
+    ACTIVITY, CONNECTIONS, DNS, DOCTOR, HOME, LOGS, NODES, OVERVIEW, PROFILES, PROXIES, RULES,
+    SETTINGS,
 };
 
-pub(super) fn page_at(index: usize) -> usize {
-    PAGES[index.min(PAGES.len() - 1)].0
-}
-
-pub(super) fn page_position(page: usize) -> usize {
-    PAGES.iter().position(|&(id, _)| id == page).unwrap_or(0)
+pub(super) fn page_tab_name(id: crate::client::layout::PageId) -> &'static str {
+    use crate::client::layout::PageId;
+    match id {
+        PageId::Home => "概览",
+        PageId::Proxies => "节点",
+        PageId::Activity => "活动",
+        PageId::Rules => "规则",
+        PageId::Doctor => "诊断",
+        PageId::Profiles => "配置档",
+        PageId::Settings => "设置",
+    }
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -117,6 +122,15 @@ impl Ui {
         text
     }
 
+    pub(super) fn visible_main_pages(&self) -> Vec<crate::client::layout::PageId> {
+        self.preferences
+            .layout
+            .visible_pages()
+            .into_iter()
+            .filter(|&p| p != crate::client::layout::PageId::Settings)
+            .collect()
+    }
+
     pub(super) fn palette_run(&mut self, index: usize) -> Input {
         let Some(entry) = self.palette_matches().into_iter().nth(index) else {
             return Input::Idle;
@@ -126,10 +140,19 @@ impl Ui {
         }
         self.palette = None;
         self.focus = Default::default();
-        match self.client.run_palette_entry(entry) {
+        let prev_page = self.page;
+        let input = match self.client.run_palette_entry(entry) {
             Input::Frontend(id) => self.run_command(id),
             input => input,
+        };
+        if prev_page != self.page && self.page == SETTINGS {
+            self.previous_page = prev_page;
         }
+        if prev_page != self.page {
+            self.rule_sim_focus = false;
+            self.sync_overview_cursor(None);
+        }
+        input
     }
 
     /// Page switching is allowed whenever no dialog, editor or text input owns the keyboard.
@@ -198,10 +221,10 @@ impl Ui {
             return None;
         }
         if let KeyCode::Char(c @ '1'..='6') = key.code {
-            return Some(self.navigate(page_at(c as usize - '1' as usize)));
+            return Some(self.navigate_number_key(c as usize - '1' as usize));
         }
         if key.code == KeyCode::Char(',') {
-            return Some(self.navigate(SETTINGS));
+            return Some(self.navigate_top_page(crate::client::layout::PageId::Settings));
         }
         if self.viewer.is_some()
             && self.page == ACTIVITY
@@ -233,9 +256,9 @@ impl Ui {
             return None;
         }
         match key.code {
-            KeyCode::Char('[') => Some(self.client.cycle_activity_subview(false)),
+            KeyCode::Char('[') => Some(self.client.cycle_visible_activity_subview(-1)),
             KeyCode::Char(']') | KeyCode::Char('w') => {
-                Some(self.client.cycle_activity_subview(true))
+                Some(self.client.cycle_visible_activity_subview(1))
             }
             KeyCode::Char('L') => {
                 if let Some(viewer) = self.viewer.as_mut() {
@@ -246,8 +269,12 @@ impl Ui {
                 }
                 None
             }
-            KeyCode::Char(c @ '1'..='6') => Some(self.navigate(page_at(c as usize - '1' as usize))),
-            KeyCode::Char(',') => Some(self.navigate(SETTINGS)),
+            KeyCode::Char(c @ '1'..='6') => {
+                Some(self.navigate_number_key(c as usize - '1' as usize))
+            }
+            KeyCode::Char(',') => {
+                Some(self.navigate_top_page(crate::client::layout::PageId::Settings))
+            }
             _ => None,
         }
     }
@@ -557,12 +584,15 @@ impl Ui {
             area.right()
         };
 
-        let main_pages = &PAGES[..6]; // 1:概览 .. 6:配置档
+        let main_pages = self.visible_main_pages();
+        let active_top = self.client.top_page();
         let mut x = area.x + 1;
         let full_width: usize = main_pages
             .iter()
-            .map(|&(p, title)| {
-                let text = if p == self.page {
+            .enumerate()
+            .map(|(idx, &page_id)| {
+                let title = format!("{}:{}", idx + 1, page_tab_name(page_id));
+                let text = if page_id == active_top {
                     format!("[{title}]")
                 } else {
                     format!(" {title} ")
@@ -571,17 +601,19 @@ impl Ui {
             })
             .sum();
         let use_compact = full_width + 2 > left_limit.saturating_sub(area.x) as usize;
-        for (idx, &(page, title)) in main_pages.iter().enumerate() {
+        for (idx, page_id) in main_pages.into_iter().enumerate() {
             if x >= left_limit {
                 break;
             }
+            let title = format!("{}:{}", idx + 1, page_tab_name(page_id));
+            let is_active = page_id == active_top;
             let label = if !use_compact {
-                if page == self.page {
+                if is_active {
                     format!("[{title}]")
                 } else {
                     format!(" {title} ")
                 }
-            } else if page == self.page {
+            } else if is_active {
                 format!("[{title}]")
             } else {
                 format!(" {} ", idx + 1)
@@ -589,10 +621,10 @@ impl Ui {
             let width = crate::kit::text::width(&label) as u16;
             let rect = Rect::new(x, area.y, width, 1).intersection(area);
             f.render_widget(
-                Paragraph::new(label).style(crate::kit::theme::tab(page == self.page)),
+                Paragraph::new(label).style(crate::kit::theme::tab(is_active)),
                 rect,
             );
-            self.hit(rect, Target::Page(page));
+            self.hit(rect, Target::TopPage(page_id));
             x = x.saturating_add(width + 1);
         }
         if show_right {
@@ -606,7 +638,10 @@ impl Ui {
                 Paragraph::new(settings_label).style(crate::kit::theme::tab(self.page == SETTINGS)),
                 settings_rect,
             );
-            self.hit(settings_rect, Target::Page(SETTINGS));
+            self.hit(
+                settings_rect,
+                Target::TopPage(crate::client::layout::PageId::Settings),
+            );
 
             let help_rect = Rect::new(area.right().saturating_sub(help_w), area.y, help_w, 1);
             f.render_widget(

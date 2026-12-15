@@ -11,6 +11,7 @@ pub(super) use crate::theme::{BLUE, MUTED};
 pub(super) enum Target {
     TaskDetails,
     Page(usize),
+    TopPage(crate::client::layout::PageId),
     NodeSource(std::path::PathBuf),
     Row(usize),
     Back,
@@ -85,6 +86,25 @@ impl Ui {
         let input = self.client.navigate(page);
         self.sync_overview_cursor(None);
         input
+    }
+    pub(super) fn navigate_top_page(&mut self, id: crate::client::layout::PageId) -> Input {
+        let target_page = id.default_sub_page();
+        if self.page != target_page && target_page == shell::SETTINGS {
+            self.previous_page = self.page;
+        }
+        self.focus = Default::default();
+        self.rule_sim_focus = false;
+        let input = self.client.navigate_top_page(id);
+        self.sync_overview_cursor(None);
+        input
+    }
+    pub(super) fn navigate_number_key(&mut self, index: usize) -> Input {
+        let visible = self.visible_main_pages();
+        if let Some(&page_id) = visible.get(index) {
+            self.navigate_top_page(page_id)
+        } else {
+            Input::Idle
+        }
     }
     fn notices(&self) -> Vec<(Color, String)> {
         use crate::client::overview::Severity;
@@ -1175,6 +1195,9 @@ impl Ui {
                 Input::Idle
             }
             Some(Target::Page(page)) if self.can_switch_page() => self.navigate(page),
+            Some(Target::TopPage(page_id)) if self.can_switch_page() => {
+                self.navigate_top_page(page_id)
+            }
             Some(Target::NodeSource(path)) if self.can_switch_page() => {
                 self.switch_node_source(path)
             }

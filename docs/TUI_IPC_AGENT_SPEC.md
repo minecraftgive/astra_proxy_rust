@@ -37,8 +37,9 @@
 > [!IMPORTANT]
 > **协议演进摘要（相比早期 v6/v7 规范）**：
 > 1. `astra-ipc::management::v2::VERSION = 8`（`AMV2` + 4B 大端长度 + UTF-8 JSON），**所有计数器与修订号均改为原生 JSON `u64` 整数**（不再使用十进制字符串编码）。
-> 2. `astra-ipc::API_VERSION = 7`（Control IPC），新增 `WatchTelemetry { interval_ms }`、`InspectConnection { connection_id }`、`runtime::Command::{TestNode, SelectFastest}`。
-> 3. Management `v2` 新增事件长轮询 `Query::Events { cursor, wait_ms }`、配置修订与回滚 `Query::ConfigHistory` / `Command::{DryRunSave, Rollback}`、首次引导导入 `Query::PreviewImport` / `Command::Import`、配置档接管检查 `Query::InspectProfile` / `Command::ActivateProfile`、健康诊断与自动修复 `Query::Health` / `Command::ApplyFix`、双出口探测 `Query::DualExitProbe`、增量化日志分片 `Query::LogChunk`、实时规则原子增删改移 `Command::{AddRule, UpdateRule, DeleteRule, MoveRule}`、以及结构化错误修复建议 `ApiError.remedy: Option<Remedy>` 与 `Command::ClearLatch`。
+> 2. `astra-ipc::API_VERSION = 7`（Control IPC），新增 `Command::Capabilities`、`Command::WatchTelemetryStream(Subscription)`（强类型增量遥测流，`TYPED_STREAM_VERSION = 2`）、`WatchTelemetry { interval_ms }`、`InspectConnection { connection_id }`、`runtime::Command::{TestNode, SelectFastest}`。
+> 3. Management `v2` 新增事件长轮询 `Query::Events { cursor, wait_ms }`（服务端采用 3 信号量池隔离：`short_permits` / `long_permits` / `stream_permits`）、配置修订与回滚 `Query::ConfigHistory` / `Command::{DryRunSave, Rollback}`、首次引导导入 `Query::PreviewImport` / `Command::Import`、配置档接管检查 `Query::InspectProfile` / `Command::ActivateProfile`、健康诊断与自动修复 `Query::Health` / `Command::ApplyFix`、双出口探测 `Query::DualExitProbe`、增量化日志分片 `Query::LogChunk`、实时规则原子增删改移 `Command::{AddRule, UpdateRule, DeleteRule, MoveRule}`、以及结构化错误修复建议 `ApiError.remedy: Option<Remedy>` 与 `Command::ClearLatch`。
+> 4. 运行时实例设置（`auto_start`、`[experimental]` 等）已剥离至独立的 `astra_platform::instance_settings`（`<state_dir>/instance-settings/<name>.toml`），不再修改静态代理配置 TOML；客户端侧通过声明式 `DataLayer` / `DataDemand` 统一封装 `Query::Events` 与强类型增量遥测流，并支持可持久化的 `UiLayout` 页面/模块显隐与重排。
 
 ---
 
@@ -72,6 +73,8 @@
 
 - **Management 逻辑握手**：连接建立前无 socket 握手；客户端发 `Query::Hello`，校验返回 `Hello { version: 8, role: "agent", epoch, build_id }`。`astra-client` 强制 **`hello.version == 8 && hello.role == "agent" && hello.build_id == CARGO_PKG_VERSION`**（严格单版本匹配，不降级；版本不匹配时提示 `--shutdown` 重启旧后台）。
 - **实例与 Control Socket 发现**：前端不硬编码 `<name>.sock`，而是调 `Query::Instances` 读取 `Instance.details.control_socket`、`Instance.pid` 与 `Instance.details.boot_id`。
+- **Management 服务端连接池隔离**（`crates/astra-manager/src/service.rs`）：采用三信号量隔离并发许可——`short_permits`（短查询/快速操作）、`long_permits`（重型写/诊断操作）与 `stream_permits`（`Query::Events` 长轮询等长挂起连接），确保事件长轮询永不耗尽短查询与写操作槽位。
+- **实例运行时配置（`instance_settings`）**（`crates/astra-platform/src/instance_settings.rs`）：`Command::SetAutoStart`、健康/恢复实验开关等实例级运行时偏好持久化在 `<state_dir>/instance-settings/`，与静态代理配置 TOML 解耦，避免变更 `auto_start` 触发配置脏检测或重写用户 TOML。
 
 ### 2.3 启动附着（Attach / Auto-Start）、超时与重连策略
 
@@ -212,7 +215,11 @@
 
 Core Control IPC（`crates/astra-ipc/src/control.rs`、`crates/astra-model/src/control.rs`）嵌入在每个 `astra-core` 进程内（`bincode`，`API_VERSION = 7`）：
 - **请求信封**：`control::Request { api_version: 7, expected_boot_id: Option<String>, command: control::Command }`；`control::identity` 校验 `Identity { version: 1, boot_id, process: ProcessIdentity { pid, started }, applied: Option<Applied { path, digest }> }` 且 `identity.process.pid == peer_process_id`；带 `expected_boot_id` 时若 Core 已重启且 `boot_id` 不匹配则拒绝请求。
-- **命令集合**（`astra_model::control::Command`）：`Status`、`Stop`、`Reload { path }`、`SetLogLevel(LogLevel)`、`GetConfig`、`ExplainRoute(RouteRequest)`、`UpdateSubscriptions`、`Runtime(runtime::Command)`、`Session`、`WatchRuntime { interval_ms }`、`WatchTelemetry { interval_ms }`、`InspectConnection { connection_id }`、`Identity`、`CommitService { boot_id }`、`StopIdentified { boot_id, force }`、`Monitor`、`FakeIpLookup { expected_boot_id, addresses }`、`RuntimeTelemetry { expected_boot_id }`。
+- **命令集合**（`astra_model::control::Command`）：`Status`、`Stop`、`Reload { path }`、`SetLogLevel(LogLevel)`、`GetConfig`、`ExplainRoute(RouteRequest)`、`UpdateSubscriptions`、`Runtime(runtime::Command)`、`Session`、`Capabilities`、`WatchRuntime { interval_ms }`、`WatchTelemetry { interval_ms }`、`WatchTelemetryStream(Subscription)`、`InspectConnection { connection_id }`、`Identity`、`CommitService { boot_id }`、`StopIdentified { boot_id, force }`、`Monitor`、`FakeIpLookup { expected_boot_id, addresses }`、`RuntimeTelemetry { expected_boot_id }`。
+- **强类型增量遥测流（`TYPED_STREAM_VERSION = 2`）**（`crates/astra-model/src/control.rs`、`crates/astra-ipc/src/control/stream.rs`）：
+  - 客户端先通过 `Command::Capabilities` 探测核心能力版本；当 `typed_stream_version >= TYPED_STREAM_VERSION`（`2`）时建立 `Command::WatchTelemetryStream(Subscription { id, interval_ms, topics })` 双向流（`topics` 位掩码：`OVERVIEW` / `GROUPS` / `CONNECTIONS` / `DNS` / `PROCESS` / `MONITOR`）。
+  - 服务端按主题掩码（单次锁无关 `current.load_full()` + `generation_counter.load(Acquire)`）发送 `TypedStreamFrame`：`Baseline(TelemetryBaseline)`（全量基线）、`Delta(TelemetryDelta)`（增量更新，含连接与代理组的 `KeyedDelta<K, V>` 增删改以及 `top_hosts` 聚合）、`Reset`（配置/代际变更重同步）、`Heartbeat`。
+  - 客户端可在同一连接上发送 `ClientStreamControl::UpdateSubscription(Subscription)` 原地热更新主题与采样频率，无需断链重连；若核心版本 `< 2` 则自动平滑降级到 `WatchTelemetry` 或单次 `RuntimeTelemetry` 轮询。
 - **`runtime::Command`**：`Snapshot`、`SetMode(Mode)`、`Select { group, member }`、`TestGroup(String)`、`TestNode { group, node }`、`SelectFastest { group }`、`Disconnect(Option<u64>)`、`SystemProxy(bool)`、`Tun(bool)`、`Reset`、`AllowLan(bool)`、`SetChain { group, members: Option<Vec<String>> }`、`SetModes { system_proxy, tun }`。
 - **持久化连接池（`control::POOL`）**：最多缓存 128 个 `session::Peer<Request, Response>`，按 `(PathBuf, lane)` 隔离：
   - **Lane 0（只读快通道）**：`Status`、`Monitor`、`Runtime(Snapshot)`、`RuntimeTelemetry`、`WatchTelemetry`、`InspectConnection`、`FakeIpLookup`
@@ -288,22 +295,24 @@ Core Control IPC（`crates/astra-ipc/src/control.rs`、`crates/astra-model/src/c
   - `Tab` / `h` / `l`（非文本输入状态）：严格在左栏与右栏间切换焦点，移动左栏光标自动刷新右栏预览。
   - `Space`：仅用于暂停实时流或切换复选框（Auto-Select / 入站接管），**绝不绑定主连接开关**（主连接开关为 `1:概览` 的 `c`）。
   - 子视图与互斥快捷键：`2:节点`/`3:活动` 用 `w` 切换（`3:活动` 亦支持 `[` / `]`）；`4:规则` 用 `e` 切换 `Structured`/`Toml`/`Diff`；`5:诊断` 用 `a` 切换 `Health`/`ABComparison`，`x` 忽略检查项；`u` 触发 8s `TransientUndo` 逆操作；`Ctrl-Z` 丢弃草稿或回滚历史版本；`q` 保持后台服务仅退 UI；`Q` 确认后发 `Command::Shutdown` 退出。
-- **事件流与推送机制**（`crates/astra-tui/src/client/feeds.rs`）：
-  - `Feeds::instances_with_events`：首次 `Query::Instances` 后转入 `Query::Events { cursor, wait_ms: 25_000 }` 长轮询，收到 `ProfileState` / `SubscriptionSynced` 或 `resync_required` 立即全量重拉；变更后调用 `Feed::nudge()` 唤醒。
-  - `Feeds::runtime`：运行期优先维持 `WatchTelemetry { interval_ms }` 流式推送并兼容降级轮询 `RuntimeTelemetry`，选中连接自动发起 `InspectConnection`。
+- **声明式数据层（`DataLayer` / `DataDemand`）**（`crates/astra-tui/src/client/data_layer.rs`）：
+  - 前端视图只需通过 `DataDemand::for_view(page, activity_subview, monitor_open, base_interval_ms, paused)` 或 `DataDemand::background()` 声明当前所需数据主题与采样间隔，由 `DataLayer` 统一协调 `Query::Events` 长轮询、强类型 `WatchTelemetryStream`（支持 `UpdateSubscription` 原地切换与 `< 2` 自动降级）以及暂停/恢复缓冲，UI 层零感知底层传输细节。
+- **可定制界面布局（`UiLayout`）**（`crates/astra-tui/src/client/layout.rs`、`crates/astra-tui/src/ui/{shell,home,settings}.rs`）：
+  - `Preferences.layout: UiLayout`（`UI_LAYOUT_VERSION = 1`）控制顶栏页面（`PageId`）与页内模块（`ModuleId`，含 `Home` 的 `Status`/`Kpi`/`TrafficChart`/`TopHosts`/`Events`/`Monitor` 与 `Activity` 的 `Connections`/`Dns`/`Logs`）的显隐和顺序，强制保留至少 1 个非 `Settings` 页面、锁定 `Settings` 不可隐藏、且 `Activity` 至少保留 1 个可见子视图。
+  - 顶栏按 `visible_pages()` 动态渲染 `1..=N` 标签与 `Target::TopPage(PageId)` 点击热区，`,` 始终直达 `Settings`；`Settings -> 6. 界面布局 (Layout)` 支持 `Space`/`Enter` 切换显隐、`Alt+↑↓` 或 `[`/`]` 调整顺序、`R`/`Backspace` 重置默认，并通过 `change_preferences` 立即持久化到 `ui-preferences.json`。
 
 ### 6.2 8 大界面/流与模态框映射表（6+1 主视图 + 首次向导 + 统一弹窗）
 
 | 页面 / 流（常量 / 模块） | 数据源 / IPC | 核心交互与键位 -> IPC 调用 |
 | :--- | :--- | :--- |
 | **First-Run Onboarding Wizard** (`ui/wizard.rs`) | `Query::PreviewImport` -> `Command::Import` | 3 步模态向导：导入源 + 预览节点 -> 入站接管复选 -> 导入并可选激活连接 |
-| **1. 概览 Home** (`HOME`, `ui/home.rs`) | `RowsSnapshot` + `RuntimeView` + `DualExitStatus` + DNS/CPU/RAM | `c` 启停 (`Connect`/`Disconnect`), `p` 双出口探测 (`Query::DualExitProbe`), `m` 切路由模式 (`SetMode`), `Space` 切换入站接管 |
+| **1. 概览 Home** (`HOME`, `ui/home.rs`) | `RowsSnapshot` + `RuntimeView` (`top_hosts`) + `DualExitStatus` + DNS/CPU/RAM | 按 `UiLayout.visible_modules(PageId::Home)` 模块化渲染（含 `TopHosts` 活跃主机 Top 5 卡片与全隐藏空态提示），`c` 启停 (`Connect`/`Disconnect`), `p` 双出口探测 (`Query::DualExitProbe`), `m` 切路由模式 (`SetMode`), `Space` 切换入站接管 |
 | **2. 节点 Proxies** (`PROXIES`, `ui/proxies.rs`) | `Snapshot.groups` + `RuntimeTelemetry.chains` + `NodeSources` | `w` 切 `NodeSelect`/`Sources`, `Space` Auto-Select (`SelectFastest`), `t`/`T` (`TestNode`/`TestGroup`), `s` 排序, `U` 更新订阅, `E` 链式编辑器 (`SetChain` + QUIC 仅第 1 跳约束) |
 | **3. 活动 Activity** (`ACTIVITY`, `ui/activity.rs`) | `Snapshot.connections` + `InspectConnection` + `DNS` + `LogChunk` | `[`/`]`/`w` 切 Connections/Dns/Logs, `/` 过滤, `Space` 暂停, 右栏自动 `InspectConnection`, `m`/`p`/`o`/`b` 置顶快捷规则 (`AddRule`), `x` 断流, `e` 跳规则, `L` 日志级别 |
 | **4. 规则 Rules** (`RULES`, `ui/rules.rs`) | `RoutingDocument` + `DryRunSave` + `ExplainRoute` + `ConfigHistory` | `e` 切 Structured/Toml/Diff, `n`/`d`/`J`/`K` (`AddRule`/`DeleteRule`/`MoveRule`), 底部栏 `DryRunSave` 影响摘要, `ExplainRoute` 拦截 `198.18.0.0/15` Fake-IP, `H` `ConfigHistory` + `Rollback`, `Ctrl-S`/`Ctrl-E` |
 | **5. 诊断 Doctor** (`DOCTOR`, `ui/doctor.rs`) | `Query::Health` + `NetworkDiagnosticsBatch` + `NetworkReport` | `a` 切 `Health`/`ABComparison`, `incomplete=true` 顶部风险横幅, `Enter` 查看 `fix_diff` 并 `ApplyFix`, `x` 忽略项, `d` 详情, `r` 重检 |
 | **6. 配置档 Profiles** (`PROFILES`, `ui/profiles.rs`) | `RowsSnapshot` + `Query::InspectProfile` | 移动光标自动 `InspectProfile` 交接报告, `Enter` `ActivateProfile`, `F` 强制接管, `n`/`i`/`y`/`a`/`o`/`d` (非破坏性删除确认) |
-| **7. 设置 Settings** (`,`, `ui/settings.rs`) | `ui-preferences.json` + `ProgramInfo` + `StoragePaths` + `audit_trail` | 5 类全局设置 + `K` `ClearLatch` + `q`/`Q` + Socket 字节上限检测 (`/ 104`) + 最近 `operation_id` 审计记录 |
+| **7. 设置 Settings** (`,`, `ui/settings.rs`) | `ui-preferences.json` (`UiLayout`) + `ProgramInfo` + `StoragePaths` + `audit_trail` | 5 类全局设置 + `6. 界面布局 (Layout)` 编辑器（`Space`/`Enter` 显隐、`Alt+↑↓`/`[`/`]` 重排、`R`/`Backspace` 重置）+ `K` `ClearLatch` + `q`/`Q` + Socket 字节上限检测 (`/ 104`) + 最近 `operation_id` 审计记录 |
 | **统一弹窗与浮层** (`ui/confirm.rs`, `ui/shell.rs`) | `Prompt::Remedy` / `ForceTakeover` / `Remove` / `Palette` / `Help` | `ReallocatePort` 安全建议端口迁移, `ForceTakeover` 清理陈旧锁, 非破坏性 `Remove`, 命令面板 (`:`/`Ctrl-K`), 帮助 (`?`) |
 
 - **UI 浮层优先级**（`crates/astra-tui/src/ui/layers.rs`）：`Wizard / Help > Tasks > TuiLog > Monitor > Palette > Confirm > ChainEditor > NodeTransfer > Prompt > Explanation > Diagnostics > Editor > LogViewer`。

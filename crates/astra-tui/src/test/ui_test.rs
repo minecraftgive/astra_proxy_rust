@@ -1017,12 +1017,12 @@ default_action = "direct"
 #[test]
 fn invalid_entry_stays_inside_field_and_displays_inline_error() {
     let mut ui = Ui::new();
-    let mut editor = Editor::new(
-        "proxy".into(),
-        include_str!("../../../../configs/native.toml").into(),
+    let mut editor = Editor::new_routing(
+        "core".into(),
+        "default_action = 'direct'\ngeosite_interval = 86400\n".into(),
     );
     let doc = editor.document().unwrap();
-    editor.focus_field(&doc, &[], "connect_timeout_secs");
+    editor.focus_field(&doc, &[], "geosite_interval");
     editor
         .key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
@@ -1034,7 +1034,7 @@ fn invalid_entry_stays_inside_field_and_displays_inline_error() {
     press(&mut ui, KeyCode::Enter);
     assert!(matches!(
         &ui.editor.as_ref().unwrap().form.mode,
-        crate::editor::Mode::Field { key, error: Some(_), .. } if key == "connect_timeout_secs"
+        crate::editor::Mode::Field { key, error: Some(_), .. } if key == "geosite_interval"
     ));
 
     // Ctrl-S while invalid surfaces an error without mutating the underlying document.
@@ -1052,14 +1052,14 @@ fn invalid_entry_stays_inside_field_and_displays_inline_error() {
 
     // Reopening the field and entering a valid number succeeds.
     press(&mut ui, KeyCode::Enter);
-    ui.editor.as_mut().unwrap().paste("16");
+    ui.editor.as_mut().unwrap().paste("3600");
     press(&mut ui, KeyCode::Enter);
     assert!(ui
         .editor
         .as_ref()
         .unwrap()
         .text()
-        .contains("connect_timeout_secs = 16"));
+        .contains("geosite_interval = 3600"));
 }
 #[test]
 fn external_editor_roundtrip_keeps_original_and_recovers_invalid_or_conflicting_edits() {
@@ -1791,8 +1791,11 @@ fn profiles_monochrome_and_ansi16_preserve_selection_and_tab_visibility() {
                     let tab_rect = hits
                         .iter()
                         .find_map(|(rect, target)| {
-                            matches!(target, dashboard::Target::Page(p) if *p == PROFILES)
-                                .then_some(*rect)
+                            matches!(
+                                target,
+                                dashboard::Target::TopPage(crate::client::layout::PageId::Profiles)
+                            )
+                            .then_some(*rect)
                         })
                         .expect("active page tab hit rect");
                     let mut x = tab_rect.left();
@@ -1883,7 +1886,11 @@ fn profiles_monochrome_and_ansi16_preserve_selection_and_tab_visibility() {
                 .borrow()
                 .iter()
                 .find_map(|(rect, target)| {
-                    matches!(target, dashboard::Target::Page(p) if *p == PROFILES).then_some(*rect)
+                    matches!(
+                        target,
+                        dashboard::Target::TopPage(crate::client::layout::PageId::Profiles)
+                    )
+                    .then_some(*rect)
                 })
                 .expect("active page tab hit rect");
             assert_eq!(buf[(tab_rect.x, tab_rect.y)].bg, teal);

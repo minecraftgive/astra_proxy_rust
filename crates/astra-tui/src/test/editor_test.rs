@@ -667,29 +667,32 @@ mod interaction_tests {
     }
     #[test]
     fn booleans_toggle_in_place_and_every_edit_can_be_undone_and_redone() {
-        let mut e = proxy();
+        let mut e = Editor::new_routing(
+            "core".into(),
+            "default_action = 'direct'\ndirect_local = false\n".into(),
+        );
         let original = e.text();
         let doc = e.document().unwrap();
-        e.focus_field(&doc, &[], "watch_config");
+        e.focus_field(&doc, &[], "direct_local");
         press(&mut e, KeyCode::Char(' '));
         assert!(matches!(e.form.mode, Mode::Browse));
-        assert_eq!(e.document().unwrap()["watch_config"].as_bool(), Some(true));
+        assert_eq!(e.document().unwrap()["direct_local"].as_bool(), Some(true));
         press(&mut e, KeyCode::Enter);
-        assert_eq!(e.document().unwrap()["watch_config"].as_bool(), Some(false));
+        assert_eq!(e.document().unwrap()["direct_local"].as_bool(), Some(false));
         press(&mut e, KeyCode::Char('u'));
-        assert_eq!(e.document().unwrap()["watch_config"].as_bool(), Some(true));
+        assert_eq!(e.document().unwrap()["direct_local"].as_bool(), Some(true));
         ctrl(&mut e, 'z');
         assert_eq!(e.text(), original);
         press(&mut e, KeyCode::Char('u'));
         assert_eq!(e.text(), original);
         ctrl(&mut e, 'y');
         ctrl(&mut e, 'y');
-        assert_eq!(e.document().unwrap()["watch_config"].as_bool(), Some(false));
+        assert_eq!(e.document().unwrap()["direct_local"].as_bool(), Some(false));
         // A new edit drops the redo branch.
         press(&mut e, KeyCode::Char('u'));
         press(&mut e, KeyCode::Enter);
         ctrl(&mut e, 'y');
-        assert_eq!(e.document().unwrap()["watch_config"].as_bool(), Some(false));
+        assert_eq!(e.document().unwrap()["direct_local"].as_bool(), Some(false));
     }
     #[test]
     fn deleting_is_immediate_and_reverts_with_undo() {

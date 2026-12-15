@@ -2,6 +2,7 @@
 use super::dashboard::{BLUE, MUTED};
 use super::shell::PROXIES;
 use super::*;
+use crate::client::layout::{ModuleId, PageId};
 use crate::client::navigation::{PaneFocus, ResponsiveLayout};
 use crate::kit::theme::Tone;
 use astra_model::runtime::Mode;
@@ -94,16 +95,42 @@ impl Ui {
             );
             return;
         };
-        let (left_area, right_area, layout) = crate::kit::layout::split_dual_pane(
-            area,
-            self.client.pane_focus == PaneFocus::Left,
-        );
-        let compact = !matches!(layout, ResponsiveLayout::Wide { .. });
-        if let Some(left) = left_area {
-            self.render_home_left(f, left, row);
+        let visible = self.preferences.layout.visible_modules(PageId::Home);
+        if visible.is_empty() {
+            let block = self.pane_card("概览", true);
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            crate::kit::widgets::empty_state(
+                f,
+                inner,
+                "当前概览页所有模块均已隐藏",
+                Some("按 , 打开 Settings -> 界面布局 重新启用模块"),
+            );
+            return;
         }
-        if let Some(right) = right_area {
-            self.render_home_right(f, right, row, compact);
+        let show_left = visible.contains(&ModuleId::Status);
+        let right_modules: Vec<ModuleId> = visible
+            .into_iter()
+            .filter(|&m| m != ModuleId::Status)
+            .collect();
+        let show_right = !right_modules.is_empty();
+        if show_left && show_right {
+            let (left_area, right_area, layout) = crate::kit::layout::split_dual_pane(
+                area,
+                self.client.pane_focus == PaneFocus::Left,
+            );
+            let compact = !matches!(layout, ResponsiveLayout::Wide { .. });
+            if let Some(left) = left_area {
+                self.render_home_left(f, left, row);
+            }
+            if let Some(right) = right_area {
+                self.render_home_right(f, right, row, compact, &right_modules);
+            }
+        } else if show_left {
+            self.render_home_left(f, area, row);
+        } else {
+            let compact = area.width < 60;
+            self.render_home_right(f, area, row, compact, &right_modules);
         }
     }
 
@@ -338,7 +365,14 @@ impl Ui {
         f.render_widget(Paragraph::new(lines), inner);
     }
 
-    fn render_home_right(&self, f: &mut Frame<'_>, area: Rect, _row: &Row, compact: bool) {
+    fn render_home_right(
+        &self,
+        f: &mut Frame<'_>,
+        area: Rect,
+        _row: &Row,
+        compact: bool,
+        modules: &[ModuleId],
+    ) {
         let block = self.pane_card("运行状态", false);
         let inner = block.inner(area);
         f.render_widget(block, area);
@@ -358,196 +392,311 @@ impl Ui {
             .unwrap_or_else(|| "—".into());
 
         let up_rate = if self.runtime_rates_available() {
-            format!("{}/s", live::rate_value(Some(self.runtime.rates[0]), true).trim())
+            format!(
+                "{}/s",
+                live::rate_value(Some(self.runtime.rates[0]), true).trim()
+            )
         } else {
             "—/s".into()
         };
         let down_rate = if self.runtime_rates_available() {
-            format!("{}/s", live::rate_value(Some(self.runtime.rates[1]), true).trim())
+            format!(
+                "{}/s",
+                live::rate_value(Some(self.runtime.rates[1]), true).trim()
+            )
         } else {
             "—/s".into()
         };
 
+        let has_traffic_chart = modules.contains(&ModuleId::TrafficChart);
+        let sep_text = format!(" {}", "─".repeat(inner.width.saturating_sub(2) as usize));
         let mut y = inner.y;
-        // Row 0: ↑ rate + sparkline + CPU
-        if y < inner.bottom() {
-            let line = Rect::new(inner.x, y, inner.width, 1);
-            let left_text = format!(" ↑ {:<9}", up_rate);
-            let right_text = format!("CPU {cpu} ");
-            let lw = crate::kit::text::width(&left_text) as u16;
-            let rw = crate::kit::text::width(&right_text) as u16;
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    left_text,
-                    Style::default().fg(crate::kit::theme::UPLOAD),
-                )),
-                Rect::new(line.x, y, lw.min(line.width), 1),
-            );
-            if !compact && line.width > lw + rw + 6 {
-                let spark_w = (line.width - lw - rw - 2).min(24);
-                let data: Vec<u64> = self.runtime.history[0].iter().copied().collect();
-                let tail = &data[data.len().saturating_sub(spark_w as usize)..];
-                f.render_widget(
-                    Sparkline::default()
-                        .data(tail)
-                        .style(Style::default().fg(crate::kit::theme::UPLOAD)),
-                    Rect::new(line.x + lw + 1, y, spark_w, 1),
-                );
+
+        for (mod_idx, &module) in modules.iter().enumerate() {
+            if y >= inner.bottom() {
+                break;
             }
-            if line.width > rw {
+            if mod_idx > 0 {
                 f.render_widget(
-                    Paragraph::new(Span::styled(right_text, crate::kit::theme::label())),
-                    Rect::new(line.right() - rw, y, rw, 1),
+                    Paragraph::new(Span::styled(sep_text.clone(), crate::kit::theme::separator())),
+                    Rect::new(inner.x, y, inner.width, 1),
                 );
-            }
-            y += 1;
-        }
-        // Row 1: ↓ rate + sparkline + RAM
-        if y < inner.bottom() {
-            let line = Rect::new(inner.x, y, inner.width, 1);
-            let left_text = format!(" ↓ {:<9}", down_rate);
-            let right_text = format!("RAM {rss} ");
-            let lw = crate::kit::text::width(&left_text) as u16;
-            let rw = crate::kit::text::width(&right_text) as u16;
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    left_text,
-                    Style::default().fg(crate::kit::theme::DOWNLOAD),
-                )),
-                Rect::new(line.x, y, lw.min(line.width), 1),
-            );
-            if !compact && line.width > lw + rw + 6 {
-                let spark_w = (line.width - lw - rw - 2).min(24);
-                let data: Vec<u64> = self.runtime.history[1].iter().copied().collect();
-                let tail = &data[data.len().saturating_sub(spark_w as usize)..];
-                f.render_widget(
-                    Sparkline::default()
-                        .data(tail)
-                        .style(Style::default().fg(crate::kit::theme::DOWNLOAD)),
-                    Rect::new(line.x + lw + 1, y, spark_w, 1),
-                );
-            }
-            if line.width > rw {
-                f.render_widget(
-                    Paragraph::new(Span::styled(right_text, crate::kit::theme::label())),
-                    Rect::new(line.right() - rw, y, rw, 1),
-                );
-            }
-            y += 1;
-        }
-        // Row 2: Active connections + cumulative forwarded traffic
-        if y < inner.bottom() {
-            let active = snapshot.map_or(0, |s| s.active);
-            let total = snapshot.map_or(0, |s| s.upload.saturating_add(s.download));
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(" 活跃连接: ", crate::kit::theme::label()),
-                    Span::raw(format!("{active}")),
-                    Span::styled(" · 累计转发: ", crate::kit::theme::label()),
-                    Span::raw(live::bytes(total)),
-                ])),
-                Rect::new(inner.x, y, inner.width, 1),
-            );
-            y += 1;
-        }
-        // Separator
-        if y < inner.bottom() {
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    format!(" {}", "─".repeat(inner.width.saturating_sub(2) as usize)),
-                    crate::kit::theme::separator(),
-                )),
-                Rect::new(inner.x, y, inner.width, 1),
-            );
-            y += 1;
-        }
-        // Recent DNS Resolution
-        let mut rest_lines: Vec<Line<'static>> = Vec::new();
-        rest_lines.push(Line::styled(
-            " 最近 DNS 解析 (DNS)",
-            crate::kit::theme::label(),
-        ));
-        if let Some(dns) = self.dns_live() {
-            if dns.records.is_empty() {
-                rest_lines.push(Line::styled("   暂无 DNS 记录", Style::default().fg(MUTED)));
-            } else {
-                let right_focused = self.is_pane_focused(false);
-                let domain_w = (inner.width as usize).saturating_sub(28).max(10);
-                for (idx, rec) in dns.records.iter().take(if compact { 3 } else { 5 }).enumerate() {
-                    let selected = right_focused && idx == self.home_right_cursor;
-                    let answer = rec
-                        .answers
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| rec.status.clone());
-                    let ms = format!("{:.0}ms", rec.duration_us as f64 / 1000.0);
-                    let status_color = match rec.status.as_str() {
-                        "NoError" => Color::Green,
-                        "NXDomain" => Color::Yellow,
-                        _ => Color::Red,
-                    };
-                    rest_lines.push(
-                        Line::from(vec![
-                            Span::styled(
-                                format!(" {:<3} ", rec.query_type),
-                                Style::default().fg(MUTED),
-                            ),
-                            Span::raw(crate::kit::text::fit_column(&rec.domain, domain_w)),
-                            Span::raw(" "),
-                            Span::styled(
-                                crate::kit::text::fit_column(&answer, 14),
-                                Style::default().fg(status_color),
-                            ),
-                            Span::styled(format!(" {ms}"), Style::default().fg(MUTED)),
-                        ])
-                        .style(if selected {
-                            crate::theme::selected()
-                        } else {
-                            Style::default()
-                        }),
-                    );
+                y += 1;
+                if y >= inner.bottom() {
+                    break;
                 }
             }
-        } else {
-            rest_lines.push(Line::styled(
-                "   连接后显示 DNS 解析日志",
-                Style::default().fg(MUTED),
-            ));
-        }
+            match module {
+                ModuleId::TrafficChart => {
+                    // Row 0: ↑ rate + sparkline + CPU
+                    if y < inner.bottom() {
+                        let line = Rect::new(inner.x, y, inner.width, 1);
+                        let left_text = format!(" ↑ {:<9}", up_rate);
+                        let right_text = format!("CPU {cpu} ");
+                        let lw = crate::kit::text::width(&left_text) as u16;
+                        let rw = crate::kit::text::width(&right_text) as u16;
+                        f.render_widget(
+                            Paragraph::new(Span::styled(
+                                left_text,
+                                Style::default().fg(crate::kit::theme::UPLOAD),
+                            )),
+                            Rect::new(line.x, y, lw.min(line.width), 1),
+                        );
+                        if !compact && line.width > lw + rw + 6 {
+                            let spark_w = (line.width - lw - rw - 2).min(24);
+                            let data: Vec<u64> = self.runtime.history[0].iter().copied().collect();
+                            let tail = &data[data.len().saturating_sub(spark_w as usize)..];
+                            f.render_widget(
+                                Sparkline::default()
+                                    .data(tail)
+                                    .style(Style::default().fg(crate::kit::theme::UPLOAD)),
+                                Rect::new(line.x + lw + 1, y, spark_w, 1),
+                            );
+                        }
+                        if line.width > rw {
+                            f.render_widget(
+                                Paragraph::new(Span::styled(
+                                    right_text,
+                                    crate::kit::theme::label(),
+                                )),
+                                Rect::new(line.right() - rw, y, rw, 1),
+                            );
+                        }
+                        y += 1;
+                    }
+                    // Row 1: ↓ rate + sparkline + RAM
+                    if y < inner.bottom() {
+                        let line = Rect::new(inner.x, y, inner.width, 1);
+                        let left_text = format!(" ↓ {:<9}", down_rate);
+                        let right_text = format!("RAM {rss} ");
+                        let lw = crate::kit::text::width(&left_text) as u16;
+                        let rw = crate::kit::text::width(&right_text) as u16;
+                        f.render_widget(
+                            Paragraph::new(Span::styled(
+                                left_text,
+                                Style::default().fg(crate::kit::theme::DOWNLOAD),
+                            )),
+                            Rect::new(line.x, y, lw.min(line.width), 1),
+                        );
+                        if !compact && line.width > lw + rw + 6 {
+                            let spark_w = (line.width - lw - rw - 2).min(24);
+                            let data: Vec<u64> = self.runtime.history[1].iter().copied().collect();
+                            let tail = &data[data.len().saturating_sub(spark_w as usize)..];
+                            f.render_widget(
+                                Sparkline::default()
+                                    .data(tail)
+                                    .style(Style::default().fg(crate::kit::theme::DOWNLOAD)),
+                                Rect::new(line.x + lw + 1, y, spark_w, 1),
+                            );
+                        }
+                        if line.width > rw {
+                            f.render_widget(
+                                Paragraph::new(Span::styled(
+                                    right_text,
+                                    crate::kit::theme::label(),
+                                )),
+                                Rect::new(line.right() - rw, y, rw, 1),
+                            );
+                        }
+                        y += 1;
+                    }
+                }
+                ModuleId::Kpi => {
+                    let active = snapshot.map_or(0, |s| s.active);
+                    let total = snapshot.map_or(0, |s| s.upload.saturating_add(s.download));
+                    let mut spans = vec![
+                        Span::styled(" 活跃连接: ", crate::kit::theme::label()),
+                        Span::raw(format!("{active}")),
+                        Span::styled(" · 累计转发: ", crate::kit::theme::label()),
+                        Span::raw(live::bytes(total)),
+                    ];
+                    if !has_traffic_chart {
+                        spans.push(Span::styled(" · CPU ", crate::kit::theme::label()));
+                        spans.push(Span::raw(cpu.trim().to_owned()));
+                        spans.push(Span::styled(" · RAM ", crate::kit::theme::label()));
+                        spans.push(Span::raw(rss.clone()));
+                    }
+                    f.render_widget(
+                        Paragraph::new(Line::from(spans)),
+                        Rect::new(inner.x, y, inner.width, 1),
+                    );
+                    y += 1;
+                }
+                ModuleId::TopHosts => {
+                    let mut host_lines: Vec<Line<'static>> = Vec::new();
+                    host_lines.push(Line::styled(
+                        " Top Hosts (活跃主机 Top 5)",
+                        crate::kit::theme::label(),
+                    ));
+                    let top_hosts = self
+                        .runtime
+                        .telemetry
+                        .as_ref()
+                        .map(|t| t.top_hosts.as_slice())
+                        .unwrap_or(&[]);
+                    if top_hosts.is_empty() {
+                        host_lines.push(Line::styled("   暂无活跃主机", Style::default().fg(MUTED)));
+                    } else {
+                        let host_w = (inner.width as usize).saturating_sub(30).max(10);
+                        for (host, flows, up, down) in top_hosts.iter().take(5) {
+                            let host_col = crate::kit::text::fit_column(host, host_w);
+                            let flows_col = format!("{flows:>3} flows");
+                            let bytes_col = format!("↑{} ↓{}", live::bytes(*up), live::bytes(*down));
+                            host_lines.push(Line::from(vec![
+                                Span::raw("  "),
+                                Span::raw(host_col),
+                                Span::raw(" "),
+                                Span::styled(flows_col, Style::default().fg(BLUE)),
+                                Span::raw(" "),
+                                Span::styled(bytes_col, Style::default().fg(MUTED)),
+                            ]));
+                        }
+                    }
+                    let count = (host_lines.len() as u16).min(inner.bottom().saturating_sub(y));
+                    if count > 0 {
+                        f.render_widget(
+                            Paragraph::new(host_lines),
+                            Rect::new(inner.x, y, inner.width, count),
+                        );
+                        y += count;
+                    }
+                }
+                ModuleId::Events => {
+                    let mut rest_lines: Vec<Line<'static>> = Vec::new();
+                    rest_lines.push(Line::styled(
+                        " 最近 DNS 解析 (DNS)",
+                        crate::kit::theme::label(),
+                    ));
+                    if let Some(dns) = self.dns_live() {
+                        if dns.records.is_empty() {
+                            rest_lines.push(Line::styled(
+                                "   暂无 DNS 记录",
+                                Style::default().fg(MUTED),
+                            ));
+                        } else {
+                            let right_focused = self.is_pane_focused(false);
+                            let domain_w = (inner.width as usize).saturating_sub(28).max(10);
+                            for (idx, rec) in
+                                dns.records.iter().take(if compact { 2 } else { 4 }).enumerate()
+                            {
+                                let selected = right_focused && idx == self.home_right_cursor;
+                                let answer = rec
+                                    .answers
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or_else(|| rec.status.clone());
+                                let ms = format!("{:.0}ms", rec.duration_us as f64 / 1000.0);
+                                let status_color = match rec.status.as_str() {
+                                    "NoError" => Color::Green,
+                                    "NXDomain" => Color::Yellow,
+                                    _ => Color::Red,
+                                };
+                                rest_lines.push(
+                                    Line::from(vec![
+                                        Span::styled(
+                                            format!(" {:<3} ", rec.query_type),
+                                            Style::default().fg(MUTED),
+                                        ),
+                                        Span::raw(crate::kit::text::fit_column(
+                                            &rec.domain,
+                                            domain_w,
+                                        )),
+                                        Span::raw(" "),
+                                        Span::styled(
+                                            crate::kit::text::fit_column(&answer, 14),
+                                            Style::default().fg(status_color),
+                                        ),
+                                        Span::styled(format!(" {ms}"), Style::default().fg(MUTED)),
+                                    ])
+                                    .style(if selected {
+                                        crate::theme::selected()
+                                    } else {
+                                        Style::default()
+                                    }),
+                                );
+                            }
+                        }
+                    } else {
+                        rest_lines.push(Line::styled(
+                            "   连接后显示 DNS 解析日志",
+                            Style::default().fg(MUTED),
+                        ));
+                    }
 
-        // Status notifications
-        rest_lines.push(Line::styled(
-            format!(" {}", "─".repeat(inner.width.saturating_sub(2) as usize)),
-            crate::kit::theme::separator(),
-        ));
-        rest_lines.push(Line::styled(" 状态通知", crate::kit::theme::label()));
-        let notices = self.client.notices();
-        if notices.is_empty() {
-            rest_lines.push(Line::styled(
-                "   ✓ 运行状态正常",
-                Style::default().fg(Tone::Success.color()),
-            ));
-        } else {
-            for (sev, text) in notices {
-                let tone = match sev {
-                    crate::client::overview::Severity::Success => Tone::Success,
-                    crate::client::overview::Severity::Warning => Tone::Warning,
-                    crate::client::overview::Severity::Error => Tone::Danger,
-                };
-                rest_lines.push(Line::from(vec![
-                    Span::styled(
-                        format!(" {} ", tone.icon()),
-                        Style::default().fg(tone.color()),
-                    ),
-                    Span::raw(text),
-                ]));
+                    rest_lines.push(Line::styled(
+                        sep_text.clone(),
+                        crate::kit::theme::separator(),
+                    ));
+                    rest_lines.push(Line::styled(" 状态通知", crate::kit::theme::label()));
+                    let notices = self.client.notices();
+                    if notices.is_empty() {
+                        rest_lines.push(Line::styled(
+                            "   ✓ 运行状态正常",
+                            Style::default().fg(Tone::Success.color()),
+                        ));
+                    } else {
+                        for (sev, text) in notices {
+                            let tone = match sev {
+                                crate::client::overview::Severity::Success => Tone::Success,
+                                crate::client::overview::Severity::Warning => Tone::Warning,
+                                crate::client::overview::Severity::Error => Tone::Danger,
+                            };
+                            rest_lines.push(Line::from(vec![
+                                Span::styled(
+                                    format!(" {} ", tone.icon()),
+                                    Style::default().fg(tone.color()),
+                                ),
+                                Span::raw(text),
+                            ]));
+                        }
+                    }
+                    let remaining = inner.bottom().saturating_sub(y);
+                    let count = (rest_lines.len() as u16).min(remaining);
+                    if count > 0 {
+                        f.render_widget(
+                            Paragraph::new(rest_lines).wrap(Wrap { trim: false }),
+                            Rect::new(inner.x, y, inner.width, count),
+                        );
+                        y += count;
+                    }
+                }
+                ModuleId::Monitor => {
+                    let mut mon_lines: Vec<Line<'static>> = Vec::new();
+                    mon_lines.push(Line::styled(
+                        " 系统监控 (Monitor)",
+                        crate::kit::theme::label(),
+                    ));
+                    let seq = self
+                        .runtime
+                        .telemetry
+                        .as_ref()
+                        .map_or(0, |t| t.sample_sequence);
+                    let gens = self
+                        .runtime
+                        .telemetry
+                        .as_ref()
+                        .map_or(0, |t| t.generations.len());
+                    mon_lines.push(Line::from(vec![
+                        Span::styled("  CPU ", crate::kit::theme::label()),
+                        Span::raw(cpu.trim().to_owned()),
+                        Span::styled(" · RAM ", crate::kit::theme::label()),
+                        Span::raw(rss.clone()),
+                        Span::styled(" · 采样 #", crate::kit::theme::label()),
+                        Span::raw(format!("{seq}")),
+                        Span::styled(" · 代际 ", crate::kit::theme::label()),
+                        Span::raw(format!("{gens}")),
+                    ]));
+                    let count = (mon_lines.len() as u16).min(inner.bottom().saturating_sub(y));
+                    if count > 0 {
+                        f.render_widget(
+                            Paragraph::new(mon_lines),
+                            Rect::new(inner.x, y, inner.width, count),
+                        );
+                        y += count;
+                    }
+                }
+                _ => {}
             }
-        }
-        if y < inner.bottom() {
-            f.render_widget(
-                Paragraph::new(rest_lines).wrap(Wrap { trim: false }),
-                Rect::new(inner.x, y, inner.width, inner.bottom() - y),
-            );
         }
     }
 }

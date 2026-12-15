@@ -370,7 +370,12 @@ impl Ui {
                 .prompt
                 .as_ref()
                 .is_some_and(Prompt::allows_multiline_input);
+        let allow_alt_settings_reorder = key.modifiers == KeyModifiers::ALT
+            && matches!(key.code, KeyCode::Up | KeyCode::Down)
+            && self.page == shell::SETTINGS
+            && self.prompt.is_none();
         if !allow_alt_newline
+            && !allow_alt_settings_reorder
             && key.modifiers.intersects(
                 KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
             )

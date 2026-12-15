@@ -16,10 +16,10 @@ impl Ui {
         if !self.text_input_active() && key.modifiers.is_empty() {
             match key.code {
                 KeyCode::Char('[') => {
-                    return Some(self.client.cycle_activity_subview(false));
+                    return Some(self.client.cycle_visible_activity_subview(-1));
                 }
                 KeyCode::Char(']') | KeyCode::Char('w') => {
-                    return Some(self.client.cycle_activity_subview(true));
+                    return Some(self.client.cycle_visible_activity_subview(1));
                 }
                 _ => {}
             }
@@ -175,48 +175,55 @@ impl Ui {
             }
             ActivitySubview::Logs => " / 搜索".into(),
         };
-        let top_line = Line::from(vec![
-            Span::raw(" "),
-            Span::styled(
-                if sub == ActivitySubview::Connections {
-                    format!("[● 连接 ({conn_count})]")
-                } else {
-                    format!(" ○ 连接 ({conn_count}) ")
-                },
-                crate::kit::theme::chip(sub == ActivitySubview::Connections, false),
-            ),
-            Span::styled(" │ ", crate::kit::theme::separator()),
-            Span::styled(
-                if sub == ActivitySubview::Dns {
-                    format!("[● DNS ({dns_count})]")
-                } else {
-                    format!(" ○ DNS ({dns_count}) ")
-                },
-                crate::kit::theme::chip(sub == ActivitySubview::Dns, false),
-            ),
-            Span::styled(" │ ", crate::kit::theme::separator()),
-            Span::styled(
-                if sub == ActivitySubview::Logs {
-                    "[● 日志 (Logs)]"
-                } else {
-                    " ○ 日志 (Logs) "
-                },
-                crate::kit::theme::chip(sub == ActivitySubview::Logs, false),
-            ),
-            Span::styled(format!("  {filter_text}   "), Style::default().fg(MUTED)),
-            Span::styled(
-                if paused {
-                    "⏸ 已暂停 (Space 恢复)"
-                } else {
-                    "● 实时 (Space 暂停)"
-                },
-                Style::default().fg(if paused {
-                    Tone::Warning.color()
-                } else {
-                    Tone::Success.color()
-                }),
-            ),
-        ]);
+        let visible_subs = self.preferences.layout.visible_activity_subviews();
+        let mut top_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+        for (idx, &(_, sv)) in visible_subs.iter().enumerate() {
+            if idx > 0 {
+                top_spans.push(Span::styled(" │ ", crate::kit::theme::separator()));
+            }
+            let active = sub == sv;
+            let label = match sv {
+                ActivitySubview::Connections => {
+                    if active {
+                        format!("[● 连接 ({conn_count})]")
+                    } else {
+                        format!(" ○ 连接 ({conn_count}) ")
+                    }
+                }
+                ActivitySubview::Dns => {
+                    if active {
+                        format!("[● DNS ({dns_count})]")
+                    } else {
+                        format!(" ○ DNS ({dns_count}) ")
+                    }
+                }
+                ActivitySubview::Logs => {
+                    if active {
+                        "[● 日志 (Logs)]".to_owned()
+                    } else {
+                        " ○ 日志 (Logs) ".to_owned()
+                    }
+                }
+            };
+            top_spans.push(Span::styled(label, crate::kit::theme::chip(active, false)));
+        }
+        top_spans.push(Span::styled(
+            format!("  {filter_text}   "),
+            Style::default().fg(MUTED),
+        ));
+        top_spans.push(Span::styled(
+            if paused {
+                "⏸ 已暂停 (Space 恢复)"
+            } else {
+                "● 实时 (Space 暂停)"
+            },
+            Style::default().fg(if paused {
+                Tone::Warning.color()
+            } else {
+                Tone::Success.color()
+            }),
+        ));
+        let top_line = Line::from(top_spans);
         f.render_widget(Paragraph::new(top_line), rows[0]);
 
         match sub {

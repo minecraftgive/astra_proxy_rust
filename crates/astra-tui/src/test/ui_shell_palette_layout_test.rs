@@ -94,19 +94,20 @@ fn page_bar_uses_three_tiers_and_aligns_hit_rects_across_breakpoints() {
         let mut t80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
         t80.draw(|f| ui.render(f)).unwrap();
         let bar80 = buffer_row(t80.backend().buffer(), 1);
-        for &(page, title) in &PAGES[..6] {
+        for &(page, title) in &crate::client::navigation::PAGES[..6] {
             assert!(
                 bar80.contains(title) || bar80.contains(&format!(" {} ", page + 1)),
                 "80x24 missing tab {page}: {bar80}"
             );
         }
         assert!(bar80.contains("?:帮助"), "80x24 missing help tab: {bar80}");
-        for &(page, _) in &PAGES {
+        for &(page, _) in &crate::client::navigation::PAGES {
+            let pid = crate::client::layout::PageId::from_sub_page(page);
             let rect = ui
                 .hits
                 .borrow()
                 .iter()
-                .find_map(|(r, tgt)| matches!(tgt, Target::Page(p) if *p == page).then_some(*r))
+                .find_map(|(r, tgt)| matches!(tgt, Target::TopPage(p) if *p == pid).then_some(*r))
                 .expect("tab hit rect at 80x24");
             assert_eq!(rect.y, 1);
         }
@@ -115,7 +116,7 @@ fn page_bar_uses_three_tiers_and_aligns_hit_rects_across_breakpoints() {
         let mut t120 = Terminal::new(TestBackend::new(120, 36)).unwrap();
         t120.draw(|f| ui.render(f)).unwrap();
         let bar120 = buffer_row(t120.backend().buffer(), 1);
-        for (_, title) in &PAGES {
+        for (_, title) in &crate::client::navigation::PAGES {
             assert!(
                 bar120.contains(title),
                 "120x36 missing {title}: {bar120}"
@@ -131,12 +132,13 @@ fn page_bar_uses_three_tiers_and_aligns_hit_rects_across_breakpoints() {
             !bar70.contains("2:节点"),
             "inactive label should collapse at 70x24: {bar70}"
         );
-        for &(page, _) in &PAGES {
+        for &(page, _) in &crate::client::navigation::PAGES {
+            let pid = crate::client::layout::PageId::from_sub_page(page);
             let rect = ui
                 .hits
                 .borrow()
                 .iter()
-                .find_map(|(r, tgt)| matches!(tgt, Target::Page(p) if *p == page).then_some(*r))
+                .find_map(|(r, tgt)| matches!(tgt, Target::TopPage(p) if *p == pid).then_some(*r))
                 .expect("tab hit rect at 70x24");
             assert_eq!(rect.y, 1);
         }
@@ -439,4 +441,52 @@ fn multilingual_columns_keep_the_shortcut_column_inside_the_popup() {
         Span::raw(palette_column("Ctrl-K / F2", 11)),
     ]);
     assert_eq!(line.width(), 72);
+}
+
+#[test]
+fn ui_layout_hiding_and_reordering_updates_top_bar_and_number_keys() {
+    use crate::client::layout::PageId;
+    use ratatui::backend::TestBackend;
+
+    let mut ui = profile_ui();
+    // Hide Proxies and move Activity before Home -> visible main pages: [Activity, Home, Rules, Doctor, Profiles]
+    ui.preferences.layout.toggle_page_visible(PageId::Proxies);
+    ui.preferences.layout.move_page(PageId::Activity, -1); // swap with Proxies
+    ui.preferences.layout.move_page(PageId::Activity, -1); // swap with Home
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal.draw(|f| ui.render(f)).unwrap();
+    let bar = buffer_row(terminal.backend().buffer(), 1);
+    assert!(bar.contains("1:活动"), "Activity should be 1st tab: {bar}");
+    assert!(bar.contains("2:概览"), "Home should be 2nd tab: {bar}");
+    assert!(!bar.contains("节点"), "Hidden Proxies tab must be omitted: {bar}");
+    assert!(bar.contains(",:设置"), "Settings must always remain visible: {bar}");
+
+    // Press '1' -> navigates to Activity (now 1st visible non-settings page)
+    ui.key(event::KeyEvent::new(
+        KeyCode::Char('1'),
+        KeyModifiers::NONE,
+    ));
+    assert_eq!(ui.page, ACTIVITY);
+
+    // Press '2' -> navigates to Home (now 2nd visible non-settings page)
+    ui.key(event::KeyEvent::new(
+        KeyCode::Char('2'),
+        KeyModifiers::NONE,
+    ));
+    assert_eq!(ui.page, HOME);
+
+    // Press ',' -> always opens Settings
+    ui.key(event::KeyEvent::new(
+        KeyCode::Char(','),
+        KeyModifiers::NONE,
+    ));
+    assert_eq!(ui.page, SETTINGS);
+
+    // Press '6' when only 5 non-settings pages are visible -> no-op (stays on Settings)
+    ui.key(event::KeyEvent::new(
+        KeyCode::Char('6'),
+        KeyModifiers::NONE,
+    ));
+    assert_eq!(ui.page, SETTINGS);
 }

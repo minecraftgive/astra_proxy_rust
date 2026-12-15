@@ -19,9 +19,58 @@ pub(super) struct View {
     total: std::cell::Cell<usize>,
     follow_selection: std::cell::Cell<bool>,
     selected_visible: std::cell::Cell<bool>,
+    layout_cursor: usize,
 }
 
 pub use crate::client::settings::*;
+
+pub(super) const LAYOUT_CATEGORY_INDEX: usize = SETTINGS_CATEGORIES.len();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayoutEntry {
+    Page(crate::client::layout::PageId),
+    Module(crate::client::layout::PageId, crate::client::layout::ModuleId),
+    Reset,
+}
+
+fn build_layout_sections(
+    layout: &crate::client::layout::UiLayout,
+) -> Vec<(&'static str, Vec<LayoutEntry>)> {
+    use crate::client::layout::PageId;
+    let pages = layout
+        .pages
+        .iter()
+        .map(|p| LayoutEntry::Page(p.id))
+        .collect();
+    let mods_for = |pid: PageId| -> Vec<LayoutEntry> {
+        layout
+            .page(pid)
+            .map(|p| {
+                p.modules
+                    .iter()
+                    .map(|m| LayoutEntry::Module(pid, m.id))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    vec![
+        ("导航页面 (Pages)", pages),
+        ("概览模块 (Home)", mods_for(PageId::Home)),
+        ("活动子视图 (Activity)", mods_for(PageId::Activity)),
+        ("节点模块 (Proxies)", mods_for(PageId::Proxies)),
+        ("规则模块 (Rules)", mods_for(PageId::Rules)),
+        ("诊断模块 (Doctor)", mods_for(PageId::Doctor)),
+        ("配置档模块 (Profiles)", mods_for(PageId::Profiles)),
+        ("布局操作 (Layout)", vec![LayoutEntry::Reset]),
+    ]
+}
+
+fn flat_layout_entries(layout: &crate::client::layout::UiLayout) -> Vec<LayoutEntry> {
+    build_layout_sections(layout)
+        .into_iter()
+        .flat_map(|(_, items)| items)
+        .collect()
+}
 pub(super) trait AccentColor {
     fn color(self) -> Color;
 }
@@ -43,7 +92,6 @@ impl Ui {
         self.client.load_preferences(path);
         self.apply_preferences(None);
     }
-    #[cfg(test)]
     pub(super) fn change_preferences(&mut self, change: impl FnOnce(&mut Preferences)) -> bool {
         let previous = self.client.preferences.clone();
         let changed = self.client.change_preferences(change);
@@ -70,9 +118,130 @@ impl Ui {
     fn settings_field(&self) -> Field {
         ALL_FIELDS[self.settings_cursor.min(ALL_FIELDS.len() - 1)]
     }
+    fn is_layout_category(&self) -> bool {
+        self.settings_category == LAYOUT_CATEGORY_INDEX
+    }
+    fn activate_layout_entry(&mut self, entry: LayoutEntry) {
+        match entry {
+            LayoutEntry::Page(pid) => {
+                self.change_preferences(|p| p.layout.toggle_page_visible(pid));
+            }
+            LayoutEntry::Module(pid, mid) => {
+                self.change_preferences(|p| p.layout.toggle_module_visible(pid, mid));
+            }
+            LayoutEntry::Reset => {
+                self.change_preferences(|p| p.layout.reset());
+            }
+        }
+        self.settings_view.follow_selection.set(true);
+    }
+    fn reorder_layout_entry(&mut self, entry: LayoutEntry, delta: isize) {
+        match entry {
+            LayoutEntry::Page(pid) => {
+                self.change_preferences(|p| p.layout.move_page(pid, delta));
+            }
+            LayoutEntry::Module(pid, mid) => {
+                self.change_preferences(|p| p.layout.move_module(pid, mid, delta));
+            }
+            LayoutEntry::Reset => return,
+        }
+        let entries = flat_layout_entries(&self.client.preferences.layout);
+        if let Some(pos) = entries.iter().position(|&e| e == entry) {
+            self.settings_view.layout_cursor = pos;
+        }
+        self.settings_view.follow_selection.set(true);
+    }
+    fn layout_editor_key(&mut self, key: event::KeyEvent) -> Option<Input> {
+        let entries = flat_layout_entries(&self.client.preferences.layout);
+        if entries.is_empty() {
+            return Some(Input::Idle);
+        }
+        let max_idx = entries.len().saturating_sub(1);
+        self.settings_view.layout_cursor = self.settings_view.layout_cursor.min(max_idx);
+        let current = entries[self.settings_view.layout_cursor];
+
+        let alt = key.modifiers == KeyModifiers::ALT;
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        if alt && key.code == KeyCode::Up {
+            self.reorder_layout_entry(current, -1);
+            return Some(Input::Idle);
+        }
+        if alt && key.code == KeyCode::Down {
+            self.reorder_layout_entry(current, 1);
+            return Some(Input::Idle);
+        }
+        if !(ctrl && matches!(key.code, KeyCode::Char('d' | 'u')))
+            && key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return None;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.settings_view.layout_cursor =
+                    self.settings_view.layout_cursor.saturating_sub(1);
+                self.settings_view.follow_selection.set(true);
+                Some(Input::Idle)
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.settings_view.layout_cursor = (self.settings_view.layout_cursor + 1).min(max_idx);
+                self.settings_view.follow_selection.set(true);
+                Some(Input::Idle)
+            }
+            KeyCode::Home => {
+                self.settings_view.layout_cursor = 0;
+                self.settings_view.offset.set(0);
+                self.settings_view.follow_selection.set(false);
+                Some(Input::Idle)
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                self.settings_view.layout_cursor = max_idx;
+                self.settings_view.follow_selection.set(true);
+                Some(Input::Idle)
+            }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let step = self.settings_view.height.get().saturating_sub(1).max(1);
+                self.move_settings_view(key.code == KeyCode::PageDown, step);
+                Some(Input::Idle)
+            }
+            KeyCode::Char('u' | 'd') if ctrl => {
+                let step = self.settings_view.height.get().saturating_sub(1).max(1);
+                self.move_settings_view(key.code == KeyCode::Char('d'), step);
+                Some(Input::Idle)
+            }
+            KeyCode::Char('[') => {
+                self.reorder_layout_entry(current, -1);
+                Some(Input::Idle)
+            }
+            KeyCode::Char(']') => {
+                self.reorder_layout_entry(current, 1);
+                Some(Input::Idle)
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                self.activate_layout_entry(current);
+                Some(Input::Idle)
+            }
+            KeyCode::Char('R') | KeyCode::Backspace | KeyCode::Delete => {
+                self.change_preferences(|p| p.layout.reset());
+                self.settings_view.follow_selection.set(true);
+                Some(Input::Idle)
+            }
+            _ => None,
+        }
+    }
     pub(super) fn click_setting(&mut self, row: usize, choice: Option<usize>) -> Input {
         self.focus = Default::default();
         self.settings_view.follow_selection.set(true);
+        if self.is_layout_category() {
+            let entries = flat_layout_entries(&self.client.preferences.layout);
+            if !entries.is_empty() {
+                let idx = row.min(entries.len() - 1);
+                self.settings_view.layout_cursor = idx;
+                self.activate_layout_entry(entries[idx]);
+            }
+            return Input::Idle;
+        }
         self.settings_cursor = row.min(ALL_FIELDS.len() - 1);
         let field = self.settings_field();
         let current = self.setting_index(field);
@@ -118,7 +287,7 @@ impl Ui {
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.settings_category =
-                        (self.settings_category + 1).min(SETTINGS_CATEGORIES.len() - 1);
+                        (self.settings_category + 1).min(LAYOUT_CATEGORY_INDEX);
                     return Some(Input::Idle);
                 }
                 KeyCode::Enter => {
@@ -127,6 +296,11 @@ impl Ui {
                 }
                 _ => {}
             }
+        }
+        if self.is_layout_category()
+            && self.client.pane_focus == crate::client::navigation::PaneFocus::Right
+        {
+            return self.layout_editor_key(key);
         }
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
         if !(ctrl && matches!(key.code, KeyCode::Char('d' | 'u')))
@@ -258,7 +432,11 @@ impl Ui {
             self.render_settings_left(f, left);
         }
         if let Some(right) = right_area {
-            self.render_settings_right(f, right, area);
+            if self.is_layout_category() {
+                self.render_settings_layout_right(f, right);
+            } else {
+                self.render_settings_right(f, right, area);
+            }
         }
     }
 
@@ -282,6 +460,18 @@ impl Ui {
                 },
             ));
         }
+        let layout_selected = self.is_layout_category();
+        lines.push(Line::styled(
+            format!(
+                " {} 6. 界面布局 (Layout)",
+                if layout_selected { "▸" } else { " " }
+            ),
+            if layout_selected {
+                crate::theme::selected()
+            } else {
+                Style::default()
+            },
+        ));
         lines.push(Line::styled(
             format!(" {}", "─".repeat(inner.width.saturating_sub(2) as usize)),
             crate::kit::theme::separator(),
@@ -517,6 +707,189 @@ impl Ui {
             );
         }
         self.render_terminal_picker(f, full_area);
+    }
+
+    fn render_settings_layout_right(&self, f: &mut Frame<'_>, area: Rect) {
+        let block = self.pane_card("界面布局 (Layout)", false);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if inner.width < 4 || inner.height == 0 {
+            self.settings_view.selected_visible.set(false);
+            return;
+        }
+        let sections = build_layout_sections(&self.client.preferences.layout);
+        let mut flat: Vec<LayoutEntry> = Vec::new();
+        let mut lines: Vec<(Line<'static>, Option<usize>)> = Vec::new();
+        let row_width = inner.width.saturating_sub(1) as usize;
+        for (sec_idx, (title, entries)) in sections.into_iter().enumerate() {
+            if sec_idx > 0 {
+                lines.push((Line::raw(""), None));
+            }
+            let heading = format!(" {title} ");
+            let rule_len = row_width.saturating_sub(crate::kit::text::width(&heading));
+            lines.push((
+                Line::from(vec![
+                    Span::styled(
+                        heading,
+                        Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "─".repeat(rule_len),
+                        Style::default().fg(crate::kit::theme::FAINT),
+                    ),
+                ]),
+                None,
+            ));
+            for entry in entries {
+                let row_idx = flat.len();
+                flat.push(entry);
+                lines.push((Line::raw(""), Some(row_idx)));
+            }
+        }
+        let selected = self
+            .settings_view
+            .layout_cursor
+            .min(flat.len().saturating_sub(1));
+        let description = Paragraph::new(Line::styled(
+            "Space / Enter 切换显隐 · Alt+↑↓ 或 [ / ] 调整顺序 · R / Backspace 重置默认布局",
+            Style::default().fg(MUTED),
+        ))
+        .wrap(Wrap { trim: true });
+        let description_height = (description.line_count(inner.width.saturating_sub(2).max(1))
+            as u16)
+            .min(inner.height / 3);
+        let list_height = inner.height.saturating_sub(description_height + 1).max(1) as usize;
+        let selected_line = lines
+            .iter()
+            .position(|(_, row)| *row == Some(selected))
+            .unwrap_or(0);
+        let view = &self.settings_view;
+        view.height.set(list_height);
+        view.total.set(lines.len());
+        let mut offset = view.offset.get();
+        if view.follow_selection.get() {
+            if selected_line < offset {
+                offset = selected_line;
+            } else if selected_line >= offset.saturating_add(list_height) {
+                offset = selected_line.saturating_sub(list_height.saturating_sub(1));
+            }
+        }
+        offset = offset.min(lines.len().saturating_sub(list_height));
+        view.offset.set(offset);
+        view.selected_visible
+            .set(selected_line >= offset && selected_line < offset + list_height);
+        let focused = self.is_pane_focused(false);
+        let label_width = 24usize;
+        for (line_index, (line, row)) in lines.iter().enumerate().skip(offset).take(list_height) {
+            let y = inner.y + (line_index - offset) as u16;
+            let rect = Rect::new(inner.x, y, inner.width.saturating_sub(1), 1);
+            let Some(row) = *row else {
+                f.render_widget(Paragraph::new(line.clone()), rect);
+                continue;
+            };
+            if let Some(&entry) = flat.get(row) {
+                self.render_layout_row(f, rect, row, entry, row == selected && focused, label_width);
+            }
+        }
+        if lines.len() > list_height {
+            use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
+            let mut state =
+                ScrollbarState::new(lines.len().saturating_sub(list_height) + 1).position(offset);
+            f.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(None)
+                    .end_symbol(None),
+                Rect::new(inner.x, inner.y, inner.width, list_height as u16),
+                &mut state,
+            );
+        }
+        if description_height > 0 {
+            let rule_y = inner.bottom().saturating_sub(description_height + 1);
+            if rule_y >= inner.y + list_height as u16
+                && rule_y < inner.bottom() - description_height
+            {
+                f.render_widget(
+                    Paragraph::new("─".repeat(inner.width.saturating_sub(2) as usize))
+                        .style(Style::default().fg(crate::kit::theme::FAINT)),
+                    Rect::new(inner.x + 1, rule_y, inner.width.saturating_sub(2), 1),
+                );
+            }
+            f.render_widget(
+                description,
+                Rect::new(
+                    inner.x + 1,
+                    inner.bottom() - description_height,
+                    inner.width.saturating_sub(2),
+                    description_height,
+                ),
+            );
+        }
+    }
+
+    fn render_layout_row(
+        &self,
+        f: &mut Frame<'_>,
+        rect: Rect,
+        row: usize,
+        entry: LayoutEntry,
+        selected: bool,
+        label_width: usize,
+    ) {
+        let marker = if selected { " › " } else { "   " };
+        let layout = &self.client.preferences.layout;
+        let (title, visible_opt, locked) = match entry {
+            LayoutEntry::Page(pid) => {
+                let vis = layout.page(pid).is_some_and(|p| p.visible);
+                let label = format!("{} ({})", shell::page_tab_name(pid), t(pid.title_key()));
+                (label, Some(vis), !pid.can_hide())
+            }
+            LayoutEntry::Module(pid, mid) => {
+                let vis = layout.is_module_visible(pid, mid);
+                (t(mid.title_key()).to_owned(), Some(vis), !mid.can_hide_on_page(pid))
+            }
+            LayoutEntry::Reset => ("重置默认布局".to_owned(), None, false),
+        };
+        let label = crate::kit::text::pad_cells(&title, label_width);
+        let mut spans = vec![
+            Span::styled(marker, Style::default().fg(crate::kit::theme::FOCUS)),
+            Span::styled(
+                label,
+                if selected {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                },
+            ),
+        ];
+        if let Some(visible) = visible_opt {
+            let box_str = if visible { "[x] " } else { "[ ] " };
+            spans.push(Span::styled(
+                box_str,
+                if visible {
+                    Style::default().fg(Color::Green)
+                } else {
+                    Style::default().fg(MUTED)
+                },
+            ));
+            spans.push(Span::styled(
+                if visible { "显示" } else { "隐藏" },
+                if visible {
+                    Style::default().fg(Color::Green)
+                } else {
+                    Style::default().fg(MUTED)
+                },
+            ));
+            if locked {
+                spans.push(Span::styled(" (固定)", Style::default().fg(MUTED)));
+            }
+        } else {
+            spans.push(Span::styled(
+                "[R] 恢复默认页面与模块顺序",
+                Style::default().fg(crate::kit::theme::FOCUS),
+            ));
+        }
+        self.hit(rect, Target::Setting(row, None));
+        f.render_widget(Paragraph::new(Line::from(spans)), rect);
     }
 
     fn render_setting_row(

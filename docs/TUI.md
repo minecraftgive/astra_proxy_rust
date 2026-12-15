@@ -44,8 +44,8 @@ $p.ExitCode
 - **终端**：从自动扫描到的外部终端程序中选择，Windows 另提供“原生控制台”。选择影响后续普通主窗口和普通登录启动；不会移动当前窗口，静默启动不使用此项。
 - **Windows 登录后启动 TUI**（仅 Windows）：为当前用户创建启动快捷方式，登录后打开 TUI；保存当前程序、状态目录、配置目录、核心目录和管理端点，无需管理员权限。关闭选项会删除对应快捷方式。移动或删除安装目录前应先关闭此选项，再从新位置启用。
 - **macOS 登录后启动 TUI**（仅 macOS）：在当前用户的 `~/Library/LaunchAgents/` 创建 [LaunchAgent](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)，下次登录时按终端选择打开 TUI，无需管理员权限。启用时不会立即打开新窗口；关闭选项会删除对应启动文件，已运行的管理器和实例继续运行。
-- **静默启动**（Windows / macOS）：配合登录自启动使用，登录后不打开终端窗口，直接运行当前 TUI 的 `--silent` 模式，在后台启动本地管理器，并根据各实例配置的 `auto_start` 选择要启动的实例。之后可手动打开普通 TUI 管理运行中的实例。连接独立管理端点时仍要求服务已运行；静默启动错误写入状态目录的 `startup.log`。静默启动不会请求交互式提权；Windows TUN 可使用下述权限服务，其他缺少权限的实例记录错误，等待手动处理。
-- **systemd 用户服务文件**（仅 Linux）：创建当前用户的 `.service` 文件，显示“已创建 / 未创建”及文件路径；不会调用 `systemctl`，也不会自动启用或启动服务。生成的单元始终使用 `--silent`，按各实例配置的 `auto_start` 选择启动目标。手动启用方法见下文。
+- **静默启动**（Windows / macOS）：配合登录自启动使用，登录后不打开终端窗口，直接运行当前 TUI 的 `--silent` 模式，在后台启动本地管理器，并根据各实例运行时配置的 `auto_start` 选择要启动的实例。之后可手动打开普通 TUI 管理运行中的实例。连接独立管理端点时仍要求服务已运行；静默启动错误写入状态目录的 `startup.log`。静默启动不会请求交互式提权；Windows TUN 可使用下述权限服务，其他缺少权限的实例记录错误，等待手动处理。
+- **systemd 用户服务文件**（仅 Linux）：创建当前用户的 `.service` 文件，显示“已创建 / 未创建”及文件路径；不会调用 `systemctl`，也不会自动启用或启动服务。生成的单元始终使用 `--silent`，按各实例运行时配置的 `auto_start` 选择启动目标。手动启用方法见下文。
 - **Windows 权限服务**（仅 Windows 本地客户端）：首次开启时请求一次 UAC，将 `astra-service.exe`、`astra-core.exe`、`astra-convert.exe` 和 `wintun.dll` 的受保护副本安装并注册为自动启动服务。之后当前账户手动启动、开启 TUN、重启和静默自启动时，需要提权的核心均优先通过服务启动，不逐次请求 UAC；直接运行 `astra-core` 启动 TUN 也遵循相同策略。需要当前账户本身是启用 UAC 的管理员账户；不保存密码，不支持输入另一个管理员账户来授权。关闭此选项需再次 UAC，以停止并卸载服务；已经运行的实例仍由管理器控制。
 
 每次进入设置时会在后台扫描已知终端的可执行程序；按 **r** 可重新扫描。选中“终端”后按 **Enter / 空格** 或点击打开下拉列表，↑↓ 选择、Enter 保存、Esc 关闭；←→ 也可直接选择，Delete / Backspace 恢复“自动”。终端偏好保存在状态目录的 `ui-preferences.json`。原先选择的终端消失时会标为不可用并保留偏好，方便重新安装后继续使用。
@@ -60,7 +60,7 @@ $p.ExitCode
 
 Windows 的“自动”优先尝试扫描到的宿主，最后使用原生控制台。macOS / Linux 的普通启动在已有终端中使用“自动”时沿用当前终端；需要新开窗口或没有终端时才选择扫描到的宿主。显式选择的终端未安装或无法创建启动进程时，会尝试自动候选；Linux 创建新窗口仍需要可用的图形终端及桌面会话。
 
-实例自动启动在每份 Core 或 Server 配置中单独设置，缺省为 `false`。在 **7 配置档** 选中实例并按 **e** 打开配置编辑器，修改根表单中的“自动启动此实例”（`auto_start`）后按 **Ctrl-S** 校验保存；也可在 TOML 的顶层、任何 `[表名]` 之前写入：
+实例自动启动由[独立运行时配置](INSTANCE_SETTINGS.md)中的 `auto_start` 控制，默认关闭。
 
 ```toml
 auto_start = true
@@ -70,7 +70,7 @@ auto_start = true
 
 `auto_start` 独立控制对应 Core 或 Server 实例自身是否在启动入口拉起；多个实例若共享同一份配置文件，也共享该字段。
 
-Windows / macOS 启用登录自启动后，登录时会按上述配置选择实例；再启用静默启动则不显示终端窗口。静默启动偏好仍保存在状态目录的 `ui-preferences.json`，实例的 `auto_start` 保存在各自 TOML 中。旧版全局 `ui-preferences.json` 中的 `auto_start_instances` 不再生效，不会自动迁移或批量修改实例配置；升级后请逐个开启需要自动启动的实例。
+Windows / macOS 启用登录自启动后，登录时会按上述配置选择实例；再启用静默启动则不显示终端窗口。静默启动偏好仍保存在状态目录的 `ui-preferences.json`，实例的 `auto_start` 保存在各自运行时 TOML 中。旧版全局 `ui-preferences.json` 中的 `auto_start_instances` 不再生效，不会自动迁移或批量修改实例配置；升级后请逐个开启需要自动启动的实例。
 
 各平台的启动文件保留生成时的程序、状态目录、配置目录、核心目录和管理目标。更换或移动安装目录后，应在新版本中重新生成启动文件以更新程序路径。macOS 使用 `com.astra.tui.<标识>.plist` 直接启动当前 TUI，由 TUI 选择终端；变更在下次登录时生效。旧版通过 Terminal `.command` 文件启动的注册可关闭再开启以更新；旧的受管 `.command` 文件保留到关闭注册时清理，新注册不再生成该文件。
 

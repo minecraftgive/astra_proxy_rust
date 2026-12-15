@@ -485,3 +485,57 @@ fn home_proxies_activity_rules_doctor_profiles_settings_views_and_modals_render(
     let modal2 = draw_screen(&ui, 120, 30);
     assert!(modal2.contains("999"), "{modal2}");
 }
+
+#[test]
+fn home_renders_top_hosts_module_hides_when_disabled_and_shows_empty_state() {
+    use crate::client::layout::{ModuleId, PageId};
+    use astra_model::runtime::RuntimeTelemetry;
+
+    let mut ui = fixture_ui();
+    ui.runtime.telemetry = Some(RuntimeTelemetry {
+        top_hosts: vec![
+            ("api.github.com".into(), 12, 4096, 65536),
+            ("cdn.example.net".into(), 5, 1024, 16384),
+        ],
+        ..Default::default()
+    });
+
+    // Default layout has ModuleId::TopHosts visible -> renders host, flow count, and up/down bytes.
+    let screen_with_hosts = draw_screen(&ui, 130, 34);
+    assert!(
+        screen_with_hosts.contains("Top Hosts")
+            && screen_with_hosts.contains("api.github.com")
+            && screen_with_hosts.contains("12 flows")
+            && screen_with_hosts.contains("cdn.example.net"),
+        "{screen_with_hosts}"
+    );
+
+    // Toggle TopHosts off -> card disappears.
+    ui.preferences
+        .layout
+        .toggle_module_visible(PageId::Home, ModuleId::TopHosts);
+    let screen_without_hosts = draw_screen(&ui, 130, 34);
+    assert!(
+        !screen_without_hosts.contains("Top Hosts")
+            && !screen_without_hosts.contains("api.github.com"),
+        "{screen_without_hosts}"
+    );
+
+    // Hide all remaining Home modules -> shows clean empty state mentioning Settings -> 界面布局.
+    for mid in [
+        ModuleId::Status,
+        ModuleId::Kpi,
+        ModuleId::TrafficChart,
+        ModuleId::Events,
+        ModuleId::Monitor,
+    ] {
+        if ui.preferences.layout.is_module_visible(PageId::Home, mid) {
+            ui.preferences.layout.toggle_module_visible(PageId::Home, mid);
+        }
+    }
+    let empty_home = draw_screen(&ui, 130, 30);
+    assert!(
+        empty_home.contains("Settings -> 界面布局"),
+        "expected empty state hint in:\n{empty_home}"
+    );
+}

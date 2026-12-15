@@ -103,7 +103,7 @@ impl Ui {
             }
             Id::Settings => {
                 self.close_replaceable_overlays();
-                return self.navigate(shell::SETTINGS);
+                return self.navigate_top_page(crate::client::layout::PageId::Settings);
             }
             Id::CreateCore => {
                 self.prompt(Prompt::AddName);
@@ -198,12 +198,12 @@ impl Ui {
                 KeyCode::Char(c @ '1'..='6') => {
                     self.suspend_editor();
                     self.focus = Default::default();
-                    return Some(self.navigate(shell::page_at((c as u8 - b'1') as usize)));
+                    return Some(self.navigate_number_key((c as u8 - b'1') as usize));
                 }
                 KeyCode::Char(',') => {
                     self.suspend_editor();
                     self.focus = Default::default();
-                    return Some(self.navigate(shell::SETTINGS));
+                    return Some(self.navigate_top_page(crate::client::layout::PageId::Settings));
                 }
                 KeyCode::Char('q') => return Some(self.run_command(Id::Quit)),
                 KeyCode::Char('Q') => return Some(self.run_command(Id::Shutdown)),
