@@ -616,7 +616,7 @@ impl Manager {
 
         let running = self.running.contains_key(name);
         if running {
-            if let Err(err) = self.reload(name, &instance.config).await {
+            if let Err(err) = self.reload_with_options(name, &instance.config, true).await {
                 if let Err(restore) = Self::restore_written_slice(&prev_state, &written) {
                     return Err(crate::save::failed(
                         SaveState::RecoveryFailed,
@@ -625,7 +625,7 @@ impl Manager {
                         format!("Rollback reload failed: {err:#}; restoration failed: {restore:#}"),
                     ));
                 }
-                if let Err(restore) = self.reload(name, &instance.config).await {
+                if let Err(restore) = self.reload_with_options(name, &instance.config, true).await {
                     return Err(crate::save::failed(
                         SaveState::OutcomeUnknown,
                         Some(false),

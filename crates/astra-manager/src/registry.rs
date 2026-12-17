@@ -373,6 +373,9 @@ impl Registry {
             );
         }
         let next = name.map(str::to_owned);
+        if state.active_profile == next {
+            return Ok(());
+        }
         persist_instances(state.instances_path.as_deref(), &next, &state.instances)?;
         state.active_profile = next;
         Ok(())
@@ -474,6 +477,9 @@ impl Registry {
                 "instance not found"
             ));
         };
+        if state.instances[pos].inbound_takeover == inbound_takeover {
+            return Ok(());
+        }
         let mut updated = state.instances.clone();
         updated[pos].inbound_takeover = inbound_takeover;
         persist_instances(
@@ -482,6 +488,42 @@ impl Registry {
             &updated,
         )?;
         state.instances = updated;
+        Ok(())
+    }
+
+    pub fn set_instance_takeover_and_active_profile(
+        &self,
+        name: &str,
+        inbound_takeover: Option<InboundTakeover>,
+        active_profile: Option<&str>,
+    ) -> Result<()> {
+        let mut state = self.lock();
+        let Some(pos) = state.instances.iter().position(|i| i.name == name) else {
+            anyhow::bail!(crate::error::message(
+                ErrorCode::NotFound,
+                "instance not found"
+            ));
+        };
+        if let Some(target) = active_profile {
+            anyhow::ensure!(
+                state.instances.iter().any(|i| i.name == target),
+                crate::error::message(ErrorCode::NotFound, "instance not found")
+            );
+        }
+        let next_active = active_profile.map(str::to_owned);
+        let takeover_changed =
+            inbound_takeover.is_some_and(|t| state.instances[pos].inbound_takeover != t);
+        let active_changed = state.active_profile != next_active;
+        if !takeover_changed && !active_changed {
+            return Ok(());
+        }
+        let mut updated = state.instances.clone();
+        if let Some(t) = inbound_takeover {
+            updated[pos].inbound_takeover = t;
+        }
+        persist_instances(state.instances_path.as_deref(), &next_active, &updated)?;
+        state.instances = updated;
+        state.active_profile = next_active;
         Ok(())
     }
 

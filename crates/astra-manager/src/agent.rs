@@ -183,42 +183,59 @@ impl AgentService {
         }
     }
     async fn local(&self, command: LocalCommand) -> Result<ResponseBody> {
-        let _serial = self.mutation.lock().await;
-        let command = match command {
+        // WaitElevation and CancelElevation synchronize via Hub::elevations + watch
+        // channel and the supervisor actor queue; handle them before acquiring the
+        // global mutation lock so waiting up to 150s for elevation never blocks
+        // CancelElevation or unrelated mutations.
+        match command {
             LocalCommand::WaitElevation { instance, ticket } => {
                 let name = self.registry.resolve(&instance)?;
                 let snapshot = self.supervisor()?.wait_elevation(&name, &ticket).await?;
-                return Ok(ResponseBody::Local(serde_json::to_value(snapshot)?));
+                Ok(ResponseBody::Local(serde_json::to_value(snapshot)?))
             }
-            LocalCommand::PrepareElevation {
-                instance,
-                expected_pid,
-            } => SupervisorCommand::PrepareElevation {
-                name: self.registry.resolve(&instance)?,
-                expected_pid,
-            },
             LocalCommand::CancelElevation { instance, ticket } => {
-                SupervisorCommand::CancelElevation {
-                    name: self.registry.resolve(&instance)?,
-                    ticket,
-                }
+                let name = self.registry.resolve(&instance)?;
+                let value = match self
+                    .supervisor()?
+                    .execute(SupervisorCommand::CancelElevation { name, ticket })
+                    .await?
+                {
+                    SupervisorResult::Done(message) => serde_json::Value::String(message),
+                    _ => anyhow::bail!("Unexpected local supervisor response"),
+                };
+                Ok(ResponseBody::Local(value))
             }
-            LocalCommand::EnableTun {
-                instance,
-                expected_pid,
-            } => SupervisorCommand::Runtime {
-                name: self.registry.resolve(&instance)?,
-                command: astra_model::runtime::Command::Tun(true),
-                expected_pid,
-            },
-        };
-        let value = match self.supervisor()?.execute(command).await? {
-            SupervisorResult::ElevationOffer(value) => value,
-            SupervisorResult::Runtime(snapshot) => serde_json::to_value(snapshot)?,
-            SupervisorResult::Done(message) => serde_json::Value::String(message),
-            _ => anyhow::bail!("Unexpected local supervisor response"),
-        };
-        Ok(ResponseBody::Local(value))
+            other => {
+                let _serial = self.mutation.lock().await;
+                let command = match other {
+                    LocalCommand::PrepareElevation {
+                        instance,
+                        expected_pid,
+                    } => SupervisorCommand::PrepareElevation {
+                        name: self.registry.resolve(&instance)?,
+                        expected_pid,
+                    },
+                    LocalCommand::EnableTun {
+                        instance,
+                        expected_pid,
+                    } => SupervisorCommand::Runtime {
+                        name: self.registry.resolve(&instance)?,
+                        command: astra_model::runtime::Command::Tun(true),
+                        expected_pid,
+                    },
+                    LocalCommand::WaitElevation { .. } | LocalCommand::CancelElevation { .. } => {
+                        unreachable!()
+                    }
+                };
+                let value = match self.supervisor()?.execute(command).await? {
+                    SupervisorResult::ElevationOffer(value) => value,
+                    SupervisorResult::Runtime(snapshot) => serde_json::to_value(snapshot)?,
+                    SupervisorResult::Done(message) => serde_json::Value::String(message),
+                    _ => anyhow::bail!("Unexpected local supervisor response"),
+                };
+                Ok(ResponseBody::Local(value))
+            }
+        }
     }
     async fn query(&self, mut query: Query) -> Result<ResponseBody> {
         match &mut query {

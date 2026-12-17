@@ -243,6 +243,7 @@ async fn on_demand_list_probes_status_without_background_polling() {
             node_files: Vec::new(),
             config_path: home.path().join("core.toml"),
             boot_id: Some(expected_boot_id.clone()),
+            generation: crate::manager::next_running_generation(),
         },
     );
     let (ready_tx, ready_rx) = oneshot::channel();

@@ -200,7 +200,10 @@ pub async fn ensure_manager(
     context: &windows::Context,
     silent: bool,
 ) -> Result<()> {
-    if protocol::instances(socket).await.is_err() {
+    if protocol::query(socket, astra_ipc::management::v2::Query::Hello)
+        .await
+        .is_err()
+    {
         if socket.exists() {
             astra_platform::platform::recover_stale_manager_endpoint(socket)
                 .with_context(|| format!("Manager endpoint is unavailable and could not be safely recovered: {}. Inspect {} and running cores", socket.display(), context.home.join("manager.log").display()))?;
@@ -227,9 +230,12 @@ pub async fn ensure_manager(
         configure_manager_background(&mut command, silent);
         let mut child = command.spawn()?;
         let mut ready = false;
-        // Poll quickly at first: the manager normally binds within a few ms.
+        // Poll quickly at first with a lightweight Hello query: the manager normally binds within a few ms.
         for attempt in 0..120 {
-            if protocol::instances(socket).await.is_ok() {
+            if protocol::query(socket, astra_ipc::management::v2::Query::Hello)
+                .await
+                .is_ok()
+            {
                 ready = true;
                 break;
             }

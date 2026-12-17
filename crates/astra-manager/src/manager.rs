@@ -404,6 +404,35 @@ struct Registry {
 struct RuntimeState {
     log_levels: HashMap<String, LogLevel>,
 }
+static NEXT_RUNNING_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(super) fn next_running_generation() -> u64 {
+    NEXT_RUNNING_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+pub(super) fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    Some(FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        #[cfg(unix)]
+        ino,
+    })
+}
+
 pub(super) struct Running {
     child: ManagedChild,
     config: String,
@@ -411,6 +440,7 @@ pub(super) struct Running {
     node_files: Vec<astra_model::control::ConfigFileSnapshot>,
     config_path: PathBuf,
     boot_id: Option<String>,
+    generation: u64,
 }
 struct OwnedChild {
     child: Child,
@@ -1488,6 +1518,26 @@ impl Manager {
         );
         Ok(validation_warnings(&output))
     }
+    fn validate_in_memory(&self, path: &Path) -> Result<String> {
+        let raw = read_config(path)?;
+        let (validation_text, warning) = astra_platform::config_migration::core_for_host(&raw)?;
+        let result = nodes::validate_merged_bundle_in_memory(path, &validation_text, None);
+        if let Err(error) = result {
+            return Err(match warning {
+                Some(warning) => error.context(format!("WARN {warning}")),
+                None => error,
+            });
+        }
+        let warnings = match warning {
+            Some(warning) => {
+                let line = format!("WARN {warning}");
+                astra_ipc::progress::report("Configuration warning", &line);
+                format!("\n{line}")
+            }
+            None => String::new(),
+        };
+        Ok(warnings)
+    }
     async fn start(&mut self, name: &str) -> Result<String> {
         self.start_with_recovery(name, false).await
     }
@@ -1499,6 +1549,16 @@ impl Manager {
         name: &str,
         force: bool,
         allow_uac: bool,
+    ) -> Result<String> {
+        self.start_with_policy_opts(name, force, allow_uac, false)
+            .await
+    }
+    async fn start_with_policy_opts(
+        &mut self,
+        name: &str,
+        force: bool,
+        allow_uac: bool,
+        skip_validate: bool,
     ) -> Result<String> {
         self.reap()?;
         if let Some(running) = self.running.get(name) {
@@ -1528,7 +1588,11 @@ impl Manager {
             &self.runtime_dir,
             Some(name),
         )?;
-        let warnings = self.validate(&instance.config).await?;
+        let warnings = if skip_validate {
+            String::new()
+        } else {
+            self.validate_in_memory(&instance.config)?
+        };
         astra_ipc::progress::counted("Start instance", name.to_owned(), 0, 1);
         self.start_with_options(name, None, force, allow_uac)
             .await?;
@@ -1705,6 +1769,7 @@ impl Manager {
                 node_files,
                 config_path: instance.config.clone(),
                 boot_id: None,
+                generation: next_running_generation(),
             },
         );
         self.exits.remove(name);
@@ -1713,6 +1778,7 @@ impl Manager {
         let mut last_progress = tokio::time::Instant::now() - Duration::from_secs(1);
         let deadline =
             tokio::time::Instant::now() + Duration::from_secs(if elevate { 30 } else { 10 });
+        let mut poll_ms = 2u64;
         while tokio::time::Instant::now() < deadline {
             if last_progress.elapsed() >= Duration::from_millis(300) {
                 astra_ipc::progress::report(
@@ -1725,9 +1791,12 @@ impl Manager {
             let Some(run) = self.running.get(name) else {
                 bail!("Core exited during startup:\n{}", self.tail(name, 2048));
             };
-            if let Ok(status) = control::request(&socket, Command::Status).await {
-                anyhow::ensure!(Some(status.pid) == run.child.id(), "Core PID mismatch");
-                if let Err(error) = self.commit_process(name).await {
+            if let Ok(identity) = control::identity(&socket).await {
+                anyhow::ensure!(
+                    Some(identity.process.pid) == run.child.id(),
+                    "Core PID mismatch"
+                );
+                if let Err(error) = self.commit_process_with_identity(name, identity).await {
                     let cleanup = self.stop(name).await;
                     return Err(error).context(format!(
                         "Core readiness could not be committed; candidate cleanup: {cleanup:?}"
@@ -1736,15 +1805,26 @@ impl Manager {
                 self.notify();
                 return Ok(());
             }
-            sleep(Duration::from_millis(15)).await;
+            sleep(Duration::from_millis(poll_ms)).await;
+            poll_ms = (poll_ms * 2).min(15);
         }
         self.stop(name).await?;
         bail!("Core did not become ready:\n{}", self.tail(name, 2048))
     }
     async fn reload(&mut self, name: &str, path: &Path) -> Result<()> {
+        self.reload_with_options(name, path, false).await
+    }
+    async fn reload_with_options(
+        &mut self,
+        name: &str,
+        path: &Path,
+        skip_validate: bool,
+    ) -> Result<()> {
         astra_ipc::progress::report("Reload core", name.to_owned());
         self.instance(name)?;
-        self.validate(path).await?;
+        if !skip_validate {
+            self.validate(path).await?;
+        }
         let status = control::request(
             &self.socket(name),
             Command::Reload {
@@ -1763,6 +1843,7 @@ impl Manager {
         run.config = core_text;
         run.routing_config = routing_config;
         run.node_files = node_files;
+        run.generation = next_running_generation();
         run.config_path = path.to_owned();
         self.commit_process(name).await?;
         Ok(())
@@ -2568,7 +2649,7 @@ impl Manager {
 
         let running = self.running.contains_key(&name);
         if running {
-            if let Err(error) = self.reload(&name, &canonical_core).await {
+            if let Err(error) = self.reload_with_options(&name, &canonical_core, true).await {
                 if let Err(restore) = Self::restore_written_slice(&rollback_targets, &written_indices) {
                     return Err(crate::save::failed(
                         SaveState::RecoveryFailed,
@@ -2579,7 +2660,7 @@ impl Manager {
                         ),
                     ));
                 }
-                if let Err(restore) = self.reload(&name, &canonical_core).await {
+                if let Err(restore) = self.reload_with_options(&name, &canonical_core, true).await {
                     return Err(crate::save::failed(
                         SaveState::OutcomeUnknown,
                         Some(false),
@@ -2693,7 +2774,7 @@ impl Manager {
         use astra_ipc::management::v2::SaveState;
         let running = self.running.contains_key(name);
         if running {
-            if let Err(error) = self.reload(name, core_path).await {
+            if let Err(error) = self.reload_with_options(name, core_path, true).await {
                 let restore_result = match original {
                     Some(prev) => atomic_write(write_path, prev.as_bytes()),
                     None => match fs::remove_file(write_path) {
@@ -2705,7 +2786,7 @@ impl Manager {
                 if let Err(restore) = restore_result {
                     return Err(failed(SaveState::RecoveryFailed,None,None,format!("Reload failed: {error:#}; source restoration failed: {restore:#}. Backup retained")));
                 }
-                if let Err(restore) = self.reload(name, core_path).await {
+                if let Err(restore) = self.reload_with_options(name, core_path, true).await {
                     return Err(failed(SaveState::OutcomeUnknown,Some(false),None,format!("Reload failed: {error:#}; original file restored, but runtime restoration could not be confirmed: {restore:#}. Backup retained")));
                 }
                 let mut failure = outcome(
@@ -3157,13 +3238,13 @@ impl Manager {
     async fn execute_restart(&mut self, name: String) -> Result<String> {
         let i = self.instance(&name)?;
         // Validate before stopping so a bad file never causes downtime.
-        let warnings = self.validate(&i.config).await?;
+        let warnings = self.validate_in_memory(&i.config)?;
         #[cfg(windows)]
         if self.restart_elevated(&name).await? {
             return Ok(format!("Restarted with current configuration{warnings}"));
         }
         self.stop(&name).await?;
-        self.start(&name).await?;
+        self.start_with_policy_opts(&name, false, true, true).await?;
         Ok(format!("Restarted with current configuration{warnings}"))
     }
 
@@ -3184,7 +3265,7 @@ impl Manager {
             return Err(e);
         }
         if self.running.contains_key(&name) {
-            if let Err(error) = self.reload(&name, &path).await {
+            if let Err(error) = self.reload_with_options(&name, &path, true).await {
                 let old_path = i.config.clone();
                 self.registry.instances[index] = i;
                 self.state
@@ -3283,15 +3364,53 @@ impl Manager {
     }
 }
 
-impl Manager {
-    fn details(&self, instance: &SupervisedInstance) -> InstanceDetails {
-        fn preview(value: &str, limit: usize) -> String {
-            let mut text: String = value.chars().take(limit).collect();
-            if value.chars().count() > limit {
-                text.push('…');
-            }
-            text
+fn self_routed_from_value(config: &toml::Value) -> bool {
+    let has_standard_inbound = [
+        "socks5_listen",
+        "http_listen",
+        "mixed_listen",
+        "tun",
+        "tproxy",
+        "redirect",
+    ]
+    .iter()
+    .any(|key| config.get(*key).is_some());
+    if has_standard_inbound {
+        return false;
+    }
+    let (dns_listener, dns_rules) = match config.get("dns").and_then(toml::Value::as_table) {
+        Some(dns) => {
+            let enable = dns
+                .get("enable")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(true);
+            let listen = match dns.get("listen") {
+                None => true,
+                Some(toml::Value::String(s)) => !s.is_empty(),
+                Some(toml::Value::Array(a)) => !a.is_empty(),
+                _ => false,
+            };
+            let respect_rules = dns
+                .get("respect_rules")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false);
+            (enable && listen, enable && respect_rules)
         }
+        None => (false, false),
+    };
+    let has_process_bindings = config
+        .get("process_bindings")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|t| !t.is_empty());
+    !dns_rules && (dns_listener || has_process_bindings)
+}
+
+impl Manager {
+    pub(super) fn refresh_dynamic_details(
+        &self,
+        instance: &SupervisedInstance,
+        details: &mut InstanceDetails,
+    ) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let elevation_supported = elevation::supported()
             && self
@@ -3300,6 +3419,36 @@ impl Manager {
                 .is_none_or(|run| !matches!(&run.child, ManagedChild::Adopted(_)));
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let elevation_supported = false;
+        details.elevation_supported = elevation_supported;
+        details.log_level = self.level(&instance.name);
+        details.inbound_takeover = self
+            .state
+            .instance(&instance.name)
+            .ok()
+            .map(|s| s.inbound_takeover);
+        details.control_socket = Some(self.socket(&instance.name));
+        details.boot_id = self
+            .running
+            .get(&instance.name)
+            .and_then(|run| run.boot_id.clone());
+    }
+
+    #[cfg(test)]
+    fn details(&self, instance: &SupervisedInstance) -> InstanceDetails {
+        self.details_with_node_paths(instance).0
+    }
+
+    pub(super) fn details_with_node_paths(
+        &self,
+        instance: &SupervisedInstance,
+    ) -> (InstanceDetails, Vec<PathBuf>) {
+        fn preview(value: &str, limit: usize) -> String {
+            let mut text: String = value.chars().take(limit).collect();
+            if value.chars().count() > limit {
+                text.push('…');
+            }
+            text
+        }
         let mut details = InstanceDetails {
             network_recovery: match astra_platform::recovery::read(
                 &self.socket(&instance.name).with_extension("recovery.json"),
@@ -3317,17 +3466,11 @@ impl Manager {
             subscription_nodes_supported: true,
             diagnostics_supported: true,
             runtime_supported: true,
-            elevation_supported,
             explanation_supported: true,
-            log_level: self.level(&instance.name),
-            inbound_takeover: self.state.instance(&instance.name).ok().map(|s| s.inbound_takeover),
-            control_socket: Some(self.socket(&instance.name)),
-            boot_id: self
-                .running
-                .get(&instance.name)
-                .and_then(|run| run.boot_id.clone()),
             ..InstanceDetails::default()
         };
+        self.refresh_dynamic_details(instance, &mut details);
+        let mut node_paths = vec![astra_model::config::nodes::nodes_path_for(&instance.config)];
         let running = self.running.get(&instance.name);
         let (config_text, node_snapshots) = match running {
             Some(run) if run.config_path == instance.config => {
@@ -3338,22 +3481,34 @@ impl Manager {
                     Some(text) => (text, Some(run.node_files.as_slice())),
                     None => {
                         details.config_unavailable = true;
-                        return details;
+                        return (details, node_paths);
                     }
                 }
             }
             _ => {
                 let Ok(text) = read_effective_config(&instance.config) else {
                     details.config_unavailable = true;
-                    return details;
+                    return (details, node_paths);
                 };
                 (text, None)
             }
         };
         let Ok(config) = toml::from_str::<toml::Value>(&config_text) else {
             details.config_unavailable = true;
-            return details;
+            return (details, node_paths);
         };
+        if let Some(entries) = config.get("node_files").and_then(toml::Value::as_array) {
+            let core_dir = instance
+                .config
+                .parent()
+                .unwrap_or_else(|| Path::new("."));
+            for entry in entries.iter().filter_map(toml::Value::as_str) {
+                let resolved = astra_model::config::resolve(core_dir, entry);
+                if !node_paths.contains(&resolved) {
+                    node_paths.push(resolved);
+                }
+            }
+        }
         match config_auto_start(&self.runtime_dir, &instance.config, &config) {
             Ok(auto_start) => details.auto_start = auto_start,
             Err(_) => {
@@ -3361,8 +3516,7 @@ impl Manager {
                 details.auto_start = false;
             }
         }
-        let self_routed = toml::from_str::<astra_model::config::proxy::ProxyConfig>(&config_text)
-            .is_ok_and(|parsed| parsed.self_routed_inbounds());
+        let self_routed = self_routed_from_value(&config);
         details
             .modes
             .push(if self_routed { "Self-routed" } else { "Rules" }.into());
@@ -3428,7 +3582,7 @@ impl Manager {
                 details.outbounds.push("PROXY [select]".into());
             }
         }
-        details
+        (details, node_paths)
     }
 }
 

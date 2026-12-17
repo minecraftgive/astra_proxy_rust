@@ -31,6 +31,18 @@ struct Base {
     registry: Registry,
     levels: HashMap<String, LogLevel>,
 }
+struct CachedInstancePublish {
+    config_path: PathBuf,
+    running_gen: Option<u64>,
+    config_stamp: Option<FileStamp>,
+    routing_stamp: Option<FileStamp>,
+    recovery_stamp: Option<FileStamp>,
+    settings_stamp: Option<FileStamp>,
+    node_stamps: Vec<(PathBuf, Option<FileStamp>)>,
+    changed: bool,
+    details: InstanceDetails,
+}
+
 pub(super) struct Hub {
     runtime_dir: PathBuf,
     network_scheduler: std::sync::OnceLock<Arc<crate::network::Scheduler>>,
@@ -41,6 +53,7 @@ pub(super) struct Hub {
     base: watch::Sender<Base>,
     log: Arc<crate::tui_log::Log>,
     last_states: std::sync::Mutex<HashMap<String, String>>,
+    details_cache: std::sync::Mutex<HashMap<String, CachedInstancePublish>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     elevations: std::sync::Mutex<HashMap<String, ElevationSlot>>,
 }
@@ -69,6 +82,7 @@ impl Hub {
             base: watch::channel(initial).0,
             log: Arc::new(crate::tui_log::Log::session(&manager.home, "tui")?),
             last_states: std::sync::Mutex::new(HashMap::new()),
+            details_cache: std::sync::Mutex::new(HashMap::new()),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             elevations: std::sync::Mutex::new(HashMap::new()),
         });
@@ -98,6 +112,7 @@ impl Hub {
         let mut rows = Vec::with_capacity(manager.registry.instances.len());
         let mut routes = HashMap::new();
         let mut transitions = Vec::new();
+        let mut cache = self.details_cache.lock().unwrap();
         for instance in &manager.registry.instances {
             let run = manager.running.get(&instance.name);
             let pid = run.and_then(|r| r.child.id());
@@ -110,12 +125,67 @@ impl Hub {
                     .cloned()
                     .unwrap_or_else(|| "Stopped".into())
             };
+            let socket = manager.socket(&instance.name);
+            let running_gen = run.map(|r| r.generation);
+            let config_stamp = file_stamp(&instance.config);
+            let routing_stamp =
+                file_stamp(&astra_model::config::routing::routing_path_for(&instance.config));
+            let recovery_stamp = file_stamp(&socket.with_extension("recovery.json"));
+            let settings_stamp =
+                astra_platform::instance_settings::path_in(&manager.runtime_dir, &instance.config)
+                    .ok()
+                    .and_then(|path| file_stamp(&path));
+            let (changed, details) = match cache.get(&instance.name) {
+                Some(entry)
+                    if entry.config_path == instance.config
+                        && entry.running_gen == running_gen
+                        && entry.config_stamp == config_stamp
+                        && entry.routing_stamp == routing_stamp
+                        && entry.recovery_stamp == recovery_stamp
+                        && entry.settings_stamp == settings_stamp
+                        && entry
+                            .node_stamps
+                            .iter()
+                            .all(|(path, stamp)| file_stamp(path) == *stamp) =>
+                {
+                    let mut details = entry.details.clone();
+                    manager.refresh_dynamic_details(instance, &mut details);
+                    (entry.changed, details)
+                }
+                _ => {
+                    let changed =
+                        run.is_some_and(|r| crate::manager::instance_changed(instance, r, None));
+                    let (details, node_paths) = manager.details_with_node_paths(instance);
+                    let node_stamps = node_paths
+                        .into_iter()
+                        .map(|path| {
+                            let stamp = file_stamp(&path);
+                            (path, stamp)
+                        })
+                        .collect();
+                    cache.insert(
+                        instance.name.clone(),
+                        CachedInstancePublish {
+                            config_path: instance.config.clone(),
+                            running_gen,
+                            config_stamp,
+                            routing_stamp,
+                            recovery_stamp,
+                            settings_stamp,
+                            node_stamps,
+                            changed,
+                            details: details.clone(),
+                        },
+                    );
+                    (changed, details)
+                }
+            };
             routes.insert(
                 instance.name.clone(),
                 Route {
                     instance: instance.clone(),
                     pid,
-                    socket: manager.socket(&instance.name),
+                    socket,
                 },
             );
             transitions.push((instance.name.clone(), state.clone()));
@@ -124,10 +194,12 @@ impl Hub {
                 pid,
                 state,
                 uptime: 0,
-                changed: run.is_some_and(|r| crate::manager::instance_changed(instance, r, None)),
-                details: manager.details(instance),
+                changed,
+                details,
             });
         }
+        cache.retain(|name, _| routes.contains_key(name));
+        drop(cache);
         self.base.send_replace(Base {
             rows,
             routes,

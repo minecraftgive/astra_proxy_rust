@@ -482,6 +482,7 @@ async fn commit(
     }
     let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
     let mut last_error = String::new();
+    let mut poll_ms = 2u64;
     while tokio::time::Instant::now() < deadline {
         let mut probe = [0u8; 1];
         match lifeline.try_read(&mut probe) {
@@ -496,8 +497,8 @@ async fn commit(
             }
             Ok(_) => {}
         }
-        match control::request(&socket, Command::Status).await {
-            Ok(status) if status.pid == prepared.pid => {
+        match control::identity(&socket).await {
+            Ok(identity) if identity.process.pid == prepared.pid => {
                 match control::runtime(&socket, astra_model::runtime::Command::Snapshot).await {
                     Ok(snapshot) if snapshot.pid == prepared.pid => {
                         astra_ipc::progress::report(
@@ -517,10 +518,11 @@ async fn commit(
                                 node_files: pending.node_files,
                                 config_path: instance.config,
                                 boot_id: None,
+                                generation: next_running_generation(),
                             },
                         );
                         manager.exits.remove(name);
-                        if let Err(error) = manager.commit_process(name).await {
+                        if let Err(error) = manager.commit_process_with_identity(name, identity).await {
                             let cleanup = manager.stop(name).await;
                             return Outcome::Failed(format!("Could not persist elevated core identity: {error:#}; candidate cleanup: {cleanup:?}"));
                         }
@@ -534,7 +536,8 @@ async fn commit(
             Ok(_) => last_error = "elevated core reported a different PID".into(),
             Err(error) => last_error = format!("{error:#}"),
         }
-        sleep(Duration::from_millis(15)).await;
+        sleep(Duration::from_millis(poll_ms)).await;
+        poll_ms = (poll_ms * 2).min(15);
     }
     #[cfg(target_os = "linux")]
     let _ = kill_process(prepared.pid, start_ticks, libc::SIGKILL);

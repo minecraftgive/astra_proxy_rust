@@ -348,17 +348,23 @@ impl Manager {
         takeover: Option<InboundTakeover>,
         force: bool,
     ) -> Result<StartOutcome> {
-        let instance = self.registered_instance(name)?;
-        let effective_takeover = match takeover {
-            Some(t) => {
-                self.state.set_instance_inbound_takeover(name, t)?;
-                t
-            }
-            None => self.state.instance(name)?.inbound_takeover,
-        };
-        self.sync_overrides_to_disk(&instance.config, effective_takeover)?;
+        self.connect_profile_inner(name, takeover, force, false)
+            .await
+    }
 
-        if !self.running.contains_key(name) {
+    async fn connect_profile_inner(
+        &mut self,
+        name: &str,
+        takeover: Option<InboundTakeover>,
+        force: bool,
+        skip_port_conflict_check: bool,
+    ) -> Result<StartOutcome> {
+        let instance = self.registered_instance(name)?;
+        let previous_takeover = self.state.instance(name)?.inbound_takeover;
+        let effective_takeover = takeover.unwrap_or(previous_takeover);
+        let was_running = self.running.contains_key(name);
+
+        if !was_running {
             if self.has_stale_session(name) && !force {
                 let stale_pid = self.stale_session_pid(name);
                 return Err(crate::error::with_remedy(
@@ -370,31 +376,38 @@ impl Manager {
                     },
                 ));
             }
-            if let Ok(effective) = read_effective_config(&instance.config) {
-                let conflicts = self.collect_port_conflicts(name, &effective, &[]);
-                if let Some(conflict) = conflicts.into_iter().next() {
-                    if let Some(suggested_port) = conflict.suggested_port {
-                        return Err(crate::error::with_remedy(
-                            ErrorCode::Conflict,
-                            format!(
-                                "Listener {} port {} is occupied",
-                                conflict.listener, conflict.port
-                            ),
-                            Remedy::ReallocatePort {
-                                instance: name.to_owned(),
-                                listener: conflict.listener,
-                                occupied_port: conflict.port,
-                                suggested_port,
-                                occupant_name: conflict.occupant_name,
-                                occupant_pid: conflict.occupant_pid,
-                            },
-                        ));
+            if !skip_port_conflict_check {
+                if let Ok(effective) = read_effective_config(&instance.config) {
+                    let conflicts = self.collect_port_conflicts(name, &effective, &[]);
+                    if let Some(conflict) = conflicts.into_iter().next() {
+                        if let Some(suggested_port) = conflict.suggested_port {
+                            return Err(crate::error::with_remedy(
+                                ErrorCode::Conflict,
+                                format!(
+                                    "Listener {} port {} is occupied",
+                                    conflict.listener, conflict.port
+                                ),
+                                Remedy::ReallocatePort {
+                                    instance: name.to_owned(),
+                                    listener: conflict.listener,
+                                    occupied_port: conflict.port,
+                                    suggested_port,
+                                    occupant_name: conflict.occupant_name,
+                                    occupant_pid: conflict.occupant_pid,
+                                },
+                            ));
+                        }
                     }
                 }
             }
         }
 
+        self.sync_overrides_to_disk(&instance.config, effective_takeover)?;
+
         if self.needs_tun_elevation(name, effective_takeover) {
+            if let Some(t) = takeover {
+                self.state.set_instance_inbound_takeover(name, t)?;
+            }
             return Err(crate::error::with_remedy(
                 ErrorCode::RequiresLocalAction,
                 format!("TUN mode for {name} requires local administrator elevation"),
@@ -404,7 +417,11 @@ impl Manager {
             ));
         }
 
-        let outcome = if self.running.contains_key(name) {
+        // Persist takeover and active_profile in a single atomic instances.toml write.
+        self.state
+            .set_instance_takeover_and_active_profile(name, takeover, Some(name))?;
+
+        let outcome = if was_running {
             StartOutcome::Started {
                 message: "Already connected".into(),
             }
@@ -417,24 +434,32 @@ impl Manager {
             self.execute_start(name.to_owned()).await?
         };
 
-        if self.running.contains_key(name) {
+        // When freshly started, the core just loaded overrides.json (which already
+        // encodes system_proxy, tun, and allow_lan). Only send runtime mode IPC when
+        // the core was already running and takeover settings changed.
+        if was_running && self.running.contains_key(name) {
             let socket = self.socket(name);
-            let _ = control::runtime(
-                &socket,
-                astra_model::runtime::Command::SetModes {
-                    system_proxy: Some(effective_takeover.system_proxy),
-                    tun: Some(effective_takeover.tun),
-                },
-            )
-            .await;
-            let _ = control::runtime(
-                &socket,
-                astra_model::runtime::Command::AllowLan(effective_takeover.allow_lan),
-            )
-            .await;
+            if effective_takeover.system_proxy != previous_takeover.system_proxy
+                || effective_takeover.tun != previous_takeover.tun
+            {
+                let _ = control::runtime(
+                    &socket,
+                    astra_model::runtime::Command::SetModes {
+                        system_proxy: Some(effective_takeover.system_proxy),
+                        tun: Some(effective_takeover.tun),
+                    },
+                )
+                .await;
+            }
+            if effective_takeover.allow_lan != previous_takeover.allow_lan {
+                let _ = control::runtime(
+                    &socket,
+                    astra_model::runtime::Command::AllowLan(effective_takeover.allow_lan),
+                )
+                .await;
+            }
         }
 
-        self.state.set_active_profile(Some(name))?;
         self.notify();
         Ok(outcome)
     }
@@ -442,15 +467,7 @@ impl Manager {
     pub(crate) async fn disconnect_profile(&mut self, name: &str) -> Result<String> {
         self.registered_instance(name)?;
         if self.running.contains_key(name) {
-            let socket = self.socket(name);
-            let _ = control::runtime(
-                &socket,
-                astra_model::runtime::Command::SetModes {
-                    system_proxy: Some(false),
-                    tun: Some(false),
-                },
-            )
-            .await;
+            // Command::Stop performs the single OS system-proxy/TUN teardown during shutdown.
             self.stop(name).await?;
         }
         Ok(format!("Disconnected {name}"))
@@ -502,6 +519,7 @@ impl Manager {
         }
 
         // Stop any other running profile(s) atomically to hand over system proxy / TUN / ports.
+        // Command::Stop handles OS system-proxy/TUN teardown without a redundant pre-stop SetModes.
         let others: Vec<String> = self
             .running
             .keys()
@@ -509,20 +527,10 @@ impl Manager {
             .cloned()
             .collect();
         for other in others {
-            let _ = control::runtime(
-                &self.socket(&other),
-                astra_model::runtime::Command::SetModes {
-                    system_proxy: Some(false),
-                    tun: Some(false),
-                },
-            )
-            .await;
             self.stop(&other).await?;
         }
 
-        let takeover = self.state.instance(name)?.inbound_takeover;
-        self.state.set_active_profile(Some(name))?;
-        self.connect_profile(name, Some(takeover), force).await
+        self.connect_profile_inner(name, None, force, true).await
     }
 
     pub(crate) async fn set_auto_start(&mut self, name: &str, enabled: bool) -> Result<String> {

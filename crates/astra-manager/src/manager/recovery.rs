@@ -42,11 +42,13 @@ impl Reattached {
         Ok((!possibly_live(&self.identity.process)?).then(exited))
     }
     pub async fn wait(&self) -> std::io::Result<std::process::ExitStatus> {
+        let mut poll_ms = 2u64;
         loop {
             if let Some(status) = self.try_wait()? {
                 return Ok(status);
             }
-            sleep(Duration::from_millis(15)).await;
+            sleep(Duration::from_millis(poll_ms)).await;
+            poll_ms = (poll_ms * 2).min(15);
         }
     }
     pub async fn kill(&self) -> std::io::Result<()> {
@@ -80,9 +82,18 @@ impl Manager {
     fn process_record(&self, name: &str) -> PathBuf {
         self.home.join("processes").join(format!("{name}.json"))
     }
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) async fn commit_process(&mut self, name: &str) -> Result<()> {
         let endpoint = self.socket(name);
         let identity = control::identity(&endpoint).await?;
+        self.commit_process_with_identity(name, identity).await
+    }
+    pub(super) async fn commit_process_with_identity(
+        &mut self,
+        name: &str,
+        identity: Identity,
+    ) -> Result<()> {
+        let endpoint = self.socket(name);
         let run = self.running.get(name).context("core is not running")?;
         anyhow::ensure!(
             Some(identity.process.pid) == run.child.id() && possibly_live(&identity.process)?,
@@ -230,6 +241,7 @@ impl Manager {
                 node_files,
                 config_path: record.config,
                 boot_id: Some(boot_id),
+                generation: next_running_generation(),
             },
         );
         self.exits.remove(&instance.name);
