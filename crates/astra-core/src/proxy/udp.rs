@@ -24,7 +24,10 @@ pub(crate) struct PacketConnection {
     lease: super::group_sessions::Lease,
 }
 enum PacketTransport {
-    Direct(UdpSocket),
+    Direct {
+        socket: UdpSocket,
+        peer_addr: SocketAddr,
+    },
     Proxy(Box<dyn ProxyPacketConn>),
 }
 impl Drop for PacketTransport {
@@ -36,17 +39,38 @@ impl Drop for PacketTransport {
 }
 impl PacketConnection {
     pub(crate) async fn send(&self, bytes: &[u8], target: SocketAddr) -> Result<()> {
-        let result: Result<usize> = tokio::select! {
-            biased;
-            _ = self.lease.cancelled() => bail!("proxy group switched; UDP flow closed"),
-            _ = super::traffic::Traffic::cancelled(&self.traffic) => bail!("UDP flow closed by user"),
-            result = async { match &self.transport {
-            PacketTransport::Direct(socket) => socket.send(bytes).await.map_err(Into::into),
-            PacketTransport::Proxy(socket) => socket
-                .write_packet(bytes, &target)
-                .await
-                .map_err(Into::into),
-        }} => result,
+        if self.lease.is_cancelled() {
+            bail!("proxy group switched; UDP flow closed");
+        }
+        if self
+            .traffic
+            .as_ref()
+            .is_some_and(super::traffic::Traffic::is_cancelled)
+        {
+            bail!("UDP flow closed by user");
+        }
+        let fast = match &self.transport {
+            PacketTransport::Direct { socket, .. } => match socket.try_send(bytes) {
+                Ok(size) => Some(Ok(size)),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => None,
+                Err(err) => Some(Err(err.into())),
+            },
+            PacketTransport::Proxy(_) => None,
+        };
+        let result: Result<usize> = match fast {
+            Some(result) => result,
+            None => tokio::select! {
+                biased;
+                _ = self.lease.cancelled() => bail!("proxy group switched; UDP flow closed"),
+                _ = super::traffic::Traffic::cancelled(&self.traffic) => bail!("UDP flow closed by user"),
+                result = async { match &self.transport {
+                    PacketTransport::Direct { socket, .. } => socket.send(bytes).await.map_err(Into::into),
+                    PacketTransport::Proxy(socket) => socket
+                        .write_packet(bytes, &target)
+                        .await
+                        .map_err(Into::into),
+                }} => result,
+            },
         };
         let size = match result {
             Ok(size) if size == bytes.len() => size,
@@ -66,16 +90,37 @@ impl PacketConnection {
         Ok(())
     }
     pub(crate) async fn recv(&self, bytes: &mut [u8]) -> Result<(usize, SocketAddr)> {
-        let result: Result<_> = tokio::select! {
-            biased;
-            _ = self.lease.cancelled() => bail!("proxy group switched; UDP flow closed"),
-            _ = super::traffic::Traffic::cancelled(&self.traffic) => bail!("UDP flow closed by user"),
-            result = async {
-            Ok(match &self.transport {
-                PacketTransport::Direct(socket) => (socket.recv(bytes).await?, socket.peer_addr()?),
-                PacketTransport::Proxy(socket) => socket.read_packet(bytes).await?,
-            })
-            } => result,
+        if self.lease.is_cancelled() {
+            bail!("proxy group switched; UDP flow closed");
+        }
+        if self
+            .traffic
+            .as_ref()
+            .is_some_and(super::traffic::Traffic::is_cancelled)
+        {
+            bail!("UDP flow closed by user");
+        }
+        let fast = match &self.transport {
+            PacketTransport::Direct { socket, peer_addr } => match socket.try_recv(bytes) {
+                Ok(size) => Some(Ok((size, *peer_addr))),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => None,
+                Err(err) => Some(Err(err.into())),
+            },
+            PacketTransport::Proxy(_) => None,
+        };
+        let result: Result<_> = match fast {
+            Some(result) => result,
+            None => tokio::select! {
+                biased;
+                _ = self.lease.cancelled() => bail!("proxy group switched; UDP flow closed"),
+                _ = super::traffic::Traffic::cancelled(&self.traffic) => bail!("UDP flow closed by user"),
+                result = async {
+                    Ok(match &self.transport {
+                        PacketTransport::Direct { socket, peer_addr } => (socket.recv(bytes).await?, *peer_addr),
+                        PacketTransport::Proxy(socket) => socket.read_packet(bytes).await?,
+                    })
+                } => result,
+            },
         };
         if let Some(traffic) = &self.traffic {
             match &result {
@@ -145,7 +190,8 @@ pub(crate) async fn open_planned(
                         destination.is_ipv4(),
                     )?;
                     socket.connect(destination).await?;
-                    Ok(PacketTransport::Direct(socket))
+                    let peer_addr = socket.peer_addr()?;
+                    Ok(PacketTransport::Direct { socket, peer_addr })
                 }
                 RouteAction::Proxy(tag) => {
                     let outbound = app

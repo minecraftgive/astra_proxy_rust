@@ -76,6 +76,17 @@ impl Sessions {
         tracing::info!(%group, %reason, "closing previous proxy group connections");
     }
 }
+async fn wait_epoch(mut receiver: watch::Receiver<u64>, epoch: u64) {
+    loop {
+        if *receiver.borrow_and_update() != epoch {
+            return;
+        }
+        if receiver.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 impl Lease {
     pub fn epochs(&self) -> Vec<(String, u64)> {
         self.4
@@ -84,30 +95,42 @@ impl Lease {
             .zip(self.0.iter().map(|(_, epoch)| *epoch))
             .collect()
     }
-    pub async fn cancelled(&self) {
-        if self.0.is_empty() {
-            std::future::pending::<()>().await;
-            return;
-        }
-        let waits: Vec<_> = self
-            .0
+    pub fn is_cancelled(&self) -> bool {
+        self.0
             .iter()
-            .map(|(receiver, epoch)| {
-                let mut receiver = receiver.clone();
-                let epoch = *epoch;
-                Box::pin(async move {
-                    loop {
-                        if *receiver.borrow_and_update() != epoch {
-                            return;
-                        }
-                        if receiver.changed().await.is_err() {
-                            return;
-                        }
-                    }
-                }) as Pin<Box<dyn Future<Output = ()> + Send>>
-            })
-            .collect();
-        futures_util::future::select_all(waits).await;
+            .any(|(receiver, epoch)| *receiver.borrow() != *epoch || receiver.has_changed().is_err())
+    }
+    pub async fn cancelled(&self) {
+        match self.0.as_slice() {
+            [] => std::future::pending::<()>().await,
+            [(r0, e0)] => wait_epoch(r0.clone(), *e0).await,
+            [(r0, e0), (r1, e1)] => {
+                tokio::select! {
+                    _ = wait_epoch(r0.clone(), *e0) => {}
+                    _ = wait_epoch(r1.clone(), *e1) => {}
+                }
+            }
+            [(r0, e0), (r1, e1), (r2, e2)] => {
+                tokio::select! {
+                    _ = wait_epoch(r0.clone(), *e0) => {}
+                    _ = wait_epoch(r1.clone(), *e1) => {}
+                    _ = wait_epoch(r2.clone(), *e2) => {}
+                }
+            }
+            many => {
+                if self.is_cancelled() {
+                    return;
+                }
+                let waits: Vec<_> = many
+                    .iter()
+                    .map(|(receiver, epoch)| {
+                        Box::pin(wait_epoch(receiver.clone(), *epoch))
+                            as Pin<Box<dyn Future<Output = ()> + Send>>
+                    })
+                    .collect();
+                futures_util::future::select_all(waits).await;
+            }
+        }
     }
     pub fn wrap(self, upstream: crate::outbound::Stream) -> crate::outbound::Stream {
         if self.0.is_empty() {

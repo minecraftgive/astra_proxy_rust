@@ -328,6 +328,9 @@ impl Traffic {
             node,
         })
     }
+    pub(crate) fn is_cancelled(&self) -> bool {
+        *self.cancel.borrow()
+    }
     pub(crate) fn cancellation(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let mut receiver = self.cancel.subscribe();
         Box::pin(async move {
@@ -336,7 +339,10 @@ impl Traffic {
     }
     pub(crate) async fn cancelled(traffic: &Option<Self>) {
         match traffic {
-            Some(traffic) => traffic.cancellation().await,
+            Some(traffic) => {
+                let mut receiver = traffic.cancel.subscribe();
+                let _ = receiver.wait_for(|closed| *closed).await;
+            }
             None => std::future::pending().await,
         }
     }

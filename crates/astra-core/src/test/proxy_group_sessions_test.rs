@@ -133,3 +133,31 @@ async fn lease_keeps_only_epochs_alive_after_configuration_owner_drops() {
     drop(client);
     assert!(weak.upgrade().is_none());
 }
+
+#[tokio::test]
+async fn lease_cancellation_works_across_inline_and_fallback_group_counts() {
+    let sessions = Arc::new(Sessions::default());
+    let empty = sessions.lease(&[]);
+    assert!(!empty.is_cancelled());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(10), empty.cancelled())
+            .await
+            .is_err()
+    );
+
+    for count in [1usize, 2, 3, 4] {
+        let path: Vec<String> = (0..count).map(|i| format!("g{count}_{i}")).collect();
+        let lease = sessions.lease(&path);
+        assert!(!lease.is_cancelled());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), lease.cancelled())
+                .await
+                .is_err()
+        );
+        sessions.disconnect(&path[count - 1], "switch");
+        assert!(lease.is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(1), lease.cancelled())
+            .await
+            .unwrap();
+    }
+}

@@ -21,7 +21,10 @@ use spin::Mutex as SpinMutex;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{
-        mpsc::{unbounded_channel, Receiver, Sender, UnboundedReceiver, UnboundedSender},
+        mpsc::{
+            error::TrySendError, unbounded_channel, Receiver, Sender, UnboundedReceiver,
+            UnboundedSender,
+        },
         Notify,
     },
 };
@@ -42,7 +45,6 @@ enum TcpSocketState {
 }
 
 struct TcpSocketControl {
-    dropped: bool,
     send_buffer: crate::staging::Staging,
     send_waker: Option<Waker>,
     recv_buffer: crate::staging::Staging,
@@ -51,13 +53,31 @@ struct TcpSocketControl {
     send_state: TcpSocketState,
 }
 
+struct SocketControl {
+    dropped: AtomicBool,
+    inner: SpinMutex<TcpSocketControl>,
+}
+
+impl SocketControl {
+    fn new(control: TcpSocketControl) -> Self {
+        Self {
+            dropped: AtomicBool::new(false),
+            inner: SpinMutex::new(control),
+        }
+    }
+
+    fn lock(&self) -> spin::MutexGuard<'_, TcpSocketControl> {
+        self.inner.lock()
+    }
+}
+
 struct TcpSocketCreation {
     control: SharedControl,
     socket: TcpSocket<'static>,
 }
 
 type SharedNotify = Arc<Notify>;
-type SharedControl = Arc<SpinMutex<TcpSocketControl>>;
+type SharedControl = Arc<SocketControl>;
 
 struct TcpListenerRunner;
 
@@ -102,109 +122,169 @@ impl TcpListenerRunner {
         tcp_staging_buffer_size: Option<u32>,
         tcp_socket_limit: usize,
     ) -> std::io::Result<()> {
-        let mut connections: HashMap<(SocketAddr, SocketAddr), Weak<SpinMutex<TcpSocketControl>>> =
+        const MAX_BATCH: usize = 32;
+        let mut connections: HashMap<(SocketAddr, SocketAddr), Weak<SocketControl>> =
             HashMap::new();
-        while let Some(frame) = tcp_rx.recv().await {
-            let packet = match IpPacket::new_checked(frame.as_slice()) {
-                Ok(p) => p,
-                Err(err) => {
-                    error!("invalid TCP IP packet: {:?}", err,);
-                    continue;
-                }
-            };
+        while let Some(first_frame) = tcp_rx.recv().await {
+            let mut forwarded = false;
+            let mut current = Some(first_frame);
+            let mut batch_count = 0usize;
 
-            // Specially handle icmp packet by TCP interface.
-            if matches!(packet.protocol(), IpProtocol::Icmp | IpProtocol::Icmpv6) {
-                iface_ingress_tx
-                    .send(frame)
-                    .await
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
+            while let Some(frame) = current.take() {
+                batch_count += 1;
+                let mut should_forward = false;
+
+                match IpPacket::new_checked(frame.as_slice()) {
+                    Ok(packet) => {
+                        // Specially handle icmp packet by TCP interface.
+                        if matches!(packet.protocol(), IpProtocol::Icmp | IpProtocol::Icmpv6) {
+                            should_forward = true;
+                        } else {
+                            let src_ip = packet.src_addr();
+                            let dst_ip = packet.dst_addr();
+                            let payload = packet.payload();
+
+                            match TcpPacket::new_checked(payload) {
+                                Ok(tcp_packet) => {
+                                    let src_port = tcp_packet.src_port();
+                                    let dst_port = tcp_packet.dst_port();
+
+                                    let src_addr = SocketAddr::new(src_ip, src_port);
+                                    let dst_addr = SocketAddr::new(dst_ip, dst_port);
+
+                                    // TCP first handshake packet, create a new Connection
+                                    let is_syn = tcp_packet.syn() && !tcp_packet.ack();
+                                    if is_syn {
+                                        connections.retain(|_, control| control.strong_count() > 0);
+                                    }
+                                    let mut accept_ok = true;
+                                    if is_syn && !connections.contains_key(&(src_addr, dst_addr)) {
+                                        // Reserve capacity before allocating TCP windows and staging buffers.
+                                        // Retransmitted SYNs must reuse the original socket.
+                                        if connections.len() >= tcp_socket_limit {
+                                            accept_ok = false;
+                                        } else {
+                                            let mut socket = TcpSocket::new(
+                                                TcpSocketBuffer::new(vec![
+                                                    0u8;
+                                                    tcp_recv_buffer_size as usize
+                                                ]),
+                                                TcpSocketBuffer::new(vec![
+                                                    0u8;
+                                                    tcp_send_buffer_size as usize
+                                                ]),
+                                            );
+                                            socket.set_keep_alive(Some(Duration::from_secs(28)));
+                                            // FIXME: It should follow system's setting. 7200 is Linux's default.
+                                            socket.set_timeout(Some(Duration::from_secs(7200)));
+                                            socket.set_nagle_enabled(false);
+                                            socket.set_ack_delay(None);
+
+                                            if let Err(err) = socket.listen(dst_addr) {
+                                                error!("listen error: {:?}", err);
+                                                accept_ok = false;
+                                            } else {
+                                                trace!(
+                                                    "created TCP connection for {} <-> {}",
+                                                    src_addr,
+                                                    dst_addr
+                                                );
+
+                                                let control =
+                                                    Arc::new(SocketControl::new(TcpSocketControl {
+                                                        send_buffer: crate::staging::Staging::new(
+                                                            tcp_staging_buffer_size
+                                                                .unwrap_or(tcp_send_buffer_size)
+                                                                as usize,
+                                                            tcp_staging_buffer_size.is_some(),
+                                                        ),
+                                                        send_waker: None,
+                                                        recv_buffer: crate::staging::Staging::new(
+                                                            tcp_staging_buffer_size
+                                                                .unwrap_or(tcp_recv_buffer_size)
+                                                                as usize,
+                                                            tcp_staging_buffer_size.is_some(),
+                                                        ),
+                                                        recv_waker: None,
+                                                        recv_state: TcpSocketState::Normal,
+                                                        send_state: TcpSocketState::Normal,
+                                                    }));
+
+                                                connections.insert(
+                                                    (src_addr, dst_addr),
+                                                    Arc::downgrade(&control),
+                                                );
+                                                stream_tx
+                                                    .send(TcpStream {
+                                                        src_addr,
+                                                        dst_addr,
+                                                        notify: notify.clone(),
+                                                        control: control.clone(),
+                                                    })
+                                                    .map_err(|e| {
+                                                        std::io::Error::new(
+                                                            std::io::ErrorKind::BrokenPipe,
+                                                            e,
+                                                        )
+                                                    })?;
+                                                socket_tx
+                                                    .send(TcpSocketCreation { control, socket })
+                                                    .map_err(|e| {
+                                                        std::io::Error::new(
+                                                            std::io::ErrorKind::BrokenPipe,
+                                                            e,
+                                                        )
+                                                    })?;
+                                            }
+                                        }
+                                    }
+                                    should_forward = accept_ok;
+                                }
+                                Err(err) => {
+                                    error!("invalid TCP err: {err}, src_ip: {src_ip}, dst_ip: {dst_ip}, payload: {payload:?}");
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        error!("invalid TCP IP packet: {:?}", err,);
+                    }
+                }
+
+                if should_forward {
+                    match iface_ingress_tx.try_send(frame) {
+                        Ok(()) => {
+                            forwarded = true;
+                        }
+                        Err(TrySendError::Full(frame)) => {
+                            if forwarded {
+                                iface_ingress_tx_avail.store(true, Ordering::Release);
+                                notify.notify_one();
+                            }
+                            iface_ingress_tx.send(frame).await.map_err(|e| {
+                                std::io::Error::new(std::io::ErrorKind::BrokenPipe, e)
+                            })?;
+                            forwarded = true;
+                            break;
+                        }
+                        Err(TrySendError::Closed(e)) => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                format!("ingress channel closed ({} bytes)", e.len()),
+                            ));
+                        }
+                    }
+                }
+
+                if batch_count < MAX_BATCH {
+                    current = tcp_rx.try_recv().ok();
+                }
+            }
+
+            if forwarded {
                 iface_ingress_tx_avail.store(true, Ordering::Release);
                 notify.notify_one();
-                continue;
             }
-
-            let src_ip = packet.src_addr();
-            let dst_ip = packet.dst_addr();
-            let payload = packet.payload();
-
-            let packet = match TcpPacket::new_checked(payload) {
-                Ok(p) => p,
-                Err(err) => {
-                    error!("invalid TCP err: {err}, src_ip: {src_ip}, dst_ip: {dst_ip}, payload: {payload:?}");
-                    continue;
-                }
-            };
-            let src_port = packet.src_port();
-            let dst_port = packet.dst_port();
-
-            let src_addr = SocketAddr::new(src_ip, src_port);
-            let dst_addr = SocketAddr::new(dst_ip, dst_port);
-
-            // TCP first handshake packet, create a new Connection
-            if packet.syn() && !packet.ack() {
-                connections.retain(|_, control| control.strong_count() > 0);
-            }
-            if packet.syn() && !packet.ack() && !connections.contains_key(&(src_addr, dst_addr)) {
-                // Reserve capacity before allocating TCP windows and staging buffers.
-                // Retransmitted SYNs must reuse the original socket.
-                if connections.len() >= tcp_socket_limit {
-                    continue;
-                }
-                let mut socket = TcpSocket::new(
-                    TcpSocketBuffer::new(vec![0u8; tcp_recv_buffer_size as usize]),
-                    TcpSocketBuffer::new(vec![0u8; tcp_send_buffer_size as usize]),
-                );
-                socket.set_keep_alive(Some(Duration::from_secs(28)));
-                // FIXME: It should follow system's setting. 7200 is Linux's default.
-                socket.set_timeout(Some(Duration::from_secs(7200)));
-                // NO ACK delay
-                // socket.set_ack_delay(None);
-
-                if let Err(err) = socket.listen(dst_addr) {
-                    error!("listen error: {:?}", err);
-                    continue;
-                }
-
-                trace!("created TCP connection for {} <-> {}", src_addr, dst_addr);
-
-                let control = Arc::new(SpinMutex::new(TcpSocketControl {
-                    dropped: false,
-                    send_buffer: crate::staging::Staging::new(
-                        tcp_staging_buffer_size.unwrap_or(tcp_send_buffer_size) as usize,
-                        tcp_staging_buffer_size.is_some(),
-                    ),
-                    send_waker: None,
-                    recv_buffer: crate::staging::Staging::new(
-                        tcp_staging_buffer_size.unwrap_or(tcp_recv_buffer_size) as usize,
-                        tcp_staging_buffer_size.is_some(),
-                    ),
-                    recv_waker: None,
-                    recv_state: TcpSocketState::Normal,
-                    send_state: TcpSocketState::Normal,
-                }));
-
-                connections.insert((src_addr, dst_addr), Arc::downgrade(&control));
-                stream_tx
-                    .send(TcpStream {
-                        src_addr,
-                        dst_addr,
-                        notify: notify.clone(),
-                        control: control.clone(),
-                    })
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
-                socket_tx
-                    .send(TcpSocketCreation { control, socket })
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
-            }
-
-            // Pipeline tcp stream packet
-            iface_ingress_tx
-                .send(frame)
-                .await
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
-            iface_ingress_tx_avail.store(true, Ordering::Release);
-            notify.notify_one();
         }
         Ok(())
     }
@@ -218,6 +298,7 @@ impl TcpListenerRunner {
         mut socket_rx: UnboundedReceiver<TcpSocketCreation>,
     ) -> std::io::Result<()> {
         let mut socket_set = SocketSet::new(vec![]);
+        let mut last_idle_check = std::time::Instant::now();
         loop {
             while let Ok(TcpSocketCreation { control, socket }) = socket_rx.try_recv() {
                 let handle = socket_set.add(socket);
@@ -227,7 +308,7 @@ impl TcpListenerRunner {
             // Drop means both application halves are gone. Graceful FIN alone
             // can retain unread/full buffers for the two-hour TCP timeout.
             for (handle, control) in &sockets {
-                if control.lock().dropped {
+                if control.dropped.load(Ordering::Acquire) {
                     socket_set.get_mut::<TcpSocket>(*handle).abort();
                 }
             }
@@ -242,6 +323,12 @@ impl TcpListenerRunner {
 
             // Check all the sockets' status
             let mut sockets_to_remove = Vec::new();
+            let now = std::time::Instant::now();
+            let check_idle =
+                now.duration_since(last_idle_check) >= std::time::Duration::from_secs(1);
+            if check_idle {
+                last_idle_check = now;
+            }
 
             for (socket_handle, control) in sockets.iter() {
                 let socket_handle = *socket_handle;
@@ -279,9 +366,10 @@ impl TcpListenerRunner {
                     control.send_state = TcpSocketState::Closing;
                 }
 
-                let now = std::time::Instant::now();
-                control.send_buffer.idle(now);
-                control.recv_buffer.idle(now);
+                if check_idle {
+                    control.send_buffer.idle(now);
+                    control.recv_buffer.idle(now);
+                }
                 control.recv_buffer.grow_if_full(socket.can_recv());
 
                 // Check if readable
@@ -502,8 +590,8 @@ pub struct TcpStream {
 
 impl Drop for TcpStream {
     fn drop(&mut self) {
+        self.control.dropped.store(true, Ordering::Release);
         let mut control = self.control.lock();
-        control.dropped = true;
         control.recv_waker = None;
         control.send_waker = None;
 

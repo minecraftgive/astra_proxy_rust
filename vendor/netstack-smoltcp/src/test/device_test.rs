@@ -35,3 +35,15 @@ fn receive_keeps_in_buf_packet_when_out_buf_is_full() {
         .expect("in_buf packet must not have been dropped while out_buf was full");
     assert_eq!(rx_token.consume(|buf| buf.to_vec()), b"payload");
 }
+
+#[test]
+fn capabilities_skip_rx_checksum_verification_but_keep_tx_generation() {
+    let (out_tx, _out_rx) = channel::<AnyIpPktFrame>(1);
+    let (device, _, _) = VirtualDevice::new(out_tx, 1500);
+    let caps = device.capabilities();
+    assert!(matches!(caps.checksum.ipv4, Checksum::Tx));
+    assert!(matches!(caps.checksum.tcp, Checksum::Tx));
+    assert!(matches!(caps.checksum.udp, Checksum::Tx));
+    assert!(matches!(caps.checksum.icmpv4, Checksum::Tx));
+    assert!(matches!(caps.checksum.icmpv6, Checksum::Tx));
+}

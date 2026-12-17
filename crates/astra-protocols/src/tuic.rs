@@ -185,6 +185,9 @@ impl Client {
         transport.max_idle_timeout(Some(Duration::from_secs(idle_secs).try_into()?));
         transport.max_concurrent_uni_streams(64u32.into());
         transport.max_concurrent_bidi_streams(0u32.into());
+        transport.stream_receive_window((4 * 1024 * 1024u32).into());
+        transport.receive_window((16 * 1024 * 1024u32).into());
+        transport.send_window(8 * 1024 * 1024);
         transport.datagram_receive_buffer_size(Some(512 * 1024));
         transport.datagram_send_buffer_size(512 * 1024);
         match cfg.congestion_control.as_deref().unwrap_or("cubic") {
@@ -394,6 +397,9 @@ impl Client {
         &self,
         target: &Target,
     ) -> Result<Box<dyn meow_common::ProxyPacketConn>> {
+        let mut encoded_target = Vec::new();
+        encode_address(&mut encoded_target, target)?;
+        let encoded_target = bytes::Bytes::from(encoded_target);
         let session = self.session().await?;
         let (send, receive) = tokio::sync::mpsc::channel(256);
         let id = {
@@ -414,6 +420,7 @@ impl Client {
             session,
             id,
             target: target.clone(),
+            encoded_target,
             native: self.udp_native,
             next_packet: std::sync::atomic::AtomicU16::new(0),
             closed: std::sync::atomic::AtomicBool::new(false),
@@ -490,6 +497,7 @@ struct PacketConnection {
     session: Arc<Session>,
     id: u16,
     target: Target,
+    encoded_target: bytes::Bytes,
     native: bool,
     next_packet: std::sync::atomic::AtomicU16,
     closed: std::sync::atomic::AtomicBool,
@@ -534,6 +542,27 @@ fn proxy_error(error: impl std::fmt::Display) -> meow_common::MeowError {
 }
 
 #[cfg(feature = "client")]
+fn encode_udp_fragment(
+    id: u16,
+    packet_id: u16,
+    count: u8,
+    index: u8,
+    encoded_target: &[u8],
+    body: &[u8],
+) -> Vec<u8> {
+    let addr_part: &[u8] = if index > 0 { &[255] } else { encoded_target };
+    let mut out = Vec::with_capacity(10 + addr_part.len() + body.len());
+    out.extend_from_slice(&[5, 2]);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&packet_id.to_be_bytes());
+    out.extend_from_slice(&[count, index]);
+    out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    out.extend_from_slice(addr_part);
+    out.extend_from_slice(body);
+    out
+}
+
+#[cfg(feature = "client")]
 #[async_trait::async_trait]
 impl meow_common::ProxyPacketConn for PacketConnection {
     async fn write_packet(&self, data: &[u8], _address: &SocketAddr) -> meow_common::Result<usize> {
@@ -543,29 +572,34 @@ impl meow_common::ProxyPacketConn for PacketConnection {
         if data.len() > MAX_UDP {
             return Err(proxy_error("UDP packet too large"));
         }
-        let mut address = Vec::new();
-        encode_address(&mut address, &self.target).map_err(proxy_error)?;
+        let addr_len = self.encoded_target.len();
         let capacity = if self.native {
             self.session
                 .connection
                 .max_datagram_size()
-                .and_then(|mtu| mtu.checked_sub(10 + address.len()))
+                .and_then(|mtu| mtu.checked_sub(10 + addr_len))
                 .filter(|n| *n > 0)
                 .ok_or_else(|| proxy_error("QUIC datagrams unavailable"))?
         } else {
             MAX_UDP
         };
+        let count = data.len().max(1).div_ceil(capacity);
+        if count > 255 {
+            return Err(proxy_error("UDP fragment count"));
+        }
         let packet_id = self.next_packet.fetch_add(1, Ordering::Relaxed);
-        let packets = crate::datagram::encode(
-            u32::from(self.id),
-            packet_id,
-            &self.target,
-            data,
-            astra_model::config::server::Protocol::Tuic,
-            capacity + 10 + address.len(),
-        )
-        .map_err(proxy_error)?;
-        for packet in packets {
+        for index in 0..count {
+            let begin = index * capacity;
+            let end = (begin + capacity).min(data.len());
+            let body = &data[begin.min(data.len())..end];
+            let packet = encode_udp_fragment(
+                self.id,
+                packet_id,
+                count as u8,
+                index as u8,
+                &self.encoded_target,
+                body,
+            );
             if self.native {
                 self.session
                     .connection

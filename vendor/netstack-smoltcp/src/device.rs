@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use smoltcp::{
-    phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
+    phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken},
     time::Instant,
 };
 use tokio::sync::mpsc::{channel, Permit, Receiver, Sender};
@@ -69,6 +69,14 @@ impl Device for VirtualDevice {
         let mut capabilities = DeviceCapabilities::default();
         capabilities.medium = Medium::Ip;
         capabilities.max_transmission_unit = self.mtu;
+        // Frames arriving from the local OS kernel TUN driver are generated in
+        // kernel memory; skip redundant RX checksum verification while keeping
+        // TX checksum generation required by the kernel.
+        capabilities.checksum.ipv4 = Checksum::Tx;
+        capabilities.checksum.tcp = Checksum::Tx;
+        capabilities.checksum.udp = Checksum::Tx;
+        capabilities.checksum.icmpv4 = Checksum::Tx;
+        capabilities.checksum.icmpv6 = Checksum::Tx;
         capabilities
     }
 }

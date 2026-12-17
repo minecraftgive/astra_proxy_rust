@@ -34,6 +34,8 @@ async fn accepted_socket_keeps_tcp_windows_with_smaller_staging_rings() {
         let stream = stream_rx.recv().await.unwrap();
         assert_eq!(accepted.socket.recv_capacity(), 256 * 1024);
         assert_eq!(accepted.socket.send_capacity(), 512 * 1024);
+        assert!(!accepted.socket.nagle_enabled());
+        assert_eq!(accepted.socket.ack_delay(), None);
         let control = stream.control.lock();
         assert_eq!(
             control.recv_buffer.capacity(),

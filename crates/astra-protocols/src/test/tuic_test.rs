@@ -101,3 +101,43 @@ fn udp_framing_validates_lengths_and_addresses() {
         assert!(decode_packet(&malformed).is_err());
     }
 }
+
+#[test]
+fn pre_encoded_udp_fragments_match_datagram_encoder_wire_format() {
+    for host in ["example.test", "127.0.0.1", "::1"] {
+        let target = Target {
+            host: host.into(),
+            port: 53,
+        };
+        let mut encoded_target = Vec::new();
+        encode_address(&mut encoded_target, &target).unwrap();
+        for payload in [&b""[..], &b"hello"[..], &[0xAB; 1200][..]] {
+            let capacity = 300usize;
+            let expected = crate::datagram::encode(
+                42,
+                99,
+                &target,
+                payload,
+                astra_model::config::server::Protocol::Tuic,
+                capacity + 10 + encoded_target.len(),
+            )
+            .unwrap();
+            let count = payload.len().max(1).div_ceil(capacity);
+            let actual: Vec<Vec<u8>> = (0..count)
+                .map(|index| {
+                    let begin = index * capacity;
+                    let end = (begin + capacity).min(payload.len());
+                    encode_udp_fragment(
+                        42,
+                        99,
+                        count as u8,
+                        index as u8,
+                        &encoded_target,
+                        &payload[begin.min(payload.len())..end],
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
+}
