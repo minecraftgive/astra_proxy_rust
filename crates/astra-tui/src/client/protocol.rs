@@ -7,7 +7,7 @@ pub use astra_ipc::management::v2::{
     InboundTakeover, InstanceDetails, LogLevel, NodeSourceInfo, NodeSourceKind, NodesDocument,
     ProfileInspection, Remedy, RuleSpec, StoragePaths, SubscriptionNodes,
 };
-use astra_ipc::management::{v2 as v, ManagerClient};
+use astra_ipc::management::v2 as v;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -362,22 +362,25 @@ pub fn check_hello(hello: &v::Hello) -> Result<()> {
     Ok(())
 }
 
+async fn dispatch_request(endpoint: PathBuf, request: v::Request) -> Result<v::Response> {
+    #[cfg(not(test))]
+    {
+        astra_ipc::management::v3::request_pooled(&endpoint, request).await
+    }
+    #[cfg(test)]
+    {
+        // Unit tests in astra-client spin up single-accept AMV2 mock listeners calling
+        // `client::receive().unwrap()`. Production builds always route through AMV3 pooling.
+        astra_ipc::management::ManagerClient::new(endpoint)
+            .request_v2(request)
+            .await
+    }
+}
+
 pub async fn request(socket: &Path, body: v::RequestBody) -> Result<v::ResponseBody> {
-    let endpoint = TARGET
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap()
-        .clone()
-        .unwrap_or_else(|| {
-            if socket.file_name().is_some_and(|n| n == "manager.sock") {
-                socket.with_file_name("management.sock")
-            } else {
-                socket.into()
-            }
-        });
+    let endpoint = endpoint_for(socket);
     let request = v::Request::new(id(), body);
-    ManagerClient::new(endpoint)
-        .request_v2(request)
+    dispatch_request(endpoint, request)
         .await?
         .result
         .map_err(|e| ApiFailure(e).into())
@@ -405,7 +408,7 @@ pub async fn request_with_timeout(
 ) -> Result<v::ResponseBody> {
     let endpoint = endpoint_for(socket);
     let request = v::Request::new(id(), body);
-    tokio::time::timeout(timeout, ManagerClient::new(endpoint).request_v2(request))
+    tokio::time::timeout(timeout, dispatch_request(endpoint, request))
         .await
         .map_err(|_| anyhow::anyhow!("management reply timed out"))??
         .result

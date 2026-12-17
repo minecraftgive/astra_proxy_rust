@@ -57,6 +57,12 @@ pub async fn receive<R: AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
         &magic == b"AMV2",
         "management protocol v{VERSION} required; restart the outdated manager"
     );
+    receive_after_magic(stream).await
+}
+
+pub async fn receive_after_magic<R: AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
+    stream: &mut R,
+) -> anyhow::Result<T> {
     let length = stream.read_u32().await? as usize;
     anyhow::ensure!(length <= MAX_FRAME_BYTES, "management frame exceeds limit");
     let mut bytes = vec![0; length];

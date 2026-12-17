@@ -663,3 +663,217 @@ async fn saturated_ipc_connections_return_structured_conflict_not_broken_pipe() 
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn amv3_and_amv2_dual_stack_coexistence_and_concurrent_multiplexed_rpcs() {
+    let temporary = ipc_test_dir();
+    let (endpoint, mut service) = start_ipc_service(temporary.path(), 8).await;
+    let v2_client = ManagerClient::new(endpoint.clone());
+
+    // Warm up and verify AMV2 works.
+    let v2_hello = request(&v2_client, "v2-ready", RequestBody::Query(Query::Hello)).await;
+    assert!(matches!(v2_hello, ResponseBody::Hello(_)));
+
+    // Run 32 concurrent AMV3 RPCs over the single pooled persistent socket alongside AMV2 calls.
+    let mut tasks = JoinSet::new();
+    for idx in 0..32 {
+        let ep = endpoint.clone();
+        tasks.spawn(async move {
+            let body = if idx % 2 == 0 {
+                RequestBody::Query(Query::Hello)
+            } else {
+                RequestBody::Query(Query::Instances)
+            };
+            let resp = astra_ipc::management::v3::request_pooled(
+                &ep,
+                Request::new(format!("v3-concurrent-{idx}"), body),
+            )
+            .await
+            .expect("AMV3 pooled RPC failed");
+            assert_eq!(resp.id, format!("v3-concurrent-{idx}"));
+            resp.result.expect("AMV3 RPC returned error")
+        });
+    }
+    for idx in 0..4 {
+        let c = v2_client.clone();
+        tasks.spawn(async move {
+            request(
+                &c,
+                &format!("v2-concurrent-{idx}"),
+                RequestBody::Query(Query::Hello),
+            )
+            .await
+        });
+    }
+    let mut completed = 0usize;
+    while let Some(res) = tasks.join_next().await {
+        res.unwrap();
+        completed += 1;
+    }
+    assert_eq!(completed, 36);
+
+    astra_ipc::management::v3::evict_endpoint(&endpoint).await;
+    request(
+        &v2_client,
+        "shutdown",
+        RequestBody::Execute {
+            operation_id: "shutdown-dual-stack".into(),
+            command: Command::Shutdown,
+        },
+    )
+    .await;
+    timeout(Duration::from_secs(5), service.join_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn amv3_push_stream_delivers_instances_updated_under_50ms() {
+    use std::os::unix::fs::PermissionsExt;
+    let temporary = ipc_test_dir();
+    let (endpoint, mut service) = start_ipc_service(temporary.path(), 8).await;
+
+    let stub_core = temporary.path().join("bin").join("astra-core");
+    std::fs::write(
+        &stub_core,
+        "#!/bin/sh\nif [ \"$1\" = --check-stdin ]; then cat >/dev/null; exit 0; fi\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub_core, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Ensure actor is ready before subscribing.
+    let hello = astra_ipc::management::v3::request_pooled(
+        &endpoint,
+        Request::new("v3-ready", RequestBody::Query(Query::Hello)),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(hello.result.unwrap(), ResponseBody::Hello(_)));
+
+    let mut events_rx = astra_ipc::management::v3::subscribe_events(&endpoint)
+        .await
+        .expect("AMV3 subscribe_events failed");
+    // Give the server task a brief moment to register the watch receiver.
+    sleep(Duration::from_millis(20)).await;
+
+    let source = temporary.path().join("config").join("push-demo.toml");
+    std::fs::write(&source, "auto_start=false\n").unwrap();
+
+    let create_resp = astra_ipc::management::v3::request_pooled(
+        &endpoint,
+        Request::new(
+            "add-push-demo",
+            RequestBody::Execute {
+                operation_id: "op-add-push-demo".into(),
+                command: Command::Add {
+                    name: "push-demo".into(),
+                    config: source,
+                },
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    create_resp.result.expect("Command::Add failed");
+
+    let started = tokio::time::Instant::now();
+    let push_latency = timeout(Duration::from_secs(2), async {
+        loop {
+            match events_rx.recv().await {
+                Some(astra_ipc::management::v3::PushEvent::InstancesUpdated {
+                    cursor,
+                    instances_json,
+                }) => {
+                    if cursor > 0 && instances_json.contains("push-demo") {
+                        return started.elapsed();
+                    }
+                }
+                Some(_) => continue,
+                None => panic!("push stream closed unexpectedly"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for PushEvent::InstancesUpdated");
+
+    assert!(
+        push_latency < Duration::from_millis(50),
+        "expected PushEvent delivery under 50ms, took {push_latency:?}"
+    );
+
+    drop(events_rx);
+    astra_ipc::management::v3::evict_endpoint(&endpoint).await;
+    let v2_client = ManagerClient::new(endpoint.clone());
+    request(
+        &v2_client,
+        "shutdown",
+        RequestBody::Execute {
+            operation_id: "shutdown-push-stream".into(),
+            command: Command::Shutdown,
+        },
+    )
+    .await;
+    timeout(Duration::from_secs(5), service.join_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn amv3_client_disconnect_releases_permits_and_cleans_up_subscriptions() {
+    let temporary = ipc_test_dir();
+    let (endpoint, mut service) = start_ipc_service(temporary.path(), 6).await;
+
+    // Open and drop 12 distinct AMV3 clients with active subscriptions (> ipc_connections=6
+    // and > events_capacity=3). All permits & subscription tasks must clean up immediately on EOF.
+    for idx in 0..12 {
+        let client = astra_ipc::management::v3::Amv3Client::connect(endpoint.clone())
+            .await
+            .expect("AMV3 connect failed");
+        let _sub = client.subscribe(0).await.expect("AMV3 subscribe failed");
+        let resp = client
+            .request(Request::new(
+                format!("ephemeral-{idx}"),
+                RequestBody::Query(Query::Hello),
+            ))
+            .await
+            .expect("AMV3 hello failed");
+        assert!(matches!(resp.result.unwrap(), ResponseBody::Hello(_)));
+        drop(_sub);
+        drop(client);
+        sleep(Duration::from_millis(5)).await;
+    }
+
+    sleep(Duration::from_millis(50)).await;
+    let recovered = astra_ipc::management::v3::request_pooled(
+        &endpoint,
+        Request::new("after-disconnects", RequestBody::Query(Query::Hello)),
+    )
+    .await
+    .expect("AMV3 request after disconnects failed");
+    assert!(matches!(recovered.result.unwrap(), ResponseBody::Hello(_)));
+
+    astra_ipc::management::v3::evict_endpoint(&endpoint).await;
+    let v2_client = ManagerClient::new(endpoint.clone());
+    request(
+        &v2_client,
+        "shutdown",
+        RequestBody::Execute {
+            operation_id: "shutdown-disconnects".into(),
+            command: Command::Shutdown,
+        },
+    )
+    .await;
+    timeout(Duration::from_secs(5), service.join_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

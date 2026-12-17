@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
-use astra_ipc::management::{config::ManagerConfig, v2::*};
-use std::{sync::Arc, time::Duration};
+use astra_ipc::management::{config::ManagerConfig, v2::*, v3};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 pub async fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -165,6 +165,384 @@ async fn send_response(
     .await;
 }
 
+async fn read_magic(stream: &mut astra_platform::platform::LocalStream) -> Option<[u8; 4]> {
+    use tokio::io::AsyncReadExt;
+    let mut magic = [0u8; 4];
+    match tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut magic)).await {
+        Ok(Ok(_)) => Some(magic),
+        _ => None,
+    }
+}
+
+async fn reject_overflow_connection(stream: &mut astra_platform::platform::LocalStream) {
+    let Some(magic) = read_magic(stream).await else {
+        return;
+    };
+    if &magic == b"AMV2" {
+        if let Ok(Ok(request)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            astra_ipc::management::client::receive_after_magic::<_, Request>(stream),
+        )
+        .await
+        {
+            let response = Response::error(
+                request.id,
+                ErrorCode::Conflict,
+                "Management service busy; retry shortly",
+            );
+            send_response(stream, &response).await;
+        }
+    } else if magic == v3::MAGIC {
+        if let Ok(Ok(frame)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            v3::read_frame_after_magic(stream),
+        )
+        .await
+        {
+            if frame.header.kind == v3::FrameKind::RpcRequest {
+                if let Ok(request) = serde_json::from_slice::<Request>(&frame.payload) {
+                    let response = Response::error(
+                        request.id,
+                        ErrorCode::Conflict,
+                        "Management service busy; retry shortly",
+                    );
+                    if let Ok(bytes) = v3::encode_json_frame(
+                        v3::FrameKind::RpcResponse,
+                        0,
+                        frame.header.stream_id,
+                        &response,
+                    ) {
+                        use tokio::io::AsyncWriteExt;
+                        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                            stream.write_all(&bytes).await?;
+                            stream.flush().await
+                        })
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn serve_amv2_after_magic(
+    stream: &mut astra_platform::platform::LocalStream,
+    agent: Arc<crate::agent::AgentService>,
+    events_ref: Arc<tokio::sync::Semaphore>,
+) {
+    let request = match tokio::time::timeout(
+        Duration::from_secs(5),
+        astra_ipc::management::client::receive_after_magic::<_, Request>(stream),
+    )
+    .await
+    {
+        Ok(Ok(request)) => request,
+        _ => return,
+    };
+    let request_id = request.id.clone();
+    let _events_permit = if matches!(&request.body, RequestBody::Query(Query::Events { .. })) {
+        match tokio::time::timeout(Duration::from_secs(2), events_ref.acquire_owned()).await {
+            Ok(Ok(permit)) => Some(permit),
+            _ => {
+                let response = Response::error(
+                    request_id,
+                    ErrorCode::Conflict,
+                    "Too many concurrent event stream subscribers",
+                );
+                send_response(stream, &response).await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    match &request.body {
+        RequestBody::Query(_) => {
+            let handle = agent.handle(request);
+            tokio::pin!(handle);
+            tokio::select! {
+                response = &mut handle => {
+                    send_response(stream, &response).await;
+                }
+                _ = wait_peer_disconnect(stream) => {}
+                _ = tokio::time::sleep(Duration::from_secs(90)) => {
+                    let response = Response::error(
+                        request_id,
+                        ErrorCode::Internal,
+                        "Management query timed out",
+                    );
+                    send_response(stream, &response).await;
+                }
+            }
+        }
+        RequestBody::Execute { .. } | RequestBody::Local(_) => {
+            let response = match tokio::time::timeout(
+                Duration::from_secs(300),
+                agent.handle(request),
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(_) => Response::error(
+                    request_id,
+                    ErrorCode::OutcomeUnknown,
+                    "Management operation timed out; query operation ID before retrying",
+                ),
+            };
+            send_response(stream, &response).await;
+        }
+    }
+}
+
+async fn send_amv3_response(
+    writer_tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    stream_id: u32,
+    response: &Response,
+) {
+    if let Ok(bytes) = v3::encode_json_frame(v3::FrameKind::RpcResponse, 0, stream_id, response) {
+        let _ = writer_tx.send(bytes).await;
+    }
+}
+
+fn dispatch_amv3_frame(
+    frame: v3::Frame,
+    agent: &Arc<crate::agent::AgentService>,
+    events_ref: &Arc<tokio::sync::Semaphore>,
+    writer_tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    subscriptions: &mut HashMap<u32, tokio::task::JoinHandle<()>>,
+    in_flight_queries: &mut tokio::task::JoinSet<()>,
+) {
+    let stream_id = frame.header.stream_id;
+    match frame.header.kind {
+        v3::FrameKind::Ping => {
+            if let Ok(bytes) = v3::encode_frame(
+                v3::FrameKind::Pong,
+                v3::Codec::Bincode,
+                0,
+                stream_id,
+                &frame.payload,
+            ) {
+                let tx = writer_tx.clone();
+                in_flight_queries.spawn(async move {
+                    let _ = tx.send(bytes).await;
+                });
+            }
+        }
+        v3::FrameKind::RpcRequest => {
+            let request: Request = match serde_json::from_slice(&frame.payload) {
+                Ok(req) => req,
+                Err(_) => return,
+            };
+            let request_id = request.id.clone();
+            let agent = agent.clone();
+            let writer_tx = writer_tx.clone();
+            match &request.body {
+                RequestBody::Query(_) => {
+                    let is_events =
+                        matches!(&request.body, RequestBody::Query(Query::Events { .. }));
+                    let events_ref = events_ref.clone();
+                    in_flight_queries.spawn(async move {
+                        let _events_permit = if is_events {
+                            match tokio::time::timeout(
+                                Duration::from_secs(2),
+                                events_ref.acquire_owned(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(permit)) => Some(permit),
+                                _ => {
+                                    let response = Response::error(
+                                        request_id,
+                                        ErrorCode::Conflict,
+                                        "Too many concurrent event stream subscribers",
+                                    );
+                                    send_amv3_response(&writer_tx, stream_id, &response).await;
+                                    return;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let response = match tokio::time::timeout(
+                            Duration::from_secs(90),
+                            agent.handle(request),
+                        )
+                        .await
+                        {
+                            Ok(response) => response,
+                            Err(_) => Response::error(
+                                request_id,
+                                ErrorCode::Internal,
+                                "Management query timed out",
+                            ),
+                        };
+                        send_amv3_response(&writer_tx, stream_id, &response).await;
+                    });
+                }
+                RequestBody::Execute { .. } | RequestBody::Local(_) => {
+                    // Accepted Execute/Local operations survive client disconnect just like AMV2.
+                    tokio::spawn(async move {
+                        let response = match tokio::time::timeout(
+                            Duration::from_secs(300),
+                            agent.handle(request),
+                        )
+                        .await
+                        {
+                            Ok(response) => response,
+                            Err(_) => Response::error(
+                                request_id,
+                                ErrorCode::OutcomeUnknown,
+                                "Management operation timed out; query operation ID before retrying",
+                            ),
+                        };
+                        send_amv3_response(&writer_tx, stream_id, &response).await;
+                    });
+                }
+            }
+        }
+        v3::FrameKind::Subscribe => {
+            let sub_req = if frame.payload.is_empty() {
+                v3::SubscribeRequest { cursor: 0 }
+            } else {
+                match v3::decode_bincode_payload::<v3::SubscribeRequest>(&frame.payload) {
+                    Ok(req) => req,
+                    Err(_) => return,
+                }
+            };
+            if let Some(previous) = subscriptions.remove(&stream_id) {
+                previous.abort();
+            }
+            let agent = agent.clone();
+            let events_ref = events_ref.clone();
+            let writer_tx = writer_tx.clone();
+            let handle = tokio::spawn(async move {
+                let Ok(Ok(_events_permit)) =
+                    tokio::time::timeout(Duration::from_secs(2), events_ref.acquire_owned()).await
+                else {
+                    return;
+                };
+                let mut rx = agent.subscribe_events();
+                let mut last_cursor = sub_req.cursor;
+                let current = *rx.borrow_and_update();
+                if current > last_cursor {
+                    if let Ok(instances_json) = agent.instances_json().await {
+                        let event = v3::PushEvent::InstancesUpdated {
+                            cursor: current,
+                            instances_json,
+                        };
+                        if let Ok(bytes) =
+                            v3::encode_bincode_frame(v3::FrameKind::PushEvent, 0, stream_id, &event)
+                        {
+                            if writer_tx.send(bytes).await.is_err() {
+                                return;
+                            }
+                            last_cursor = current;
+                        }
+                    }
+                }
+                while rx.changed().await.is_ok() {
+                    let seq = *rx.borrow_and_update();
+                    if seq <= last_cursor {
+                        continue;
+                    }
+                    if let Ok(instances_json) = agent.instances_json().await {
+                        let event = v3::PushEvent::InstancesUpdated {
+                            cursor: seq,
+                            instances_json,
+                        };
+                        if let Ok(bytes) =
+                            v3::encode_bincode_frame(v3::FrameKind::PushEvent, 0, stream_id, &event)
+                        {
+                            if writer_tx.send(bytes).await.is_err() {
+                                break;
+                            }
+                            last_cursor = seq;
+                        }
+                    }
+                }
+            });
+            subscriptions.insert(stream_id, handle);
+        }
+        v3::FrameKind::Unsubscribe => {
+            if let Some(handle) = subscriptions.remove(&stream_id) {
+                handle.abort();
+            }
+        }
+        v3::FrameKind::Pong | v3::FrameKind::RpcResponse | v3::FrameKind::PushEvent => {}
+    }
+}
+
+async fn serve_amv3_session(
+    mut stream: astra_platform::platform::LocalStream,
+    agent: Arc<crate::agent::AgentService>,
+    events_ref: Arc<tokio::sync::Semaphore>,
+) {
+    let first_frame = match tokio::time::timeout(
+        Duration::from_secs(5),
+        v3::read_frame_after_magic(&mut stream),
+    )
+    .await
+    {
+        Ok(Ok(frame)) => frame,
+        _ => return,
+    };
+
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+    let writer_task = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        while let Some(bytes) = writer_rx.recv().await {
+            if writer.write_all(&bytes).await.is_err() {
+                break;
+            }
+            while let Ok(more) = writer_rx.try_recv() {
+                if writer.write_all(&more).await.is_err() {
+                    return;
+                }
+            }
+            if writer.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut subscriptions: HashMap<u32, tokio::task::JoinHandle<()>> = HashMap::new();
+    let mut in_flight_queries: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+
+    dispatch_amv3_frame(
+        first_frame,
+        &agent,
+        &events_ref,
+        &writer_tx,
+        &mut subscriptions,
+        &mut in_flight_queries,
+    );
+
+    loop {
+        while in_flight_queries.try_join_next().is_some() {}
+        match v3::read_frame(&mut reader).await {
+            Ok(Some(frame)) => {
+                dispatch_amv3_frame(
+                    frame,
+                    &agent,
+                    &events_ref,
+                    &writer_tx,
+                    &mut subscriptions,
+                    &mut in_flight_queries,
+                );
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+
+    for (_, handle) in subscriptions.drain() {
+        handle.abort();
+    }
+    in_flight_queries.abort_all();
+    drop(writer_tx);
+    writer_task.abort();
+}
+
 async fn serve_local(
     listener: astra_platform::platform::LocalListener,
     agent: Arc<crate::agent::AgentService>,
@@ -204,88 +582,18 @@ async fn serve_local(
                         _capacity_permit = Some(promoted);
                     }
                     _ => {
-                        if let Ok(Ok(request)) = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            astra_ipc::management::client::receive::<_, Request>(&mut stream),
-                        )
-                        .await
-                        {
-                            let response = Response::error(
-                                request.id,
-                                ErrorCode::Conflict,
-                                "Management service busy; retry shortly",
-                            );
-                            send_response(&mut stream, &response).await;
-                        }
+                        reject_overflow_connection(&mut stream).await;
                         return;
                     }
                 }
             }
-            let request = match tokio::time::timeout(
-                Duration::from_secs(5),
-                astra_ipc::management::client::receive::<_, Request>(&mut stream),
-            )
-            .await
-            {
-                Ok(Ok(request)) => request,
-                _ => return,
+            let Some(magic) = read_magic(&mut stream).await else {
+                return;
             };
-            let request_id = request.id.clone();
-            let _events_permit = if matches!(&request.body, RequestBody::Query(Query::Events { .. }))
-            {
-                match tokio::time::timeout(Duration::from_secs(2), events_ref.acquire_owned()).await
-                {
-                    Ok(Ok(permit)) => Some(permit),
-                    _ => {
-                        let response = Response::error(
-                            request_id,
-                            ErrorCode::Conflict,
-                            "Too many concurrent event stream subscribers",
-                        );
-                        send_response(&mut stream, &response).await;
-                        return;
-                    }
-                }
-            } else {
-                None
-            };
-            match &request.body {
-                RequestBody::Query(_) => {
-                    let handle = agent.handle(request);
-                    tokio::pin!(handle);
-                    tokio::select! {
-                        response = &mut handle => {
-                            send_response(&mut stream, &response).await;
-                        }
-                        _ = wait_peer_disconnect(&mut stream) => {
-                            return;
-                        }
-                        _ = tokio::time::sleep(Duration::from_secs(90)) => {
-                            let response = Response::error(
-                                request_id,
-                                ErrorCode::Internal,
-                                "Management query timed out",
-                            );
-                            send_response(&mut stream, &response).await;
-                        }
-                    }
-                }
-                RequestBody::Execute { .. } | RequestBody::Local(_) => {
-                    let response = match tokio::time::timeout(
-                        Duration::from_secs(300),
-                        agent.handle(request),
-                    )
-                    .await
-                    {
-                        Ok(response) => response,
-                        Err(_) => Response::error(
-                            request_id,
-                            ErrorCode::OutcomeUnknown,
-                            "Management operation timed out; query operation ID before retrying",
-                        ),
-                    };
-                    send_response(&mut stream, &response).await;
-                }
+            if &magic == b"AMV2" {
+                serve_amv2_after_magic(&mut stream, agent, events_ref).await;
+            } else if magic == v3::MAGIC {
+                serve_amv3_session(stream, agent, events_ref).await;
             }
         });
     }

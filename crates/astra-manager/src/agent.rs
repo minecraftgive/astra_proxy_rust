@@ -133,6 +133,13 @@ impl AgentService {
     pub(crate) fn supervisor(&self) -> Result<&InstanceSupervisor> {
         self.native.get().context("Native actor not initialized")
     }
+    pub(crate) fn subscribe_events(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.registry.subscribe_events()
+    }
+    pub(crate) async fn instances_json(&self) -> Result<String> {
+        let items = self.instances().await?;
+        Ok(serde_json::to_string(&items)?)
+    }
     pub async fn handle(&self, request: Request) -> Response {
         // Keep the dispatch state out of callers such as the reconnect handshake.
         // Windows' 1 MiB main stack otherwise overflows when nested futures poll.
