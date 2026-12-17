@@ -487,11 +487,11 @@ impl App {
         reuse_rules: Option<Arc<routing::Rules>>,
     ) -> Result<Self> {
         // Keep source_text for watch/digest comparisons; only the migrated profile is executed.
-        let (effective, warning) = astra_platform::config_migration::core_for_host(&source_text)?;
+        let (table, warning) = astra_platform::config_migration::core_table_for_host(&source_text)?;
         if let Some(warning) = warning {
             eprintln!("WARN {warning}");
         }
-        let mut config: ProxyConfig = toml::from_str(&effective)?;
+        let mut config: ProxyConfig = table.try_into()?;
         astra_platform::instance_settings::Client::apply(
             &astra_platform::storage::runtime_root()?,
             path,
@@ -714,9 +714,10 @@ impl App {
             .filter_map(|group| group.interface.as_ref())
         {
             if !native_interfaces.contains_key(interface) {
+                let subset = reachable_outbounds_for_interface(interface, &config, &outbounds);
                 native_interfaces.insert(
                     interface.clone(),
-                    Arc::new(native::compile(&config.outbounds, &chain_base)?),
+                    Arc::new(native::compile(&subset, &chain_base)?),
                 );
             }
         }
@@ -884,6 +885,46 @@ struct BundleNodeCheckInput {
     text: Option<String>,
 }
 
+fn reachable_outbounds_for_interface(
+    interface: &str,
+    config: &ProxyConfig,
+    outbounds: &HashMap<String, OutboundConfig>,
+) -> Vec<OutboundConfig> {
+    let mut visited_groups = std::collections::HashSet::new();
+    let mut visited_tags = std::collections::HashSet::new();
+    let mut queue: Vec<&str> = config
+        .proxy_groups
+        .iter()
+        .filter_map(|(name, group)| {
+            (group.interface.as_deref() == Some(interface)).then_some(name.as_str())
+        })
+        .collect();
+    while let Some(name) = queue.pop() {
+        if let Some(group) = config.proxy_groups.get(name) {
+            if visited_groups.insert(name) {
+                for member in &group.members {
+                    queue.push(member.as_str());
+                }
+                if let Some(selected) = group.selected.as_deref() {
+                    queue.push(selected);
+                }
+            }
+        } else if let Some(outbound) = outbounds.get(name) {
+            if visited_tags.insert(name) {
+                if let Some(hop) = outbound.dialer_proxy() {
+                    queue.push(hop);
+                }
+            }
+        }
+    }
+    config
+        .outbounds
+        .iter()
+        .filter(|ob| visited_tags.contains(ob.tag()))
+        .cloned()
+        .collect()
+}
+
 fn check_nodes_from_str(
     core_path: &std::path::Path,
     node_file: Option<&std::path::Path>,
@@ -900,8 +941,8 @@ fn check_nodes_from_str(
         astra_model::config::DOCUMENT_LIMIT,
         "configuration",
     )?;
-    let (effective, _) = astra_platform::config_migration::core_for_host(&core_text)?;
-    let config: ProxyConfig = toml::from_str(&effective)?;
+    let (table, _) = astra_platform::config_migration::core_table_for_host(&core_text)?;
+    let config: ProxyConfig = table.try_into()?;
     let core_dir = core_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -2014,5 +2055,53 @@ members = ['b1']
             format!("{err:#}").contains("conflicting proxy group `Shared`"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn native_interfaces_compiles_only_reachable_outbounds_including_dialer_proxy() {
+        let core_text = r#"
+socks5_listen = '127.0.0.1:1080'
+
+[[outbounds]]
+kind = 'socks5'
+tag = 'hop1'
+server = '127.0.0.1:1001'
+
+[[outbounds]]
+kind = 'socks5'
+tag = 'leaf'
+server = '127.0.0.1:1002'
+dialer_proxy = 'hop1'
+
+[[outbounds]]
+kind = 'socks5'
+tag = 'unrelated'
+server = '127.0.0.1:1003'
+
+[proxy_groups.outer]
+members = ['inner']
+interface = 'en0'
+
+[proxy_groups.inner]
+members = ['leaf']
+
+[proxy_groups.PROXY]
+members = ['outer', 'unrelated']
+"#;
+        let app = App::from_texts(
+            std::path::Path::new("iface-subset.toml"),
+            core_text.into(),
+            Some("default_action = 'proxy:PROXY'\n".into()),
+        )
+        .unwrap();
+        let en0_registry = app.native_interfaces.get("en0").expect("en0 compiled");
+        assert!(en0_registry.contains_key("leaf"));
+        assert!(en0_registry.contains_key("hop1"));
+        assert!(
+            !en0_registry.contains_key("unrelated"),
+            "unreachable outbound should not be compiled for interface en0"
+        );
+        // Default registry still contains all outbounds.
+        assert!(app.native.contains_key("unrelated"));
     }
 }

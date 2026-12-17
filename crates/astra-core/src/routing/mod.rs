@@ -41,7 +41,29 @@ pub(crate) struct RouteDecision {
     pub(crate) expanded_index: Option<usize>,
 }
 
-pub(crate) type DecisionCache = Cache<CacheKey, CachedDecision>;
+pub(crate) type DecisionCache = Cache<CacheKey, Arc<CachedDecision>>;
+
+enum DecisionOutcome {
+    Direct,
+    Global,
+    Rule {
+        cached: Arc<CachedDecision>,
+        revision: u64,
+    },
+}
+
+impl DecisionOutcome {
+    fn action_ref(&self) -> &RouteAction {
+        static DIRECT: RouteAction = RouteAction::Direct;
+        static GLOBAL: std::sync::LazyLock<RouteAction> =
+            std::sync::LazyLock::new(|| RouteAction::Proxy("PROXY".into()));
+        match self {
+            Self::Direct => &DIRECT,
+            Self::Global => &GLOBAL,
+            Self::Rule { cached, .. } => &cached.action,
+        }
+    }
+}
 
 pub(crate) fn decision_cache(ttl: u64) -> Option<DecisionCache> {
     (ttl > 0).then(|| {
@@ -232,8 +254,14 @@ impl Rules {
         cache: Option<&DecisionCache>,
         query: Query<'_>,
     ) -> Result<RouteAction> {
-        self.decide_detailed(mode, cache, query)
-            .map(|decision| decision.action)
+        self.observe_decision(mode, cache, &query).map(|outcome| match outcome {
+            DecisionOutcome::Direct => RouteAction::Direct,
+            DecisionOutcome::Global => RouteAction::Proxy("PROXY".into()),
+            DecisionOutcome::Rule { cached, .. } => match Arc::try_unwrap(cached) {
+                Ok(owned) => owned.action,
+                Err(shared) => shared.action.clone(),
+            },
+        })
     }
 
     pub(crate) fn decide_detailed(
@@ -242,19 +270,64 @@ impl Rules {
         cache: Option<&DecisionCache>,
         query: Query<'_>,
     ) -> Result<RouteDecision> {
+        self.observe_decision(mode, cache, &query).map(|outcome| match outcome {
+            DecisionOutcome::Direct => RouteDecision {
+                action: RouteAction::Direct,
+                rule_number: None,
+                rule_summary: Some("mode: direct".into()),
+                source_condition: None,
+                rule_revision: None,
+                expanded_index: None,
+            },
+            DecisionOutcome::Global => RouteDecision {
+                action: RouteAction::Proxy("PROXY".into()),
+                rule_number: None,
+                rule_summary: Some("mode: global".into()),
+                source_condition: None,
+                rule_revision: None,
+                expanded_index: None,
+            },
+            DecisionOutcome::Rule { cached, revision } => match Arc::try_unwrap(cached) {
+                Ok(owned) => RouteDecision {
+                    action: owned.action,
+                    rule_number: owned.rule_number,
+                    rule_summary: owned.rule_summary,
+                    source_condition: owned.source_condition,
+                    rule_revision: Some(revision),
+                    expanded_index: owned.expanded_index,
+                },
+                Err(shared) => RouteDecision {
+                    action: shared.action.clone(),
+                    rule_number: shared.rule_number,
+                    rule_summary: shared.rule_summary.clone(),
+                    source_condition: shared.source_condition.clone(),
+                    rule_revision: Some(revision),
+                    expanded_index: shared.expanded_index,
+                },
+            },
+        })
+    }
+
+    fn observe_decision(
+        &self,
+        mode: Mode,
+        cache: Option<&DecisionCache>,
+        query: &Query<'_>,
+    ) -> Result<DecisionOutcome> {
         let Query {
             target,
             inbound,
             network,
             process,
             destination_ip,
-        } = query;
+        } = *query;
         let operation = astra_model::observe::operation!("routing", "路由决策");
-        let result = self.decide_inner(mode, cache, &query);
+        let result = self.decide_inner(mode, cache, query);
         operation.finish(result.is_ok());
         match &result {
-            Ok(decision) => {
-                match &decision.action {
+            Ok(outcome) => {
+                let action = outcome.action_ref();
+                match action {
                     RouteAction::Direct => {
                         astra_model::observe::counter!("routing.direct", "路由：直连决策").add(1)
                     }
@@ -265,7 +338,7 @@ impl Rules {
                         astra_model::observe::counter!("routing.proxy", "路由：代理决策").add(1)
                     }
                 }
-                tracing::debug!(target:"astra_route",phase="route",host=?target.host,port=target.port,?destination_ip,?inbound,?network,?process,action=?decision.action,"route selected");
+                tracing::debug!(target:"astra_route",phase="route",host=?target.host,port=target.port,?destination_ip,?inbound,?network,?process,?action,"route selected");
             }
             Err(error) => {
                 tracing::debug!(target:"astra_route",phase="route_failed",host=?target.host,port=target.port,?inbound,?network,%error,"routing failed")
@@ -279,7 +352,7 @@ impl Rules {
         mode: Mode,
         cache: Option<&DecisionCache>,
         query: &Query<'_>,
-    ) -> Result<RouteDecision> {
+    ) -> Result<DecisionOutcome> {
         let Query {
             target,
             inbound,
@@ -290,25 +363,11 @@ impl Rules {
         match mode {
             Mode::Direct => {
                 astra_model::observe::counter!("routing.cache_bypass", "路由缓存：绕过查询").add(1);
-                return Ok(RouteDecision {
-                    action: RouteAction::Direct,
-                    rule_number: None,
-                    rule_summary: Some("mode: direct".into()),
-                    source_condition: None,
-                    rule_revision: None,
-                    expanded_index: None,
-                });
+                return Ok(DecisionOutcome::Direct);
             }
             Mode::Global => {
                 astra_model::observe::counter!("routing.cache_bypass", "路由缓存：绕过查询").add(1);
-                return Ok(RouteDecision {
-                    action: RouteAction::Proxy("PROXY".into()),
-                    rule_number: None,
-                    rule_summary: Some("mode: global".into()),
-                    source_condition: None,
-                    rule_revision: None,
-                    expanded_index: None,
-                });
+                return Ok(DecisionOutcome::Global);
             }
             Mode::Rule => {}
         }
@@ -329,14 +388,7 @@ impl Rules {
         if let Some(cache) = cache {
             if let Some(cached) = cache.get(&key) {
                 astra_model::observe::counter!("routing.cache_hits", "路由缓存：命中").add(1);
-                return Ok(RouteDecision {
-                    action: cached.action,
-                    rule_number: cached.rule_number,
-                    rule_summary: cached.rule_summary,
-                    source_condition: cached.source_condition,
-                    rule_revision: Some(revision),
-                    expanded_index: cached.expanded_index,
-                });
+                return Ok(DecisionOutcome::Rule { cached, revision });
             }
             astra_model::observe::counter!("routing.cache_misses", "路由缓存：未命中").add(1);
         } else {
@@ -350,13 +402,13 @@ impl Rules {
         let rule_summary = decision.path.rule_summary();
         let expanded_index = decision.path.expanded_index();
         let source_condition = decision.path.source_condition();
-        let cached = CachedDecision {
+        let cached = Arc::new(CachedDecision {
             action: decision.action,
             rule_number,
             rule_summary,
             source_condition,
             expanded_index,
-        };
+        });
         if let Some(cache) = cache {
             let key = CacheKey {
                 destination_ip,
@@ -366,17 +418,10 @@ impl Rules {
                 inbound,
                 process: process.cloned(),
             };
-            cache.insert(key, cached.clone());
+            cache.insert(key, Arc::clone(&cached));
             astra_model::observe::counter!("routing.cache_inserts", "路由缓存：写入").add(1);
         }
-        Ok(RouteDecision {
-            action: cached.action,
-            rule_number: cached.rule_number,
-            rule_summary: cached.rule_summary,
-            source_condition: cached.source_condition,
-            rule_revision: Some(revision),
-            expanded_index: cached.expanded_index,
-        })
+        Ok(DecisionOutcome::Rule { cached, revision })
     }
 }
 

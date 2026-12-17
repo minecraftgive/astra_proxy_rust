@@ -71,6 +71,18 @@ impl ResourceLoader {
         self.load(base, path, url, interval, limit, decode)
             .map(|result| (result.bytes, result.value))
     }
+    pub fn load_decoded<T>(
+        &self,
+        base: &Path,
+        path: &str,
+        url: Option<&str>,
+        interval: u64,
+        limit: u64,
+        decode: impl Fn(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        self.load_inner(base, path, url, interval, limit, decode, false)
+            .map(|result| result.value)
+    }
     pub fn load<T>(
         &self,
         base: &Path,
@@ -80,6 +92,19 @@ impl ResourceLoader {
         limit: u64,
         decode: impl Fn(&[u8]) -> Result<T>,
     ) -> Result<LoadResult<T>> {
+        self.load_inner(base, path, url, interval, limit, decode, true)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn load_inner<T>(
+        &self,
+        base: &Path,
+        path: &str,
+        url: Option<&str>,
+        interval: u64,
+        limit: u64,
+        decode: impl Fn(&[u8]) -> Result<T>,
+        retain_bytes: bool,
+    ) -> Result<LoadResult<T>> {
         let source = resolve(base, path);
         let path = if url.is_some() {
             astra_platform::storage::runtime_path(&source, "resources")?
@@ -87,13 +112,22 @@ impl ResourceLoader {
             source.clone()
         };
         let read = || -> Result<(Vec<u8>, T)> {
-            let mut data = Vec::new();
             let input = if path.exists() { &path } else { &source };
-            fs::File::open(input)?
-                .take(limit.saturating_add(1))
-                .read_to_end(&mut data)?;
+            let file = fs::File::open(input)?;
+            let initial_cap = match file.metadata() {
+                Ok(meta) if meta.is_file() => {
+                    ensure!(meta.len() <= limit, "resource exceeds size limit");
+                    usize::try_from(meta.len()).unwrap_or(0)
+                }
+                _ => 0,
+            };
+            let mut data = Vec::with_capacity(initial_cap);
+            file.take(limit.saturating_add(1)).read_to_end(&mut data)?;
             ensure!(data.len() as u64 <= limit, "resource exceeds size limit");
             let parsed = decode(&data)?;
+            if !retain_bytes {
+                data = Vec::new();
+            }
             Ok((data, parsed))
         };
         let Some(url) = url else {
@@ -155,6 +189,9 @@ impl ResourceLoader {
                 &data,
                 astra_platform::storage::WritePolicy::runtime(),
             )?;
+            if !retain_bytes {
+                data = Vec::new();
+            }
             Ok((data, parsed))
         })();
         match (update, cached) {

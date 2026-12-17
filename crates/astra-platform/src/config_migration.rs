@@ -32,6 +32,27 @@ pub fn core_for_host(source: &str) -> Result<(Cow<'_, str>, Option<String>)> {
     Ok((Cow::Owned(toml::to_string(&table)?), Some(warning)))
 }
 
+/// Prepare an in-memory profile table for this host without serializing back to TOML.
+/// Keep the original source text for editing and digests.
+pub fn core_table_for_host(source: &str) -> Result<(toml::Table, Option<String>)> {
+    let mut table = fields(source, "invalid configuration TOML")?;
+    let effective = migrate_table(source, Kind::Core, &table)?;
+    if let Cow::Owned(converted) = &effective {
+        table = fields(converted, "invalid migrated configuration TOML")?;
+    }
+    let ignored = astra_model::document::Platform::current().filter_core_options(&mut table);
+    let warning = if ignored.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Ignoring unsupported configuration on {}: {}",
+            std::env::consts::OS,
+            ignored.join(", ")
+        ))
+    };
+    Ok((table, warning))
+}
+
 pub fn manager(source: &str) -> Result<Cow<'_, str>> {
     migrate(source, Kind::Manager)
 }

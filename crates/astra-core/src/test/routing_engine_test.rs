@@ -799,3 +799,232 @@ fn regex_fallback_preserves_decisions_and_explanations() {
         assert_eq!((d.action, engine.matched_condition(&d.path)), expected);
     }
 }
+
+#[test]
+fn overlapping_cidr_intervals_preserve_priority_boundaries_and_explanations() {
+    let engine = compile(
+        r#"
+        direct_local = false
+        [[rules]]
+        kind = 'ip_cidr'
+        value = '10.1.0.0/16'
+        action = 'block'
+        [[rules]]
+        kind = 'ip_cidr'
+        value = '10.0.0.0/8'
+        action = 'direct'
+        [[rules]]
+        kind = 'ip_cidr'
+        value = '10.2.0.0/16'
+        action = 'proxy:SHADOWED'
+        [[rules]]
+        kind = 'ip_cidr'
+        value = '255.255.255.255/32'
+        action = 'block'
+        [[rules]]
+        kind = 'ip_cidr'
+        value = '0.0.0.0/0'
+        action = 'proxy:CATCHALL4'
+        [[rules]]
+        kind = 'ip_cidr'
+        value = '2001:db8:1::/48'
+        action = 'block'
+        [[rules]]
+        kind = 'ip_cidr'
+        value = '2001:db8::/32'
+        action = 'direct'
+        [[rules]]
+        kind = 'ip_cidr'
+        value = 'ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128'
+        action = 'block'
+        [[rules]]
+        kind = 'ip_cidr'
+        value = '::/0'
+        action = 'proxy:CATCHALL6'
+        "#,
+    );
+
+    // IPv4: earlier /16 wins over later /8; later /8 wins on both sides of the split and shadows later /16.
+    let d_before = engine.decision(&request("10.0.255.255", None));
+    assert_eq!(d_before.action, RouteAction::Direct);
+    assert_eq!(
+        engine.matched_condition(&d_before.path),
+        Some(("ip_cidr".into(), "10.0.0.0/8".into()))
+    );
+
+    let d_inner = engine.decision(&request("10.1.42.7", None));
+    assert_eq!(d_inner.action, RouteAction::Block);
+    assert_eq!(
+        engine.matched_condition(&d_inner.path),
+        Some(("ip_cidr".into(), "10.1.0.0/16".into()))
+    );
+
+    let d_after = engine.decision(&request("10.2.0.1", None));
+    assert_eq!(d_after.action, RouteAction::Direct);
+    assert_eq!(
+        engine.matched_condition(&d_after.path),
+        Some(("ip_cidr".into(), "10.0.0.0/8".into()))
+    );
+
+    // Boundary max address and /0 catch-all
+    assert_eq!(
+        engine.decide(&request("255.255.255.255", None)),
+        RouteAction::Block
+    );
+    assert_eq!(
+        engine.decide(&request("1.1.1.1", None)),
+        RouteAction::Proxy("CATCHALL4".into())
+    );
+    assert_eq!(
+        engine.decide(&request("0.0.0.0", None)),
+        RouteAction::Proxy("CATCHALL4".into())
+    );
+
+    // IPv6: split /32 around earlier /48 + max address + ::/0
+    let d6_before = engine.decision(&request("2001:db8::1", None));
+    assert_eq!(d6_before.action, RouteAction::Direct);
+    assert_eq!(
+        engine.matched_condition(&d6_before.path),
+        Some(("ip_cidr".into(), "2001:db8::/32".into()))
+    );
+    assert_eq!(
+        engine.decide(&request("2001:db8:1::1", None)),
+        RouteAction::Block
+    );
+    let d6_after = engine.decision(&request("2001:db8:2::1", None));
+    assert_eq!(d6_after.action, RouteAction::Direct);
+    assert_eq!(
+        engine.matched_condition(&d6_after.path),
+        Some(("ip_cidr".into(), "2001:db8::/32".into()))
+    );
+    assert_eq!(
+        engine.decide(&request("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", None)),
+        RouteAction::Block
+    );
+    assert_eq!(
+        engine.decide(&request("2606:4700:4700::1111", None)),
+        RouteAction::Proxy("CATCHALL6".into())
+    );
+}
+
+#[test]
+fn priority_short_circuiting_preserves_earliest_rule_across_matchers() {
+    // 1. Earlier suffix beats later regex, keyword, and pattern.
+    let suffix_first = compile(
+        r#"
+        [[rules]]
+        kind = 'domain_suffix'
+        value = 'example.com'
+        action = 'direct'
+        [[rules]]
+        kind = 'domain_regex'
+        value = '.*example\.com$'
+        action = 'block'
+        [[rules]]
+        kind = 'domain_keyword'
+        value = 'example'
+        action = 'proxy:KW'
+        [[rules]]
+        kind = 'domain_pattern'
+        value = '*.example.com'
+        action = 'proxy:PAT'
+        "#,
+    );
+    assert_eq!(
+        suffix_first.decide(&request("api.example.com", None)),
+        RouteAction::Direct
+    );
+    assert_eq!(
+        suffix_first.decide(&request("example.org", None)),
+        RouteAction::Proxy("KW".into())
+    );
+
+    // 2. Earlier regex/keyword/pattern beats later exact/suffix.
+    let regex_first = compile(
+        r#"
+        [[rules]]
+        kind = 'domain_regex'
+        value = '^special\.example\.com$'
+        action = 'block'
+        [[rules]]
+        kind = 'domain_keyword'
+        value = 'kwmatch'
+        action = 'proxy:KW'
+        [[rules]]
+        kind = 'domain_pattern'
+        value = 'pat.*.com'
+        action = 'proxy:PAT'
+        [[rules]]
+        kind = 'domain_exact'
+        value = 'special.example.com'
+        action = 'direct'
+        [[rules]]
+        kind = 'domain_suffix'
+        value = 'example.com'
+        action = 'direct'
+        "#,
+    );
+    assert_eq!(
+        regex_first.decide(&request("special.example.com", None)),
+        RouteAction::Block
+    );
+    assert_eq!(
+        regex_first.decide(&request("kwmatch.example.com", None)),
+        RouteAction::Proxy("KW".into())
+    );
+    assert_eq!(
+        regex_first.decide(&request("pat.example.com", None)),
+        RouteAction::Proxy("PAT".into())
+    );
+    assert_eq!(
+        regex_first.decide(&request("plain.example.com", None)),
+        RouteAction::Direct
+    );
+
+    // 3. Earlier CIDR beats later domain rule; earlier domain rule beats later CIDR.
+    let cidr_vs_domain = compile(
+        r#"
+        [[rules]]
+        kind = 'ip_cidr'
+        value = '198.51.100.0/24'
+        action = 'block'
+        [[rules]]
+        kind = 'domain_exact'
+        value = 'both.test'
+        action = 'direct'
+        [[rules]]
+        kind = 'ip_cidr'
+        value = '203.0.113.0/24'
+        action = 'proxy:LATE_CIDR'
+        "#,
+    );
+    let mut req_early = request("both.test", None);
+    req_early.destination_ip = Some("198.51.100.5".parse().unwrap());
+    assert_eq!(cidr_vs_domain.decide(&req_early), RouteAction::Block);
+
+    let mut req_late = request("both.test", None);
+    req_late.destination_ip = Some("203.0.113.5".parse().unwrap());
+    assert_eq!(cidr_vs_domain.decide(&req_late), RouteAction::Direct);
+}
+
+#[test]
+fn domain_pattern_matches_stack_and_overflow_label_counts() {
+    let engine = compile(
+        r#"
+        [[rules]]
+        kind = 'domain_pattern'
+        value = 'a.*.example.com'
+        action = 'block'
+        "#,
+    );
+    assert_eq!(
+        engine.decide(&request("a.mid.example.com", None)),
+        RouteAction::Block
+    );
+    // >128 labels exercises the heap fallback without panicking.
+    let deep = vec!["a"; 135].join(".");
+    assert_eq!(
+        engine.decide(&request(&deep, None)),
+        RouteAction::Proxy("edge".into())
+    );
+}

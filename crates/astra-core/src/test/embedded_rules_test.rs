@@ -129,7 +129,7 @@ async fn config_reload_increments_revision_and_invalidates_decision_cache() {
                 inbound: Inbound::Socks5,
                 process: None,
             })
-            .map(|entry| entry.action),
+            .map(|entry| entry.action.clone()),
         Some(RouteAction::Proxy("PROXY".into()))
     );
 

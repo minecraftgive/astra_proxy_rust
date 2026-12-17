@@ -5,7 +5,8 @@ use astra_model::RouteRequest;
 use ipnet::IpNet;
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap},
     net::IpAddr,
     path::Path,
 };
@@ -173,6 +174,8 @@ pub struct RuleEngine {
     direct_local: bool,
     geoip: Option<GeoDatabase>,
     countries: HashMap<Box<str>, Entry>,
+    /// Non-LAN `GeoDatabase::Dat` countries sorted by `entry.index` ascending for early exit.
+    countries_dat: Vec<(Box<str>, Entry)>,
     keywords: Vec<(Box<str>, Entry)>,
     keyword_matcher: Option<aho_corasick::AhoCorasick>,
     regexes: Vec<(Box<str>, Entry)>,
@@ -188,8 +191,21 @@ pub struct RuleEngine {
     suffix: HashMap<Box<str>, Entry>,
     port: HashMap<u16, Entry>,
     network: HashMap<u8, Entry>,
-    v4: Vec<(u8, HashMap<u32, Entry>)>,
-    v6: Vec<(u8, HashMap<u128, Entry>)>,
+    /// Flat sorted non-overlapping IPv4 CIDR intervals resolved by earliest `entry.index`.
+    v4: Vec<(u32, u32, Entry)>,
+    /// Flat sorted non-overlapping IPv6 CIDR intervals resolved by earliest `entry.index`.
+    v6: Vec<(u128, u128, Entry)>,
+    /// Original CIDR specs `(network, prefix_len, entry_index)` retained for `condition_at`.
+    v4_cidrs: Vec<(u32, u8, u32)>,
+    v6_cidrs: Vec<(u128, u8, u32)>,
+    min_geoip_idx: u32,
+    min_v4_idx: u32,
+    min_v6_idx: u32,
+    min_exact_idx: u32,
+    min_suffix_idx: u32,
+    min_regex_idx: u32,
+    min_keyword_idx: u32,
+    min_pattern_idx: u32,
 }
 
 fn compile_regex(pattern: &str) -> Result<regex::Regex> {
@@ -355,19 +371,147 @@ fn consider<'a>(best: &mut Option<&'a Entry>, candidate: Option<&'a Entry>) {
     }
 }
 
-fn mask4(bits: u8) -> u32 {
-    if bits == 0 {
-        0
-    } else {
-        u32::MAX << (32 - bits)
+#[inline]
+fn can_beat(best: Option<&Entry>, min_idx: u32) -> bool {
+    min_idx != u32::MAX && best.is_none_or(|current| min_idx < current.index)
+}
+
+/// Zero-allocation equivalent of `normalize_domain(s).map(|_| ())`.
+fn validate_domain(s: &str) -> Result<()> {
+    let d = s.trim_end_matches('.');
+    if d.is_empty()
+        || d.len() > 253
+        || d.chars().any(char::is_whitespace)
+        || d.contains([',', '/', '\\', '+', '\0'])
+        || d.split('.').any(str::is_empty)
+    {
+        bail!("invalid domain rule: {s}");
+    }
+    Ok(())
+}
+
+/// Insert a validated domain into `map`, avoiding intermediate `String` allocation
+/// when `raw` is already lowercase without a trailing dot (the common GeoSite case).
+fn insert_domain_entry(
+    map: &mut HashMap<Box<str>, Entry>,
+    raw: &str,
+    entry: Entry,
+) -> Result<()> {
+    anyhow::ensure!(!raw.contains('*'), "use domain_pattern for wildcards");
+    if !raw.ends_with('.') && !raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        validate_domain(raw)?;
+        if !map.contains_key(raw) {
+            map.insert(Box::from(raw), entry);
+        }
+        return Ok(());
+    }
+    let key = normalize_domain(raw)?;
+    map.entry(key.into_boxed_str()).or_insert(entry);
+    Ok(())
+}
+
+trait CidrAddr: Copy + Ord {
+    fn checked_add_one(self) -> Option<Self>;
+    fn sub_one(self) -> Self;
+}
+
+impl CidrAddr for u32 {
+    #[inline]
+    fn checked_add_one(self) -> Option<Self> {
+        self.checked_add(1)
+    }
+    #[inline]
+    fn sub_one(self) -> Self {
+        self - 1
     }
 }
-fn mask6(bits: u8) -> u128 {
-    if bits == 0 {
-        0
-    } else {
-        u128::MAX << (128 - bits)
+
+impl CidrAddr for u128 {
+    #[inline]
+    fn checked_add_one(self) -> Option<Self> {
+        self.checked_add(1)
     }
+    #[inline]
+    fn sub_one(self) -> Self {
+        self - 1
+    }
+}
+
+/// Flatten potentially overlapping inclusive CIDR intervals into a sorted,
+/// non-overlapping table where each address maps to the lowest-`index` matching rule.
+fn build_cidr_table<T: CidrAddr>(mut raw: Vec<(T, T, Entry)>) -> Vec<(T, T, Entry)> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.index.cmp(&b.2.index)));
+    let mut active: BinaryHeap<Reverse<(u32, T, u32)>> = BinaryHeap::new();
+    let mut out: Vec<(T, T, Entry)> = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut cur = raw[0].0;
+
+    while i < raw.len() || !active.is_empty() {
+        if active.is_empty() {
+            cur = raw[i].0;
+        }
+        while i < raw.len() && raw[i].0 <= cur {
+            let (_, end, entry) = raw[i];
+            active.push(Reverse((entry.index, end, entry.action)));
+            i += 1;
+        }
+        while let Some(&Reverse((_, end, _))) = active.peek() {
+            if end < cur {
+                active.pop();
+            } else {
+                break;
+            }
+        }
+        let Some(&Reverse((best_idx, best_end, best_action))) = active.peek() else {
+            continue;
+        };
+        let seg_end = if i < raw.len() && raw[i].0 <= best_end {
+            raw[i].0.sub_one()
+        } else {
+            best_end
+        };
+        let entry = Entry {
+            index: best_idx,
+            action: best_action,
+        };
+        if let Some(last) = out.last_mut() {
+            if last.2.index == entry.index && last.1.checked_add_one() == Some(cur) {
+                last.1 = seg_end;
+            } else {
+                out.push((cur, seg_end, entry));
+            }
+        } else {
+            out.push((cur, seg_end, entry));
+        }
+        match seg_end.checked_add_one() {
+            Some(next) => cur = next,
+            None => break,
+        }
+    }
+    out.shrink_to_fit();
+    out
+}
+
+#[inline]
+fn lookup_cidr<T: Copy + Ord>(table: &[(T, T, Entry)], ip: T) -> Option<&Entry> {
+    let first = table.first()?;
+    if ip < first.0 || ip > table.last()?.1 {
+        return None;
+    }
+    let idx = table.partition_point(|&(start, _, _)| start <= ip);
+    let (_, end, entry) = &table[idx - 1];
+    (ip <= *end).then_some(entry)
+}
+
+#[derive(Default)]
+struct GeositeCounts {
+    suffix: usize,
+    exact: usize,
+    keyword: usize,
+    regex: usize,
 }
 
 impl RuleEngine {
@@ -538,77 +682,86 @@ impl RuleEngine {
             && loader.policy() == crate::routing::resource::LoadPolicy::Refresh;
 
         let load_geosite = |path: &str| {
-            loader
-                .load_resource_with(
-                    base,
-                    path,
-                    config.geosite_url.as_deref(),
-                    config.geosite_interval,
-                    128 * 1024 * 1024,
-                    |bytes| {
-                        let db = if validate_geosite_unselected {
-                            crate::routing::data::geosite::Database::decode_selected(
-                                bytes,
-                                &geosite_selectors,
-                            )?
-                        } else {
-                            crate::routing::data::geosite::Database::decode_selected_fast(
-                                bytes,
-                                &geosite_selectors,
-                            )?
-                        };
-                        let mut count = non_geosite_count;
-                        let mut geosite_regexes = Vec::new();
-                        for selector in &geosite_selectors {
-                            if let Err(err) = db.expand_with(selector, |kind, value| {
-                                count += 1;
-                                anyhow::ensure!(
-                                    count <= 1_000_000,
-                                    "expanded rules exceed 1000000 entries"
-                                );
-                                if kind == "domain_regex" {
+            loader.load_decoded(
+                base,
+                path,
+                config.geosite_url.as_deref(),
+                config.geosite_interval,
+                128 * 1024 * 1024,
+                |bytes| {
+                    let db = if validate_geosite_unselected {
+                        crate::routing::data::geosite::Database::decode_selected(
+                            bytes,
+                            &geosite_selectors,
+                        )?
+                    } else {
+                        crate::routing::data::geosite::Database::decode_selected_fast(
+                            bytes,
+                            &geosite_selectors,
+                        )?
+                    };
+                    let mut count = non_geosite_count;
+                    let mut counts = GeositeCounts::default();
+                    let mut geosite_regexes = Vec::new();
+                    for selector in &geosite_selectors {
+                        if let Err(err) = db.expand_with(selector, |kind, value| {
+                            count += 1;
+                            anyhow::ensure!(
+                                count <= 1_000_000,
+                                "expanded rules exceed 1000000 entries"
+                            );
+                            match kind {
+                                "domain_regex" => {
                                     anyhow::ensure!(
                                         value.len() <= 4096,
                                         "domain regex exceeds 4096 bytes"
                                     );
                                     geosite_regexes.push(value.to_owned());
-                                } else if kind == "domain_keyword" {
+                                    counts.regex += 1;
+                                }
+                                "domain_keyword" => {
                                     anyhow::ensure!(
                                         !value.chars().any(char::is_whitespace),
                                         "invalid GEOSITE keyword"
                                     );
-                                } else {
-                                    normalize_domain(value)?;
+                                    counts.keyword += 1;
                                 }
-                                Ok(())
-                            }) {
-                                // Preserve selector validation order: an earlier malformed
-                                // regex must fail before a later missing group is treated as
-                                // unavailable.
-                                compile_regex_set(&geosite_regexes)?;
-                                return Err(err);
+                                "domain_suffix" => {
+                                    validate_domain(value)?;
+                                    counts.suffix += 1;
+                                }
+                                "domain_exact" => {
+                                    validate_domain(value)?;
+                                    counts.exact += 1;
+                                }
+                                _ => {
+                                    validate_domain(value)?;
+                                }
                             }
+                            Ok(())
+                        }) {
+                            // Preserve selector validation order: an earlier malformed
+                            // regex must fail before a later missing group is treated as
+                            // unavailable.
+                            compile_regex_set(&geosite_regexes)?;
+                            return Err(err);
                         }
-                        let compiled = compile_regex_set(&geosite_regexes)?;
-                        let reusable = (!has_non_geosite_regex).then_some(compiled);
-                        Ok((db, reusable))
-                    },
-                )
-                .map(|(_, value)| value)
+                    }
+                    let compiled = compile_regex_set(&geosite_regexes)?;
+                    let reusable = (!has_non_geosite_regex).then_some(compiled);
+                    Ok((db, reusable, counts))
+                },
+            )
         };
         let load_geoip = |path: &str| {
-            loader
-                .load_resource_with(
-                    base,
-                    path,
-                    config.geoip_url.as_deref(),
-                    config.geoip_interval,
-                    128 * 1024 * 1024,
-                    |bytes| {
-                        GeoDatabase::decode(bytes, &geoip_categories, validate_geoip_unselected)
-                    },
-                )
-                .map(|(_, database)| database)
+            loader.load_decoded(
+                base,
+                path,
+                config.geoip_url.as_deref(),
+                config.geoip_interval,
+                128 * 1024 * 1024,
+                |bytes| GeoDatabase::decode(bytes, &geoip_categories, validate_geoip_unselected),
+            )
         };
 
         let (geosite_result, geoip_result) = match (geosite_path, geoip_path) {
@@ -624,55 +777,23 @@ impl RuleEngine {
         };
 
         let mut reusable_regexes = None;
-        if let Some(database) = geosite_result {
-            let database = match database {
-                Ok((database, compiled)) => {
-                    reusable_regexes = compiled;
-                    Some(database)
-                }
-                Err(error) if resource_unavailable(&error) => {
-                    tracing::warn!(error=%error, "GEOSITE database unavailable; skipping dependent rules");
-                    skip_unavailable_rules(&mut rules, &mut sources, |rule| {
-                        rule.kind == Kind::Geosite
-                    });
-                    None
-                }
-                Err(error) => return Err(error),
-            };
-            if let Some(database) = database {
-                let mut expanded = Vec::new();
-                let mut input = rules.into_iter();
-                let mut previous_end = 0;
-                for source in &mut sources {
-                    let count = source.end - previous_end;
-                    previous_end = source.end;
-                    for rule in input.by_ref().take(count) {
-                        if rule.kind == Kind::Geosite {
-                            database.expand_with(&rule.value, |kind, value| {
-                                anyhow::ensure!(
-                                    expanded.len() < 1_000_000,
-                                    "expanded rules exceed 1000000 entries"
-                                );
-                                expanded.push(ExpandedRule {
-                                    kind: Kind::parse(kind)?,
-                                    value: value.into(),
-                                    action: rule.action,
-                                });
-                                Ok(())
-                            })?;
-                        } else {
-                            anyhow::ensure!(
-                                expanded.len() < 1_000_000,
-                                "expanded rules exceed 1000000 entries"
-                            );
-                            expanded.push(rule);
-                        }
-                    }
-                    source.end = expanded.len();
-                }
-                rules = expanded;
+        let mut gs_counts = GeositeCounts::default();
+        let geosite_db = match geosite_result {
+            Some(Ok((database, compiled, counts))) => {
+                reusable_regexes = compiled;
+                gs_counts = counts;
+                Some(database)
             }
-        }
+            Some(Err(error)) if resource_unavailable(&error) => {
+                tracing::warn!(error=%error, "GEOSITE database unavailable; skipping dependent rules");
+                skip_unavailable_rules(&mut rules, &mut sources, |rule| {
+                    rule.kind == Kind::Geosite
+                });
+                None
+            }
+            Some(Err(error)) => return Err(error),
+            None => None,
+        };
 
         let geoip = match geoip_result {
             Some(Ok(database)) => Some(database),
@@ -686,6 +807,25 @@ impl RuleEngine {
             Some(Err(error)) => return Err(error),
             None => None,
         };
+
+        let mut non_gs_suffix = 0usize;
+        let mut non_gs_exact = 0usize;
+        let mut non_gs_subdomain = 0usize;
+        let mut non_gs_keyword = 0usize;
+        let mut non_gs_regex = 0usize;
+        let mut non_gs_cidr = 0usize;
+        for r in &rules {
+            match r.kind {
+                Kind::DomainSuffix => non_gs_suffix += 1,
+                Kind::DomainExact => non_gs_exact += 1,
+                Kind::DomainSubdomain => non_gs_subdomain += 1,
+                Kind::DomainKeyword => non_gs_keyword += 1,
+                Kind::DomainRegex => non_gs_regex += 1,
+                Kind::IpCidr => non_gs_cidr += 1,
+                _ => {}
+            }
+        }
+
         let mut out = Self {
             sources,
             actions,
@@ -693,140 +833,245 @@ impl RuleEngine {
             direct_local: config.direct_local,
             geoip,
             countries: HashMap::new(),
-            keywords: Vec::new(),
+            countries_dat: Vec::new(),
+            keywords: Vec::with_capacity(non_gs_keyword + gs_counts.keyword),
             keyword_matcher: None,
-            regexes: Vec::new(),
+            regexes: Vec::with_capacity(non_gs_regex + gs_counts.regex),
             regex_fallback: Vec::new(),
             regex_set: None,
             patterns: HashMap::new(),
-            subdomains: HashMap::new(),
+            subdomains: HashMap::with_capacity(non_gs_subdomain),
             process_name: HashMap::new(),
             process_path: HashMap::new(),
-            exact: HashMap::new(),
-            suffix: HashMap::new(),
+            exact: HashMap::with_capacity(non_gs_exact + gs_counts.exact),
+            suffix: HashMap::with_capacity(non_gs_suffix + gs_counts.suffix),
             port: HashMap::new(),
             network: HashMap::new(),
             v4: Vec::new(),
             v6: Vec::new(),
+            v4_cidrs: Vec::with_capacity(non_gs_cidr),
+            v6_cidrs: Vec::new(),
+            min_geoip_idx: u32::MAX,
+            min_v4_idx: u32::MAX,
+            min_v6_idx: u32::MAX,
+            min_exact_idx: u32::MAX,
+            min_suffix_idx: u32::MAX,
+            min_regex_idx: u32::MAX,
+            min_keyword_idx: u32::MAX,
+            min_pattern_idx: u32::MAX,
         };
-        let mut v4: BTreeMap<u8, HashMap<u32, Entry>> = BTreeMap::new();
-        let mut v6: BTreeMap<u8, HashMap<u128, Entry>> = BTreeMap::new();
-        for (index, r) in rules.into_iter().enumerate() {
-            let entry = Entry {
-                index: u32::try_from(index).context("too many expanded rules")?,
-                action: r.action,
-            };
-            match r.kind {
-                Kind::Geoip => {
-                    let code = crate::routing::data::geoip::category(&r.value)?;
-                    out.countries.entry(code.into_boxed_str()).or_insert(entry);
-                }
-                Kind::DomainKeyword => {
-                    anyhow::ensure!(
-                        !r.value.is_empty()
-                            && r.value.len() <= 253
-                            && !r.value.chars().any(char::is_whitespace),
-                        "invalid domain keyword"
-                    );
-                    out.keywords
-                        .push((r.value.to_ascii_lowercase().into_boxed_str(), entry));
-                }
-                Kind::DomainRegex => {
-                    out.regexes.push((r.value.into_boxed_str(), entry));
-                }
-                Kind::DomainSubdomain => {
-                    anyhow::ensure!(!r.value.contains('*'), "use domain_pattern for wildcards");
-                    let key = normalize_domain(&r.value)?;
-                    out.subdomains.entry(key.into_boxed_str()).or_insert(entry);
-                }
-                Kind::DomainPattern => {
-                    let key = normalize_domain(&r.value)?;
-                    anyhow::ensure!(
-                        key.split('.')
-                            .all(|part| !part.is_empty() && (!part.contains('*') || part == "*")),
-                        "invalid domain pattern"
-                    );
-                    let labels: Box<[Box<str>]> = key.split('.').map(Box::from).collect();
-                    out.patterns
-                        .entry(labels.len())
-                        .or_default()
-                        .push((labels, entry));
-                }
-                Kind::ProcessName | Kind::ProcessPath => {
-                    if r.value.trim().is_empty() || r.value.len() > 4096 || r.value.contains('\0') {
-                        bail!("invalid process rule: {}", r.value);
-                    }
-                    if r.kind == Kind::ProcessName {
-                        if r.value.contains(['/', '\\']) {
-                            bail!("process_name expects a file name");
+        let mut v4_raw: Vec<(u32, u32, Entry)> = Vec::with_capacity(non_gs_cidr);
+        let mut v6_raw: Vec<(u128, u128, Entry)> = Vec::new();
+        let mut input = rules.into_iter();
+        let mut previous_end = 0usize;
+        let mut expanded_count = 0usize;
+
+        for source in &mut out.sources {
+            let count = source.end - previous_end;
+            previous_end = source.end;
+            for r in input.by_ref().take(count) {
+                if r.kind == Kind::Geosite {
+                    let db = geosite_db.as_ref().expect("geosite database loaded");
+                    let action = r.action;
+                    db.expand_with(&r.value, |kind, value| {
+                        anyhow::ensure!(
+                            expanded_count < 1_000_000,
+                            "expanded rules exceed 1000000 entries"
+                        );
+                        let entry = Entry {
+                            index: u32::try_from(expanded_count)
+                                .context("too many expanded rules")?,
+                            action,
+                        };
+                        expanded_count += 1;
+                        match kind {
+                            "domain_suffix" => {
+                                anyhow::ensure!(
+                                    !value.contains('*'),
+                                    "use domain_pattern for wildcards"
+                                );
+                                if !value.ends_with('.')
+                                    && !value.bytes().any(|b| b.is_ascii_uppercase())
+                                {
+                                    if !out.suffix.contains_key(value) {
+                                        out.suffix.insert(Box::from(value), entry);
+                                    }
+                                } else {
+                                    let key = normalize_domain(value)?;
+                                    out.suffix.entry(key.into_boxed_str()).or_insert(entry);
+                                }
+                            }
+                            "domain_exact" => {
+                                anyhow::ensure!(
+                                    !value.contains('*'),
+                                    "use domain_pattern for wildcards"
+                                );
+                                if !value.ends_with('.')
+                                    && !value.bytes().any(|b| b.is_ascii_uppercase())
+                                {
+                                    if !out.exact.contains_key(value) {
+                                        out.exact.insert(Box::from(value), entry);
+                                    }
+                                } else {
+                                    let key = normalize_domain(value)?;
+                                    out.exact.entry(key.into_boxed_str()).or_insert(entry);
+                                }
+                            }
+                            "domain_keyword" => {
+                                anyhow::ensure!(
+                                    !value.is_empty()
+                                        && value.len() <= 253
+                                        && !value.chars().any(char::is_whitespace),
+                                    "invalid domain keyword"
+                                );
+                                out.keywords.push((
+                                    ascii_lowercase(value).into_owned().into_boxed_str(),
+                                    entry,
+                                ));
+                            }
+                            "domain_regex" => {
+                                out.regexes.push((Box::from(value), entry));
+                            }
+                            other => bail!("unsupported rule kind: {other}"),
                         }
-                        out.process_name
-                            .entry(r.value.to_lowercase().into_boxed_str())
-                            .or_insert(entry);
-                    } else {
-                        if !r.value.starts_with('/')
-                            && !r.value.starts_with("\\\\")
-                            && !(r.value.as_bytes().get(1) == Some(&b':')
-                                && matches!(r.value.as_bytes().get(2), Some(b'/' | b'\\')))
+                        Ok(())
+                    })?;
+                    continue;
+                }
+                anyhow::ensure!(
+                    expanded_count < 1_000_000,
+                    "expanded rules exceed 1000000 entries"
+                );
+                let entry = Entry {
+                    index: u32::try_from(expanded_count).context("too many expanded rules")?,
+                    action: r.action,
+                };
+                expanded_count += 1;
+                match r.kind {
+                    Kind::Geoip => {
+                        let code = crate::routing::data::geoip::category(&r.value)?;
+                        out.countries.entry(code.into_boxed_str()).or_insert(entry);
+                    }
+                    Kind::DomainKeyword => {
+                        anyhow::ensure!(
+                            !r.value.is_empty()
+                                && r.value.len() <= 253
+                                && !r.value.chars().any(char::is_whitespace),
+                            "invalid domain keyword"
+                        );
+                        out.keywords
+                            .push((r.value.to_ascii_lowercase().into_boxed_str(), entry));
+                    }
+                    Kind::DomainRegex => {
+                        out.regexes.push((r.value.into_boxed_str(), entry));
+                    }
+                    Kind::DomainSubdomain => {
+                        insert_domain_entry(&mut out.subdomains, &r.value, entry)?;
+                    }
+                    Kind::DomainPattern => {
+                        let key = normalize_domain(&r.value)?;
+                        anyhow::ensure!(
+                            key.split('.').all(|part| !part.is_empty()
+                                && (!part.contains('*') || part == "*")),
+                            "invalid domain pattern"
+                        );
+                        let labels: Box<[Box<str>]> = key.split('.').map(Box::from).collect();
+                        out.patterns
+                            .entry(labels.len())
+                            .or_default()
+                            .push((labels, entry));
+                    }
+                    Kind::ProcessName | Kind::ProcessPath => {
+                        if r.value.trim().is_empty()
+                            || r.value.len() > 4096
+                            || r.value.contains('\0')
                         {
-                            bail!("process_path expects an absolute executable path");
+                            bail!("invalid process rule: {}", r.value);
                         }
-                        out.process_path
-                            .entry(process_path(&r.value).into_owned().into_boxed_str())
-                            .or_insert(entry);
-                    }
-                }
-                Kind::DomainExact => {
-                    anyhow::ensure!(!r.value.contains('*'), "use domain_pattern for wildcards");
-                    let key = normalize_domain(&r.value)?;
-                    out.exact.entry(key.into_boxed_str()).or_insert(entry);
-                }
-                Kind::DomainSuffix => {
-                    anyhow::ensure!(!r.value.contains('*'), "use domain_pattern for wildcards");
-                    let key = normalize_domain(&r.value)?;
-                    out.suffix.entry(key.into_boxed_str()).or_insert(entry);
-                }
-                Kind::IpCidr => {
-                    let net: IpNet = r
-                        .value
-                        .parse()
-                        .with_context(|| format!("invalid cidr {}", r.value))?;
-                    match net {
-                        IpNet::V4(n) => {
-                            let bits = n.prefix_len();
-                            let key = u32::from(n.network()) & mask4(bits);
-                            v4.entry(bits).or_default().entry(key).or_insert(entry);
-                        }
-                        IpNet::V6(n) => {
-                            let bits = n.prefix_len();
-                            let key = u128::from(n.network()) & mask6(bits);
-                            v6.entry(bits).or_default().entry(key).or_insert(entry);
+                        if r.kind == Kind::ProcessName {
+                            if r.value.contains(['/', '\\']) {
+                                bail!("process_name expects a file name");
+                            }
+                            out.process_name
+                                .entry(r.value.to_lowercase().into_boxed_str())
+                                .or_insert(entry);
+                        } else {
+                            if !r.value.starts_with('/')
+                                && !r.value.starts_with("\\\\")
+                                && !(r.value.as_bytes().get(1) == Some(&b':')
+                                    && matches!(r.value.as_bytes().get(2), Some(b'/' | b'\\')))
+                            {
+                                bail!("process_path expects an absolute executable path");
+                            }
+                            out.process_path
+                                .entry(process_path(&r.value).into_owned().into_boxed_str())
+                                .or_insert(entry);
                         }
                     }
-                }
-                Kind::Port => {
-                    let port: u16 = r
-                        .value
-                        .parse()
-                        .with_context(|| format!("invalid port {}", r.value))?;
-                    if port == 0 {
-                        bail!("port 0 is not a valid destination");
+                    Kind::DomainExact => {
+                        insert_domain_entry(&mut out.exact, &r.value, entry)?;
                     }
-                    out.port.entry(port).or_insert(entry);
+                    Kind::DomainSuffix => {
+                        insert_domain_entry(&mut out.suffix, &r.value, entry)?;
+                    }
+                    Kind::IpCidr => {
+                        let net: IpNet = r
+                            .value
+                            .parse()
+                            .with_context(|| format!("invalid cidr {}", r.value))?;
+                        match net {
+                            IpNet::V4(n) => {
+                                let bits = n.prefix_len();
+                                let start = u32::from(n.network());
+                                let end = u32::from(n.broadcast());
+                                v4_raw.push((start, end, entry));
+                                out.v4_cidrs.push((start, bits, entry.index));
+                            }
+                            IpNet::V6(n) => {
+                                let bits = n.prefix_len();
+                                let start = u128::from(n.network());
+                                let end = u128::from(n.broadcast());
+                                v6_raw.push((start, end, entry));
+                                out.v6_cidrs.push((start, bits, entry.index));
+                            }
+                        }
+                    }
+                    Kind::Port => {
+                        let port: u16 = r
+                            .value
+                            .parse()
+                            .with_context(|| format!("invalid port {}", r.value))?;
+                        if port == 0 {
+                            bail!("port 0 is not a valid destination");
+                        }
+                        out.port.entry(port).or_insert(entry);
+                    }
+                    Kind::Network => {
+                        let proto = match r.value.as_str() {
+                            "tcp" => 1,
+                            "udp" => 2,
+                            _ => bail!("invalid network: {}", r.value),
+                        };
+                        out.network.entry(proto).or_insert(entry);
+                    }
+                    Kind::RuleSet | Kind::Geosite => unreachable!("rules were expanded"),
                 }
-                Kind::Network => {
-                    let proto = match r.value.as_str() {
-                        "tcp" => 1,
-                        "udp" => 2,
-                        _ => bail!("invalid network: {}", r.value),
-                    };
-                    out.network.entry(proto).or_insert(entry);
-                }
-                Kind::RuleSet | Kind::Geosite => unreachable!("rules were expanded"),
             }
+            source.end = expanded_count;
         }
-        out.v4 = v4.into_iter().collect();
-        out.v6 = v6.into_iter().collect();
+        drop(geosite_db);
+        out.v4 = build_cidr_table(v4_raw);
+        out.v6 = build_cidr_table(v6_raw);
+        if matches!(out.geoip, Some(GeoDatabase::Dat(_))) {
+            let mut dat_countries: Vec<(Box<str>, Entry)> = out
+                .countries
+                .iter()
+                .filter(|(name, _)| name.as_ref() != "LAN")
+                .map(|(name, &entry)| (name.clone(), entry))
+                .collect();
+            dat_countries.sort_unstable_by_key(|(_, entry)| entry.index);
+            out.countries_dat = dat_countries;
+        }
         if let Some((set, fallback)) = reusable_regexes {
             debug_assert!(set.is_some() || fallback.len() == out.regexes.len());
             out.regex_set = set;
@@ -844,9 +1089,57 @@ impl RuleEngine {
                 .context("compile domain keyword matcher")?,
             );
         }
+        out.min_geoip_idx = out
+            .countries
+            .values()
+            .map(|e| e.index)
+            .min()
+            .unwrap_or(u32::MAX);
+        out.min_v4_idx = out
+            .v4
+            .iter()
+            .map(|(_, _, e)| e.index)
+            .min()
+            .unwrap_or(u32::MAX);
+        out.min_v6_idx = out
+            .v6
+            .iter()
+            .map(|(_, _, e)| e.index)
+            .min()
+            .unwrap_or(u32::MAX);
+        out.min_exact_idx = out
+            .exact
+            .values()
+            .map(|e| e.index)
+            .min()
+            .unwrap_or(u32::MAX);
+        out.min_suffix_idx = out
+            .suffix
+            .values()
+            .chain(out.subdomains.values())
+            .map(|e| e.index)
+            .min()
+            .unwrap_or(u32::MAX);
+        out.min_regex_idx = out
+            .regexes
+            .first()
+            .map(|(_, e)| e.index)
+            .unwrap_or(u32::MAX);
+        out.min_keyword_idx = out
+            .keywords
+            .first()
+            .map(|(_, e)| e.index)
+            .unwrap_or(u32::MAX);
+        out.min_pattern_idx = out
+            .patterns
+            .values()
+            .filter_map(|v| v.first().map(|(_, e)| e.index))
+            .min()
+            .unwrap_or(u32::MAX);
         out.sources.shrink_to_fit();
         out.actions.shrink_to_fit();
         out.countries.shrink_to_fit();
+        out.countries_dat.shrink_to_fit();
         out.keywords.shrink_to_fit();
         out.regexes.shrink_to_fit();
         for patterns in out.patterns.values_mut() {
@@ -860,14 +1153,8 @@ impl RuleEngine {
         out.suffix.shrink_to_fit();
         out.port.shrink_to_fit();
         out.network.shrink_to_fit();
-        for (_, bucket) in &mut out.v4 {
-            bucket.shrink_to_fit();
-        }
-        for (_, bucket) in &mut out.v6 {
-            bucket.shrink_to_fit();
-        }
-        out.v4.shrink_to_fit();
-        out.v6.shrink_to_fit();
+        out.v4_cidrs.shrink_to_fit();
+        out.v6_cidrs.shrink_to_fit();
         #[cfg(not(any(windows, target_os = "linux")))]
         for (kind, index) in [
             ("process_name", &out.process_name),
@@ -930,41 +1217,48 @@ impl RuleEngine {
         let host_ip = target.host.parse::<IpAddr>().ok();
         let destination_ip = destination_ip.or(host_ip);
         if let Some(ip) = destination_ip {
-            if !self.countries.is_empty() {
+            if can_beat(best, self.min_geoip_idx) {
                 if local_ip(ip) {
                     consider(&mut best, self.countries.get("LAN"));
                 }
                 if let Some(GeoDatabase::Dat(db)) = &self.geoip {
-                    for (name, entry) in &self.countries {
-                        if name.as_ref() != "LAN" && db.matches(name, ip) {
-                            consider(&mut best, Some(entry));
+                    for (name, entry) in &self.countries_dat {
+                        if !can_beat(best, entry.index) {
+                            break;
+                        }
+                        if db.matches(name, ip) {
+                            best = Some(entry);
+                            break;
                         }
                     }
                 }
-                if let Some(GeoDatabase::Mmdb(reader)) = &self.geoip {
-                    if let Ok(result) = reader.lookup(ip.to_canonical()) {
-                        if let Ok(Some(country)) = result.decode::<maxminddb::geoip2::Country>() {
-                            if let Some(code) = country
-                                .country
-                                .iso_code
-                                .or(country.registered_country.iso_code)
+                if can_beat(best, self.min_geoip_idx) {
+                    if let Some(GeoDatabase::Mmdb(reader)) = &self.geoip {
+                        if let Ok(result) = reader.lookup(ip.to_canonical()) {
+                            if let Ok(Some(country)) = result.decode::<maxminddb::geoip2::Country>()
                             {
-                                consider(
-                                    &mut best,
-                                    self.countries.get(ascii_uppercase(code).as_ref()),
-                                );
-                            }
-                        } else if let Ok(Some(code)) = result.decode::<String>() {
-                            consider(
-                                &mut best,
-                                self.countries.get(ascii_uppercase(&code).as_ref()),
-                            );
-                        } else if let Ok(Some(codes)) = result.decode::<Vec<String>>() {
-                            for code in codes {
+                                if let Some(code) = country
+                                    .country
+                                    .iso_code
+                                    .or(country.registered_country.iso_code)
+                                {
+                                    consider(
+                                        &mut best,
+                                        self.countries.get(ascii_uppercase(code).as_ref()),
+                                    );
+                                }
+                            } else if let Ok(Some(code)) = result.decode::<String>() {
                                 consider(
                                     &mut best,
                                     self.countries.get(ascii_uppercase(&code).as_ref()),
                                 );
+                            } else if let Ok(Some(codes)) = result.decode::<Vec<String>>() {
+                                for code in codes {
+                                    consider(
+                                        &mut best,
+                                        self.countries.get(ascii_uppercase(&code).as_ref()),
+                                    );
+                                }
                             }
                         }
                     }
@@ -972,78 +1266,105 @@ impl RuleEngine {
             }
             match ip {
                 IpAddr::V4(addr) => {
-                    if !self.v4.is_empty() {
-                        let n = u32::from(addr);
-                        for (bits, bucket) in &self.v4 {
-                            consider(&mut best, bucket.get(&(n & mask4(*bits))));
-                        }
+                    if can_beat(best, self.min_v4_idx) {
+                        consider(&mut best, lookup_cidr(&self.v4, u32::from(addr)));
                     }
                 }
                 IpAddr::V6(addr) => {
-                    if !self.v6.is_empty() {
-                        let n = u128::from(addr);
-                        for (bits, bucket) in &self.v6 {
-                            consider(&mut best, bucket.get(&(n & mask6(*bits))));
-                        }
+                    if can_beat(best, self.min_v6_idx) {
+                        consider(&mut best, lookup_cidr(&self.v6, u128::from(addr)));
                     }
                 }
             }
         }
-        if host_ip.is_none()
-            && (!self.exact.is_empty()
-                || self.regex_set.is_some()
-                || !self.regexes.is_empty()
-                || self.keyword_matcher.is_some()
-                || !self.patterns.is_empty()
-                || !self.suffix.is_empty()
-                || !self.subdomains.is_empty())
-        {
+        let min_domain_idx = self
+            .min_exact_idx
+            .min(self.min_suffix_idx)
+            .min(self.min_regex_idx)
+            .min(self.min_keyword_idx)
+            .min(self.min_pattern_idx);
+        if host_ip.is_none() && can_beat(best, min_domain_idx) {
             let domain = ascii_lowercase(target.host.trim_end_matches('.'));
-            consider(&mut best, self.exact.get(domain.as_ref()));
-            match &self.regex_set {
-                Some(set) => {
-                    for index in set.matches(domain.as_ref()).iter() {
-                        consider(&mut best, Some(&self.regexes[index].1));
+            if can_beat(best, self.min_exact_idx) {
+                consider(&mut best, self.exact.get(domain.as_ref()));
+            }
+            if can_beat(best, self.min_suffix_idx) {
+                let mut segment = domain.as_ref();
+                loop {
+                    consider(&mut best, self.suffix.get(segment));
+                    if let Some((_, rest)) = segment.split_once('.') {
+                        segment = rest;
+                        consider(&mut best, self.subdomains.get(segment));
+                    } else {
+                        break;
                     }
                 }
-                None => {
-                    for (pattern, (_, entry)) in self.regex_fallback.iter().zip(&self.regexes) {
-                        if pattern.is_match(domain.as_ref()) {
-                            consider(&mut best, Some(entry));
+            }
+            if can_beat(best, self.min_regex_idx) {
+                match &self.regex_set {
+                    Some(set) => {
+                        for index in set.matches(domain.as_ref()).iter() {
+                            consider(&mut best, Some(&self.regexes[index].1));
+                        }
+                    }
+                    None => {
+                        for (pattern, (_, entry)) in self.regex_fallback.iter().zip(&self.regexes) {
+                            if !can_beat(best, entry.index) {
+                                break;
+                            }
+                            if pattern.is_match(domain.as_ref()) {
+                                best = Some(entry);
+                                break;
+                            }
                         }
                     }
                 }
             }
-            if let Some(matcher) = &self.keyword_matcher {
-                // Overlapping matches preserve earliest-rule precedence even
-                // when an earlier keyword is contained in a later one.
-                for matched in matcher.find_overlapping_iter(domain.as_bytes()) {
-                    consider(
-                        &mut best,
-                        Some(&self.keywords[matched.pattern().as_usize()].1),
-                    );
+            if can_beat(best, self.min_keyword_idx) {
+                if let Some(matcher) = &self.keyword_matcher {
+                    // Overlapping matches preserve earliest-rule precedence even
+                    // when an earlier keyword is contained in a later one.
+                    for matched in matcher.find_overlapping_iter(domain.as_bytes()) {
+                        consider(
+                            &mut best,
+                            Some(&self.keywords[matched.pattern().as_usize()].1),
+                        );
+                    }
                 }
             }
-            if !self.patterns.is_empty() {
-                let labels: Vec<_> = domain.split('.').collect();
+            if can_beat(best, self.min_pattern_idx) {
+                let mut stack_labels = [""; 128];
+                let mut count = 0usize;
+                let mut overflow: Option<Vec<&str>> = None;
+                for label in domain.split('.') {
+                    if let Some(vec) = &mut overflow {
+                        vec.push(label);
+                    } else if count < stack_labels.len() {
+                        stack_labels[count] = label;
+                        count += 1;
+                    } else {
+                        let mut vec = Vec::with_capacity(160);
+                        vec.extend_from_slice(&stack_labels);
+                        vec.push(label);
+                        overflow = Some(vec);
+                    }
+                }
+                let labels: &[&str] = match &overflow {
+                    Some(vec) => vec.as_slice(),
+                    None => &stack_labels[..count],
+                };
                 if let Some(patterns) = self.patterns.get(&labels.len()) {
                     for (expected, entry) in patterns {
+                        if !can_beat(best, entry.index) {
+                            break;
+                        }
                         if labels.iter().zip(expected.iter()).all(|(label, expected)| {
                             expected.as_ref() == "*" || *label == expected.as_ref()
                         }) {
-                            consider(&mut best, Some(entry));
+                            best = Some(entry);
+                            break;
                         }
                     }
-                }
-            }
-            let mut segment = domain.as_ref();
-            loop {
-                consider(&mut best, self.suffix.get(segment));
-                if let Some((_, rest)) = segment.split_once('.') {
-                    segment = rest;
-                    consider(&mut best, self.subdomains.get(segment));
-                } else {
-                    break;
                 }
             }
         }
@@ -1138,27 +1459,25 @@ impl RuleEngine {
                 if *value == 1 { "tcp" } else { "udp" }.into(),
             ));
         }
-        for (bits, entries) in &self.v4 {
-            if let Some((value, _)) = entries
-                .iter()
-                .find(|(_, entry)| entry.index as usize == index)
-            {
-                return Some((
-                    "ip_cidr".into(),
-                    format!("{}/{bits}", std::net::Ipv4Addr::from(*value)),
-                ));
-            }
+        if let Some(&(value, bits, _)) = self
+            .v4_cidrs
+            .iter()
+            .find(|(_, _, entry_index)| *entry_index as usize == index)
+        {
+            return Some((
+                "ip_cidr".into(),
+                format!("{}/{bits}", std::net::Ipv4Addr::from(value)),
+            ));
         }
-        for (bits, entries) in &self.v6 {
-            if let Some((value, _)) = entries
-                .iter()
-                .find(|(_, entry)| entry.index as usize == index)
-            {
-                return Some((
-                    "ip_cidr".into(),
-                    format!("{}/{bits}", std::net::Ipv6Addr::from(*value)),
-                ));
-            }
+        if let Some(&(value, bits, _)) = self
+            .v6_cidrs
+            .iter()
+            .find(|(_, _, entry_index)| *entry_index as usize == index)
+        {
+            return Some((
+                "ip_cidr".into(),
+                format!("{}/{bits}", std::net::Ipv6Addr::from(value)),
+            ));
         }
         None
     }
