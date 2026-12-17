@@ -409,10 +409,41 @@ impl State {
         }
         let candidate = Arc::new(candidate);
         self.current.store(candidate);
+        self.outbound_interface = outbound_interface;
+        self.commit_prepared(
+            path,
+            text,
+            node_files,
+            routing_text,
+            replace_dns,
+            dns_prepared,
+            keys,
+            prepared,
+            takeover,
+        )
+        .await;
+        if let Some(checkpoint) = &mut override_checkpoint {
+            checkpoint.commit();
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_prepared(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        node_files: Vec<astra_model::control::ConfigFileSnapshot>,
+        routing_text: String,
+        replace_dns: bool,
+        dns_prepared: Option<crate::dns::Prepared>,
+        keys: Vec<Key>,
+        prepared: Vec<(Key, Arc<TcpListener>)>,
+        takeover: inbound::takeover::Prepared,
+    ) {
         if replace_dns {
             self.dns = dns_prepared.map(|prepared| prepared.start(self.current.clone()));
         }
-        self.outbound_interface = outbound_interface;
         self.group_worker.take();
         if self.current.load().config.proxy_groups.values().any(|g| {
             matches!(
@@ -448,11 +479,18 @@ impl State {
         }
         self.listeners.retain(|key, _| keys.contains(key));
         self.takeover.activate(takeover, &self.current).await;
-        let active = self.current.load();
-        if let Err(error) =
-            crate::egress::cache_egress(&path, &active.config.egress, active.config.tun.is_some())
         {
-            tracing::warn!(%error, "could not save diagnostic egress cache");
+            let active = self.current.load();
+            let cache_path = path.clone();
+            let cache_egress = active.config.egress.clone();
+            let cache_tun = active.config.tun.is_some();
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) =
+                    crate::egress::cache_egress(&cache_path, &cache_egress, cache_tun)
+                {
+                    tracing::warn!(%error, "could not save diagnostic egress cache");
+                }
+            });
         }
         self.path = path;
         self.text = text;
@@ -467,11 +505,174 @@ impl State {
             &self.node_files,
             (!self.routing_text.is_empty()).then_some(self.routing_text.as_str()),
         );
-        if let Some(checkpoint) = &mut override_checkpoint {
-            checkpoint.commit();
-        }
         tracing::info!(config=%self.path.display(), "configuration committed; existing sessions retain their generation");
-        Ok(())
+    }
+
+    async fn init_and_apply(
+        path: PathBuf,
+        mut candidate: App,
+        system_journal: PathBuf,
+        generation_counter: Arc<std::sync::atomic::AtomicU64>,
+        elevated_tun: bool,
+        resolver_slot: &std::sync::OnceLock<std::sync::Weak<ArcSwap<App>>>,
+    ) -> Result<Self> {
+        astra_ipc::progress::report("Prepare runtime", path.display().to_string());
+        let legacy_journal = path.with_extension("system-proxy-state.toml");
+        anyhow::ensure!(
+            candidate.config.system_proxy.is_none()
+                || legacy_journal == system_journal
+                || !legacy_journal.exists(),
+            "Legacy system proxy recovery record exists: {}. Stop the old core and run --restore-system-proxy before enabling",
+            legacy_journal.display()
+        );
+        let mut dns_addresses = candidate
+            .dns
+            .as_ref()
+            .map(|dns| dns.config.listen.clone())
+            .unwrap_or_default();
+        if let Some(local) = crate::platform::system_dns::local_listener(&candidate.config) {
+            if !dns_addresses.contains(&local) {
+                dns_addresses.push(local);
+            }
+        }
+        let dns_prepared = if !dns_addresses.is_empty() {
+            Some(
+                crate::dns::Prepared::bind(&dns_addresses, None)
+                    .await
+                    .context("bind DNS UDP/TCP listeners")?,
+            )
+        } else {
+            None
+        };
+        {
+            let mut egress = candidate.config.egress.clone();
+            let tun = candidate.config.tun.clone();
+            let (egress, direct_routes) = tokio::task::spawn_blocking(move || {
+                let routes = crate::egress::prepare_egress(&mut egress, tun.as_ref())?;
+                Ok::<_, anyhow::Error>((egress, routes))
+            })
+            .await??;
+            candidate.config.egress = egress;
+            candidate.direct_routes.store(Arc::new(direct_routes));
+        }
+        crate::mode_config::validate(&candidate.config)?;
+        let mut keys = vec![];
+        if let Some(addr) = &candidate.config.socks5_listen {
+            keys.push(Key(Inbound::Socks5, addr.clone()));
+        }
+        if let Some(addr) = &candidate.config.http_listen {
+            keys.push(Key(Inbound::HttpConnect, addr.clone()));
+        }
+        if let Some(addr) = &candidate.config.mixed_listen {
+            keys.push(Key(Inbound::Mixed, addr.clone()));
+        }
+        if let Some(settings) = &candidate.config.tproxy {
+            keys.push(Key(Inbound::Tproxy, settings.listen.to_string()));
+        }
+        if let Some(settings) = &candidate.config.redirect {
+            keys.push(Key(Inbound::Redirect, settings.listen.to_string()));
+        }
+        astra_ipc::progress::report(
+            "Bind listeners",
+            format!("{} requested TCP listeners", keys.len()),
+        );
+        let mut prepared = vec![];
+        for key in &keys {
+            let listener = Arc::new(if matches!(key.0, Inbound::Tproxy | Inbound::Redirect) {
+                transparent::tcp_listener(&key.1, key.0 == Inbound::Tproxy)?
+            } else {
+                TcpListener::bind(&key.1)
+                    .await
+                    .with_context(|| format!("bind listener {}", key.1))?
+            });
+            prepared.push((key.clone(), listener));
+        }
+        astra_ipc::progress::report(
+            "Prepare network modes",
+            "Preparing TUN, DNS and system proxy resources",
+        );
+        let takeover = inbound::takeover::Takeover::default();
+        let prepared_takeover = takeover
+            .prepare(&candidate.config, &candidate.config)
+            .await?;
+        let replace_system = candidate.config.system_proxy.is_some();
+        let text = candidate.source_text.clone();
+        let node_files = candidate.node_file_snapshots();
+        let routing_text = candidate.routing_text.clone();
+        let leases = prepared_takeover.route_leases(&candidate);
+        candidate.route_leases = leases;
+        let (default_interface, _) = candidate.resolve_outbound_interface(None);
+        let outbound_interface = default_interface
+            .as_deref()
+            .map(meow_common::outbound_iface::install_outbound_interface)
+            .transpose()?;
+        let consistency: Arc<std::sync::OnceLock<String>> = Default::default();
+        let mut system = Default::default();
+        if replace_system {
+            let candidate_config = candidate.config.clone();
+            let old_config = candidate.config.clone();
+            let journal = system_journal.clone();
+            let consistency = consistency.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let outcome = inbound::takeover::switch_system_proxy(
+                    &mut system,
+                    &candidate_config,
+                    &old_config,
+                    &journal,
+                    &consistency,
+                );
+                (system, outcome)
+            })
+            .await;
+            match result {
+                Ok((next_system, outcome)) => {
+                    system = next_system;
+                    outcome?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        astra_ipc::progress::report(
+            "Commit runtime",
+            "Resources ready; switching the active generation",
+        );
+        if let Some(revision) = candidate.rules.revision() {
+            astra_model::observe::gauge!("rule.revision", "当前规则版本", "count").set(revision);
+        }
+        let current = Arc::new(ArcSwap::from_pointee(candidate));
+        let _ = resolver_slot.set(Arc::downgrade(&current));
+        let mut state = Self {
+            consistency,
+            generation: 0,
+            generation_counter,
+            system_journal,
+            text: String::new(),
+            node_files: Vec::new(),
+            routing_text: String::new(),
+            path: path.clone(),
+            current,
+            listeners: HashMap::new(),
+            group_worker: None,
+            outbound_interface,
+            elevated_tun,
+            takeover,
+            dns: None,
+            system,
+        };
+        state
+            .commit_prepared(
+                path,
+                text,
+                node_files,
+                routing_text,
+                true,
+                dns_prepared,
+                keys,
+                prepared,
+                prepared_takeover,
+            )
+            .await;
+        Ok(state)
     }
     async fn reload(&mut self, path: Option<PathBuf>) -> Result<()> {
         let elevated_uid = crate::platform::privilege::elevated_owner_uid()?;
@@ -574,51 +775,48 @@ async fn run_inner(
     if elevated_tun {
         overrides.tun = Some(true);
     }
-    let app = tokio::task::spawn_blocking({
+    let mut app = tokio::task::spawn_blocking({
         let path = path.clone();
         move || crate::subscription::cached_app(&path, app)
     })
     .await?;
     app.overrides.store(Arc::new(overrides.clone()));
-    let first = app.clone_for_mode_switch(&overrides)?;
-    let current = Arc::new(ArcSwap::from_pointee(app));
+    app.apply_runtime_modes(&overrides)?;
+    if app.config.system_proxy.is_some() {
+        crate::mode_config::system_proxy_address(&app.config)?;
+    }
     // Node hostnames resolved inside protocol adapters follow the current
     // generation's encrypted resolver instead of the system resolver.
     let mut capture_sessions = tokio::task::JoinSet::new();
-    let capture_ingress = {
-        let bindings = current.load().config.process_bindings.clone();
-        crate::platform::ProcessCapture::open(&bindings)
-            .await?
-            .serve(current.clone(), &mut capture_sessions)
+    let process_capture = {
+        let bindings = app.config.process_bindings.clone();
+        crate::platform::ProcessCapture::open(&bindings).await?
     };
     let process_listener = crate::inbound::process::listener()?;
     let mut process_sessions = tokio::task::JoinSet::new();
-    let process_ingress =
-        crate::inbound::process::serve(process_listener, current.clone(), &mut process_sessions);
-    let hook_current = Arc::downgrade(&current);
+    let resolver_slot: Arc<std::sync::OnceLock<std::sync::Weak<ArcSwap<App>>>> =
+        Arc::new(std::sync::OnceLock::new());
+    let hook_slot = resolver_slot.clone();
     let _resolver = crate::dns::HostResolverGuard::install(move || {
-        hook_current.upgrade().map(|current| current.load_full())
+        hook_slot
+            .get()
+            .and_then(|weak| weak.upgrade())
+            .map(|current| current.load_full())
     });
     let generation_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let mut state = State {
-        consistency: Default::default(),
-        generation: 0,
-        generation_counter: generation_counter.clone(),
+    let mut state = State::init_and_apply(
+        path,
+        app,
         system_journal,
-        text: String::new(),
-        node_files: Vec::new(),
-        routing_text: String::new(),
-        path: path.clone(),
-        current: current.clone(),
-        listeners: HashMap::new(),
-        group_worker: None,
-        outbound_interface: None,
+        generation_counter.clone(),
         elevated_tun,
-        takeover: Default::default(),
-        dns: None,
-        system: Default::default(),
-    };
-    state.apply(path, first).await?;
+        &resolver_slot,
+    )
+    .await?;
+    let current = state.current.clone();
+    let capture_ingress = process_capture.serve(current.clone(), &mut capture_sessions);
+    let process_ingress =
+        crate::inbound::process::serve(process_listener, current.clone(), &mut process_sessions);
     state.save_subscription_cache().await;
     let state = Arc::new(Mutex::new(state));
     let refresh = Arc::new(std::sync::atomic::AtomicU64::new(0));

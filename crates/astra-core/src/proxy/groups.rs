@@ -278,8 +278,7 @@ impl Groups {
     }
     pub fn inherit(&mut self, old: &App, config: &crate::config::ProxyConfig) {
         self.sessions = old.groups.sessions.clone();
-        let nodes_changed = serde_json::to_value(&old.config.outbounds).ok()
-            != serde_json::to_value(&config.outbounds).ok();
+        let nodes_changed = old.config.outbounds != config.outbounds;
         let previous = old.groups.read_selections();
         let mut next = self.write_selections();
         for (name, group) in &config.proxy_groups {
@@ -310,18 +309,28 @@ impl Groups {
         let _guard = old.groups.write_selections();
         old.groups.active.store(false, Ordering::Release);
         old.groups.stop_test();
-        let changed_nodes: HashSet<_> = old
-            .config
-            .outbounds
-            .iter()
-            .chain(config.outbounds.iter())
-            .map(|node| node.tag())
-            .filter(|tag| {
-                let before = old.config.outbounds.iter().find(|node| node.tag() == *tag);
-                let after = config.outbounds.iter().find(|node| node.tag() == *tag);
-                serde_json::to_value(before).ok() != serde_json::to_value(after).ok()
-            })
-            .collect();
+        let changed_nodes: HashSet<_> = if old.config.outbounds == config.outbounds {
+            HashSet::new()
+        } else {
+            let before_by_tag: HashMap<&str, &crate::config::OutboundConfig> = old
+                .config
+                .outbounds
+                .iter()
+                .map(|node| (node.tag(), node))
+                .collect();
+            let after_by_tag: HashMap<&str, &crate::config::OutboundConfig> = config
+                .outbounds
+                .iter()
+                .map(|node| (node.tag(), node))
+                .collect();
+            old.config
+                .outbounds
+                .iter()
+                .chain(config.outbounds.iter())
+                .map(|node| node.tag())
+                .filter(|tag| before_by_tag.get(tag) != after_by_tag.get(tag))
+                .collect()
+        };
         for (name, previous) in &old.config.proxy_groups {
             let next = config.proxy_groups.get(name);
             let policy = next.unwrap_or(previous);

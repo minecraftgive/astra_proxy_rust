@@ -111,6 +111,16 @@ impl Drop for Session {
 }
 
 #[cfg(feature = "client")]
+fn default_root_store() -> &'static Arc<rustls::RootCertStore> {
+    static ROOTS: std::sync::OnceLock<Arc<rustls::RootCertStore>> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(roots)
+    })
+}
+
+#[cfg(feature = "client")]
 impl Client {
     pub fn new(cfg: &NodeConfig, base: &Path) -> Result<Self> {
         let tls = cfg.tls.as_ref().context("TUIC requires TLS settings")?;
@@ -142,9 +152,8 @@ impl Client {
             .context("TUIC password is required")?
             .as_bytes()
             .to_vec();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        if let Some(ca) = &tls.ca_file {
+        let roots: Arc<rustls::RootCertStore> = if let Some(ca) = &tls.ca_file {
+            let mut roots = (**default_root_store()).clone();
             let pem = std::fs::read(base.join(ca)).context("read TUIC CA")?;
             let certificates =
                 CertificateDer::pem_slice_iter(&pem).collect::<Result<Vec<_>, _>>()?;
@@ -154,7 +163,10 @@ impl Client {
             for cert in certificates {
                 roots.add(cert)?;
             }
-        }
+            Arc::new(roots)
+        } else {
+            Arc::clone(default_root_store())
+        };
         let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))

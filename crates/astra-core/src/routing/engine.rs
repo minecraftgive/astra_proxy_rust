@@ -129,20 +129,37 @@ pub struct Decision<'a> {
     pub path: DecisionPath<'a>,
 }
 
+const MMDB_METADATA_MARKER: &[u8] = b"\xab\xcd\xefMaxMind.com";
+const MMDB_METADATA_MAX_SIZE: usize = 128 * 1024;
+
+fn looks_like_mmdb(bytes: &[u8]) -> bool {
+    let start = bytes.len().saturating_sub(MMDB_METADATA_MAX_SIZE);
+    bytes[start..]
+        .windows(MMDB_METADATA_MARKER.len())
+        .rev()
+        .any(|window| window == MMDB_METADATA_MARKER)
+}
+
 #[derive(Debug)]
 enum GeoDatabase {
     Mmdb(maxminddb::Reader<Vec<u8>>),
     Dat(crate::routing::data::geoip::Database),
 }
 impl GeoDatabase {
-    fn decode(bytes: &[u8], categories: &[String]) -> Result<Self> {
-        match maxminddb::Reader::from_source(bytes.to_vec()) {
-            Ok(reader) => Ok(Self::Mmdb(reader)),
-            Err(_) => Ok(Self::Dat(
-                crate::routing::data::geoip::Database::decode_selected(bytes, categories)
-                    .context("expected a valid MMDB or geoip.dat database")?,
-            )),
+    fn decode(bytes: &[u8], categories: &[String], validate_unselected: bool) -> Result<Self> {
+        if looks_like_mmdb(bytes) {
+            if let Ok(reader) = maxminddb::Reader::from_source(bytes.to_vec()) {
+                return Ok(Self::Mmdb(reader));
+            }
         }
+        let dat = if validate_unselected {
+            crate::routing::data::geoip::Database::decode_selected(bytes, categories)
+        } else {
+            crate::routing::data::geoip::Database::decode_selected_fast(bytes, categories)
+        };
+        Ok(Self::Dat(
+            dat.context("expected a valid MMDB or geoip.dat database")?,
+        ))
     }
 }
 
@@ -179,20 +196,63 @@ fn compile_regex(pattern: &str) -> Result<regex::Regex> {
     crate::routing::data::compile_domain_regex(pattern)
 }
 
-/// Each pattern was already validated alone by `compile_regex`; the set uses
-/// the same flags and a limit that grows with the number of patterns.
-fn regex_set(regexes: &[(Box<str>, Entry)]) -> Option<regex::RegexSet> {
-    if regexes.is_empty() {
-        return None;
+/// Compile all domain regexes into a single `RegexSet` in one pass.
+/// Only falls back to compiling individual `Regex` entries if `RegexSetBuilder::build`
+/// fails (either to report the exact invalid pattern error or when the combined
+/// automaton exceeds `size_limit`).
+fn compile_regex_set<S: AsRef<str>>(
+    patterns: &[S],
+) -> Result<(Option<regex::RegexSet>, Vec<regex::Regex>)> {
+    if patterns.is_empty() {
+        return Ok((None, Vec::new()));
     }
-    regex::RegexSetBuilder::new(regexes.iter().map(|(regex, _)| regex.as_ref()))
+    for pattern in patterns {
+        anyhow::ensure!(
+            pattern.as_ref().len() <= 4096,
+            "domain regex exceeds 4096 bytes"
+        );
+    }
+    match regex::RegexSetBuilder::new(patterns.iter().map(AsRef::as_ref))
+        .case_insensitive(true)
+        .size_limit((2 * 1024 * 1024 * patterns.len()).min(256 * 1024 * 1024))
+        .build()
+    {
+        Ok(set) => Ok((Some(set), Vec::new())),
+        Err(error) => {
+            let fallback = patterns
+                .iter()
+                .map(|pattern| compile_regex(pattern.as_ref()))
+                .collect::<Result<Vec<_>>>()?;
+            tracing::warn!(%error, "domain regexes are matched one by one");
+            Ok((None, fallback))
+        }
+    }
+}
+
+fn compile_regex_set_entries(
+    regexes: &[(Box<str>, Entry)],
+) -> Result<(Option<regex::RegexSet>, Vec<regex::Regex>)> {
+    if regexes.is_empty() {
+        return Ok((None, Vec::new()));
+    }
+    for (pattern, _) in regexes {
+        anyhow::ensure!(pattern.len() <= 4096, "domain regex exceeds 4096 bytes");
+    }
+    match regex::RegexSetBuilder::new(regexes.iter().map(|(regex, _)| regex.as_ref()))
         .case_insensitive(true)
         .size_limit((2 * 1024 * 1024 * regexes.len()).min(256 * 1024 * 1024))
         .build()
-        .inspect_err(|error| {
+    {
+        Ok(set) => Ok((Some(set), Vec::new())),
+        Err(error) => {
+            let fallback = regexes
+                .iter()
+                .map(|(pattern, _)| compile_regex(pattern))
+                .collect::<Result<Vec<_>>>()?;
             tracing::warn!(%error, "domain regexes are matched one by one");
-        })
-        .ok()
+            Ok((None, fallback))
+        }
+    }
 }
 
 fn lowercase(value: &str) -> Cow<'_, str> {
@@ -429,48 +489,89 @@ impl RuleEngine {
         }
         drop(cache);
         drop(action_ids);
+        let mut geosite_path = None;
         if rules.iter().any(|rule| rule.kind == Kind::Geosite) {
-            let path = match config.geosite_database.as_deref() {
-                Some(path) => path,
-                None => {
+            match config.geosite_database.as_deref() {
+                Some(path) if !path.is_empty() => {
+                    geosite_path = Some(path);
+                }
+                _ => {
                     tracing::warn!("GEOSITE database unavailable; skipping dependent rules");
                     skip_unavailable_rules(&mut rules, &mut sources, |rule| {
                         rule.kind == Kind::Geosite
                     });
-                    ""
                 }
-            };
-            if path.is_empty() {
-                // The remaining rules do not require a GEOSITE database.
+            }
+        }
+        let geosite_selectors: Vec<String> = if geosite_path.is_some() {
+            rules
+                .iter()
+                .filter(|r| r.kind == Kind::Geosite)
+                .map(|r| r.value.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let non_geosite_count = rules.iter().filter(|rule| rule.kind != Kind::Geosite).count();
+        let has_non_geosite_regex = rules.iter().any(|rule| rule.kind == Kind::DomainRegex);
+
+        let geoip_categories = rules
+            .iter()
+            .filter(|r| r.kind == Kind::Geoip && !r.value.eq_ignore_ascii_case("LAN"))
+            .map(|r| crate::routing::data::geoip::category(&r.value))
+            .collect::<Result<Vec<_>>>()?;
+        let mut geoip_path = None;
+        if !geoip_categories.is_empty() {
+            if let Some(path) = config.geoip_database.as_deref() {
+                geoip_path = Some(path);
             } else {
-                let selectors: Vec<_> = rules
-                    .iter()
-                    .filter(|r| r.kind == Kind::Geosite)
-                    .map(|r| r.value.clone())
-                    .collect();
-                let database = loader.load_resource_with(
+                tracing::warn!("GEOIP database unavailable; skipping dependent rules");
+                skip_unavailable_rules(&mut rules, &mut sources, |rule| {
+                    rule.kind == Kind::Geoip && !rule.value.eq_ignore_ascii_case("LAN")
+                });
+            }
+        }
+
+        let validate_geosite_unselected = config.geosite_url.is_some()
+            && loader.policy() == crate::routing::resource::LoadPolicy::Refresh;
+        let validate_geoip_unselected = config.geoip_url.is_some()
+            && loader.policy() == crate::routing::resource::LoadPolicy::Refresh;
+
+        let load_geosite = |path: &str| {
+            loader
+                .load_resource_with(
                     base,
                     path,
                     config.geosite_url.as_deref(),
                     config.geosite_interval,
                     128 * 1024 * 1024,
                     |bytes| {
-                        let db = crate::routing::data::geosite::Database::decode_selected(
-                            bytes, &selectors,
-                        )?;
-                        let mut count = rules
-                            .iter()
-                            .filter(|rule| rule.kind != Kind::Geosite)
-                            .count();
-                        for selector in &selectors {
-                            db.expand_with(selector, |kind, value| {
+                        let db = if validate_geosite_unselected {
+                            crate::routing::data::geosite::Database::decode_selected(
+                                bytes,
+                                &geosite_selectors,
+                            )?
+                        } else {
+                            crate::routing::data::geosite::Database::decode_selected_fast(
+                                bytes,
+                                &geosite_selectors,
+                            )?
+                        };
+                        let mut count = non_geosite_count;
+                        let mut geosite_regexes = Vec::new();
+                        for selector in &geosite_selectors {
+                            if let Err(err) = db.expand_with(selector, |kind, value| {
                                 count += 1;
                                 anyhow::ensure!(
                                     count <= 1_000_000,
                                     "expanded rules exceed 1000000 entries"
                                 );
                                 if kind == "domain_regex" {
-                                    compile_regex(value)?;
+                                    anyhow::ensure!(
+                                        value.len() <= 4096,
+                                        "domain regex exceeds 4096 bytes"
+                                    );
+                                    geosite_regexes.push(value.to_owned());
                                 } else if kind == "domain_keyword" {
                                     anyhow::ensure!(
                                         !value.chars().any(char::is_whitespace),
@@ -480,92 +581,110 @@ impl RuleEngine {
                                     normalize_domain(value)?;
                                 }
                                 Ok(())
-                            })?;
-                        }
-                        Ok(db)
-                    },
-                );
-                let database = match database {
-                    Ok((_, database)) => Some(database),
-                    Err(error) if resource_unavailable(&error) => {
-                        tracing::warn!(error=%error, "GEOSITE database unavailable; skipping dependent rules");
-                        skip_unavailable_rules(&mut rules, &mut sources, |rule| {
-                            rule.kind == Kind::Geosite
-                        });
-                        None
-                    }
-                    Err(error) => return Err(error),
-                };
-                if let Some(database) = database {
-                    let mut expanded = Vec::new();
-                    let mut input = rules.into_iter();
-                    let mut previous_end = 0;
-                    for source in &mut sources {
-                        let count = source.end - previous_end;
-                        previous_end = source.end;
-                        for rule in input.by_ref().take(count) {
-                            if rule.kind == Kind::Geosite {
-                                database.expand_with(&rule.value, |kind, value| {
-                                    anyhow::ensure!(
-                                        expanded.len() < 1_000_000,
-                                        "expanded rules exceed 1000000 entries"
-                                    );
-                                    expanded.push(ExpandedRule {
-                                        kind: Kind::parse(kind)?,
-                                        value: value.into(),
-                                        action: rule.action,
-                                    });
-                                    Ok(())
-                                })?;
-                            } else {
-                                anyhow::ensure!(
-                                    expanded.len() < 1_000_000,
-                                    "expanded rules exceed 1000000 entries"
-                                );
-                                expanded.push(rule);
+                            }) {
+                                // Preserve selector validation order: an earlier malformed
+                                // regex must fail before a later missing group is treated as
+                                // unavailable.
+                                compile_regex_set(&geosite_regexes)?;
+                                return Err(err);
                             }
                         }
-                        source.end = expanded.len();
-                    }
-                    rules = expanded;
-                }
-            }
-        }
-        let geoip_categories = rules
-            .iter()
-            .filter(|r| r.kind == Kind::Geoip && !r.value.eq_ignore_ascii_case("LAN"))
-            .map(|r| crate::routing::data::geoip::category(&r.value))
-            .collect::<Result<Vec<_>>>()?;
-        let geoip = if !geoip_categories.is_empty() {
-            let path = config.geoip_database.as_deref();
-            if let Some(path) = path {
-                match loader.load_resource_with(
+                        let compiled = compile_regex_set(&geosite_regexes)?;
+                        let reusable = (!has_non_geosite_regex).then_some(compiled);
+                        Ok((db, reusable))
+                    },
+                )
+                .map(|(_, value)| value)
+        };
+        let load_geoip = |path: &str| {
+            loader
+                .load_resource_with(
                     base,
                     path,
                     config.geoip_url.as_deref(),
                     config.geoip_interval,
                     128 * 1024 * 1024,
-                    |bytes| GeoDatabase::decode(bytes, &geoip_categories),
-                ) {
-                    Ok((_, database)) => Some(database),
-                    Err(error) if resource_unavailable(&error) => {
-                        tracing::warn!(error=%error, "GEOIP database unavailable; skipping dependent rules");
-                        skip_unavailable_rules(&mut rules, &mut sources, |rule| {
-                            rule.kind == Kind::Geoip && !rule.value.eq_ignore_ascii_case("LAN")
-                        });
-                        None
-                    }
-                    Err(error) => return Err(error),
+                    |bytes| {
+                        GeoDatabase::decode(bytes, &geoip_categories, validate_geoip_unselected)
+                    },
+                )
+                .map(|(_, database)| database)
+        };
+
+        let (geosite_result, geoip_result) = match (geosite_path, geoip_path) {
+            (Some(gs_path), Some(gi_path)) => std::thread::scope(|scope| {
+                let geoip_handle = scope.spawn(|| load_geoip(gi_path));
+                let gs = load_geosite(gs_path);
+                let gi = geoip_handle.join().expect("geoip decode thread panicked");
+                (Some(gs), Some(gi))
+            }),
+            (Some(gs_path), None) => (Some(load_geosite(gs_path)), None),
+            (None, Some(gi_path)) => (None, Some(load_geoip(gi_path))),
+            (None, None) => (None, None),
+        };
+
+        let mut reusable_regexes = None;
+        if let Some(database) = geosite_result {
+            let database = match database {
+                Ok((database, compiled)) => {
+                    reusable_regexes = compiled;
+                    Some(database)
                 }
-            } else {
-                tracing::warn!("GEOIP database unavailable; skipping dependent rules");
+                Err(error) if resource_unavailable(&error) => {
+                    tracing::warn!(error=%error, "GEOSITE database unavailable; skipping dependent rules");
+                    skip_unavailable_rules(&mut rules, &mut sources, |rule| {
+                        rule.kind == Kind::Geosite
+                    });
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some(database) = database {
+                let mut expanded = Vec::new();
+                let mut input = rules.into_iter();
+                let mut previous_end = 0;
+                for source in &mut sources {
+                    let count = source.end - previous_end;
+                    previous_end = source.end;
+                    for rule in input.by_ref().take(count) {
+                        if rule.kind == Kind::Geosite {
+                            database.expand_with(&rule.value, |kind, value| {
+                                anyhow::ensure!(
+                                    expanded.len() < 1_000_000,
+                                    "expanded rules exceed 1000000 entries"
+                                );
+                                expanded.push(ExpandedRule {
+                                    kind: Kind::parse(kind)?,
+                                    value: value.into(),
+                                    action: rule.action,
+                                });
+                                Ok(())
+                            })?;
+                        } else {
+                            anyhow::ensure!(
+                                expanded.len() < 1_000_000,
+                                "expanded rules exceed 1000000 entries"
+                            );
+                            expanded.push(rule);
+                        }
+                    }
+                    source.end = expanded.len();
+                }
+                rules = expanded;
+            }
+        }
+
+        let geoip = match geoip_result {
+            Some(Ok(database)) => Some(database),
+            Some(Err(error)) if resource_unavailable(&error) => {
+                tracing::warn!(error=%error, "GEOIP database unavailable; skipping dependent rules");
                 skip_unavailable_rules(&mut rules, &mut sources, |rule| {
                     rule.kind == Kind::Geoip && !rule.value.eq_ignore_ascii_case("LAN")
                 });
                 None
             }
-        } else {
-            None
+            Some(Err(error)) => return Err(error),
+            None => None,
         };
         let mut out = Self {
             sources,
@@ -613,7 +732,6 @@ impl RuleEngine {
                         .push((r.value.to_ascii_lowercase().into_boxed_str(), entry));
                 }
                 Kind::DomainRegex => {
-                    out.regex_fallback.push(compile_regex(&r.value)?);
                     out.regexes.push((r.value.into_boxed_str(), entry));
                 }
                 Kind::DomainSubdomain => {
@@ -709,9 +827,14 @@ impl RuleEngine {
         }
         out.v4 = v4.into_iter().collect();
         out.v6 = v6.into_iter().collect();
-        out.regex_set = regex_set(&out.regexes);
-        if out.regex_set.is_some() {
-            out.regex_fallback = Vec::new();
+        if let Some((set, fallback)) = reusable_regexes {
+            debug_assert!(set.is_some() || fallback.len() == out.regexes.len());
+            out.regex_set = set;
+            out.regex_fallback = fallback;
+        } else {
+            let (set, fallback) = compile_regex_set_entries(&out.regexes)?;
+            out.regex_set = set;
+            out.regex_fallback = fallback;
         }
         if !out.keywords.is_empty() {
             out.keyword_matcher = Some(

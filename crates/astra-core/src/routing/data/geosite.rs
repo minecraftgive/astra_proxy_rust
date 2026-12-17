@@ -90,7 +90,7 @@ fn visit_messages(
 pub use astra_model::config::ruleset::geosite_selector as selector;
 impl Database {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        Self::decode_filtered(bytes, None)
+        Self::decode_filtered(bytes, None, true)
     }
 
     /// Validate every group and domain, retaining only groups used by the selectors.
@@ -102,10 +102,24 @@ impl Database {
         // Missing groups are diagnosed when a selector is expanded. This keeps
         // selector validation in rule order: an earlier malformed regex must
         // not be hidden by a later missing group treated as unavailable.
-        Self::decode_filtered(bytes, Some(&selected))
+        Self::decode_filtered(bytes, Some(&selected), true)
     }
 
-    fn decode_filtered(bytes: &[u8], selected: Option<&HashSet<String>>) -> Result<Self> {
+    /// Retain only groups used by the selectors, skipping domain protobuf
+    /// deserialization for unselected groups (used for local/cached databases).
+    pub fn decode_selected_fast(bytes: &[u8], groups: &[String]) -> Result<Self> {
+        let selected = groups
+            .iter()
+            .map(|name| selector(name).map(|(group, _)| group))
+            .collect::<Result<HashSet<_>>>()?;
+        Self::decode_filtered(bytes, Some(&selected), false)
+    }
+
+    fn decode_filtered(
+        bytes: &[u8],
+        selected: Option<&HashSet<String>>,
+        validate_unselected: bool,
+    ) -> Result<Self> {
         let mut groups = HashMap::new();
         let mut seen = HashSet::new();
         let mut count = 0usize;
@@ -119,6 +133,9 @@ impl Database {
             );
             ensure!(seen.insert(key.clone()), "duplicate geosite group");
             let retain = selected.is_none_or(|names| names.contains(&key));
+            if !retain && !validate_unselected {
+                return Ok(());
+            }
             let mut domains = Vec::new();
             visit_messages(bytes, 2, |bytes| {
                 count += 1;

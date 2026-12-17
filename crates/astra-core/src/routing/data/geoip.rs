@@ -131,7 +131,7 @@ fn visit_messages(
 
 impl Database {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        Self::decode_filtered(bytes, None)
+        Self::decode_filtered(bytes, None, true)
     }
 
     /// Validate the entire database, but retain indexes only for requested categories.
@@ -141,14 +141,32 @@ impl Database {
             .iter()
             .map(|name| category(name))
             .collect::<Result<HashSet<_>>>()?;
-        let database = Self::decode_filtered(bytes, Some(&selected))?;
+        let database = Self::decode_filtered(bytes, Some(&selected), true)?;
         for name in &selected {
             database.group(name)?;
         }
         Ok(database)
     }
 
-    fn decode_filtered(bytes: &[u8], selected: Option<&HashSet<String>>) -> Result<Self> {
+    /// Retain indexes only for requested categories, skipping CIDR protobuf
+    /// deserialization for unselected groups (used for local/cached databases).
+    pub fn decode_selected_fast(bytes: &[u8], categories: &[String]) -> Result<Self> {
+        let selected = categories
+            .iter()
+            .map(|name| category(name))
+            .collect::<Result<HashSet<_>>>()?;
+        let database = Self::decode_filtered(bytes, Some(&selected), false)?;
+        for name in &selected {
+            database.group(name)?;
+        }
+        Ok(database)
+    }
+
+    fn decode_filtered(
+        bytes: &[u8],
+        selected: Option<&HashSet<String>>,
+        validate_unselected: bool,
+    ) -> Result<Self> {
         let mut groups = HashMap::new();
         let mut seen = HashSet::new();
         let mut count = 0usize;
@@ -158,6 +176,9 @@ impl Database {
             let key = category(&group.country_code)?;
             ensure!(seen.insert(key.clone()), "duplicate GEOIP category");
             let retain = selected.is_none_or(|names| names.contains(&key));
+            if !retain && !validate_unselected {
+                return Ok(());
+            }
             let mut v4 = Vec::new();
             let mut v6 = Vec::new();
             visit_messages(bytes, 2, |bytes| {

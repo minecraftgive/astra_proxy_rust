@@ -581,12 +581,13 @@ pub(crate) fn restore_app(
         return original;
     }
     let routing = (!original.routing_text.is_empty()).then(|| original.routing_text.clone());
-    let mut app = match App::from_bundle(
+    let mut app = match App::from_bundle_with_rules(
         config,
         original.source_text.clone(),
         NodeOverrides::Snapshots(original.node_file_snapshots()),
         RoutingOverride::Text(routing),
         Some(&filtered),
+        Some(original.rules.clone()),
     ) {
         Ok(app) => app,
         Err(error) => {

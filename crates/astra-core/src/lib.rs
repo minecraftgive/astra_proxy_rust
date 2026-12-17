@@ -255,7 +255,7 @@ fn load_node_sources(
     core_path: &std::path::Path,
     node_files_decl: &[String],
     overrides: &NodeOverrides,
-) -> Result<Vec<config::NodeSource>> {
+) -> Result<Vec<(config::NodeSource, astra_model::config::nodes::NodesConfig)>> {
     use astra_model::config::{nodes, NODES_DOCUMENT_LIMIT};
     let core_dir = core_path
         .parent()
@@ -327,7 +327,7 @@ fn load_node_sources(
             canonical.display(),
             NODES_DOCUMENT_LIMIT / (1024 * 1024)
         );
-        nodes::validate_nodes_text(&text)
+        let parsed = nodes::validate_nodes_text(&text)
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("validate node file {}", canonical.display()))?;
         let base_dir = abs_dir(
@@ -336,12 +336,15 @@ fn load_node_sources(
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(core_dir),
         )?;
-        sources.push(config::NodeSource {
-            path: canonical,
-            base_dir,
-            text,
-            kind: config::NodeSourceKind::External,
-        });
+        sources.push((
+            config::NodeSource {
+                path: canonical,
+                base_dir,
+                text,
+                kind: config::NodeSourceKind::External,
+            },
+            parsed,
+        ));
     }
 
     let companion_loaded: Option<(std::path::PathBuf, String)> = match overrides {
@@ -385,15 +388,18 @@ fn load_node_sources(
             comp_path.display(),
             NODES_DOCUMENT_LIMIT / (1024 * 1024)
         );
-        nodes::validate_nodes_text(&text)
+        let parsed = nodes::validate_nodes_text(&text)
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("validate companion nodes {}", comp_path.display()))?;
-        sources.push(config::NodeSource {
-            path: comp_path,
-            base_dir: abs_core_dir,
-            text,
-            kind: config::NodeSourceKind::Companion,
-        });
+        sources.push((
+            config::NodeSource {
+                path: comp_path,
+                base_dir: abs_core_dir,
+                text,
+                kind: config::NodeSourceKind::Companion,
+            },
+            parsed,
+        ));
     }
 
     Ok(sources)
@@ -462,6 +468,24 @@ impl App {
         routing_override: RoutingOverride,
         overlay: Option<&astra_model::config::subscription::SubscriptionOverlayCache>,
     ) -> Result<Self> {
+        Self::from_bundle_with_rules(
+            path,
+            source_text,
+            node_overrides,
+            routing_override,
+            overlay,
+            None,
+        )
+    }
+
+    pub(crate) fn from_bundle_with_rules(
+        path: &std::path::Path,
+        source_text: String,
+        node_overrides: NodeOverrides,
+        routing_override: RoutingOverride,
+        overlay: Option<&astra_model::config::subscription::SubscriptionOverlayCache>,
+        reuse_rules: Option<Arc<routing::Rules>>,
+    ) -> Result<Self> {
         // Keep source_text for watch/digest comparisons; only the migrated profile is executed.
         let (effective, warning) = astra_platform::config_migration::core_for_host(&source_text)?;
         if let Some(warning) = warning {
@@ -487,7 +511,8 @@ impl App {
             inbound::configure_tun(resolver, tun)?;
         }
 
-        let node_sources = load_node_sources(path, &config.node_files, &node_overrides)?;
+        let loaded_node_sources = load_node_sources(path, &config.node_files, &node_overrides)?;
+        let mut node_sources = Vec::with_capacity(loaded_node_sources.len());
         let core_dir = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -501,9 +526,7 @@ impl App {
         let mut node_subscriptions: Vec<subscription::NodeFileSubscription> = Vec::new();
         let mut pending_node_sub_groups: Vec<(String, Vec<String>)> = Vec::new();
         let mut merged_sourced: Vec<(OutboundConfig, String)> = Vec::new();
-        for source in &node_sources {
-            let parsed = astra_model::config::nodes::validate_nodes_text(&source.text)
-                .map_err(anyhow::Error::msg)?;
+        for (source, parsed) in loaded_node_sources {
             let label = source.path.display().to_string();
             let mut source_tags = Vec::with_capacity(parsed.outbounds.len());
             for mut outbound in parsed.outbounds {
@@ -548,6 +571,7 @@ impl App {
                     pending_node_sub_groups.push((stem, source_tags));
                 }
             }
+            node_sources.push(source);
         }
         let inline_label = path.display().to_string();
         for mut outbound in std::mem::take(&mut config.outbounds) {
@@ -718,11 +742,14 @@ impl App {
         if let Some(dns) = &mut dns {
             exclude_dns_domains(dns, &proxy_domains, &config, &node_subscriptions);
         }
-        let rules = Arc::new(routing::Rules::new(
-            &config,
-            routing_config.as_deref(),
-            &routing_path,
-        )?);
+        let rules = match reuse_rules {
+            Some(rules) => rules,
+            None => Arc::new(routing::Rules::new(
+                &config,
+                routing_config.as_deref(),
+                &routing_path,
+            )?),
+        };
         Ok(Self {
             runtime_chains: Default::default(),
             source_text,
