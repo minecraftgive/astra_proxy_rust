@@ -68,18 +68,21 @@ impl Sampler {
                 return snapshot.clone();
             }
         }
-        let (mut interfaces, mut routes, mut issues) = os::network().await;
-        let dns = {
-            let mut cache = self.dns.lock().await;
-            if cache
+        let cached_dns = {
+            let cache = self.dns.lock().await;
+            cache
                 .as_ref()
-                .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(30))
-            {
-                let (resolvers, issues) = os::dns().await;
+                .filter(|(at, _)| at.elapsed() < Duration::from_secs(30))
+                .map(|(_, sample)| sample.clone())
+        };
+        let ((mut interfaces, mut routes, mut issues), dns) = match cached_dns {
+            Some(dns) => (os::network().await, dns),
+            None => {
+                let (network, (resolvers, dns_issues)) = tokio::join!(os::network(), os::dns());
                 let mut sample = DnsSample {
                     sampled_at_ms: now(),
                     resolvers,
-                    issues,
+                    issues: dns_issues,
                     truncated: false,
                 };
                 sample.truncated = sample.resolvers.len() > MAX_RESOLVERS;
@@ -89,9 +92,9 @@ impl Sampler {
                     resolver.domains.truncate(64);
                     resolver.servers.truncate(64);
                 }
-                *cache = Some((Instant::now(), sample));
+                *self.dns.lock().await = Some((Instant::now(), sample.clone()));
+                (network, sample)
             }
-            cache.as_ref().unwrap().1.clone()
         };
         let mut truncated =
             dns.truncated || interfaces.len() > MAX_INTERFACES || routes.len() > MAX_ROUTES;

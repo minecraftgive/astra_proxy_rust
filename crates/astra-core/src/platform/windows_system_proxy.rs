@@ -73,6 +73,12 @@ fn matches_expected(actual: &Settings, expected: &Settings) -> bool {
         .iter()
         .all(|&opt| matches_option(actual, expected, opt))
 }
+fn changed_options(current: &Settings, target: &Settings) -> Vec<u32> {
+    PROXY_OPTIONS
+        .into_iter()
+        .filter(|&opt| !matches_option(current, target, opt))
+        .collect()
+}
 fn restore_options_batch(
     original: &Settings,
     expected: Option<&Settings>,
@@ -459,6 +465,7 @@ impl Guard {
         } else {
             None
         };
+        let changed_opts = changed_options(&original, &expected);
         let mut guard = Self {
             original: Some(original),
             journal: recording.then(|| journal.to_owned()),
@@ -473,7 +480,9 @@ impl Guard {
                 return Err(error);
             }
         }
-        write(&expected, None)?;
+        if !changed_opts.is_empty() {
+            write(&expected, Some(&changed_opts))?;
+        }
         guard.monitor = Some(monitor(expected)?);
         Ok(guard)
     }

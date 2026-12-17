@@ -50,6 +50,55 @@ fn macos_plan_preserves_matching_enabled_endpoint() {
         assert_eq!(&pair[1].restore[3..], &["127.0.0.1", "7891"]);
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_plan_skips_redundant_disabled_protocol_and_matching_disabled_endpoint() {
+    let config: ProxyConfig = toml::from_str(
+        "http_listen='127.0.0.1:7891'\n[system_proxy]\nservices=['Wi-Fi']\n[[outbounds]]\nkind='socks5'\ntag='node'\nserver='127.0.0.1:7890'\n",
+    )
+    .unwrap();
+    let changes = plan(&config, |args| {
+        Ok(match args[1].as_str() {
+            "-getautoproxyurl" => "URL: (null)\nEnabled: No".into(),
+            "-getproxyautodiscovery" => "Auto Proxy Discovery: Off".into(),
+            "-getsocksfirewallproxy" => {
+                "Enabled: No\nServer: \nPort: 0\nAuthenticated Proxy Enabled: 0".into()
+            }
+            _ => "Enabled: No\nServer: 127.0.0.1\nPort: 7891\nAuthenticated Proxy Enabled: 0".into(),
+        })
+    })
+    .unwrap();
+    // SOCKS is disabled and unconfigured -> skipped.
+    // HTTP & HTTPS already have 127.0.0.1:7891 while disabled -> 1 state toggle each.
+    assert_eq!(changes.len(), 2);
+    assert_eq!(
+        changes[0].apply,
+        args(&["/usr/sbin/networksetup", "-setwebproxystate", "Wi-Fi", "on"])
+    );
+    assert_eq!(
+        changes[0].restore,
+        args(&["/usr/sbin/networksetup", "-setwebproxystate", "Wi-Fi", "off"])
+    );
+    assert_eq!(
+        changes[1].apply,
+        args(&[
+            "/usr/sbin/networksetup",
+            "-setsecurewebproxystate",
+            "Wi-Fi",
+            "on"
+        ])
+    );
+    assert_eq!(
+        changes[1].restore,
+        args(&[
+            "/usr/sbin/networksetup",
+            "-setsecurewebproxystate",
+            "Wi-Fi",
+            "off"
+        ])
+    );
+}
 #[cfg(target_os = "linux")]
 #[test]
 fn gnome_snapshot_captures_restored_values_and_expected_overrides() {

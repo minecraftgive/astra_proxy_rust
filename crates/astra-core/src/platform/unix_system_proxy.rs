@@ -263,17 +263,26 @@ fn plan(
                 let raw_port = get("Port:").context("missing proxy Port")?;
                 let raw_enabled = get("Enabled:") == Some("Yes");
                 let Some(address) = address else {
+                    if !raw_enabled {
+                        continue;
+                    }
                     changes.push(Change {
                         apply: args(&["/usr/sbin/networksetup", state, &service, "off"]),
-                        restore: args(&[
-                            "/usr/sbin/networksetup",
-                            state,
-                            &service,
-                            if raw_enabled { "on" } else { "off" },
-                        ]),
+                        restore: args(&["/usr/sbin/networksetup", state, &service, "on"]),
                     });
                     continue;
                 };
+                let target_host = address.ip().to_string();
+                let target_port = address.port().to_string();
+                if !raw_enabled && raw_host == target_host && raw_port == target_port {
+                    // Endpoint already matches the target while disabled: only toggle
+                    // the enable state on apply/restore, avoiding redundant host/port writes.
+                    changes.push(Change {
+                        apply: args(&["/usr/sbin/networksetup", state, &service, "on"]),
+                        restore: args(&["/usr/sbin/networksetup", state, &service, "off"]),
+                    });
+                    continue;
+                }
                 // networksetup enables the proxy while setting host/port. Undo order
                 // restores the endpoint first, then its original on/off state.
                 changes.push(Change {
@@ -281,8 +290,8 @@ fn plan(
                         "/usr/sbin/networksetup",
                         set,
                         &service,
-                        &address.ip().to_string(),
-                        &address.port().to_string(),
+                        &target_host,
+                        &target_port,
                     ]),
                     restore: args(&[
                         "/usr/sbin/networksetup",
@@ -350,13 +359,36 @@ impl Guard {
         let mut baseline = std::collections::HashMap::new();
         #[cfg(target_os = "macos")]
         let mut services = std::collections::HashMap::new();
+        #[cfg(target_os = "macos")]
+        let plan_session = macos_native::ReadSession::open().ok();
         let changes = plan(config, |query| {
+            #[cfg(target_os = "macos")]
+            if query.len() == 2
+                && query[0] == "/usr/sbin/networksetup"
+                && query[1] == "-listallnetworkservices"
+            {
+                if let Some(session) = &plan_session {
+                    let value = session.list_manageable_network_services();
+                    baseline.insert(query.to_vec(), value.clone());
+                    return Ok(value);
+                }
+            }
             #[cfg(target_os = "macos")]
             if let Some(name) = query.get(2) {
                 if !services.contains_key(name) {
-                    services.insert(name.clone(), super::system_dns::mac_service_id(name)?);
+                    let id = match &plan_session {
+                        Some(session) => session.service_id(name)?,
+                        None => super::system_dns::mac_service_id(name)?,
+                    };
+                    services.insert(name.clone(), id);
                 }
             }
+            #[cfg(target_os = "macos")]
+            let value = match plan_session.as_ref().and_then(|s| s.try_read(query)) {
+                Some(result) => result?,
+                None => command(query)?,
+            };
+            #[cfg(not(target_os = "macos"))]
             let value = command(query)?;
             baseline.insert(query.to_vec(), value.clone());
             Ok(value)
@@ -383,10 +415,36 @@ impl Guard {
                 Ok(check)
             })
             .collect::<Result<_>>()?;
+        #[cfg(target_os = "macos")]
+        let verify_session = macos_native::ReadSession::open().ok();
         for check in &checks {
+            #[cfg(target_os = "macos")]
+            match (&verify_session, &check.service_id) {
+                (Some(session), Some(id)) => {
+                    ensure!(
+                        check
+                            .query
+                            .first()
+                            .is_some_and(|p| p == "/usr/sbin/networksetup")
+                            && session.service_id(
+                                check.query.get(2).context("missing proxy service")?
+                            )? == *id,
+                        "proxy network service identity changed"
+                    );
+                }
+                _ => check.verify_target()?,
+            }
+            #[cfg(not(target_os = "macos"))]
             check.verify_target()?;
+            #[cfg(target_os = "macos")]
+            let current = match verify_session.as_ref().and_then(|s| s.try_read(&check.query)) {
+                Some(result) => result?,
+                None => command(&check.query)?,
+            };
+            #[cfg(not(target_os = "macos"))]
+            let current = command(&check.query)?;
             ensure!(
-                command(&check.query)? == check.before,
+                current == check.before,
                 "system proxy changed during preparation"
             );
         }
@@ -445,7 +503,60 @@ impl Guard {
     }
     pub fn restore(&mut self) -> Result<()> {
         #[cfg(target_os = "macos")]
-        restore_properties_with_batch(&self.changes, &self.checks, command, macos_native::apply_batch)?;
+        {
+            let session: std::cell::RefCell<Option<macos_native::ReadSession>> =
+                std::cell::RefCell::new(None);
+            restore_properties_with_batch_and_verify(
+                &self.changes,
+                &self.checks,
+                |check| {
+                    let Some(id) = &check.service_id else {
+                        return Ok(());
+                    };
+                    let mut guard = session.borrow_mut();
+                    if guard.is_none() {
+                        *guard = macos_native::ReadSession::open().ok();
+                    }
+                    match guard.as_ref() {
+                        Some(s) => {
+                            ensure!(
+                                check
+                                    .query
+                                    .first()
+                                    .is_some_and(|p| p == "/usr/sbin/networksetup")
+                                    && s.service_id(
+                                        check.query.get(2).context("missing proxy service")?
+                                    )? == *id,
+                                "proxy network service identity changed"
+                            );
+                            Ok(())
+                        }
+                        None => check.verify_target(),
+                    }
+                },
+                |cmd| {
+                    if macos_native::is_read_command(cmd) {
+                        let mut guard = session.borrow_mut();
+                        if guard.is_none() {
+                            *guard = macos_native::ReadSession::open().ok();
+                        }
+                        if let Some(result) = guard.as_ref().and_then(|s| s.try_read(cmd)) {
+                            return result;
+                        }
+                    } else {
+                        *session.borrow_mut() = None;
+                    }
+                    command(cmd)
+                },
+                |cmds| {
+                    let applied = macos_native::apply_batch(cmds)?;
+                    if applied {
+                        *session.borrow_mut() = None;
+                    }
+                    Ok(applied)
+                },
+            )?;
+        }
         #[cfg(not(target_os = "macos"))]
         restore_properties(&self.changes, &self.checks, command)?;
         if let Some(path) = &self.journal {
@@ -618,9 +729,26 @@ fn restore_properties(
     restore_properties_with_batch(changes, checks, execute, |_| Ok(false))
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn restore_properties_with_batch(
     changes: &[Change],
     checks: &[Check],
+    execute: impl FnMut(&[String]) -> Result<String>,
+    batch_write: impl FnMut(&[&[String]]) -> Result<bool>,
+) -> Result<()> {
+    restore_properties_with_batch_and_verify(
+        changes,
+        checks,
+        |check| check.verify_target(),
+        execute,
+        batch_write,
+    )
+}
+
+fn restore_properties_with_batch_and_verify(
+    changes: &[Change],
+    checks: &[Check],
+    mut verify_target: impl FnMut(&Check) -> Result<()>,
     mut execute: impl FnMut(&[String]) -> Result<String>,
     mut batch_write: impl FnMut(&[&[String]]) -> Result<bool>,
 ) -> Result<()> {
@@ -650,7 +778,7 @@ fn restore_properties_with_batch(
     let mut pending = Vec::new();
     for (check, commands) in checks.iter().zip(groups).rev() {
         let precheck: Result<bool> = (|| {
-            check.verify_target()?;
+            verify_target(check)?;
             let current = execute(&check.query)?;
             if current == check.before {
                 return Ok(false);
@@ -843,7 +971,132 @@ mod macos_native {
         }
     }
 
-    fn current_set_services(prefs: &SCPreferences) -> Result<Vec<(SCNetworkService, String, bool)>> {
+    struct ServiceEntry {
+        service: SCNetworkService,
+        id: String,
+        name: String,
+        enabled: bool,
+        has_bsd_device: bool,
+    }
+
+    pub(super) struct ReadSession {
+        _prefs: SCPreferences,
+        services: Vec<ServiceEntry>,
+    }
+
+    impl ReadSession {
+        pub(super) fn open() -> Result<Self> {
+            let prefs = SCPreferences::default(&CFString::new("Astra system proxy"));
+            let services = current_set_services(&prefs)?;
+            Ok(Self {
+                _prefs: prefs,
+                services,
+            })
+        }
+
+        pub(super) fn service_id(&self, name: &str) -> Result<String> {
+            let mut matched = None;
+            for entry in &self.services {
+                if entry.name == name {
+                    ensure!(matched.is_none(), "ambiguous macOS network service name");
+                    matched = Some(entry.id.clone());
+                }
+            }
+            matched.with_context(|| format!("network service {name} is missing or renamed"))
+        }
+
+        fn find_service(&self, name: &str) -> Result<&SCNetworkService> {
+            let mut matched = None;
+            for entry in &self.services {
+                if entry.name == name {
+                    ensure!(matched.is_none(), "ambiguous macOS network service name");
+                    matched = Some(&entry.service);
+                }
+            }
+            matched.with_context(|| format!("network service {name} is missing or renamed"))
+        }
+
+        fn list_all_network_services(&self) -> String {
+            let mut lines =
+                vec!["An asterisk (*) denotes that a network service is disabled.".to_owned()];
+            for entry in &self.services {
+                if entry.enabled {
+                    lines.push(entry.name.clone());
+                } else {
+                    lines.push(format!("*{}", entry.name));
+                }
+            }
+            lines.join("\n")
+        }
+
+        /// Lists enabled services backed by a BSD device (skipping virtual/empty-device
+        /// services like Tailscale when `system_proxy.services` is empty). Falls back to
+        /// all enabled services if none carry a BSD device.
+        pub(super) fn list_manageable_network_services(&self) -> String {
+            let has_any_bsd = self
+                .services
+                .iter()
+                .any(|entry| entry.enabled && entry.has_bsd_device);
+            if !has_any_bsd {
+                return self.list_all_network_services();
+            }
+            let mut lines =
+                vec!["An asterisk (*) denotes that a network service is disabled.".to_owned()];
+            for entry in &self.services {
+                if entry.enabled && entry.has_bsd_device {
+                    lines.push(entry.name.clone());
+                } else {
+                    lines.push(format!("*{}", entry.name));
+                }
+            }
+            lines.join("\n")
+        }
+
+        pub(super) fn try_read(&self, args: &[String]) -> Option<Result<String>> {
+            if args.first().map(String::as_str) != Some("/usr/sbin/networksetup") {
+                return None;
+            }
+            match (args.get(1).map(String::as_str), args.len()) {
+                (Some("-listallnetworkservices"), 2) => Some(Ok(self.list_all_network_services())),
+                (Some("-getwebproxy"), 3) => {
+                    Some(self.find_service(&args[2]).map(|s| format_proxy(s, ProxyKind::Http)))
+                }
+                (Some("-getsecurewebproxy"), 3) => {
+                    Some(self.find_service(&args[2]).map(|s| format_proxy(s, ProxyKind::Https)))
+                }
+                (Some("-getsocksfirewallproxy"), 3) => {
+                    Some(self.find_service(&args[2]).map(|s| format_proxy(s, ProxyKind::Socks)))
+                }
+                (Some("-getautoproxyurl"), 3) => {
+                    Some(self.find_service(&args[2]).map(format_auto_proxy_url))
+                }
+                (Some("-getproxyautodiscovery"), 3) => {
+                    Some(self.find_service(&args[2]).map(format_proxy_auto_discovery))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    pub(super) fn is_read_command(args: &[String]) -> bool {
+        args.first().map(String::as_str) == Some("/usr/sbin/networksetup")
+            && matches!(
+                (args.get(1).map(String::as_str), args.len()),
+                (Some("-listallnetworkservices"), 2)
+                    | (
+                        Some(
+                            "-getwebproxy"
+                                | "-getsecurewebproxy"
+                                | "-getsocksfirewallproxy"
+                                | "-getautoproxyurl"
+                                | "-getproxyautodiscovery",
+                        ),
+                        3,
+                    )
+            )
+    }
+
+    fn current_set_services(prefs: &SCPreferences) -> Result<Vec<ServiceEntry>> {
         let raw_set = unsafe { SCNetworkSetCopyCurrent(prefs.as_concrete_TypeRef()) };
         ensure!(!raw_set.is_null(), "no current macOS network location");
         let set = unsafe { SCNetworkSet::wrap_under_create_rule(raw_set) };
@@ -886,14 +1139,24 @@ mod macos_native {
             }
             let name = unsafe { CFString::wrap_under_get_rule(name_ptr) }.to_string();
             let enabled = unsafe { SCNetworkServiceGetEnabled(service.as_concrete_TypeRef()) } != 0;
+            let has_bsd_device = service
+                .network_interface()
+                .and_then(|iface| iface.bsd_name())
+                .is_some_and(|bsd| !bsd.to_string().trim().is_empty());
             let rank = order.get(&id).copied().unwrap_or(usize::MAX);
-            entries.push((rank, service.clone(), name, enabled));
+            entries.push((
+                rank,
+                ServiceEntry {
+                    service: service.clone(),
+                    id,
+                    name,
+                    enabled,
+                    has_bsd_device,
+                },
+            ));
         }
-        entries.sort_by_key(|(rank, _, _, _)| *rank);
-        Ok(entries
-            .into_iter()
-            .map(|(_, service, name, enabled)| (service, name, enabled))
-            .collect())
+        entries.sort_by_key(|(rank, _)| *rank);
+        Ok(entries.into_iter().map(|(_, entry)| entry).collect())
     }
 
     fn is_hidden_service(network_services: Option<&CFDictionary>, id: &str) -> bool {
@@ -914,12 +1177,12 @@ mod macos_native {
             .is_some_and(bool::from)
     }
 
-    fn find_service(prefs: &SCPreferences, name: &str) -> Result<SCNetworkService> {
+    fn find_service_in(entries: &[ServiceEntry], name: &str) -> Result<SCNetworkService> {
         let mut matched = None;
-        for (service, candidate, _) in current_set_services(prefs)? {
-            if candidate == name {
+        for entry in entries {
+            if entry.name == name {
                 ensure!(matched.is_none(), "ambiguous macOS network service name");
-                matched = Some(service);
+                matched = Some(entry.service.clone());
             }
         }
         matched.with_context(|| format!("network service {name} is missing or renamed"))
@@ -962,24 +1225,8 @@ mod macos_native {
         dict_i64(dict, key).is_some_and(|v| v != 0)
     }
 
-    fn list_all_network_services() -> Result<String> {
-        let prefs = SCPreferences::default(&CFString::new("Astra system proxy"));
-        let mut lines =
-            vec!["An asterisk (*) denotes that a network service is disabled.".to_owned()];
-        for (_, name, enabled) in current_set_services(&prefs)? {
-            if enabled {
-                lines.push(name);
-            } else {
-                lines.push(format!("*{name}"));
-            }
-        }
-        Ok(lines.join("\n"))
-    }
-
-    fn get_proxy(service_name: &str, kind: ProxyKind) -> Result<String> {
-        let prefs = SCPreferences::default(&CFString::new("Astra system proxy"));
-        let service = find_service(&prefs, service_name)?;
-        let dict = proxies_dict(&service);
+    fn format_proxy(service: &SCNetworkService, kind: ProxyKind) -> String {
+        let dict = proxies_dict(service);
         let dict_ref = dict.as_ref();
         let (enable_key, host_key, port_key, user_key) = kind.keys();
         let enabled = if dict_bool_int(dict_ref, enable_key) {
@@ -994,15 +1241,13 @@ mod macos_native {
         } else {
             0
         };
-        Ok(format!(
+        format!(
             "Enabled: {enabled}\nServer: {server}\nPort: {port}\nAuthenticated Proxy Enabled: {auth}"
-        ))
+        )
     }
 
-    fn get_auto_proxy_url(service_name: &str) -> Result<String> {
-        let prefs = SCPreferences::default(&CFString::new("Astra system proxy"));
-        let service = find_service(&prefs, service_name)?;
-        let dict = proxies_dict(&service);
+    fn format_auto_proxy_url(service: &SCNetworkService) -> String {
+        let dict = proxies_dict(service);
         let dict_ref = dict.as_ref();
         let url = dict_string(dict_ref, "ProxyAutoConfigURLString")
             .filter(|s| !s.is_empty())
@@ -1012,33 +1257,26 @@ mod macos_native {
         } else {
             "No"
         };
-        Ok(format!("URL: {url}\nEnabled: {enabled}"))
+        format!("URL: {url}\nEnabled: {enabled}")
     }
 
-    fn get_proxy_auto_discovery(service_name: &str) -> Result<String> {
-        let prefs = SCPreferences::default(&CFString::new("Astra system proxy"));
-        let service = find_service(&prefs, service_name)?;
-        let dict = proxies_dict(&service);
+    fn format_proxy_auto_discovery(service: &SCNetworkService) -> String {
+        let dict = proxies_dict(service);
         let enabled = if dict_bool_int(dict.as_ref(), "ProxyAutoDiscoveryEnable") {
             "On"
         } else {
             "Off"
         };
-        Ok(format!("Auto Proxy Discovery: {enabled}"))
+        format!("Auto Proxy Discovery: {enabled}")
     }
 
     pub(super) fn try_read(args: &[String]) -> Option<Result<String>> {
-        if args.first().map(String::as_str) != Some("/usr/sbin/networksetup") {
+        if !is_read_command(args) {
             return None;
         }
-        match (args.get(1).map(String::as_str), args.len()) {
-            (Some("-listallnetworkservices"), 2) => Some(list_all_network_services()),
-            (Some("-getwebproxy"), 3) => Some(get_proxy(&args[2], ProxyKind::Http)),
-            (Some("-getsecurewebproxy"), 3) => Some(get_proxy(&args[2], ProxyKind::Https)),
-            (Some("-getsocksfirewallproxy"), 3) => Some(get_proxy(&args[2], ProxyKind::Socks)),
-            (Some("-getautoproxyurl"), 3) => Some(get_auto_proxy_url(&args[2])),
-            (Some("-getproxyautodiscovery"), 3) => Some(get_proxy_auto_discovery(&args[2])),
-            _ => None,
+        match ReadSession::open() {
+            Ok(session) => session.try_read(args),
+            Err(error) => Some(Err(error)),
         }
     }
 
@@ -1157,6 +1395,7 @@ mod macos_native {
             return Ok(false);
         }
         let guard = PrefsLock(prefs);
+        let entries = current_set_services(&guard.0)?;
 
         let mut per_service: HashMap<
             String,
@@ -1165,7 +1404,7 @@ mod macos_native {
         for cmd in commands {
             let service_name = &cmd[2];
             if !per_service.contains_key(service_name) {
-                let service = find_service(&guard.0, service_name)?;
+                let service = find_service_in(&entries, service_name)?;
                 let proto = ensure_proxies_protocol(&service)?;
                 let dict = mutable_proxies_dict(&proto)?;
                 per_service.insert(service_name.clone(), (proto, dict));
@@ -1224,21 +1463,16 @@ mod macos_native {
 
         #[test]
         fn scpreferences_matches_networksetup_output_on_macos() {
-            let started = std::time::Instant::now();
-            let native_list =
-                try_read(&args(&["/usr/sbin/networksetup", "-listallnetworkservices"]))
-                    .unwrap()
-                    .unwrap();
-            let cli_list = String::from_utf8(
-                Command::new("/usr/sbin/networksetup")
-                    .arg("-listallnetworkservices")
-                    .output()
-                    .unwrap()
-                    .stdout,
-            )
-            .unwrap();
-            assert_eq!(native_list, cli_list.trim());
-
+            let native_started = std::time::Instant::now();
+            let session = ReadSession::open().unwrap();
+            let native_list = session
+                .try_read(&args(&[
+                    "/usr/sbin/networksetup",
+                    "-listallnetworkservices",
+                ]))
+                .unwrap()
+                .unwrap();
+            let mut native_reads = Vec::new();
             for service in native_list
                 .lines()
                 .skip(1)
@@ -1251,25 +1485,40 @@ mod macos_native {
                     "-getautoproxyurl",
                     "-getproxyautodiscovery",
                 ] {
-                    let native = try_read(&args(&["/usr/sbin/networksetup", op, service]))
+                    let native = session
+                        .try_read(&args(&["/usr/sbin/networksetup", op, service]))
                         .unwrap()
                         .unwrap();
-                    let cli = String::from_utf8(
-                        Command::new("/usr/sbin/networksetup")
-                            .args([op, service])
-                            .output()
-                            .unwrap()
-                            .stdout,
-                    )
-                    .unwrap();
-                    assert_eq!(native, cli.trim(), "mismatch for {op} on {service}");
+                    native_reads.push((service.to_owned(), op, native));
                 }
             }
+            let native_elapsed = native_started.elapsed();
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(1),
-                "native SCPreferences reads took {:?}",
-                started.elapsed()
+                native_elapsed < std::time::Duration::from_millis(250),
+                "native SCPreferences reads took {native_elapsed:?}"
             );
+
+            let cli_list = String::from_utf8(
+                Command::new("/usr/sbin/networksetup")
+                    .arg("-listallnetworkservices")
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap();
+            assert_eq!(native_list, cli_list.trim());
+
+            for (service, op, native) in native_reads {
+                let cli = String::from_utf8(
+                    Command::new("/usr/sbin/networksetup")
+                        .args([op, &service])
+                        .output()
+                        .unwrap()
+                        .stdout,
+                )
+                .unwrap();
+                assert_eq!(native, cli.trim(), "mismatch for {op} on {service}");
+            }
         }
 
         #[test]

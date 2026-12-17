@@ -93,3 +93,26 @@ fn abandoned_proxy_journal_cannot_claim_another_run_at_the_same_path() {
     snapshot.token = Some(uuid::Uuid::new_v4());
     assert!(owns_snapshot(&marker, path, &snapshot).is_err());
 }
+
+#[test]
+fn changed_options_skips_already_matching_wininet_values() {
+    let target = Settings {
+        flags: PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY,
+        server: Some("127.0.0.1:7891".into()),
+        bypass: Some("<local>".into()),
+        auto_config_url: Some(String::new()),
+    };
+    let same = Settings {
+        auto_config_url: None,
+        ..target.clone()
+    };
+    assert!(changed_options(&same, &target).is_empty());
+
+    let partial = Settings {
+        flags: PROXY_TYPE_DIRECT,
+        server: Some("127.0.0.1:7891".into()),
+        bypass: Some("<local>".into()),
+        auto_config_url: None,
+    };
+    assert_eq!(changed_options(&partial, &target), [INTERNET_PER_CONN_FLAGS]);
+}

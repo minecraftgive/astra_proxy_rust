@@ -88,7 +88,8 @@ pub fn macos_hardware_ports() -> Vec<(String, String)> {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<(String, String)>)>>> = OnceLock::new();
+    type CachedPorts = (Instant, Vec<(String, String)>);
+    static CACHE: OnceLock<Mutex<Option<CachedPorts>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
         if let Some((updated, pairs)) = guard.as_ref() {
@@ -105,7 +106,117 @@ pub fn macos_hardware_ports() -> Vec<(String, String)> {
 }
 
 #[cfg(target_os = "macos")]
+mod macos_sc {
+    use std::ffi::{c_char, c_void, CStr};
+
+    type CFArrayRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type SCNetworkInterfaceRef = *const c_void;
+    type CFIndex = isize;
+    type CFStringEncoding = u32;
+
+    const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+        fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
+        fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> *const c_void;
+        fn CFStringGetCStringPtr(
+            the_string: CFStringRef,
+            encoding: CFStringEncoding,
+        ) -> *const c_char;
+        fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+        fn CFStringGetMaximumSizeForEncoding(
+            length: CFIndex,
+            encoding: CFStringEncoding,
+        ) -> CFIndex;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: CFIndex,
+            encoding: CFStringEncoding,
+        ) -> bool;
+    }
+
+    #[link(name = "SystemConfiguration", kind = "framework")]
+    extern "C" {
+        fn SCNetworkInterfaceCopyAll() -> CFArrayRef;
+        fn SCNetworkInterfaceGetBSDName(interface: SCNetworkInterfaceRef) -> CFStringRef;
+        fn SCNetworkInterfaceGetLocalizedDisplayName(
+            interface: SCNetworkInterfaceRef,
+        ) -> CFStringRef;
+    }
+
+    fn cf_string_to_rust(cf: CFStringRef) -> Option<String> {
+        if cf.is_null() {
+            return None;
+        }
+        unsafe {
+            let ptr = CFStringGetCStringPtr(cf, K_CF_STRING_ENCODING_UTF8);
+            if !ptr.is_null() {
+                return CStr::from_ptr(ptr).to_str().ok().map(str::to_owned);
+            }
+            let len = CFStringGetLength(cf);
+            let max = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
+            if max <= 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; max as usize];
+            if !CFStringGetCString(
+                cf,
+                buf.as_mut_ptr().cast::<c_char>(),
+                max,
+                K_CF_STRING_ENCODING_UTF8,
+            ) {
+                return None;
+            }
+            CStr::from_ptr(buf.as_ptr().cast::<c_char>())
+                .to_str()
+                .ok()
+                .map(str::to_owned)
+        }
+    }
+
+    pub(super) fn hardware_ports() -> Option<Vec<(String, String)>> {
+        let array = unsafe { SCNetworkInterfaceCopyAll() };
+        if array.is_null() {
+            return None;
+        }
+        struct ArrayGuard(CFArrayRef);
+        impl Drop for ArrayGuard {
+            fn drop(&mut self) {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+        let _guard = ArrayGuard(array);
+        let count = unsafe { CFArrayGetCount(array) };
+        let mut result = Vec::with_capacity(count.max(0) as usize);
+        for idx in 0..count {
+            let iface = unsafe { CFArrayGetValueAtIndex(array, idx) };
+            if iface.is_null() {
+                continue;
+            }
+            let bsd = cf_string_to_rust(unsafe { SCNetworkInterfaceGetBSDName(iface) });
+            let name =
+                cf_string_to_rust(unsafe { SCNetworkInterfaceGetLocalizedDisplayName(iface) });
+            if let (Some(device), Some(port)) = (bsd, name) {
+                let device = device.trim();
+                let port = port.trim();
+                if !device.is_empty() && !port.is_empty() {
+                    result.push((device.to_owned(), port.to_owned()));
+                }
+            }
+        }
+        Some(result)
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn read_macos_hardware_ports() -> Vec<(String, String)> {
+    if let Some(ports) = macos_sc::hardware_ports() {
+        return ports;
+    }
     let Ok(output) = crate::command::output(
         std::process::Command::new("/usr/sbin/networksetup").arg("-listallhardwareports"),
     ) else {
@@ -343,5 +454,13 @@ Ethernet Address: 82:00:00:00:00:00\n";
                 ("bridge0".into(), "Thunderbolt Bridge".into()),
             ]
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_macos_hardware_ports_returns_bsd_devices() {
+        let ports = macos_sc::hardware_ports().expect("SCNetworkInterfaceCopyAll succeeded");
+        assert!(!ports.is_empty());
+        assert!(ports.iter().all(|(dev, name)| !dev.is_empty() && !name.is_empty()));
     }
 }

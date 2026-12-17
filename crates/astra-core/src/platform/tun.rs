@@ -322,27 +322,76 @@ fn create_owned_route(spec: RouteSpec) -> Result<OwnedRoute> {
 }
 
 impl Routes {
-    /// Own a route into `interface` (the TUN) outside the TUN generation, e.g.
-    /// system DNS takeover routes; refuses to replace an existing route.
-    pub(crate) fn add_into(&mut self, cidr: &str, interface: &str) -> Result<()> {
-        self.add(cidr, Some(interface), None, None)
-    }
-    fn add(
+    /// Best-effort installation of routes into `interface` (the TUN) outside the
+    /// TUN generation, e.g. system DNS takeover routes; refuses to replace
+    /// existing routes. Distinct CIDRs are installed in parallel on Unix and any
+    /// successfully owned routes are retained for rollback on drop.
+    pub(crate) fn add_into_all(
         &mut self,
-        cidr: &str,
-        interface: Option<&str>,
-        gateway: Option<std::net::IpAddr>,
-        previous: Option<&Guard>,
-    ) -> Result<()> {
-        let spec = RouteSpec::parse(cidr, interface, gateway)?;
-        if let Some(existing) =
-            previous.and_then(|guard| guard.routes.owned.iter().find(|owned| owned.spec == spec))
-        {
-            self.owned.push(existing.clone());
-            return Ok(());
+        cidrs: &[String],
+        interface: &str,
+    ) -> Vec<(String, anyhow::Error)> {
+        let mut failures = Vec::new();
+        let mut parallel = Vec::new();
+        let mut trailing = Vec::new();
+        let mut seen_cidrs = std::collections::HashSet::new();
+        for cidr in cidrs {
+            match RouteSpec::parse(cidr, Some(interface), None) {
+                Ok(spec) => {
+                    if seen_cidrs.insert(spec.cidr.clone()) {
+                        parallel.push((cidr.clone(), spec));
+                    } else {
+                        trailing.push((cidr.clone(), spec));
+                    }
+                }
+                Err(error) => failures.push((cidr.clone(), error)),
+            }
         }
-        self.owned.push(Arc::new(create_owned_route(spec)?));
-        Ok(())
+        #[cfg(not(windows))]
+        if parallel.len() > 1 {
+            let results: Vec<(String, Result<OwnedRoute>)> = std::thread::scope(|s| {
+                let handles: Vec<_> = parallel
+                    .into_iter()
+                    .map(|(cidr, spec)| (cidr, s.spawn(move || create_owned_route(spec))))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|(cidr, handle)| {
+                        let result = handle
+                            .join()
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("route setup worker panicked")));
+                        (cidr, result)
+                    })
+                    .collect()
+            });
+            for (cidr, result) in results {
+                match result {
+                    Ok(owned) => self.owned.push(Arc::new(owned)),
+                    Err(error) => failures.push((cidr, error)),
+                }
+            }
+        } else {
+            for (cidr, spec) in parallel {
+                match create_owned_route(spec) {
+                    Ok(owned) => self.owned.push(Arc::new(owned)),
+                    Err(error) => failures.push((cidr, error)),
+                }
+            }
+        }
+        #[cfg(windows)]
+        for (cidr, spec) in parallel {
+            match create_owned_route(spec) {
+                Ok(owned) => self.owned.push(Arc::new(owned)),
+                Err(error) => failures.push((cidr, error)),
+            }
+        }
+        for (cidr, spec) in trailing {
+            match create_owned_route(spec) {
+                Ok(owned) => self.owned.push(Arc::new(owned)),
+                Err(error) => failures.push((cidr, error)),
+            }
+        }
+        failures
     }
     fn add_all(&mut self, specs: Vec<RouteSpec>, previous_owned: &[Arc<OwnedRoute>]) -> Result<()> {
         let mut slots: Vec<Option<Arc<OwnedRoute>>> = vec![None; specs.len()];

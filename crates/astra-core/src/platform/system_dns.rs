@@ -520,9 +520,24 @@ impl Takeover {
                     let servers = astra_platform::network_snapshot::dns_servers().await;
                     cidrs.extend(server_routes(&servers, tun, egress, fake_ranges));
                 }
-                for cidr in cidrs {
-                    if let Err(error) = routes.add_into(&cidr, interface) {
-                        tracing::warn!(%cidr, %error, "system DNS route not installed");
+                if !cidrs.is_empty() {
+                    let interface_owned = interface.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        let mut installed = super::tun::Routes::default();
+                        let failures = installed.add_into_all(&cidrs, &interface_owned);
+                        (installed, failures)
+                    })
+                    .await
+                    {
+                        Ok((installed, failures)) => {
+                            routes = installed;
+                            for (cidr, error) in failures {
+                                tracing::warn!(%cidr, %error, "system DNS route not installed");
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "system DNS route setup task failed");
+                        }
                     }
                 }
                 if *takeover {

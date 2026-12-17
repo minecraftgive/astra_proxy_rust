@@ -6,90 +6,124 @@ use std::collections::HashSet;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
-pub(super) fn physical_egress(
+pub(super) fn inspect_egress_and_direct_routes(
     selected: Option<&str>,
     exclude: Option<&str>,
-) -> Result<PhysicalEgress> {
-    let resolved_selected = selected
+) -> (Result<PhysicalEgress>, DirectRouteTable) {
+    let resolved_selected = match selected
         .map(astra_platform::egress_os::resolve_interface_name)
-        .transpose()?;
+        .transpose()
+    {
+        Ok(value) => value,
+        Err(error) => return (Err(error), DirectRouteTable::default()),
+    };
     if let (Some(iface), Some(ex)) = (resolved_selected.as_deref(), exclude) {
-        ensure!(iface != ex, "TUN cannot be its own egress");
+        if iface == ex {
+            return (
+                Err(anyhow::anyhow!("TUN cannot be its own egress")),
+                DirectRouteTable::default(),
+            );
+        }
     }
     let selected = resolved_selected.as_deref();
 
     #[cfg(target_os = "linux")]
     {
-        let mut defaults = vec![];
-        for family in ["-4", "-6"] {
-            let output = astra_platform::command::output(
-                Command::new("ip").args(["-j", family, "route", "show", "default"]),
-            )?;
-            anyhow::ensure!(
-                output.status.success(),
-                "read physical default routes failed"
-            );
-            let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)?;
-            for row in rows {
-                let Some(name) = row["dev"].as_str() else {
-                    continue;
-                };
-                if name == "lo"
-                    || exclude == Some(name)
-                    || selected.is_some_and(|value| value != name)
-                {
-                    continue;
-                }
-                let flags = row["flags"].as_array();
-                if flags
-                    .is_some_and(|flags| flags.iter().any(|flag| flag.as_str() == Some("linkdown")))
-                {
-                    continue;
-                }
-                // Auto mode must not select an existing tunnel or virtual VPN.
-                if selected.is_none()
-                    && !hardware_backed(&std::path::Path::new("/sys/class/net").join(name), 0)
-                {
-                    continue;
-                }
-                defaults.push((
-                    family == "-6",
-                    row["metric"].as_u64().unwrap_or(0),
-                    name.to_owned(),
-                    row["gateway"]
-                        .as_str()
-                        .and_then(|raw| raw.parse::<std::net::IpAddr>().ok()),
-                ));
-            }
-        }
-        defaults.sort_by_key(|(ipv6, metric, _, _)| (*ipv6, *metric));
-        let interface = match selected {
-            Some(name) => name.to_owned(),
-            None => defaults
-                .first()
-                .context("no active physical default route; configure egress.interface")?
-                .2
-                .clone(),
+        let (v4_out, v6_out) = std::thread::scope(|s| {
+            let v4 = s.spawn(|| {
+                astra_platform::command::output(Command::new("ip").args(["-j", "-4", "route", "show"]))
+            });
+            let v6 = s.spawn(|| {
+                astra_platform::command::output(Command::new("ip").args(["-j", "-6", "route", "show"]))
+            });
+            (v4.join(), v6.join())
+        });
+        let parse_family = |out: std::thread::Result<std::io::Result<std::process::Output>>| -> Result<Vec<serde_json::Value>> {
+            let output = out.map_err(|_| anyhow::anyhow!("read physical routes panicked"))??;
+            ensure!(output.status.success(), "read physical default routes failed");
+            Ok(serde_json::from_slice(&output.stdout)?)
         };
-        let mut result = PhysicalEgress {
-            interface: interface.clone(),
-            gateway: None,
-            gateway6: None,
-        };
-        for (_, _, name, gateway) in defaults {
-            if name == interface {
-                match gateway {
-                    Some(std::net::IpAddr::V4(ip)) if result.gateway.is_none() => {
-                        result.gateway = Some(ip)
+        let rows_v4 = parse_family(v4_out);
+        let rows_v6 = parse_family(v6_out);
+        let direct = parse_linux_direct_routes(
+            rows_v4.as_deref().unwrap_or(&[]),
+            rows_v6.as_deref().unwrap_or(&[]),
+            exclude,
+        );
+        let egress = (|| -> Result<PhysicalEgress> {
+            let rows_v4 = rows_v4?;
+            let rows_v6 = rows_v6?;
+            let mut defaults = vec![];
+            for (ipv6, rows) in [(false, &rows_v4), (true, &rows_v6)] {
+                for row in rows {
+                    if row["dst"].as_str() != Some("default") {
+                        continue;
                     }
-                    Some(std::net::IpAddr::V6(ip)) if result.gateway6.is_none() => {
-                        result.gateway6 = Some(ip)
+                    let Some(name) = row["dev"].as_str() else {
+                        continue;
+                    };
+                    if name == "lo"
+                        || exclude == Some(name)
+                        || selected.is_some_and(|value| value != name)
+                    {
+                        continue;
                     }
-                    _ => {}
+                    let flags = row["flags"].as_array();
+                    if flags.is_some_and(|flags| {
+                        flags.iter().any(|flag| flag.as_str() == Some("linkdown"))
+                    }) {
+                        continue;
+                    }
+                    // Auto mode must not select an existing tunnel or virtual VPN.
+                    if selected.is_none()
+                        && !hardware_backed(&std::path::Path::new("/sys/class/net").join(name), 0)
+                    {
+                        continue;
+                    }
+                    defaults.push((
+                        ipv6,
+                        row["metric"].as_u64().unwrap_or(0),
+                        name.to_owned(),
+                        row["gateway"]
+                            .as_str()
+                            .and_then(|raw| raw.parse::<std::net::IpAddr>().ok()),
+                    ));
                 }
             }
-        }
-        Ok(result)
+            defaults.sort_by_key(|(ipv6, metric, _, _)| (*ipv6, *metric));
+            let interface = match selected {
+                Some(name) => name.to_owned(),
+                None => defaults
+                    .first()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "no active physical default route; configure egress.interface"
+                        )
+                    })?
+                    .2
+                    .clone(),
+            };
+            let mut result = PhysicalEgress {
+                interface: interface.clone(),
+                gateway: None,
+                gateway6: None,
+            };
+            for (_, _, name, gateway) in defaults {
+                if name == interface {
+                    match gateway {
+                        Some(std::net::IpAddr::V4(ip)) if result.gateway.is_none() => {
+                            result.gateway = Some(ip)
+                        }
+                        Some(std::net::IpAddr::V6(ip)) if result.gateway6.is_none() => {
+                            result.gateway6 = Some(ip)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(result)
+        })();
+        (egress, direct)
     }
     #[cfg(target_os = "macos")]
     {
@@ -106,92 +140,62 @@ pub(super) fn physical_egress(
             });
             (v4.join(), v6.join())
         });
-        let mut result = PhysicalEgress {
-            interface: selected.unwrap_or_default().to_owned(),
-            gateway: None,
-            gateway6: None,
-        };
-        for (family, output) in [("inet", inet), ("inet6", inet6)] {
+        let decode = |family: &str,
+                      output: std::thread::Result<std::io::Result<std::process::Output>>|
+         -> Result<String> {
             let output =
                 output.map_err(|_| anyhow::anyhow!("read {family} default routes panicked"))??;
-            anyhow::ensure!(
+            ensure!(
                 output.status.success(),
                 "read {family} default routes failed"
             );
-            let table = String::from_utf8(output.stdout)?;
-            let wanted = selected
-                .or_else(|| (!result.interface.is_empty()).then_some(result.interface.as_str()));
-            if let Some((interface, gateway)) = mac_default(&table, wanted, exclude) {
-                result.interface = interface.to_owned();
-                match gateway {
-                    Some(std::net::IpAddr::V4(ip)) => result.gateway = Some(ip),
-                    Some(std::net::IpAddr::V6(ip)) => result.gateway6 = Some(ip),
-                    None => {}
-                }
-            }
-        }
-        anyhow::ensure!(
-            !result.interface.is_empty(),
-            "no active default route for the physical egress; configure egress.interface"
+            Ok(String::from_utf8(output.stdout)?)
+        };
+        let v4_res = decode("inet", inet);
+        let v6_res = decode("inet6", inet6);
+        let direct = parse_mac_direct_routes(
+            v4_res.as_deref().unwrap_or(""),
+            v6_res.as_deref().unwrap_or(""),
+            exclude,
         );
-        Ok(result)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    anyhow::bail!("automatic egress discovery unsupported on this OS")
-}
-
-pub(super) fn direct_routes(exclude: Option<&str>) -> DirectRouteTable {
-    #[cfg(target_os = "macos")]
-    {
-        let (inet, inet6) = std::thread::scope(|s| {
-            let v4 = s.spawn(|| {
-                astra_platform::command::output(
-                    Command::new("/usr/sbin/netstat").args(["-rn", "-f", "inet"]),
-                )
-            });
-            let v6 = s.spawn(|| {
-                astra_platform::command::output(
-                    Command::new("/usr/sbin/netstat").args(["-rn", "-f", "inet6"]),
-                )
-            });
-            (v4.join(), v6.join())
-        });
-        let v4_table = inet
-            .ok()
-            .and_then(Result::ok)
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .unwrap_or_default();
-        let v6_table = inet6
-            .ok()
-            .and_then(Result::ok)
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .unwrap_or_default();
-        return parse_mac_direct_routes(&v4_table, &v6_table, exclude);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let mut rows_v4 = Vec::new();
-        let mut rows_v6 = Vec::new();
-        for (family, dst) in [("-4", &mut rows_v4), ("-6", &mut rows_v6)] {
-            if let Ok(output) = astra_platform::command::output(
-                Command::new("ip").args(["-j", family, "route", "show"]),
-            ) {
-                if output.status.success() {
-                    if let Ok(parsed) = serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout)
-                    {
-                        *dst = parsed;
+        let egress = (|| -> Result<PhysicalEgress> {
+            let v4_table = v4_res?;
+            let v6_table = v6_res?;
+            let mut result = PhysicalEgress {
+                interface: selected.unwrap_or_default().to_owned(),
+                gateway: None,
+                gateway6: None,
+            };
+            for table in [&v4_table, &v6_table] {
+                let wanted = selected.or_else(|| {
+                    (!result.interface.is_empty()).then_some(result.interface.as_str())
+                });
+                if let Some((interface, gateway)) = mac_default(table, wanted, exclude) {
+                    result.interface = interface.to_owned();
+                    match gateway {
+                        Some(std::net::IpAddr::V4(ip)) => result.gateway = Some(ip),
+                        Some(std::net::IpAddr::V6(ip)) => result.gateway6 = Some(ip),
+                        None => {}
                     }
                 }
             }
-        }
-        return parse_linux_direct_routes(&rows_v4, &rows_v6, exclude);
+            ensure!(
+                !result.interface.is_empty(),
+                "no active default route for the physical egress; configure egress.interface"
+            );
+            Ok(result)
+        })();
+        (egress, direct)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = exclude;
-        DirectRouteTable::default()
+        let _ = (selected, exclude);
+        (
+            Err(anyhow::anyhow!(
+                "automatic egress discovery unsupported on this OS"
+            )),
+            DirectRouteTable::default(),
+        )
     }
 }
 

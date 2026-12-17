@@ -53,6 +53,15 @@ pub(super) fn scutil_dns(text: &str) -> Vec<Resolver> {
     result
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn is_macos_physical_port(port: &str) -> bool {
+    matches!(
+        port,
+        "Wi-Fi" | "AirPort" | "Ethernet" | "Thunderbolt Ethernet"
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn macos_hardware(text: &str) -> Vec<String> {
     // Hardware port classification is deliberately conservative. A device name
     // such as en0, bridge0 or utun0 alone is never evidence of physical hardware.
@@ -60,10 +69,7 @@ pub(super) fn macos_hardware(text: &str) -> Vec<String> {
     let mut result = vec![];
     for line in text.lines() {
         if let Some(port) = line.strip_prefix("Hardware Port: ") {
-            physical = matches!(
-                port,
-                "Wi-Fi" | "AirPort" | "Ethernet" | "Thunderbolt Ethernet"
-            );
+            physical = is_macos_physical_port(port);
         } else if let Some(device) = line.strip_prefix("Device: ") {
             if physical {
                 result.push(device.into());

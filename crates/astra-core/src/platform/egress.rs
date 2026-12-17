@@ -70,9 +70,16 @@ pub(crate) fn prepare_egress(
                 "TUN cannot be its own egress"
             );
             #[cfg(windows)]
-            let detected = super::windows_network::physical_egress(Some(&resolved), exclude)?;
+            let (detected, table) = (
+                super::windows_network::physical_egress(Some(&resolved), exclude)?,
+                super::windows_network::direct_routes(exclude),
+            );
             #[cfg(not(windows))]
-            let detected = super::unix_network::physical_egress(Some(&resolved), exclude)?;
+            let (detected, table) = {
+                let (detected, table) =
+                    super::unix_network::inspect_egress_and_direct_routes(Some(&resolved), exclude);
+                (detected?, table)
+            };
             egress.resolved_interface = Some(detected.interface.clone());
             egress.resolved_friendly_name =
                 astra_platform::egress_os::friendly_interface_name(&detected.interface);
@@ -82,12 +89,17 @@ pub(crate) fn prepare_egress(
             if matches!(egress.gateway6, GatewayMode::Auto) {
                 egress.resolved_gateway6 = detected.gateway6;
             }
+            Ok(table)
         }
         InterfaceMode::Auto => {
             #[cfg(windows)]
-            let detected = super::windows_network::physical_egress(None, exclude);
+            let (detected, table) = (
+                super::windows_network::physical_egress(None, exclude),
+                super::windows_network::direct_routes(exclude),
+            );
             #[cfg(not(windows))]
-            let detected = super::unix_network::physical_egress(None, exclude);
+            let (detected, table) =
+                super::unix_network::inspect_egress_and_direct_routes(None, exclude);
             match detected {
                 Ok(detected) => {
                     anyhow::ensure!(
@@ -111,48 +123,51 @@ pub(crate) fn prepare_egress(
                     tracing::debug!(%error, "no active physical default route while TUN is off; using OS routing");
                 }
             }
+            Ok(table)
         }
         InterfaceMode::System => {
-            if tun_enabled || egress.needs_discovery(false) {
-                #[cfg(windows)]
-                let detected = super::windows_network::physical_egress(None, exclude);
-                #[cfg(not(windows))]
-                let detected = super::unix_network::physical_egress(None, exclude);
-                match detected {
-                    Ok(detected) => {
-                        if tun_enabled {
-                            anyhow::ensure!(
-                                exclude != Some(detected.interface.as_str()),
-                                "TUN cannot be its own egress"
+            if !tun_enabled && !egress.needs_discovery(false) {
+                // OS routing handles direct connections when TUN is off and no
+                // automatic gateway discovery is requested.
+                return Ok(DirectRouteTable::default());
+            }
+            #[cfg(windows)]
+            let (detected, table) = (
+                super::windows_network::physical_egress(None, exclude),
+                super::windows_network::direct_routes(exclude),
+            );
+            #[cfg(not(windows))]
+            let (detected, table) =
+                super::unix_network::inspect_egress_and_direct_routes(None, exclude);
+            match detected {
+                Ok(detected) => {
+                    if tun_enabled {
+                        anyhow::ensure!(
+                            exclude != Some(detected.interface.as_str()),
+                            "TUN cannot be its own egress"
+                        );
+                        egress.resolved_interface = Some(detected.interface.clone());
+                        egress.resolved_friendly_name =
+                            astra_platform::egress_os::friendly_interface_name(
+                                &detected.interface,
                             );
-                            egress.resolved_interface = Some(detected.interface.clone());
-                            egress.resolved_friendly_name =
-                                astra_platform::egress_os::friendly_interface_name(
-                                    &detected.interface,
-                                );
-                        }
-                        if matches!(egress.gateway, GatewayMode::Auto) {
-                            egress.resolved_gateway = detected.gateway;
-                        }
-                        if matches!(egress.gateway6, GatewayMode::Auto) {
-                            egress.resolved_gateway6 = detected.gateway6;
-                        }
                     }
-                    Err(error) => {
-                        if tun_enabled {
-                            return Err(error);
-                        }
+                    if matches!(egress.gateway, GatewayMode::Auto) {
+                        egress.resolved_gateway = detected.gateway;
+                    }
+                    if matches!(egress.gateway6, GatewayMode::Auto) {
+                        egress.resolved_gateway6 = detected.gateway6;
+                    }
+                }
+                Err(error) => {
+                    if tun_enabled {
+                        return Err(error);
                     }
                 }
             }
+            Ok(table)
         }
     }
-
-    #[cfg(windows)]
-    let table = super::windows_network::direct_routes(exclude);
-    #[cfg(not(windows))]
-    let table = super::unix_network::direct_routes(exclude);
-    Ok(table)
 }
 
 pub(crate) fn to_status(egress: &EgressConfig, tun_enabled: bool) -> EgressStatus {
