@@ -7,6 +7,8 @@ pub mod lifecycle;
 pub mod log_sessions;
 pub mod logging;
 #[cfg(target_os = "macos")]
+pub mod macos_helper;
+#[cfg(target_os = "macos")]
 pub mod macos_routes;
 pub mod platform;
 pub mod program_info;

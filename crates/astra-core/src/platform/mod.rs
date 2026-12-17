@@ -153,6 +153,8 @@ pub(crate) async fn process_info_by_pid(pid: u32) -> Option<astra_model::Process
         .flatten()
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_helper_daemon;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod unix_elevated;
 /// Perform privileged hand-offs before starting worker threads.
@@ -165,6 +167,10 @@ pub fn entry() -> anyhow::Result<()> {
         return Ok(());
     }
     if let Some(result) = network_recovery::entry() {
+        return result;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(result) = macos_helper_daemon::entry() {
         return result;
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]

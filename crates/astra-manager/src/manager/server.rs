@@ -135,7 +135,7 @@ impl Hub {
                 astra_platform::instance_settings::path_in(&manager.runtime_dir, &instance.config)
                     .ok()
                     .and_then(|path| file_stamp(&path));
-            let (changed, details) = match cache.get(&instance.name) {
+            let (changed, mut details) = match cache.get(&instance.name) {
                 Some(entry)
                     if entry.config_path == instance.config
                         && entry.running_gen == running_gen
@@ -180,6 +180,13 @@ impl Hub {
                     (changed, details)
                 }
             };
+            #[cfg(target_os = "macos")]
+            if details.elevation_supported && astra_platform::macos_helper::is_available() {
+                // When the persistent privileged helper is reachable, unprivileged
+                // astra-core can hot-enable TUN directly via control::runtime without
+                // osascript elevation or process restart.
+                details.elevation_supported = false;
+            }
             routes.insert(
                 instance.name.clone(),
                 Route {

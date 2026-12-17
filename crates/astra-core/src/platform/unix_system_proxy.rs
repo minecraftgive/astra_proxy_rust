@@ -21,6 +21,8 @@ pub struct Guard {
     checks: Vec<Check>,
     lease: Option<super::network_recovery::Lease>,
     lock: Option<std::fs::File>,
+    #[cfg(target_os = "macos")]
+    helper_session: Option<astra_platform::macos_helper::HelperClient>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Snapshot {
@@ -488,13 +490,24 @@ impl Guard {
             )?;
         }
         lock.sync_all()?;
-        let guard = Self {
+        let mut guard = Self {
             changes,
             journal: recording.then(|| journal.to_owned()),
             checks,
             lease,
             lock: Some(lock),
+            #[cfg(target_os = "macos")]
+            helper_session: None,
         };
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(session) = try_apply_via_macos_helper(&guard.changes) {
+                guard.helper_session = Some(session);
+            } else {
+                apply_changes(&guard.changes)?;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         apply_changes(&guard.changes)?;
         if let Some(lease) = &guard.lease {
             lease.commit()?;
@@ -504,9 +517,11 @@ impl Guard {
     pub fn restore(&mut self) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
+            let mut helper_session = self.helper_session.take();
+            let mut helper_restored = false;
             let session: std::cell::RefCell<Option<macos_native::ReadSession>> =
                 std::cell::RefCell::new(None);
-            restore_properties_with_batch_and_verify(
+            let restore_result = restore_properties_with_batch_and_verify(
                 &self.changes,
                 &self.checks,
                 |check| {
@@ -549,13 +564,46 @@ impl Guard {
                     command(cmd)
                 },
                 |cmds| {
+                    if let Some(client) = helper_session.as_mut() {
+                        if let Some(ops) = cmds
+                            .iter()
+                            .map(|cmd| {
+                                astra_platform::macos_helper::HelperProxyOp::from_networksetup_args(
+                                    cmd,
+                                )
+                            })
+                            .collect::<Option<Vec<_>>>()
+                        {
+                            match client.restore_system_proxy(Some(ops)) {
+                                Ok(()) => {
+                                    helper_restored = true;
+                                    *session.borrow_mut() = None;
+                                    return Ok(true);
+                                }
+                                Err(err) => {
+                                    tracing::debug!(
+                                        %err,
+                                        "macos helper proxy restore failed; falling back to networksetup"
+                                    );
+                                }
+                            }
+                        }
+                    }
                     let applied = macos_native::apply_batch(cmds)?;
                     if applied {
                         *session.borrow_mut() = None;
                     }
                     Ok(applied)
                 },
-            )?;
+            );
+            if !helper_restored {
+                if let Some(mut client) = helper_session {
+                    // Clear the helper's crash-rollback backup so dropping the session does
+                    // not re-apply stale ops after we already verified or fell back.
+                    let _ = client.restore_system_proxy(Some(Vec::new()));
+                }
+            }
+            restore_result?;
         }
         #[cfg(not(target_os = "macos"))]
         restore_properties(&self.changes, &self.checks, command)?;
@@ -662,6 +710,8 @@ fn restore_snapshot(path: &Path, snapshot: &Snapshot) -> Result<()> {
         checks: snapshot.checks.clone(),
         lease: None,
         lock: Some(lock),
+        #[cfg(target_os = "macos")]
+        helper_session: None,
     }
     .restore()
 }
@@ -697,6 +747,42 @@ fn is_redundant_proxy_state_on(
             "-setwebproxystate" | "-setsecurewebproxystate" | "-setsocksfirewallproxystate"
         )
         && enabled_by_set.contains(&(cmd[2].as_str(), cmd[1].as_str()))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_macos_native_batch(commands: &[&[String]]) -> Result<bool> {
+    macos_native::apply_batch(commands)
+}
+
+#[cfg(target_os = "macos")]
+fn try_apply_via_macos_helper(
+    changes: &[Change],
+) -> Option<astra_platform::macos_helper::HelperClient> {
+    use astra_platform::macos_helper::{self, HelperClient, HelperProxyOp};
+    if unsafe { libc::geteuid() == 0 } || !macos_helper::is_available() {
+        return None;
+    }
+    let apply_ops: Vec<HelperProxyOp> = changes
+        .iter()
+        .map(|c| HelperProxyOp::from_networksetup_args(&c.apply))
+        .collect::<Option<Vec<_>>>()?;
+    let restore_ops: Vec<HelperProxyOp> = changes
+        .iter()
+        .rev()
+        .map(|c| HelperProxyOp::from_networksetup_args(&c.restore))
+        .collect::<Option<Vec<_>>>()?;
+    let mut client = match HelperClient::connect() {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::debug!(%err, "macos helper connect failed; falling back to networksetup");
+            return None;
+        }
+    };
+    if let Err(err) = client.apply_system_proxy(apply_ops, restore_ops) {
+        tracing::debug!(%err, "macos helper proxy apply failed; falling back to networksetup");
+        return None;
+    }
+    Some(client)
 }
 
 fn apply_changes(changes: &[Change]) -> Result<()> {

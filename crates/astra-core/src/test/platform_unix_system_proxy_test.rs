@@ -222,3 +222,97 @@ fn macos_disposable_service_preserves_matching_proxy() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_helper_proxy_apply_and_unavailable_fallback() {
+    use astra_platform::macos_helper::{
+        self, HelperDnsOp, HelperHandlers, HelperProxyOp, HelperRoute, OpenedUtun, UtunSpec,
+    };
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
+
+    struct RecordingHandlers {
+        batches: Arc<Mutex<Vec<Vec<HelperProxyOp>>>>,
+    }
+    impl HelperHandlers for RecordingHandlers {
+        fn open_utun(&self, _: UtunSpec) -> std::io::Result<OpenedUtun> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unused",
+            ))
+        }
+        fn apply_routes(&self, _: &[HelperRoute], _: &[HelperRoute]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn apply_system_proxy(&self, ops: &[HelperProxyOp]) -> std::io::Result<()> {
+            self.batches.lock().unwrap().push(ops.to_vec());
+            Ok(())
+        }
+        fn apply_system_dns(&self, _: &[HelperDnsOp]) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let changes = vec![Change {
+        apply: args(&[
+            "/usr/sbin/networksetup",
+            "-setwebproxy",
+            "Wi-Fi",
+            "127.0.0.1",
+            "7890",
+        ]),
+        restore: args(&["/usr/sbin/networksetup", "-setwebproxystate", "Wi-Fi", "off"]),
+    }];
+
+    // 1. Unavailable socket -> returns None so caller falls back to networksetup.
+    let dir = tempfile::TempDir::new().unwrap();
+    let missing = dir.path().join("missing-helper.sock");
+    std::env::set_var(macos_helper::SOCKET_ENV_VAR, &missing);
+    macos_helper::invalidate_availability_cache();
+    assert!(try_apply_via_macos_helper(&changes).is_none());
+
+    // 2. Running mock helper -> applies via RPC and restores on explicit call.
+    let sock = dir.path().join("helper.sock");
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let listener = macos_helper::bind_daemon(&sock).unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_flag = Arc::clone(&shutdown);
+    let handlers = Arc::new(RecordingHandlers {
+        batches: Arc::clone(&batches),
+    });
+    let server = std::thread::spawn(move || {
+        let _ = macos_helper::serve_daemon(listener, handlers, Some(shutdown_flag));
+    });
+
+    std::env::set_var(macos_helper::SOCKET_ENV_VAR, &sock);
+    macos_helper::invalidate_availability_cache();
+    let mut session = try_apply_via_macos_helper(&changes).expect("helper session should succeed");
+    session.restore_system_proxy(None).unwrap();
+    drop(session);
+
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    std::env::remove_var(macos_helper::SOCKET_ENV_VAR);
+    macos_helper::invalidate_availability_cache();
+
+    let recorded = batches.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[0],
+        vec![HelperProxyOp::SetWebProxy {
+            service: "Wi-Fi".into(),
+            host: "127.0.0.1".into(),
+            port: 7890,
+        }]
+    );
+    assert_eq!(
+        recorded[1],
+        vec![HelperProxyOp::SetWebProxyState {
+            service: "Wi-Fi".into(),
+            enabled: false,
+        }]
+    );
+}

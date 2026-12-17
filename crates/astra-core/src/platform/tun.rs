@@ -7,9 +7,14 @@ use std::process::Command;
 use std::sync::Arc;
 use tokio::{sync::mpsc, task::JoinSet};
 
+#[cfg(target_os = "macos")]
+type MacosHelperSession = Arc<std::sync::Mutex<astra_platform::macos_helper::HelperClient>>;
+
 pub struct Prepared {
     #[cfg(windows)]
     adapter: Option<Arc<super::windows_network::AdapterGuard>>,
+    #[cfg(target_os = "macos")]
+    helper_session: Option<MacosHelperSession>,
     device: Arc<tun_rs::AsyncDevice>,
     config: Tun,
     egress: EgressConfig,
@@ -21,6 +26,8 @@ pub struct Guard {
     adapter: Option<Arc<super::windows_network::AdapterGuard>>,
     _device: Arc<tun_rs::AsyncDevice>,
     routes: Routes,
+    #[cfg(target_os = "macos")]
+    helper_session: Option<MacosHelperSession>,
     config: Tun,
 }
 impl Guard {
@@ -99,12 +106,41 @@ pub(crate) struct OwnedRoute {
     record: RouteRecord,
     #[cfg(not(windows))]
     lease: super::network_recovery::Lease,
+    #[cfg(target_os = "macos")]
+    helper_session: Option<MacosHelperSession>,
     #[cfg(windows)]
     _route: super::windows_network::Route,
 }
 #[cfg(not(windows))]
 impl Drop for OwnedRoute {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(session) = &self.helper_session {
+            let helper_route = astra_platform::macos_helper::HelperRoute {
+                cidr: self.record.cidr.clone(),
+                interface: self.record.interface.clone(),
+                gateway: self.record.gateway,
+            };
+            let result = session
+                .lock()
+                .map_err(|_| anyhow::anyhow!("macos helper session lock poisoned"))
+                .and_then(|mut client| {
+                    client
+                        .apply_routes(Vec::new(), vec![helper_route])
+                        .map_err(anyhow::Error::from)
+                });
+            match result {
+                Ok(()) => {
+                    if let Err(error) = self.lease.complete() {
+                        tracing::error!(%error, "route restoration checkpoint failed");
+                    }
+                    return;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "macos helper route delete failed; falling back to local recovery");
+                }
+            }
+        }
         match recover_route(&self.record, true) {
             Ok(()) => {
                 if let Err(error) = self.lease.complete() {
@@ -117,6 +153,15 @@ impl Drop for OwnedRoute {
             }
         }
     }
+}
+#[cfg(not(windows))]
+pub(crate) fn apply_route_raw(
+    cidr: &str,
+    interface: Option<&str>,
+    gateway: Option<std::net::IpAddr>,
+    add: bool,
+) -> Result<()> {
+    command(&route(cidr, interface, gateway, add))
 }
 #[cfg(not(windows))]
 fn command(args: &[String]) -> Result<()> {
@@ -290,7 +335,10 @@ pub(super) fn recover_route(record: &RouteRecord, committed: bool) -> Result<()>
         false,
     ))
 }
-fn create_owned_route(spec: RouteSpec) -> Result<OwnedRoute> {
+fn create_owned_route(
+    spec: RouteSpec,
+    #[cfg(target_os = "macos")] helper_session: Option<MacosHelperSession>,
+) -> Result<OwnedRoute> {
     #[cfg(windows)]
     {
         let interface = spec
@@ -317,12 +365,32 @@ fn create_owned_route(spec: RouteSpec) -> Result<OwnedRoute> {
         let lease = super::network_recovery::Lease::prepare(
             super::network_recovery::Resource::UnixRoute(record.clone()),
         )?;
-        command(&route(
-            &spec.cidr,
-            spec.interface.as_deref(),
-            spec.gateway,
-            true,
-        ))?;
+        #[cfg(target_os = "macos")]
+        let used_helper = if let Some(session) = &helper_session {
+            let helper_route = astra_platform::macos_helper::HelperRoute {
+                cidr: spec.cidr.clone(),
+                interface: spec.interface.clone(),
+                gateway: spec.gateway,
+            };
+            session
+                .lock()
+                .map_err(|_| anyhow::anyhow!("macos helper session lock poisoned"))?
+                .apply_routes(vec![helper_route], Vec::new())
+                .context("macos helper add route failed")?;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "macos"))]
+        let used_helper = false;
+        if !used_helper {
+            command(&route(
+                &spec.cidr,
+                spec.interface.as_deref(),
+                spec.gateway,
+                true,
+            ))?;
+        }
         record.fingerprint = route_fingerprint(&record)?;
         ensure!(
             record.fingerprint.is_some(),
@@ -331,6 +399,8 @@ fn create_owned_route(spec: RouteSpec) -> Result<OwnedRoute> {
         let owned = OwnedRoute {
             record,
             lease,
+            #[cfg(target_os = "macos")]
+            helper_session,
             spec,
         };
         owned
@@ -368,12 +438,34 @@ impl Routes {
                 Err(error) => failures.push((cidr.clone(), error)),
             }
         }
+        #[cfg(target_os = "macos")]
+        let helper_session: Option<MacosHelperSession> =
+            if unsafe { libc::geteuid() != 0 } && astra_platform::macos_helper::is_available() {
+                astra_platform::macos_helper::HelperClient::connect()
+                    .ok()
+                    .map(|client| Arc::new(std::sync::Mutex::new(client)))
+            } else {
+                None
+            };
         #[cfg(not(windows))]
         if parallel.len() > 1 {
             let results: Vec<(String, Result<OwnedRoute>)> = std::thread::scope(|s| {
                 let handles: Vec<_> = parallel
                     .into_iter()
-                    .map(|(cidr, spec)| (cidr, s.spawn(move || create_owned_route(spec))))
+                    .map(|(cidr, spec)| {
+                        #[cfg(target_os = "macos")]
+                        let session = helper_session.clone();
+                        (
+                            cidr,
+                            s.spawn(move || {
+                                create_owned_route(
+                                    spec,
+                                    #[cfg(target_os = "macos")]
+                                    session,
+                                )
+                            }),
+                        )
+                    })
                     .collect();
                 handles
                     .into_iter()
@@ -393,7 +485,11 @@ impl Routes {
             }
         } else {
             for (cidr, spec) in parallel {
-                match create_owned_route(spec) {
+                match create_owned_route(
+                    spec,
+                    #[cfg(target_os = "macos")]
+                    helper_session.clone(),
+                ) {
                     Ok(owned) => self.owned.push(Arc::new(owned)),
                     Err(error) => failures.push((cidr, error)),
                 }
@@ -407,14 +503,23 @@ impl Routes {
             }
         }
         for (cidr, spec) in trailing {
-            match create_owned_route(spec) {
+            match create_owned_route(
+                spec,
+                #[cfg(target_os = "macos")]
+                helper_session.clone(),
+            ) {
                 Ok(owned) => self.owned.push(Arc::new(owned)),
                 Err(error) => failures.push((cidr, error)),
             }
         }
         failures
     }
-    fn add_all(&mut self, specs: Vec<RouteSpec>, previous_owned: &[Arc<OwnedRoute>]) -> Result<()> {
+    fn add_all(
+        &mut self,
+        specs: Vec<RouteSpec>,
+        previous_owned: &[Arc<OwnedRoute>],
+        #[cfg(target_os = "macos")] helper_session: Option<MacosHelperSession>,
+    ) -> Result<()> {
         let mut slots: Vec<Option<Arc<OwnedRoute>>> = vec![None; specs.len()];
         let mut parallel = Vec::new();
         let mut trailing = Vec::new();
@@ -432,7 +537,11 @@ impl Routes {
         let mut first_error = if parallel.len() <= 1 {
             let mut error = None;
             for (index, spec) in parallel {
-                match create_owned_route(spec) {
+                match create_owned_route(
+                    spec,
+                    #[cfg(target_os = "macos")]
+                    helper_session.clone(),
+                ) {
                     Ok(owned) => slots[index] = Some(Arc::new(owned)),
                     Err(err) => {
                         error = Some(err);
@@ -445,7 +554,20 @@ impl Routes {
             let results: Vec<(usize, Result<OwnedRoute>)> = std::thread::scope(|s| {
                 let handles: Vec<_> = parallel
                     .into_iter()
-                    .map(|(index, spec)| (index, s.spawn(move || create_owned_route(spec))))
+                    .map(|(index, spec)| {
+                        #[cfg(target_os = "macos")]
+                        let session = helper_session.clone();
+                        (
+                            index,
+                            s.spawn(move || {
+                                create_owned_route(
+                                    spec,
+                                    #[cfg(target_os = "macos")]
+                                    session,
+                                )
+                            }),
+                        )
+                    })
                     .collect();
                 handles
                     .into_iter()
@@ -486,7 +608,11 @@ impl Routes {
         };
         if first_error.is_none() {
             for (index, spec) in trailing {
-                match create_owned_route(spec) {
+                match create_owned_route(
+                    spec,
+                    #[cfg(target_os = "macos")]
+                    helper_session.clone(),
+                ) {
                     Ok(owned) => slots[index] = Some(Arc::new(owned)),
                     Err(err) => {
                         first_error = Some(err);
@@ -526,13 +652,51 @@ pub async fn prepare(
     super::network_recovery::ensure()?;
     #[cfg(windows)]
     let old_adapter = previous.and_then(|g| g.adapter.clone());
+    #[cfg(target_os = "macos")]
+    let old_helper_session = previous.and_then(|g| g.helper_session.clone());
     let device_config = config.clone();
     let device = tokio::task::spawn_blocking(move || {
         if let Some(device) = existing_device {
             #[cfg(windows)]
             return Ok::<_, anyhow::Error>((device, old_adapter));
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            return Ok::<_, anyhow::Error>((device, old_helper_session));
+            #[cfg(all(not(windows), not(target_os = "macos")))]
             return Ok::<_, anyhow::Error>(device);
+        }
+        #[cfg(target_os = "macos")]
+        if unsafe { libc::geteuid() != 0 } && astra_platform::macos_helper::is_available() {
+            use std::os::fd::IntoRawFd;
+            let mask_u32 = if device_config.prefix == 0 {
+                0u32
+            } else if device_config.prefix >= 32 {
+                u32::MAX
+            } else {
+                u32::MAX << (32 - device_config.prefix)
+            };
+            let mut client = astra_platform::macos_helper::HelperClient::connect()
+                .context("connect to macOS privileged helper for utun")?;
+            let opened = client
+                .open_utun(astra_platform::macos_helper::UtunSpec {
+                    name: device_config.name.clone(),
+                    address: device_config.address,
+                    netmask: std::net::Ipv4Addr::from(mask_u32),
+                    destination: None,
+                    ipv6: device_config
+                        .ipv6_address
+                        .map(|addr| (addr, device_config.ipv6_prefix)),
+                    mtu: device_config.mtu,
+                })
+                .context("request utun from macOS privileged helper")?;
+            let raw_fd = opened.fd.into_raw_fd();
+            // SAFETY: `raw_fd` is an exclusively-owned, valid utun descriptor received via SCM_RIGHTS.
+            let device = unsafe { tun_rs::AsyncDevice::from_fd(raw_fd) }
+                .context("wrap macOS helper utun descriptor into AsyncDevice")?;
+            tracing::info!(name = %opened.name, mtu = opened.mtu, "opened utun via macOS privileged helper");
+            return Ok((
+                Arc::new(device),
+                Some(Arc::new(std::sync::Mutex::new(client))),
+            ));
         }
         #[cfg(not(windows))]
         let mut builder = tun_rs::DeviceBuilder::new()
@@ -577,7 +741,19 @@ pub async fn prepare(
             if let Some(adapter) = &adapter { adapter.commit()?; }
             Ok((Arc::new(device), adapter))
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(name) = &device_config.name {
+                builder = builder.name(name);
+            }
+            Ok((
+                Arc::new(builder.build_async().context(
+                    "create native TUN device (Unix requires root/CAP_NET_ADMIN)",
+                )?),
+                None,
+            ))
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
         {
             if let Some(name) = &device_config.name {
                 builder = builder.name(name);
@@ -590,6 +766,8 @@ pub async fn prepare(
     .await??;
     #[cfg(windows)]
     let (device, adapter) = device;
+    #[cfg(target_os = "macos")]
+    let (device, helper_session) = device;
     let name = device.name()?;
     #[cfg(windows)]
     if let Some(interface) = egress.effective_interface(true) {
@@ -612,9 +790,16 @@ pub async fn prepare(
     let previous_owned: Vec<Arc<OwnedRoute>> = previous
         .map(|guard| guard.routes.owned.clone())
         .unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    let route_helper_session = helper_session.clone();
     let routes = tokio::task::spawn_blocking(move || {
         let mut routes = Routes::default();
-        routes.add_all(specs, &previous_owned)?;
+        routes.add_all(
+            specs,
+            &previous_owned,
+            #[cfg(target_os = "macos")]
+            route_helper_session,
+        )?;
         Ok::<_, anyhow::Error>(routes)
     })
     .await??;
@@ -628,6 +813,8 @@ pub async fn prepare(
         config,
         egress,
         routes,
+        #[cfg(target_os = "macos")]
+        helper_session,
         #[cfg(windows)]
         adapter,
     })
@@ -664,6 +851,8 @@ impl Prepared {
                 task: old.task.take(),
                 _device: self.device,
                 routes: self.routes,
+                #[cfg(target_os = "macos")]
+                helper_session: self.helper_session,
                 config: self.config,
                 #[cfg(windows)]
                 adapter: self.adapter,
@@ -679,6 +868,8 @@ impl Prepared {
             task: Some(task),
             _device: self.device,
             routes: self.routes,
+            #[cfg(target_os = "macos")]
+            helper_session: self.helper_session,
             config,
             #[cfg(windows)]
             adapter: self.adapter,

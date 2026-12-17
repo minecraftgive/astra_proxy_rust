@@ -247,7 +247,7 @@ fn is_supported_dns_write(cmd: &[String]) -> bool {
 /// `SCPreferencesLock/Commit/Apply` transaction when running as root. Returns
 /// `Ok(false)` if non-root, unsupported, or lock acquisition fails so the
 /// caller falls back to `/usr/sbin/networksetup`.
-pub(super) fn apply_batch(commands: &[Vec<String>]) -> Result<bool> {
+pub(crate) fn apply_batch(commands: &[Vec<String>]) -> Result<bool> {
     if commands.is_empty() {
         return Ok(true);
     }

@@ -11,7 +11,7 @@
 //! when TUN stops, and replayed by crash recovery. Only the exact resolver
 //! commands below are accepted from a recovery document.
 #[cfg(target_os = "macos")]
-mod macos_native;
+pub(crate) mod macos_native;
 mod ownership;
 mod search;
 #[cfg(windows)]
@@ -318,22 +318,80 @@ fn flush() {
 
 pub(crate) struct Guard {
     active: Vec<ownership::Active>,
+    #[cfg(target_os = "macos")]
+    helper_session: Option<astra_platform::macos_helper::HelperClient>,
 }
 impl Guard {
     pub(crate) fn apply(interface: &str, address: Ipv4Addr, domain: Option<&str>) -> Result<Self> {
         Self::apply_settings(plan(Os::current()?, interface, address, domain, run)?)
     }
     fn apply_settings(changes: Vec<Change>) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        if let Some(session) = try_apply_dns_via_macos_helper(&changes) {
+            flush();
+            return Ok(Self {
+                active: Vec::new(),
+                helper_session: Some(session),
+            });
+        }
         let active = ownership::Active::apply_all(changes)?;
         flush();
-        Ok(Self { active })
+        Ok(Self {
+            active,
+            #[cfg(target_os = "macos")]
+            helper_session: None,
+        })
     }
 }
 impl Drop for Guard {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(mut session) = self.helper_session.take() {
+            if let Err(err) = session.restore_system_dns(None) {
+                tracing::warn!(%err, "macos helper DNS restore failed; session close will retry rollback");
+            }
+            drop(session);
+            flush();
+            return;
+        }
         ownership::Active::restore_all(&mut self.active);
         flush();
     }
+}
+
+#[cfg(target_os = "macos")]
+fn try_apply_dns_via_macos_helper(
+    changes: &[Change],
+) -> Option<astra_platform::macos_helper::HelperClient> {
+    use astra_platform::macos_helper::{self, HelperClient, HelperDnsOp};
+    if changes.is_empty() || unsafe { libc::geteuid() == 0 } || !macos_helper::is_available() {
+        return None;
+    }
+    let effective: Vec<&Change> = changes.iter().filter(|c| c.apply != c.restore).collect();
+    if effective.is_empty() {
+        return None;
+    }
+    let apply_ops: Vec<HelperDnsOp> = effective
+        .iter()
+        .map(|c| HelperDnsOp::from_networksetup_args(&c.apply))
+        .collect::<Option<Vec<_>>>()?;
+    let restore_ops: Vec<HelperDnsOp> = effective
+        .iter()
+        .rev()
+        .map(|c| HelperDnsOp::from_networksetup_args(&c.restore))
+        .collect::<Option<Vec<_>>>()?;
+    let mut client = match HelperClient::connect() {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::debug!(%err, "macos helper DNS connect failed; falling back to networksetup");
+            return None;
+        }
+    };
+    if let Err(err) = client.apply_system_dns(apply_ops, restore_ops) {
+        tracing::debug!(%err, "macos helper DNS apply failed; falling back to networksetup");
+        return None;
+    }
+    Some(client)
 }
 
 /// The TUN-side address the OS resolver is pointed at: the first host of the
