@@ -305,9 +305,8 @@ pub async fn connect_trusted(path: impl AsRef<Path>) -> io::Result<LocalStream> 
     #[cfg(unix)]
     {
         let peer = stream.peer_cred()?.uid();
-        // Both ends stay open: macOS getpeereid fails on a closed pair.
-        let (own, _peer) = tokio::net::UnixStream::pair()?;
-        let me = own.peer_cred()?.uid();
+        // SAFETY: geteuid() has no preconditions and cannot fail on Unix.
+        let me = unsafe { libc::geteuid() };
         // A root core (sudo/TUN) may talk to cores of the invoking user.
         if peer != me && peer != 0 && me != 0 {
             return Err(io::Error::new(

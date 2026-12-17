@@ -17,8 +17,68 @@ pub(super) struct SelfExclusion {
     udp_allowed: HashMap<(SocketAddr, SocketAddr), Instant>,
 }
 
+/// Fast-path filter before `etherparse::SlicedPacket::from_ip`.
+/// Returns `false` when the packet is definitely not a TCP SYN (without ACK)
+/// and not UDP (skipping full header parsing for ~99% of established TCP traffic).
+#[inline]
+pub(super) fn might_need_self_exclusion(packet: &[u8]) -> bool {
+    let Some(&first) = packet.first() else {
+        return false;
+    };
+    match first >> 4 {
+        4 => {
+            if packet.len() < 20 {
+                return false;
+            }
+            let ihl = usize::from(first & 0x0f) * 4;
+            if ihl < 20 || packet.len() < ihl {
+                return false;
+            }
+            // Non-zero fragment offset or More Fragments: etherparse yields no transport.
+            let frag = u16::from_be_bytes([packet[6], packet[7]]);
+            if (frag & 0x3fff) != 0 {
+                return false;
+            }
+            match packet[9] {
+                6 => {
+                    // TCP: only pure SYN (SYN=0x02, ACK=0x10) needs self-exclusion.
+                    if packet.len() < ihl + 20 {
+                        return false;
+                    }
+                    (packet[ihl + 13] & 0x12) == 0x02
+                }
+                17 => true, // UDP
+                _ => false,
+            }
+        }
+        6 => {
+            if packet.len() < 40 {
+                return false;
+            }
+            match packet[6] {
+                6 => {
+                    // TCP with no IPv6 extension headers.
+                    if packet.len() < 60 {
+                        return false;
+                    }
+                    (packet[53] & 0x12) == 0x02
+                }
+                17 => true,  // UDP
+                58 => false, // ICMPv6
+                // Extension headers (Hop-by-Hop, Routing, Fragment, DestOpts, etc.):
+                // delegate to etherparse to preserve exact parsing semantics.
+                _ => true,
+            }
+        }
+        _ => false,
+    }
+}
+
 impl SelfExclusion {
     pub(super) async fn excludes(&mut self, packet: &[u8]) -> bool {
+        if !might_need_self_exclusion(packet) {
+            return false;
+        }
         let Ok(parsed) = etherparse::SlicedPacket::from_ip(packet) else {
             return false;
         };

@@ -228,6 +228,52 @@ fn collect_unix_ifaddrs() -> io::Result<BTreeMap<String, RawIfState>> {
 
 #[cfg(target_os = "macos")]
 fn collect_macos_defaults() -> (Option<String>, HashMap<String, Ipv4Addr>, HashMap<String, Ipv6Addr>) {
+    if let Ok(routes) = crate::macos_routes::dump_routes() {
+        return collect_macos_defaults_from_routes(&routes);
+    }
+    collect_macos_defaults_netstat()
+}
+
+#[cfg(target_os = "macos")]
+fn collect_macos_defaults_from_routes(
+    routes: &[crate::macos_routes::MacRoute],
+) -> (Option<String>, HashMap<String, Ipv4Addr>, HashMap<String, Ipv6Addr>) {
+    let mut default_candidates: Vec<(bool, String)> = Vec::new();
+    let mut gw4 = HashMap::new();
+    let mut gw6 = HashMap::new();
+
+    for ipv6 in [false, true] {
+        for route in routes {
+            if route.destination.is_ipv6() != ipv6
+                || !route.is_default()
+                || !route.is_up()
+                || route.is_reject_or_blackhole()
+                || route.interface.is_empty()
+                || route.interface == "lo0"
+            {
+                continue;
+            }
+            if !route.interface.starts_with("utun") {
+                default_candidates.push((route.is_ifscope(), route.interface.clone()));
+            }
+            match route.gateway_ip() {
+                Some(IpAddr::V4(ip)) if !ipv6 => {
+                    gw4.entry(route.interface.clone()).or_insert(ip);
+                }
+                Some(IpAddr::V6(ip)) if ipv6 => {
+                    gw6.entry(route.interface.clone()).or_insert(ip);
+                }
+                _ => {}
+            }
+        }
+    }
+    default_candidates.sort_by_key(|(scoped, _)| *scoped);
+    let primary = default_candidates.into_iter().next().map(|(_, iface)| iface);
+    (primary, gw4, gw6)
+}
+
+#[cfg(target_os = "macos")]
+fn collect_macos_defaults_netstat() -> (Option<String>, HashMap<String, Ipv4Addr>, HashMap<String, Ipv6Addr>) {
     let mut default_candidates: Vec<(bool, String)> = Vec::new();
     let mut gw4 = HashMap::new();
     let mut gw6 = HashMap::new();

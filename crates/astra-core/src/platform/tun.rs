@@ -216,6 +216,15 @@ fn route_fingerprint(record: &RouteRecord) -> Result<Option<String>> {
         }
         return Ok(Some(serde_json::to_string(&stable)?));
     }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(fingerprint) = astra_platform::macos_routes::route_get_fingerprint(
+            network.network(),
+            network.prefix_len(),
+        ) {
+            return Ok(fingerprint);
+        }
+    }
     let output = astra_platform::command::output(Command::new("/sbin/route").args([
         "-n",
         "get",
@@ -239,10 +248,22 @@ fn route_fingerprint(record: &RouteRecord) -> Result<Option<String>> {
         .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
         .collect();
     let expected = network.network().to_string();
-    if fields
-        .get("destination")
-        .is_none_or(|v| v != &expected && v != &record.cidr)
-    {
+    let dest_matches = fields.get("destination").is_some_and(|v| {
+        v == &expected
+            || v == &record.cidr
+            || (network.addr().is_ipv4() && network.prefix_len() == 0 && v == "default")
+    });
+    let expected_mask = network.netmask().to_string();
+    let mask_matches = if network.prefix_len() == network.max_prefix_len() {
+        fields.get("mask").is_none_or(|v| v == &expected_mask)
+    } else if network.prefix_len() == 0 {
+        fields
+            .get("mask")
+            .is_some_and(|v| v == "default" || v == &expected_mask)
+    } else {
+        fields.get("mask").is_some_and(|v| v == &expected_mask)
+    };
+    if !dest_matches || !mask_matches {
         return Ok(None);
     }
     let mut stable = std::collections::BTreeMap::new();

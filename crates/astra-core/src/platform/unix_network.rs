@@ -127,6 +127,11 @@ pub(super) fn inspect_egress_and_direct_routes(
     }
     #[cfg(target_os = "macos")]
     {
+        if let Ok(routes) = astra_platform::macos_routes::dump_routes() {
+            let direct = parse_mac_direct_routes_sysctl(&routes, exclude);
+            let egress = mac_egress_from_sysctl(&routes, selected, exclude);
+            return (egress, direct);
+        }
         let (inet, inet6) = std::thread::scope(|s| {
             let v4 = s.spawn(|| {
                 astra_platform::command::output(
@@ -405,6 +410,112 @@ fn parse_mac_direct_routes(
 }
 
 #[cfg(target_os = "macos")]
+fn is_mac_ignored_direct_iface(iface: &str) -> bool {
+    iface.is_empty()
+        || iface == "lo0"
+        || iface.starts_with("awdl")
+        || iface.starts_with("llw")
+        || iface.starts_with("anpi")
+        || iface.starts_with("gif")
+        || iface.starts_with("stf")
+}
+
+#[cfg(target_os = "macos")]
+fn parse_mac_direct_routes_sysctl(
+    routes: &[astra_platform::macos_routes::MacRoute],
+    exclude: Option<&str>,
+) -> DirectRouteTable {
+    let mut capturing: HashSet<String> = HashSet::new();
+    if let Some(ex) = exclude {
+        capturing.insert(ex.to_owned());
+    }
+    let filtered: Vec<&astra_platform::macos_routes::MacRoute> = routes
+        .iter()
+        .filter(|route| {
+            route.is_up()
+                && !route.is_reject_or_blackhole()
+                && !route.is_multicast()
+                && !is_mac_ignored_direct_iface(&route.interface)
+        })
+        .collect();
+
+    for route in &filtered {
+        let iface = route.interface.as_str();
+        if !(iface.starts_with("utun") || iface.starts_with("tun")) {
+            continue;
+        }
+        let captures_default = (route.is_default() && !route.is_ifscope())
+            || (!route.is_default() && route.prefix_len <= 1)
+            || matches!(
+                route.gateway_ip(),
+                Some(std::net::IpAddr::V4(ip)) if ip.octets()[0] == 198 && ip.octets()[1] == 18
+            );
+        if captures_default {
+            capturing.insert(iface.to_owned());
+        }
+    }
+
+    let mut direct_routes = Vec::new();
+    for route in filtered {
+        if capturing.contains(&route.interface) || route.is_default() {
+            continue;
+        }
+        let Ok(net) = ipnet::IpNet::new(route.destination, route.prefix_len) else {
+            continue;
+        };
+        let net = net.trunc();
+        if keep_direct_net(net, route.destination.is_ipv6()) {
+            direct_routes.push((net, route.interface.clone()));
+        }
+    }
+    DirectRouteTable::from_routes(direct_routes)
+}
+
+#[cfg(target_os = "macos")]
+fn mac_egress_from_sysctl(
+    routes: &[astra_platform::macos_routes::MacRoute],
+    selected: Option<&str>,
+    exclude: Option<&str>,
+) -> Result<PhysicalEgress> {
+    let mut result = PhysicalEgress {
+        interface: selected.unwrap_or_default().to_owned(),
+        gateway: None,
+        gateway6: None,
+    };
+    for ipv6 in [false, true] {
+        let wanted =
+            selected.or_else(|| (!result.interface.is_empty()).then_some(result.interface.as_str()));
+        let best = routes
+            .iter()
+            .filter(|route| {
+                route.destination.is_ipv6() == ipv6
+                    && route.is_default()
+                    && route.is_up()
+                    && !route.is_reject_or_blackhole()
+                    && !route.interface.is_empty()
+                    && route.interface != "lo0"
+                    && exclude != Some(route.interface.as_str())
+                    && wanted.is_none_or(|w| w == route.interface.as_str())
+                    && (wanted.is_some() || !route.interface.starts_with("utun"))
+            })
+            .min_by_key(|route| route.is_ifscope());
+        if let Some(route) = best {
+            result.interface = route.interface.clone();
+            match route.gateway_ip() {
+                Some(std::net::IpAddr::V4(ip)) if !ipv6 => result.gateway = Some(ip),
+                Some(std::net::IpAddr::V6(ip)) if ipv6 => result.gateway6 = Some(ip),
+                _ => {}
+            }
+        }
+    }
+    ensure!(
+        !result.interface.is_empty(),
+        "no active default route for the physical egress; configure egress.interface"
+    );
+    Ok(result)
+}
+
+#[cfg(target_os = "macos")]
 fn mac_default<'a>(
     table: &'a str,
     selected: Option<&str>,
@@ -506,5 +617,162 @@ default            link#18            UCSIg              utun2
         // Capturing third-party proxy TUN utun9 must never capture direct traffic.
         assert_eq!(routes.lookup("1.1.1.1".parse().unwrap()), None);
         assert_eq!(routes.lookup("8.8.8.8".parse().unwrap()), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_sysctl_egress_and_direct_routes_match_netstat_semantics() {
+        use astra_platform::macos_routes::{
+            MacRoute, MacRouteGateway, RTF_GATEWAY, RTF_HOST, RTF_IFSCOPE, RTF_UP,
+        };
+        let routes = vec![
+            MacRoute {
+                destination: "0.0.0.0".parse().unwrap(),
+                prefix_len: 0,
+                gateway: Some(MacRouteGateway::Ip {
+                    addr: "172.20.10.1".parse().unwrap(),
+                    scope_id: 0,
+                }),
+                interface: "en0".into(),
+                interface_index: 12,
+                flags: RTF_UP | RTF_GATEWAY,
+            },
+            MacRoute {
+                destination: "0.0.0.0".parse().unwrap(),
+                prefix_len: 0,
+                gateway: Some(MacRouteGateway::Link {
+                    index: 27,
+                    addr: None,
+                }),
+                interface: "utun9".into(),
+                interface_index: 27,
+                flags: RTF_UP,
+            },
+            MacRoute {
+                destination: "0.0.0.0".parse().unwrap(),
+                prefix_len: 0,
+                gateway: Some(MacRouteGateway::Link {
+                    index: 18,
+                    addr: None,
+                }),
+                interface: "utun2".into(),
+                interface_index: 18,
+                flags: RTF_UP | RTF_IFSCOPE,
+            },
+            MacRoute {
+                destination: "1.0.0.0".parse().unwrap(),
+                prefix_len: 8,
+                gateway: Some(MacRouteGateway::Ip {
+                    addr: "198.18.0.1".parse().unwrap(),
+                    scope_id: 0,
+                }),
+                interface: "utun9".into(),
+                interface_index: 27,
+                flags: RTF_UP | RTF_GATEWAY,
+            },
+            MacRoute {
+                destination: "100.64.0.0".parse().unwrap(),
+                prefix_len: 10,
+                gateway: Some(MacRouteGateway::Link {
+                    index: 18,
+                    addr: None,
+                }),
+                interface: "utun2".into(),
+                interface_index: 18,
+                flags: RTF_UP,
+            },
+            MacRoute {
+                destination: "100.100.100.100".parse().unwrap(),
+                prefix_len: 32,
+                gateway: Some(MacRouteGateway::Ip {
+                    addr: "100.100.100.100".parse().unwrap(),
+                    scope_id: 0,
+                }),
+                interface: "utun2".into(),
+                interface_index: 18,
+                flags: RTF_UP | RTF_HOST,
+            },
+            MacRoute {
+                destination: "192.168.50.0".parse().unwrap(),
+                prefix_len: 24,
+                gateway: Some(MacRouteGateway::Link {
+                    index: 15,
+                    addr: None,
+                }),
+                interface: "en4".into(),
+                interface_index: 15,
+                flags: RTF_UP,
+            },
+            MacRoute {
+                destination: "::".parse().unwrap(),
+                prefix_len: 0,
+                gateway: Some(MacRouteGateway::Ip {
+                    addr: "fe80::1".parse().unwrap(),
+                    scope_id: 12,
+                }),
+                interface: "en0".into(),
+                interface_index: 12,
+                flags: RTF_UP | RTF_GATEWAY,
+            },
+        ];
+
+        let egress = mac_egress_from_sysctl(&routes, None, None).unwrap();
+        assert_eq!(egress.interface, "en0");
+        assert_eq!(egress.gateway, Some("172.20.10.1".parse().unwrap()));
+        assert_eq!(egress.gateway6, Some("fe80::1".parse().unwrap()));
+
+        let direct = parse_mac_direct_routes_sysctl(&routes, None);
+        assert_eq!(direct.lookup("100.89.84.100".parse().unwrap()), Some("utun2"));
+        assert_eq!(direct.lookup("100.100.100.100".parse().unwrap()), Some("utun2"));
+        assert_eq!(direct.lookup("192.168.50.10".parse().unwrap()), Some("en4"));
+        assert_eq!(direct.lookup("1.1.1.1".parse().unwrap()), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_sysctl_live_parity_with_netstat() {
+        let sysctl_routes = astra_platform::macos_routes::dump_routes().unwrap();
+        let sysctl_egress = mac_egress_from_sysctl(&sysctl_routes, None, None).ok();
+        let sysctl_direct = parse_mac_direct_routes_sysctl(&sysctl_routes, None);
+
+        let v4 = String::from_utf8(
+            Command::new("/usr/sbin/netstat")
+                .args(["-rn", "-f", "inet"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let v6 = String::from_utf8(
+            Command::new("/usr/sbin/netstat")
+                .args(["-rn", "-f", "inet6"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+
+        let mut netstat_egress = PhysicalEgress {
+            interface: String::new(),
+            gateway: None,
+            gateway6: None,
+        };
+        for table in [&v4, &v6] {
+            let wanted = (!netstat_egress.interface.is_empty())
+                .then_some(netstat_egress.interface.as_str());
+            if let Some((iface, gw)) = mac_default(table, wanted, None) {
+                netstat_egress.interface = iface.to_owned();
+                match gw {
+                    Some(std::net::IpAddr::V4(ip)) => netstat_egress.gateway = Some(ip),
+                    Some(std::net::IpAddr::V6(ip)) => netstat_egress.gateway6 = Some(ip),
+                    None => {}
+                }
+            }
+        }
+        let expected_egress = (!netstat_egress.interface.is_empty()).then_some(netstat_egress);
+        assert_eq!(sysctl_egress, expected_egress);
+
+        let netstat_direct = parse_mac_direct_routes(&v4, &v6, None);
+        assert_eq!(sysctl_direct, netstat_direct);
     }
 }

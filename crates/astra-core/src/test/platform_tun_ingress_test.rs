@@ -182,3 +182,92 @@ async fn link_local_syn_burst_is_filtered_before_tcp_stream_allocation() {
         runner.abort();
     }
 }
+
+#[test]
+fn self_exclusion_fast_path_skips_non_syn_tcp_and_preserves_syn_udp_and_fragments() {
+    use std::net::Ipv4Addr;
+
+    let build_v4_tcp = |syn: bool, ack: bool| -> Vec<u8> {
+        let mut packet = Vec::new();
+        let mut builder = etherparse::PacketBuilder::ipv4([10, 0, 0, 1], [1, 1, 1, 1], 64)
+            .tcp(40000, 443, 1, 65535);
+        if syn {
+            builder = builder.syn();
+        }
+        if ack {
+            builder = builder.ack(1);
+        }
+        builder.write(&mut packet, b"data").unwrap();
+        packet
+    };
+
+    // IPv4 TCP: only pure SYN passes fast-path.
+    assert!(might_need_self_exclusion(&build_v4_tcp(true, false)));
+    assert!(!might_need_self_exclusion(&build_v4_tcp(true, true)));
+    assert!(!might_need_self_exclusion(&build_v4_tcp(false, true)));
+    assert!(!might_need_self_exclusion(&build_v4_tcp(false, false)));
+
+    // IPv4 fragment is rejected by fast-path (matches etherparse transport=None).
+    let mut fragmented = build_v4_tcp(true, false);
+    fragmented[6] |= 0x20; // MF bit
+    assert!(!might_need_self_exclusion(&fragmented));
+
+    // IPv4 UDP passes fast-path.
+    let mut v4_udp = Vec::new();
+    etherparse::PacketBuilder::ipv4(
+        Ipv4Addr::new(10, 0, 0, 1).octets(),
+        Ipv4Addr::new(8, 8, 8, 8).octets(),
+        64,
+    )
+    .udp(50000, 53)
+    .write(&mut v4_udp, b"q")
+    .unwrap();
+    assert!(might_need_self_exclusion(&v4_udp));
+
+    // IPv4 ICMP is skipped.
+    let mut v4_icmp = Vec::new();
+    etherparse::PacketBuilder::ipv4([10, 0, 0, 1], [8, 8, 8, 8], 64)
+        .icmpv4_echo_request(1, 1)
+        .write(&mut v4_icmp, b"ping")
+        .unwrap();
+    assert!(!might_need_self_exclusion(&v4_icmp));
+
+    // IPv6 TCP: pure SYN passes, ACK and SYN-ACK skip.
+    let v6_syn = syn("2001:db8::2", 40000);
+    assert!(might_need_self_exclusion(&v6_syn));
+    let mut v6_syn_ack = v6_syn.clone();
+    v6_syn_ack[53] |= 0x10;
+    assert!(!might_need_self_exclusion(&v6_syn_ack));
+    let mut v6_ack = v6_syn.clone();
+    v6_ack[53] = 0x10;
+    assert!(!might_need_self_exclusion(&v6_ack));
+
+    // IPv6 UDP passes fast-path.
+    let mut v6_udp = Vec::new();
+    etherparse::PacketBuilder::ipv6(
+        "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets(),
+        "2001:db8::2".parse::<Ipv6Addr>().unwrap().octets(),
+        64,
+    )
+    .udp(50000, 53)
+    .write(&mut v6_udp, b"q")
+    .unwrap();
+    assert!(might_need_self_exclusion(&v6_udp));
+
+    // IPv6 ICMPv6 is skipped.
+    let mut v6_icmp = Vec::new();
+    etherparse::PacketBuilder::ipv6(
+        "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets(),
+        "2001:db8::2".parse::<Ipv6Addr>().unwrap().octets(),
+        64,
+    )
+    .icmpv6_echo_request(1, 1)
+    .write(&mut v6_icmp, b"ping")
+    .unwrap();
+    assert!(!might_need_self_exclusion(&v6_icmp));
+
+    // Truncated / empty packets never panic and return false.
+    assert!(!might_need_self_exclusion(&[]));
+    assert!(!might_need_self_exclusion(&[0x45; 10]));
+    assert!(!might_need_self_exclusion(&[0x60; 20]));
+}
