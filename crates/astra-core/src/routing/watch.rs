@@ -164,15 +164,59 @@ pub(crate) fn load_embedded_from_config(
     base: &Path,
     config: &RoutingConfig,
     loader: &ResourceLoader,
-) -> Result<EmbeddedRules> {
+    use_mmap_cache: bool,
+) -> Result<(EmbeddedRules, bool)> {
     let base = if base.as_os_str().is_empty() {
         Path::new(".")
     } else {
         base
     };
-    let engine = RuleEngine::compile_with_loader(config, base, loader)?;
+    let (engine, served_stale) = if use_mmap_cache {
+        RuleEngine::compile_with_cache(config, base, loader)?
+    } else {
+        let engine = RuleEngine::compile_with_loader(config, base, loader)?;
+        (engine, loader.served_stale())
+    };
+    Ok((
+        EmbeddedRules {
+            path: base.to_path_buf(),
+            default_action: config.default_action.clone(),
+            engine,
+        },
+        served_stale,
+    ))
+}
+
+pub(crate) fn try_load_cached_embedded_from_config(
+    base: &Path,
+    config: &RoutingConfig,
+    policy: super::resource::LoadPolicy,
+) -> Result<Option<(EmbeddedRules, bool)>> {
+    let base = if base.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        base
+    };
+    let Some((engine, served_stale)) = RuleEngine::try_load_cached(config, base, policy)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        EmbeddedRules {
+            path: base.to_path_buf(),
+            default_action: config.default_action.clone(),
+            engine,
+        },
+        served_stale,
+    )))
+}
+
+pub(crate) fn compile_inline_fallback_embedded(
+    path: PathBuf,
+    config: &RoutingConfig,
+) -> Result<EmbeddedRules> {
+    let engine = RuleEngine::compile_inline_fallback(config)?;
     Ok(EmbeddedRules {
-        path: base.to_path_buf(),
+        path,
         default_action: config.default_action.clone(),
         engine,
     })

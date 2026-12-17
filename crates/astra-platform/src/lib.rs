@@ -10,6 +10,7 @@ pub mod logging;
 pub mod macos_helper;
 #[cfg(target_os = "macos")]
 pub mod macos_routes;
+pub mod mmap;
 pub mod platform;
 pub mod program_info;
 pub mod program_trust;

@@ -429,6 +429,14 @@ fn exclude_dns_domains(
 
 impl App {
     fn load(path: &std::path::Path) -> Result<Self> {
+        Self::load_with_staging(path, false)
+    }
+
+    pub(crate) fn load_staged(path: &std::path::Path) -> Result<Self> {
+        Self::load_with_staging(path, true)
+    }
+
+    fn load_with_staging(path: &std::path::Path, staged_rules: bool) -> Result<Self> {
         if let Some(uid) = platform::privilege::elevated_owner_uid()? {
             #[cfg(target_os = "macos")]
             {
@@ -443,7 +451,15 @@ impl App {
         let path = std::fs::canonicalize(path)?;
         let source_text =
             read_bounded_file(&path, astra_model::config::DOCUMENT_LIMIT, "configuration")?;
-        Self::from_bundle(&path, source_text, NodeOverrides::Disk, RoutingOverride::Disk, None)
+        Self::from_bundle_inner(
+            &path,
+            source_text,
+            NodeOverrides::Disk,
+            RoutingOverride::Disk,
+            None,
+            None,
+            staged_rules,
+        )
     }
     #[cfg(test)]
     fn from_text(path: &std::path::Path, source_text: String) -> Result<Self> {
@@ -485,6 +501,26 @@ impl App {
         routing_override: RoutingOverride,
         overlay: Option<&astra_model::config::subscription::SubscriptionOverlayCache>,
         reuse_rules: Option<Arc<routing::Rules>>,
+    ) -> Result<Self> {
+        Self::from_bundle_inner(
+            path,
+            source_text,
+            node_overrides,
+            routing_override,
+            overlay,
+            reuse_rules,
+            false,
+        )
+    }
+
+    fn from_bundle_inner(
+        path: &std::path::Path,
+        source_text: String,
+        node_overrides: NodeOverrides,
+        routing_override: RoutingOverride,
+        overlay: Option<&astra_model::config::subscription::SubscriptionOverlayCache>,
+        reuse_rules: Option<Arc<routing::Rules>>,
+        staged_rules: bool,
     ) -> Result<Self> {
         // Keep source_text for watch/digest comparisons; only the migrated profile is executed.
         let (table, warning) = astra_platform::config_migration::core_table_for_host(&source_text)?;
@@ -745,6 +781,11 @@ impl App {
         }
         let rules = match reuse_rules {
             Some(rules) => rules,
+            None if staged_rules => Arc::new(routing::Rules::new_staged(
+                &config,
+                routing_config.as_deref(),
+                &routing_path,
+            )?),
             None => Arc::new(routing::Rules::new(
                 &config,
                 routing_config.as_deref(),
@@ -1406,7 +1447,11 @@ pub async fn run() -> Result<()> {
     let check = first.as_deref() == Some("--check");
     let path =
         if check { args.next() } else { first }.unwrap_or_else(|| "configs/core.toml".to_owned());
-    let app = App::load(std::path::Path::new(&path))?;
+    let app = if check {
+        App::load(std::path::Path::new(&path))?
+    } else {
+        App::load_staged(std::path::Path::new(&path))?
+    };
     if check {
         return Ok(());
     }

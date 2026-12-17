@@ -1,6 +1,7 @@
 //! Embedded routing engine, resource watcher, and revision-scoped decision cache.
 pub mod data;
 pub mod engine;
+pub(crate) mod mmap_cache;
 pub mod resource;
 mod watch;
 
@@ -113,9 +114,73 @@ impl moka::Equivalent<CacheKey> for CacheKeyRef<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RulesReadiness {
+    Ready,
+    Pending,
+    Degraded,
+}
+
+struct ReadinessBarrier {
+    ready: std::sync::atomic::AtomicBool,
+    watch_tx: tokio::sync::watch::Sender<RulesReadiness>,
+    sync_lock: std::sync::Mutex<RulesReadiness>,
+    sync_cvar: std::sync::Condvar,
+}
+
+impl ReadinessBarrier {
+    fn ready() -> Arc<Self> {
+        let (watch_tx, _) = tokio::sync::watch::channel(RulesReadiness::Ready);
+        Arc::new(Self {
+            ready: std::sync::atomic::AtomicBool::new(true),
+            watch_tx,
+            sync_lock: std::sync::Mutex::new(RulesReadiness::Ready),
+            sync_cvar: std::sync::Condvar::new(),
+        })
+    }
+
+    fn pending() -> Arc<Self> {
+        let (watch_tx, _) = tokio::sync::watch::channel(RulesReadiness::Pending);
+        Arc::new(Self {
+            ready: std::sync::atomic::AtomicBool::new(false),
+            watch_tx,
+            sync_lock: std::sync::Mutex::new(RulesReadiness::Pending),
+            sync_cvar: std::sync::Condvar::new(),
+        })
+    }
+
+    fn mark(&self, state: RulesReadiness) {
+        {
+            let mut guard = self
+                .sync_lock
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            *guard = state;
+            self.ready.store(true, std::sync::atomic::Ordering::Release);
+            self.sync_cvar.notify_all();
+        }
+        self.watch_tx.send_replace(state);
+    }
+}
+
 pub(crate) struct Rules {
     pub(crate) embedded: Option<Arc<ArcSwap<EmbeddedState>>>,
-    pub(crate) resource_watch: Option<tokio::sync::Mutex<watch::ResourceWatch>>,
+    pub(crate) resource_watch: Option<Arc<tokio::sync::Mutex<watch::ResourceWatch>>>,
+    readiness: Arc<ReadinessBarrier>,
+}
+
+fn canonical_routing_path(routing_path: &Path) -> std::path::PathBuf {
+    std::fs::canonicalize(routing_path).unwrap_or_else(|_| {
+        routing_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .and_then(|parent| std::fs::canonicalize(parent).ok())
+            .map(|parent| match routing_path.file_name() {
+                Some(name) => parent.join(name),
+                None => routing_path.to_path_buf(),
+            })
+            .unwrap_or_else(|| routing_path.to_path_buf())
+    })
 }
 
 impl Rules {
@@ -130,26 +195,19 @@ impl Rules {
         } else {
             let routing =
                 routing.context("routing configuration (<name>.routing.toml) is required")?;
-            let canonical_routing = std::fs::canonicalize(routing_path).unwrap_or_else(|_| {
-                routing_path
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .and_then(|parent| std::fs::canonicalize(parent).ok())
-                    .map(|parent| match routing_path.file_name() {
-                        Some(name) => parent.join(name),
-                        None => routing_path.to_path_buf(),
-                    })
-                    .unwrap_or_else(|| routing_path.to_path_buf())
-            });
+            let canonical_routing = canonical_routing_path(routing_path);
             let base = canonical_routing
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
             let mut resource_watch = watch::ResourceWatch::new(routing, &canonical_routing)?;
             let loader = resource::ResourceLoader::new(resource::LoadPolicy::PreferCache);
-            let mut rules = watch::load_embedded_from_config(base, routing, &loader)?;
+            let use_mmap_cache =
+                canonical_routing.is_file() && mmap_cache::should_use_mmap_cache(routing);
+            let (mut rules, served_stale) =
+                watch::load_embedded_from_config(base, routing, &loader, use_mmap_cache)?;
             rules.path = canonical_routing;
-            if loader.served_stale() {
+            if served_stale || loader.served_stale() {
                 resource_watch.trigger_immediate();
             }
             (
@@ -157,13 +215,222 @@ impl Rules {
                     revision: 1,
                     rules: Arc::new(rules),
                 }))),
-                Some(tokio::sync::Mutex::new(resource_watch)),
+                Some(Arc::new(tokio::sync::Mutex::new(resource_watch))),
             )
         };
         Ok(Self {
             embedded,
             resource_watch,
+            readiness: ReadinessBarrier::ready(),
         })
+    }
+
+    /// Staged boot constructor (B3):
+    /// - If `!config.needs_routing()` or warm B2 `.mmap` cache hits: ready synchronously (< 1-2 ms).
+    /// - If cold cache miss (and inside a Tokio runtime): validates config structure synchronously
+    ///   and compiles the full rule engine + `.mmap` cache on `spawn_blocking`, allowing listeners
+    ///   and Control IPC to bind immediately while `wait_ready().await` prevents any misrouting.
+    pub(crate) fn new_staged(
+        config: &ProxyConfig,
+        routing: Option<&RoutingConfig>,
+        routing_path: &Path,
+    ) -> Result<Self> {
+        if !config.needs_routing() {
+            return Ok(Self {
+                embedded: None,
+                resource_watch: None,
+                readiness: ReadinessBarrier::ready(),
+            });
+        }
+        let routing = routing.context("routing configuration (<name>.routing.toml) is required")?;
+        routing.validate_structure()?;
+        let canonical_routing = canonical_routing_path(routing_path);
+        let base = canonical_routing
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut resource_watch = watch::ResourceWatch::new(routing, &canonical_routing)?;
+
+        // Trivial inline-only configs (no geo/external rule-sets and < 64 rules) compile
+        // synchronously in microseconds without spawning a background task or touching disk cache.
+        if !mmap_cache::should_use_mmap_cache(routing) {
+            let loader = resource::ResourceLoader::new(resource::LoadPolicy::PreferCache);
+            let (mut rules, served_stale) =
+                watch::load_embedded_from_config(base, routing, &loader, false)?;
+            rules.path = canonical_routing;
+            if served_stale || loader.served_stale() {
+                resource_watch.trigger_immediate();
+            }
+            return Ok(Self {
+                embedded: Some(Arc::new(ArcSwap::from_pointee(EmbeddedState {
+                    revision: 1,
+                    rules: Arc::new(rules),
+                }))),
+                resource_watch: Some(Arc::new(tokio::sync::Mutex::new(resource_watch))),
+                readiness: ReadinessBarrier::ready(),
+            });
+        }
+
+        // Fast path: warm B2 mmap cache hit -> ready synchronously in < 1-2 ms!
+        if let Some((mut rules, served_stale)) = watch::try_load_cached_embedded_from_config(
+            base,
+            routing,
+            resource::LoadPolicy::PreferCache,
+        )? {
+            rules.path = canonical_routing;
+            if served_stale {
+                resource_watch.trigger_immediate();
+            }
+            return Ok(Self {
+                embedded: Some(Arc::new(ArcSwap::from_pointee(EmbeddedState {
+                    revision: 1,
+                    rules: Arc::new(rules),
+                }))),
+                resource_watch: Some(Arc::new(tokio::sync::Mutex::new(resource_watch))),
+                readiness: ReadinessBarrier::ready(),
+            });
+        }
+
+        // Cold miss: if a Tokio runtime is available, compile in the background.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return Self::new(config, Some(routing), routing_path);
+        };
+
+        let placeholder_cfg = RoutingConfig {
+            default_action: routing.default_action.clone(),
+            direct_local: routing.direct_local,
+            rules: Vec::new(),
+            rule_sets: Default::default(),
+            geoip_database: None,
+            geoip_url: None,
+            geoip_interval: routing.geoip_interval,
+            geosite_database: None,
+            geosite_url: None,
+            geosite_interval: routing.geosite_interval,
+        };
+        let placeholder_engine = engine::RuleEngine::compile_with_loader(
+            &placeholder_cfg,
+            base,
+            &resource::ResourceLoader::new(resource::LoadPolicy::ReadOnly),
+        )?;
+        let embedded = Arc::new(ArcSwap::from_pointee(EmbeddedState {
+            revision: 0,
+            rules: Arc::new(watch::EmbeddedRules {
+                path: canonical_routing.clone(),
+                default_action: routing.default_action.clone(),
+                engine: placeholder_engine,
+            }),
+        }));
+        let resource_watch = Arc::new(tokio::sync::Mutex::new(resource_watch));
+        let readiness = ReadinessBarrier::pending();
+
+        let bg_embedded = embedded.clone();
+        let bg_watch = resource_watch.clone();
+        let bg_readiness = readiness.clone();
+        let bg_base = base.to_path_buf();
+        let bg_path = canonical_routing;
+        let bg_routing = routing.clone();
+
+        handle.spawn_blocking(move || {
+            let loader = resource::ResourceLoader::new(resource::LoadPolicy::PreferCache);
+            let use_mmap_cache =
+                bg_path.is_file() && mmap_cache::should_use_mmap_cache(&bg_routing);
+            match watch::load_embedded_from_config(&bg_base, &bg_routing, &loader, use_mmap_cache) {
+                Ok((mut rules, served_stale)) => {
+                    rules.path = bg_path;
+                    let revision = bg_embedded.load().revision.max(1);
+                    bg_embedded.store(Arc::new(EmbeddedState {
+                        revision,
+                        rules: Arc::new(rules),
+                    }));
+                    astra_model::observe::gauge!("rule.revision", "当前规则版本", "count")
+                        .set(revision);
+                    if served_stale || loader.served_stale() {
+                        if let Ok(mut guard) = bg_watch.try_lock() {
+                            guard.trigger_immediate();
+                        }
+                    }
+                    bg_readiness.mark(RulesReadiness::Ready);
+                }
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        "async staged rule compilation failed; falling back to inline non-geo rules"
+                    );
+                    if let Ok(fallback) =
+                        watch::compile_inline_fallback_embedded(bg_path, &bg_routing)
+                    {
+                        let revision = bg_embedded.load().revision.max(1);
+                        bg_embedded.store(Arc::new(EmbeddedState {
+                            revision,
+                            rules: Arc::new(fallback),
+                        }));
+                        astra_model::observe::gauge!("rule.revision", "当前规则版本", "count")
+                            .set(revision);
+                    }
+                    bg_readiness.mark(RulesReadiness::Degraded);
+                }
+            }
+        });
+
+        Ok(Self {
+            embedded: Some(embedded),
+            resource_watch: Some(resource_watch),
+            readiness,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn is_ready(&self) -> bool {
+        self.readiness
+            .ready
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn readiness(&self) -> RulesReadiness {
+        *self.readiness.watch_tx.borrow()
+    }
+
+    /// Wait until background rule compilation completes.
+    /// Fast path is a single `AtomicBool::load(Acquire)` (~0 ns once ready).
+    #[inline]
+    pub(crate) async fn wait_ready(&self) {
+        if self.is_ready() {
+            return;
+        }
+        let mut rx = self.readiness.watch_tx.subscribe();
+        let _ = rx
+            .wait_for(|state| !matches!(state, RulesReadiness::Pending))
+            .await;
+    }
+
+    #[inline]
+    fn wait_ready_sync(&self) {
+        if self.is_ready() {
+            return;
+        }
+        let wait = || {
+            let mut guard = self
+                .readiness
+                .sync_lock
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            while matches!(*guard, RulesReadiness::Pending) {
+                guard = self
+                    .readiness
+                    .sync_cvar
+                    .wait(guard)
+                    .unwrap_or_else(|err| err.into_inner());
+            }
+        };
+        if tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            tokio::task::block_in_place(wait);
+        } else {
+            wait();
+        }
     }
 
     pub(crate) fn revision(&self) -> Option<u64> {
@@ -189,8 +456,12 @@ impl Rules {
         base: &Path,
         routing: &RoutingConfig,
     ) -> Result<Arc<watch::EmbeddedRules>> {
-        let mut rules =
-            watch::load_embedded_from_config(base, routing, &resource::ResourceLoader::default())?;
+        let (mut rules, _) = watch::load_embedded_from_config(
+            base,
+            routing,
+            &resource::ResourceLoader::default(),
+            config_path.is_file() && mmap_cache::should_use_mmap_cache(routing),
+        )?;
         rules.path = config_path.to_path_buf();
         Ok(Arc::new(rules))
     }
@@ -227,6 +498,7 @@ impl Rules {
                 "Route explanation requires routing rules (disabled in self-routed mode)".into(),
             );
         };
+        self.wait_ready_sync();
         let state = embedded.load();
         state.rules.explain(state.revision, request)
     }
@@ -375,6 +647,7 @@ impl Rules {
             .embedded
             .as_ref()
             .context("routing engine is not configured")?;
+        self.wait_ready_sync();
         let state = embedded.load();
         let revision = state.revision;
         let key = CacheKeyRef {
@@ -455,6 +728,7 @@ impl App {
         inbound: Inbound,
         network: Network,
     ) -> Result<RouteAction> {
+        self.rules.wait_ready().await;
         let action = self.policy_action(target, inbound, network)?;
         if matches!(action, RouteAction::Proxy(_))
             && self.resolve_action(&action).await? == RouteAction::Block
@@ -468,3 +742,7 @@ impl App {
 #[cfg(test)]
 #[path = "../test/rules_cache_test.rs"]
 mod cache_tests;
+
+#[cfg(test)]
+#[path = "../test/routing_mmap_staged_test.rs"]
+mod mmap_staged_tests;

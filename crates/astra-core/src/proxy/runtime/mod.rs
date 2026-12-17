@@ -1154,7 +1154,7 @@ async fn run_inner(
                         }
                     }
                     let active_app = state.current.load_full();
-                    let resource_due = if !reloaded {
+                    let resource_due = if !reloaded && active_app.rules.is_ready() {
                         if let Some(watch) = &active_app.rules.resource_watch {
                             let mut watch = watch.lock().await;
                             let due = watch.due(active_app.config.watch_config);
@@ -1318,7 +1318,11 @@ async fn run_inner(
         },
         |request| {
             let current = current.clone();
-            async move { current.load_full().rules.explain_route(request) }
+            async move {
+                let app = current.load_full();
+                app.rules.wait_ready().await;
+                app.rules.explain_route(request)
+            }
         },
         || {
             let refresh = refresh.clone();

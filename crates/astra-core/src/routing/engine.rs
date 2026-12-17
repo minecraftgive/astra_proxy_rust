@@ -12,11 +12,14 @@ use std::{
 };
 
 use crate::routing::data::RuleSetExt;
+use crate::routing::mmap_cache::{
+    self, CacheMetadata, CacheWriteInput, CachedGeoipKind, MappedRuleTables, MmapSource,
+};
 pub use astra_model::config::routing::{RoutingConfig, RuleSpec};
 #[derive(Debug, Clone, Copy)]
-struct Entry {
-    index: u32,
-    action: u32,
+pub(crate) struct Entry {
+    pub(crate) index: u32,
+    pub(crate) action: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +73,20 @@ pub struct RuleSource {
     end: usize,
     kind: String,
     value: String,
+}
+impl RuleSource {
+    pub(crate) fn index(&self) -> usize {
+        self.index
+    }
+    pub(crate) fn end(&self) -> usize {
+        self.end
+    }
+    pub(crate) fn kind(&self) -> &str {
+        &self.kind
+    }
+    pub(crate) fn value(&self) -> &str {
+        &self.value
+    }
 }
 pub enum DecisionPath<'a> {
     Rule {
@@ -143,13 +160,14 @@ fn looks_like_mmdb(bytes: &[u8]) -> bool {
 
 #[derive(Debug)]
 enum GeoDatabase {
-    Mmdb(maxminddb::Reader<Vec<u8>>),
+    Mmdb(maxminddb::Reader<MmapSource>),
     Dat(crate::routing::data::geoip::Database),
+    MappedDat(std::sync::Arc<MappedRuleTables>),
 }
 impl GeoDatabase {
     fn decode(bytes: &[u8], categories: &[String], validate_unselected: bool) -> Result<Self> {
         if looks_like_mmdb(bytes) {
-            if let Ok(reader) = maxminddb::Reader::from_source(bytes.to_vec()) {
+            if let Ok(reader) = maxminddb::Reader::from_source(MmapSource::Owned(bytes.to_vec())) {
                 return Ok(Self::Mmdb(reader));
             }
         }
@@ -162,9 +180,98 @@ impl GeoDatabase {
             dat.context("expected a valid MMDB or geoip.dat database")?,
         ))
     }
+
+    fn try_open_local_mmdb(path: &Path) -> Option<Self> {
+        let mmap = astra_platform::mmap::ReadOnlyMmap::open(path).ok()?;
+        if !looks_like_mmdb(mmap.as_ref()) {
+            return None;
+        }
+        let reader = maxminddb::Reader::from_source(MmapSource::Mapped(mmap)).ok()?;
+        Some(Self::Mmdb(reader))
+    }
 }
 
 type CompiledPattern = (Box<[Box<str>]>, Entry);
+
+#[derive(Debug)]
+struct OwnedRuleTables {
+    subdomains: HashMap<Box<str>, Entry>,
+    exact: HashMap<Box<str>, Entry>,
+    suffix: HashMap<Box<str>, Entry>,
+    /// Flat sorted non-overlapping IPv4 CIDR intervals resolved by earliest `entry.index`.
+    v4: Vec<(u32, u32, Entry)>,
+    /// Flat sorted non-overlapping IPv6 CIDR intervals resolved by earliest `entry.index`.
+    v6: Vec<(u128, u128, Entry)>,
+}
+
+#[derive(Debug)]
+enum RuleTables {
+    Owned(OwnedRuleTables),
+    Mapped(std::sync::Arc<MappedRuleTables>),
+}
+
+impl RuleTables {
+    #[inline]
+    fn get_exact(&self, key: &str) -> Option<Entry> {
+        match self {
+            Self::Owned(t) => t.exact.get(key).copied(),
+            Self::Mapped(m) => m.get_exact(key),
+        }
+    }
+
+    #[inline]
+    fn get_suffix(&self, key: &str) -> Option<Entry> {
+        match self {
+            Self::Owned(t) => t.suffix.get(key).copied(),
+            Self::Mapped(m) => m.get_suffix(key),
+        }
+    }
+
+    #[inline]
+    fn get_subdomain(&self, key: &str) -> Option<Entry> {
+        match self {
+            Self::Owned(t) => t.subdomains.get(key).copied(),
+            Self::Mapped(m) => m.get_subdomain(key),
+        }
+    }
+
+    #[inline]
+    fn lookup_v4(&self, ip: u32) -> Option<Entry> {
+        match self {
+            Self::Owned(t) => lookup_cidr(&t.v4, ip).copied(),
+            Self::Mapped(m) => m.lookup_v4(ip),
+        }
+    }
+
+    #[inline]
+    fn lookup_v6(&self, ip: u128) -> Option<Entry> {
+        match self {
+            Self::Owned(t) => lookup_cidr(&t.v6, ip).copied(),
+            Self::Mapped(m) => m.lookup_v6(ip),
+        }
+    }
+
+    fn find_domain_by_index(&self, index: u32) -> Option<(String, String)> {
+        match self {
+            Self::Owned(t) => {
+                for (kind, entries) in [
+                    ("domain_exact", &t.exact),
+                    ("domain_suffix", &t.suffix),
+                    ("domain_subdomain", &t.subdomains),
+                ] {
+                    if let Some((value, _)) = entries
+                        .iter()
+                        .find(|(_, entry)| entry.index == index)
+                    {
+                        return Some((kind.into(), value.to_string()));
+                    }
+                }
+                None
+            }
+            Self::Mapped(m) => m.find_domain_by_index(index),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct RuleEngine {
@@ -184,17 +291,11 @@ pub struct RuleEngine {
     /// of once per pattern. `None` only if the combined set exceeds its limits.
     regex_set: Option<regex::RegexSet>,
     patterns: HashMap<usize, Vec<CompiledPattern>>,
-    subdomains: HashMap<Box<str>, Entry>,
     process_name: HashMap<Box<str>, Entry>,
     process_path: HashMap<Box<str>, Entry>,
-    exact: HashMap<Box<str>, Entry>,
-    suffix: HashMap<Box<str>, Entry>,
     port: HashMap<u16, Entry>,
     network: HashMap<u8, Entry>,
-    /// Flat sorted non-overlapping IPv4 CIDR intervals resolved by earliest `entry.index`.
-    v4: Vec<(u32, u32, Entry)>,
-    /// Flat sorted non-overlapping IPv6 CIDR intervals resolved by earliest `entry.index`.
-    v6: Vec<(u128, u128, Entry)>,
+    tables: RuleTables,
     /// Original CIDR specs `(network, prefix_len, entry_index)` retained for `condition_at`.
     v4_cidrs: Vec<(u32, u8, u32)>,
     v6_cidrs: Vec<(u128, u8, u32)>,
@@ -363,7 +464,7 @@ fn skip_unavailable_rules(
 
 use astra_model::config::routing::parse_action;
 
-fn consider<'a>(best: &mut Option<&'a Entry>, candidate: Option<&'a Entry>) {
+fn consider(best: &mut Option<Entry>, candidate: Option<Entry>) {
     if let Some(entry) = candidate {
         if best.is_none_or(|current| entry.index < current.index) {
             *best = Some(entry);
@@ -372,7 +473,7 @@ fn consider<'a>(best: &mut Option<&'a Entry>, candidate: Option<&'a Entry>) {
 }
 
 #[inline]
-fn can_beat(best: Option<&Entry>, min_idx: u32) -> bool {
+fn can_beat(best: Option<Entry>, min_idx: u32) -> bool {
     min_idx != u32::MAX && best.is_none_or(|current| min_idx < current.index)
 }
 
@@ -754,6 +855,12 @@ impl RuleEngine {
             )
         };
         let load_geoip = |path: &str| {
+            if config.geoip_url.is_none() {
+                let resolved = crate::routing::data::resolve(base, path);
+                if let Some(mmdb) = GeoDatabase::try_open_local_mmdb(&resolved) {
+                    return Ok(mmdb);
+                }
+            }
             loader.load_decoded(
                 base,
                 path,
@@ -826,6 +933,13 @@ impl RuleEngine {
             }
         }
 
+        let mut owned_tables = OwnedRuleTables {
+            subdomains: HashMap::with_capacity(non_gs_subdomain),
+            exact: HashMap::with_capacity(non_gs_exact + gs_counts.exact),
+            suffix: HashMap::with_capacity(non_gs_suffix + gs_counts.suffix),
+            v4: Vec::new(),
+            v6: Vec::new(),
+        };
         let mut out = Self {
             sources,
             actions,
@@ -840,15 +954,17 @@ impl RuleEngine {
             regex_fallback: Vec::new(),
             regex_set: None,
             patterns: HashMap::new(),
-            subdomains: HashMap::with_capacity(non_gs_subdomain),
             process_name: HashMap::new(),
             process_path: HashMap::new(),
-            exact: HashMap::with_capacity(non_gs_exact + gs_counts.exact),
-            suffix: HashMap::with_capacity(non_gs_suffix + gs_counts.suffix),
             port: HashMap::new(),
             network: HashMap::new(),
-            v4: Vec::new(),
-            v6: Vec::new(),
+            tables: RuleTables::Owned(OwnedRuleTables {
+                subdomains: HashMap::new(),
+                exact: HashMap::new(),
+                suffix: HashMap::new(),
+                v4: Vec::new(),
+                v6: Vec::new(),
+            }),
             v4_cidrs: Vec::with_capacity(non_gs_cidr),
             v6_cidrs: Vec::new(),
             min_geoip_idx: u32::MAX,
@@ -893,12 +1009,12 @@ impl RuleEngine {
                                 if !value.ends_with('.')
                                     && !value.bytes().any(|b| b.is_ascii_uppercase())
                                 {
-                                    if !out.suffix.contains_key(value) {
-                                        out.suffix.insert(Box::from(value), entry);
+                                    if !owned_tables.suffix.contains_key(value) {
+                                        owned_tables.suffix.insert(Box::from(value), entry);
                                     }
                                 } else {
                                     let key = normalize_domain(value)?;
-                                    out.suffix.entry(key.into_boxed_str()).or_insert(entry);
+                                    owned_tables.suffix.entry(key.into_boxed_str()).or_insert(entry);
                                 }
                             }
                             "domain_exact" => {
@@ -909,12 +1025,12 @@ impl RuleEngine {
                                 if !value.ends_with('.')
                                     && !value.bytes().any(|b| b.is_ascii_uppercase())
                                 {
-                                    if !out.exact.contains_key(value) {
-                                        out.exact.insert(Box::from(value), entry);
+                                    if !owned_tables.exact.contains_key(value) {
+                                        owned_tables.exact.insert(Box::from(value), entry);
                                     }
                                 } else {
                                     let key = normalize_domain(value)?;
-                                    out.exact.entry(key.into_boxed_str()).or_insert(entry);
+                                    owned_tables.exact.entry(key.into_boxed_str()).or_insert(entry);
                                 }
                             }
                             "domain_keyword" => {
@@ -966,7 +1082,7 @@ impl RuleEngine {
                         out.regexes.push((r.value.into_boxed_str(), entry));
                     }
                     Kind::DomainSubdomain => {
-                        insert_domain_entry(&mut out.subdomains, &r.value, entry)?;
+                        insert_domain_entry(&mut owned_tables.subdomains, &r.value, entry)?;
                     }
                     Kind::DomainPattern => {
                         let key = normalize_domain(&r.value)?;
@@ -1009,10 +1125,10 @@ impl RuleEngine {
                         }
                     }
                     Kind::DomainExact => {
-                        insert_domain_entry(&mut out.exact, &r.value, entry)?;
+                        insert_domain_entry(&mut owned_tables.exact, &r.value, entry)?;
                     }
                     Kind::DomainSuffix => {
-                        insert_domain_entry(&mut out.suffix, &r.value, entry)?;
+                        insert_domain_entry(&mut owned_tables.suffix, &r.value, entry)?;
                     }
                     Kind::IpCidr => {
                         let net: IpNet = r
@@ -1060,8 +1176,8 @@ impl RuleEngine {
             source.end = expanded_count;
         }
         drop(geosite_db);
-        out.v4 = build_cidr_table(v4_raw);
-        out.v6 = build_cidr_table(v6_raw);
+        owned_tables.v4 = build_cidr_table(v4_raw);
+        owned_tables.v6 = build_cidr_table(v6_raw);
         if matches!(out.geoip, Some(GeoDatabase::Dat(_))) {
             let mut dat_countries: Vec<(Box<str>, Entry)> = out
                 .countries
@@ -1095,28 +1211,28 @@ impl RuleEngine {
             .map(|e| e.index)
             .min()
             .unwrap_or(u32::MAX);
-        out.min_v4_idx = out
+        out.min_v4_idx = owned_tables
             .v4
             .iter()
             .map(|(_, _, e)| e.index)
             .min()
             .unwrap_or(u32::MAX);
-        out.min_v6_idx = out
+        out.min_v6_idx = owned_tables
             .v6
             .iter()
             .map(|(_, _, e)| e.index)
             .min()
             .unwrap_or(u32::MAX);
-        out.min_exact_idx = out
+        out.min_exact_idx = owned_tables
             .exact
             .values()
             .map(|e| e.index)
             .min()
             .unwrap_or(u32::MAX);
-        out.min_suffix_idx = out
+        out.min_suffix_idx = owned_tables
             .suffix
             .values()
-            .chain(out.subdomains.values())
+            .chain(owned_tables.subdomains.values())
             .map(|e| e.index)
             .min()
             .unwrap_or(u32::MAX);
@@ -1146,15 +1262,16 @@ impl RuleEngine {
             patterns.shrink_to_fit();
         }
         out.patterns.shrink_to_fit();
-        out.subdomains.shrink_to_fit();
+        owned_tables.subdomains.shrink_to_fit();
         out.process_name.shrink_to_fit();
         out.process_path.shrink_to_fit();
-        out.exact.shrink_to_fit();
-        out.suffix.shrink_to_fit();
+        owned_tables.exact.shrink_to_fit();
+        owned_tables.suffix.shrink_to_fit();
         out.port.shrink_to_fit();
         out.network.shrink_to_fit();
         out.v4_cidrs.shrink_to_fit();
         out.v6_cidrs.shrink_to_fit();
+        out.tables = RuleTables::Owned(owned_tables);
         #[cfg(not(any(windows, target_os = "linux")))]
         for (kind, index) in [
             ("process_name", &out.process_name),
@@ -1165,6 +1282,277 @@ impl RuleEngine {
             }
         }
         Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_mapped(&self) -> bool {
+        matches!(self.tables, RuleTables::Mapped(_))
+    }
+
+    /// Reconstruct a zero-copy `Mapped` `RuleEngine` from an already validated `MappedRuleTables`
+    /// and its decoded metadata tail.
+    fn from_mapped(
+        tables: std::sync::Arc<MappedRuleTables>,
+        meta: CacheMetadata,
+    ) -> Result<Self> {
+        let geoip = match meta.geoip {
+            CachedGeoipKind::None => None,
+            CachedGeoipKind::Dat(_) => Some(GeoDatabase::MappedDat(tables.clone())),
+            CachedGeoipKind::Mmdb(path) => {
+                let mmap = astra_platform::mmap::ReadOnlyMmap::open(Path::new(&path))
+                    .with_context(|| format!("mmap geoip mmdb {path}"))?;
+                let reader = maxminddb::Reader::from_source(MmapSource::Mapped(mmap))
+                    .with_context(|| format!("open geoip mmdb {path}"))?;
+                Some(GeoDatabase::Mmdb(reader))
+            }
+        };
+
+        let sources: Vec<RuleSource> = meta
+            .sources
+            .into_iter()
+            .map(|s| RuleSource {
+                index: s.index,
+                end: s.end,
+                kind: s.kind,
+                value: s.value,
+            })
+            .collect();
+        let countries: HashMap<Box<str>, Entry> = meta
+            .countries
+            .into_iter()
+            .map(|(k, index, action)| (k.into_boxed_str(), Entry { index, action }))
+            .collect();
+        let keywords: Vec<(Box<str>, Entry)> = meta
+            .keywords
+            .into_iter()
+            .map(|(k, index, action)| (k.into_boxed_str(), Entry { index, action }))
+            .collect();
+        let keyword_matcher = if !keywords.is_empty() {
+            Some(
+                aho_corasick::AhoCorasick::new(keywords.iter().map(|(k, _)| k.as_ref()))
+                    .context("compile domain keyword matcher from mmap cache")?,
+            )
+        } else {
+            None
+        };
+        let regexes: Vec<(Box<str>, Entry)> = meta
+            .regexes
+            .into_iter()
+            .map(|(k, index, action)| (k.into_boxed_str(), Entry { index, action }))
+            .collect();
+        let (regex_set, regex_fallback) = compile_regex_set_entries(&regexes)?;
+
+        let mut patterns: HashMap<usize, Vec<CompiledPattern>> = HashMap::new();
+        for (labels, index, action) in meta.patterns {
+            let boxed: Box<[Box<str>]> = labels.into_iter().map(String::into_boxed_str).collect();
+            patterns
+                .entry(boxed.len())
+                .or_default()
+                .push((boxed, Entry { index, action }));
+        }
+        let process_name: HashMap<Box<str>, Entry> = meta
+            .process_name
+            .into_iter()
+            .map(|(k, index, action)| (k.into_boxed_str(), Entry { index, action }))
+            .collect();
+        let process_path: HashMap<Box<str>, Entry> = meta
+            .process_path
+            .into_iter()
+            .map(|(k, index, action)| (k.into_boxed_str(), Entry { index, action }))
+            .collect();
+        let port: HashMap<u16, Entry> = meta
+            .port
+            .into_iter()
+            .map(|(k, index, action)| (k, Entry { index, action }))
+            .collect();
+        let network: HashMap<u8, Entry> = meta
+            .network
+            .into_iter()
+            .map(|(k, index, action)| (k, Entry { index, action }))
+            .collect();
+        let v6_cidrs: Vec<(u128, u8, u32)> = meta
+            .v6_cidrs
+            .into_iter()
+            .map(|(hi, lo, bits, idx)| (((u128::from(hi)) << 64) | u128::from(lo), bits, idx))
+            .collect();
+
+        Ok(Self {
+            sources,
+            actions: meta.actions,
+            default: meta.default,
+            direct_local: meta.direct_local,
+            geoip,
+            countries,
+            countries_dat: Vec::new(),
+            keywords,
+            keyword_matcher,
+            regexes,
+            regex_fallback,
+            regex_set,
+            patterns,
+            process_name,
+            process_path,
+            port,
+            network,
+            tables: RuleTables::Mapped(tables),
+            v4_cidrs: meta.v4_cidrs,
+            v6_cidrs,
+            min_geoip_idx: meta.min_geoip_idx,
+            min_v4_idx: meta.min_v4_idx,
+            min_v6_idx: meta.min_v6_idx,
+            min_exact_idx: meta.min_exact_idx,
+            min_suffix_idx: meta.min_suffix_idx,
+            min_regex_idx: meta.min_regex_idx,
+            min_keyword_idx: meta.min_keyword_idx,
+            min_pattern_idx: meta.min_pattern_idx,
+        })
+    }
+
+    /// Attempt to open a warm, integrity-verified zero-copy `.mmap` cache for `(config, base)`.
+    /// Returns `Ok(None)` on cache miss or corrupt/incompatible cache (removing corrupt files).
+    pub(crate) fn try_load_cached(
+        config: &RoutingConfig,
+        base: &Path,
+        policy: crate::routing::resource::LoadPolicy,
+    ) -> Result<Option<(Self, bool)>> {
+        config.validate_structure()?;
+        let probe = mmap_cache::probe_cache(base, config, policy)?;
+        if !probe.allow_read {
+            return Ok(None);
+        }
+        let Some(cache_path) = mmap_cache::find_existing_cache_file(base, &probe.key_hex24) else {
+            return Ok(None);
+        };
+        match MappedRuleTables::open(&cache_path)
+            .and_then(|(tables, meta)| Self::from_mapped(tables, meta))
+        {
+            Ok(engine) => Ok(Some((engine, probe.served_stale))),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %cache_path.display(),
+                    "corrupt or incompatible mmap rule cache; falling back to recompile"
+                );
+                let _ = std::fs::remove_file(&cache_path);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Persist an `Owned` `RuleEngine` to the content-addressed `.mmap` cache and
+    /// optionally re-open it as `Mapped` to drop heap-allocated domain maps immediately.
+    fn persist_to_cache(
+        &self,
+        config: &RoutingConfig,
+        base: &Path,
+        policy: crate::routing::resource::LoadPolicy,
+    ) -> Result<std::path::PathBuf> {
+        let RuleTables::Owned(owned) = &self.tables else {
+            bail!("engine is already mapped");
+        };
+        let probe = mmap_cache::probe_cache(base, config, policy)?;
+        let (geoip_dat, geoip_mmdb_path) = match (&self.geoip, &probe.geoip_effective_path) {
+            (Some(GeoDatabase::Dat(_)), Some(path)) => {
+                let groups = mmap_cache::extract_geoip_dat_ranges(path, &self.countries_dat)?;
+                (Some(groups), None)
+            }
+            (Some(GeoDatabase::Mmdb(_)), Some(path)) => {
+                let canon = std::fs::canonicalize(path)
+                    .unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.clone()));
+                (None, Some(canon.to_string_lossy().into_owned()))
+            }
+            _ => (None, None),
+        };
+        let input = CacheWriteInput {
+            sources: &self.sources,
+            actions: &self.actions,
+            default: &self.default,
+            direct_local: self.direct_local,
+            exact: &owned.exact,
+            suffix: &owned.suffix,
+            subdomains: &owned.subdomains,
+            v4: &owned.v4,
+            v6: &owned.v6,
+            v4_cidrs: &self.v4_cidrs,
+            v6_cidrs: &self.v6_cidrs,
+            geoip_dat,
+            geoip_mmdb_path,
+            countries: &self.countries,
+            keywords: &self.keywords,
+            regexes: &self.regexes,
+            patterns: &self.patterns,
+            process_name: &self.process_name,
+            process_path: &self.process_path,
+            port: &self.port,
+            network: &self.network,
+            min_geoip_idx: self.min_geoip_idx,
+            min_v4_idx: self.min_v4_idx,
+            min_v6_idx: self.min_v6_idx,
+            min_exact_idx: self.min_exact_idx,
+            min_suffix_idx: self.min_suffix_idx,
+            min_regex_idx: self.min_regex_idx,
+            min_keyword_idx: self.min_keyword_idx,
+            min_pattern_idx: self.min_pattern_idx,
+        };
+        let bytes = mmap_cache::encode_cache(&input)?;
+        mmap_cache::save_cache_bytes(base, &probe.key_hex24, &bytes)
+    }
+
+    /// Load from warm `.mmap` cache if valid; otherwise compile from source/resources
+    /// and atomically persist `.mmap` for subsequent warm boots.
+    pub(crate) fn compile_with_cache(
+        config: &RoutingConfig,
+        base: &Path,
+        loader: &crate::routing::resource::ResourceLoader,
+    ) -> Result<(Self, bool)> {
+        if let Some(hit) = Self::try_load_cached(config, base, loader.policy())? {
+            return Ok(hit);
+        }
+        let owned = Self::compile_with_loader(config, base, loader)?;
+        let served_stale = loader.served_stale();
+        match owned.persist_to_cache(config, base, loader.policy()) {
+            Ok(saved_path) => {
+                match MappedRuleTables::open(&saved_path)
+                    .and_then(|(tables, meta)| Self::from_mapped(tables, meta))
+                {
+                    Ok(mapped) => return Ok((mapped, served_stale)),
+                    Err(error) => {
+                        tracing::debug!(
+                            %error,
+                            path = %saved_path.display(),
+                            "failed to remap freshly written rule cache; using owned engine"
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, "could not persist mmap rule cache; continuing with owned engine");
+            }
+        }
+        Ok((owned, served_stale))
+    }
+
+    /// Compile only inline non-geo / non-external-file rules as a safe fallback
+    /// if asynchronous staged rule compilation fails.
+    pub(crate) fn compile_inline_fallback(config: &RoutingConfig) -> Result<Self> {
+        let mut fallback = config.clone();
+        fallback.geoip_database = None;
+        fallback.geoip_url = None;
+        fallback.geosite_database = None;
+        fallback.geosite_url = None;
+        fallback.rule_sets.retain(|_, rs| rs.path.is_none() && rs.url.is_none());
+        fallback.rules.retain(|r| {
+            !matches!(r.kind.as_str(), "geosite")
+                && !(r.kind == "geoip" && !r.value.eq_ignore_ascii_case("LAN"))
+                && !(r.kind == "rule_set" && !fallback.rule_sets.contains_key(&r.value))
+        });
+        Self::compile_with_loader(
+            &fallback,
+            Path::new("."),
+            &crate::routing::resource::ResourceLoader::new(
+                crate::routing::resource::LoadPolicy::ReadOnly,
+            ),
+        )
     }
 
     #[cfg(test)]
@@ -1186,32 +1574,36 @@ impl RuleEngine {
         network: Network,
         process: Option<&astra_model::ProcessInfo>,
     ) -> Decision<'_> {
-        let mut best: Option<&Entry> = None;
+        let mut best: Option<Entry> = None;
 
         if let Some(process) = process {
             if !self.process_name.is_empty() {
                 consider(
                     &mut best,
-                    self.process_name.get(lowercase(&process.name).as_ref()),
+                    self.process_name
+                        .get(lowercase(&process.name).as_ref())
+                        .copied(),
                 );
             }
             if !self.process_path.is_empty() {
                 consider(
                     &mut best,
-                    self.process_path.get(process_path(&process.path).as_ref()),
+                    self.process_path
+                        .get(process_path(&process.path).as_ref())
+                        .copied(),
                 );
             }
         }
 
         if !self.port.is_empty() {
-            consider(&mut best, self.port.get(&target.port));
+            consider(&mut best, self.port.get(&target.port).copied());
         }
         if !self.network.is_empty() {
             let netkey = match network {
                 Network::Tcp => 1,
                 Network::Udp => 2,
             };
-            consider(&mut best, self.network.get(&netkey));
+            consider(&mut best, self.network.get(&netkey).copied());
         }
 
         let host_ip = target.host.parse::<IpAddr>().ok();
@@ -1219,23 +1611,38 @@ impl RuleEngine {
         if let Some(ip) = destination_ip {
             if can_beat(best, self.min_geoip_idx) {
                 if local_ip(ip) {
-                    consider(&mut best, self.countries.get("LAN"));
+                    consider(&mut best, self.countries.get("LAN").copied());
                 }
-                if let Some(GeoDatabase::Dat(db)) = &self.geoip {
-                    for (name, entry) in &self.countries_dat {
-                        if !can_beat(best, entry.index) {
-                            break;
-                        }
-                        if db.matches(name, ip) {
-                            best = Some(entry);
-                            break;
+                match &self.geoip {
+                    Some(GeoDatabase::Dat(db)) => {
+                        for (name, entry) in &self.countries_dat {
+                            if !can_beat(best, entry.index) {
+                                break;
+                            }
+                            if db.matches(name, ip) {
+                                best = Some(*entry);
+                                break;
+                            }
                         }
                     }
-                }
-                if can_beat(best, self.min_geoip_idx) {
-                    if let Some(GeoDatabase::Mmdb(reader)) = &self.geoip {
+                    Some(GeoDatabase::MappedDat(mapped)) => {
+                        for group in mapped.geoip_dat_groups() {
+                            if !can_beat(best, group.entry_index) {
+                                break;
+                            }
+                            if mapped.geoip_dat_matches(group, ip) {
+                                best = Some(Entry {
+                                    index: group.entry_index,
+                                    action: group.entry_action,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    Some(GeoDatabase::Mmdb(reader)) if can_beat(best, self.min_geoip_idx) => {
                         if let Ok(result) = reader.lookup(ip.to_canonical()) {
-                            if let Ok(Some(country)) = result.decode::<maxminddb::geoip2::Country>()
+                            if let Ok(Some(country)) =
+                                result.decode::<maxminddb::geoip2::Country>()
                             {
                                 if let Some(code) = country
                                     .country
@@ -1244,35 +1651,42 @@ impl RuleEngine {
                                 {
                                     consider(
                                         &mut best,
-                                        self.countries.get(ascii_uppercase(code).as_ref()),
+                                        self.countries
+                                            .get(ascii_uppercase(code).as_ref())
+                                            .copied(),
                                     );
                                 }
                             } else if let Ok(Some(code)) = result.decode::<String>() {
                                 consider(
                                     &mut best,
-                                    self.countries.get(ascii_uppercase(&code).as_ref()),
+                                    self.countries
+                                        .get(ascii_uppercase(&code).as_ref())
+                                        .copied(),
                                 );
                             } else if let Ok(Some(codes)) = result.decode::<Vec<String>>() {
                                 for code in codes {
                                     consider(
                                         &mut best,
-                                        self.countries.get(ascii_uppercase(&code).as_ref()),
+                                        self.countries
+                                            .get(ascii_uppercase(&code).as_ref())
+                                            .copied(),
                                     );
                                 }
                             }
                         }
                     }
+                    Some(GeoDatabase::Mmdb(_)) | None => {}
                 }
             }
             match ip {
                 IpAddr::V4(addr) => {
                     if can_beat(best, self.min_v4_idx) {
-                        consider(&mut best, lookup_cidr(&self.v4, u32::from(addr)));
+                        consider(&mut best, self.tables.lookup_v4(u32::from(addr)));
                     }
                 }
                 IpAddr::V6(addr) => {
                     if can_beat(best, self.min_v6_idx) {
-                        consider(&mut best, lookup_cidr(&self.v6, u128::from(addr)));
+                        consider(&mut best, self.tables.lookup_v6(u128::from(addr)));
                     }
                 }
             }
@@ -1286,15 +1700,15 @@ impl RuleEngine {
         if host_ip.is_none() && can_beat(best, min_domain_idx) {
             let domain = ascii_lowercase(target.host.trim_end_matches('.'));
             if can_beat(best, self.min_exact_idx) {
-                consider(&mut best, self.exact.get(domain.as_ref()));
+                consider(&mut best, self.tables.get_exact(domain.as_ref()));
             }
             if can_beat(best, self.min_suffix_idx) {
                 let mut segment = domain.as_ref();
                 loop {
-                    consider(&mut best, self.suffix.get(segment));
+                    consider(&mut best, self.tables.get_suffix(segment));
                     if let Some((_, rest)) = segment.split_once('.') {
                         segment = rest;
-                        consider(&mut best, self.subdomains.get(segment));
+                        consider(&mut best, self.tables.get_subdomain(segment));
                     } else {
                         break;
                     }
@@ -1304,7 +1718,7 @@ impl RuleEngine {
                 match &self.regex_set {
                     Some(set) => {
                         for index in set.matches(domain.as_ref()).iter() {
-                            consider(&mut best, Some(&self.regexes[index].1));
+                            consider(&mut best, Some(self.regexes[index].1));
                         }
                     }
                     None => {
@@ -1313,7 +1727,7 @@ impl RuleEngine {
                                 break;
                             }
                             if pattern.is_match(domain.as_ref()) {
-                                best = Some(entry);
+                                best = Some(*entry);
                                 break;
                             }
                         }
@@ -1327,7 +1741,7 @@ impl RuleEngine {
                     for matched in matcher.find_overlapping_iter(domain.as_bytes()) {
                         consider(
                             &mut best,
-                            Some(&self.keywords[matched.pattern().as_usize()].1),
+                            Some(self.keywords[matched.pattern().as_usize()].1),
                         );
                     }
                 }
@@ -1361,7 +1775,7 @@ impl RuleEngine {
                         if labels.iter().zip(expected.iter()).all(|(label, expected)| {
                             expected.as_ref() == "*" || *label == expected.as_ref()
                         }) {
-                            best = Some(entry);
+                            best = Some(*entry);
                             break;
                         }
                     }
@@ -1405,10 +1819,12 @@ impl RuleEngine {
 
     pub fn condition_at(&self, expanded_index: usize) -> Option<(String, String)> {
         let index = expanded_index.checked_sub(1)?;
+        if let Ok(idx_u32) = u32::try_from(index) {
+            if let Some(found) = self.tables.find_domain_by_index(idx_u32) {
+                return Some(found);
+            }
+        }
         for (kind, entries) in [
-            ("domain_exact", &self.exact),
-            ("domain_suffix", &self.suffix),
-            ("domain_subdomain", &self.subdomains),
             ("process_name", &self.process_name),
             ("process_path", &self.process_path),
             ("geoip", &self.countries),
